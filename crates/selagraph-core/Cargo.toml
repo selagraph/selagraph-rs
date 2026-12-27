@@ -1,0 +1,8 @@
+[package]
+name = "selagraph-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Selagraph model graph"
+
+[dependencies]

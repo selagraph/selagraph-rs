@@ -1,0 +1,10 @@
+[package]
+name = "selagraph-parser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The Selagraph parser over the sealed grammar artifact"
+
+[dependencies]
+
+selagraph-core = { path = "../selagraph-core" }

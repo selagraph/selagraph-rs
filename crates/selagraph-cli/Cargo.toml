@@ -1,0 +1,14 @@
+[package]
+name = "selagraph-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "The selagraph command line"
+
+[[bin]]
+name = "selagraph"
+path = "src/main.rs"
+
+[dependencies]
+selagraph-core = { path = "../selagraph-core" }
+selagraph-parser = { path = "../selagraph-parser" }

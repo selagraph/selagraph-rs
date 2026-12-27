@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/selagraph-core",
+  "crates/selagraph-parser",
+  "crates/selagraph-eval",
+  "crates/selagraph-projections",
+  "crates/selagraph-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.85"
