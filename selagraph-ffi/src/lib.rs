@@ -7,8 +7,8 @@
 //! re-implements a rule of the language — Rust-first.
 //!
 //! The ABI is tracked in selagraph/selagraph#15. Today it exposes the engine
-//! version and a parse entry point that returns the parser's diagnostics as
-//! JSON until the edition-5 grammar lands (selagraph/selagraph#16).
+//! version and a parse entry point that reads a document through the sealed
+//! edition-5 grammar artifact (selagraph/selagraph#16).
 
 use std::ffi::{c_char, CStr, CString};
 
@@ -156,14 +156,28 @@ mod tests {
     }
 
     #[test]
-    fn a_parse_reports_its_diagnostic_as_json() {
+    fn a_valid_document_reads() {
         let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
         // SAFETY: `source` is a valid null-terminated string; the result is freed.
         let raw = unsafe { selagraph_parse(source.as_ptr()) };
         assert!(!raw.is_null());
         let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
         unsafe { selagraph_string_free(raw) };
-        assert!(text.starts_with("{\"ok\":false,\"diagnostics\":[{\"code\":\"SG-Parser\""));
+        assert_eq!(text, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn an_invalid_document_reports_its_diagnostic_as_json() {
+        let source = CString::new("{\ntype: note\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_parse(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(
+            text.starts_with("{\"ok\":false,\"diagnostics\":[{\"code\":\"SG-Lex-002\""),
+            "got {text}"
+        );
     }
 
     #[test]

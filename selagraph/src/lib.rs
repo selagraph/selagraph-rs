@@ -12,6 +12,7 @@
 //! WebAssembly build, and no runtime re-implements a rule of the language.
 //!
 //! - [`core`] — the model graph: nodes, values and diagnostics.
+//! - [`grammar`] — the PARG grammar source and its sealed artifact.
 //! - [`parser`] — reads a document through the sealed grammar artifact.
 //! - [`eval`] — evaluates the graph: expressions, rules, assertions.
 //! - [`projections`] — projects and flattens the graph.
@@ -25,6 +26,7 @@
 
 pub mod core;
 pub mod eval;
+pub mod grammar;
 pub mod parser;
 pub mod projections;
 

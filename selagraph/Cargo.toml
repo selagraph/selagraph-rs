@@ -9,3 +9,5 @@ repository.workspace = true
 description = "The Selagraph reference implementation: the model graph, the parser, the evaluator and the projections"
 
 [dependencies]
+parsanol = "=1.8.28"
+serde_json = "1"
