@@ -1065,6 +1065,7 @@ fn describe(value: &Value) -> &'static str {
         Value::List(_) => "a list",
         Value::Map(_) => "a map",
         Value::Reference(_) => "a reference",
+        Value::Expression(_) => "an expression",
         Value::Node(_) => "a node",
     }
 }

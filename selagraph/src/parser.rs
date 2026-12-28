@@ -818,7 +818,7 @@ fn parse_value(raw: &str) -> Value {
         return Value::Nil;
     }
     if let Some(rest) = text.strip_prefix('=') {
-        return Value::Text(rest.trim().to_string());
+        return Value::Expression(rest.trim().to_string());
     }
     if text == "true" {
         return Value::Boolean(true);
