@@ -5,6 +5,13 @@
 //! artifact the parser loads ([`crate::grammar`]). This module reads a
 //! document through that artifact into the model graph of [`crate::core`],
 //! recovering at the construct boundaries R7 names.
+//!
+//! A `use <module> from "<path>.lml"` declaration loads an LML model schema
+//! through [`crate::lml`] relative to the document's base directory; the
+//! vocabulary attaches to the returned [`Document`] and the document's typed
+//! nodes are validated against it.
+
+use std::path::Path;
 
 use serde_json::Value as Json;
 
@@ -15,7 +22,23 @@ use crate::core::{Diagnostic, Document, Node, Value};
 /// Every construct the reader could not read is a diagnostic with a stable
 /// code; the text of the construct is preserved in the graph (R7, *Error
 /// recovery*).
+///
+/// A `use <module> from "<path>.lml"` declaration cannot be resolved without
+/// a base directory; use [`parse_with_base`] to give the directory of the
+/// document.
 pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {
+    parse_with_base(source, None)
+}
+
+/// Parse a Selagraph document, resolving the paths of its model imports
+/// relative to `base`, the directory of the document.
+///
+/// The vocabulary of the loaded LML model schemas attaches to the returned
+/// [`Document`]; a path that cannot be resolved (`SG-Unresolved-003`,
+/// `SG-IO-001`, `SG-IO-002`), a model file that does not load
+/// (`SG-Lex-001`), and a typed node that violates the loaded vocabulary
+/// (`SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`) are diagnostics.
+pub fn parse_with_base(source: &str, base: Option<&Path>) -> Result<Document, Vec<Diagnostic>> {
     let rejected = edition_four_forms(source);
     if !rejected.is_empty() {
         return Err(rejected);
@@ -38,7 +61,15 @@ pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {
             vec![syntax_diagnostic(&error)]
         }
     })?;
-    Ok(build_document(&shape))
+    let mut document = build_document(&shape);
+    let mut diagnostics = Vec::new();
+    document.vocabulary = crate::lml::load_imports(&document.root, base, &mut diagnostics);
+    crate::lml::validate(&document, &mut diagnostics);
+    if diagnostics.is_empty() {
+        Ok(document)
+    } else {
+        Err(diagnostics)
+    }
 }
 
 fn diagnostic(message: impl Into<String>) -> Diagnostic {
@@ -451,7 +482,10 @@ fn build_document(shape: &Json) -> Document {
     let mut root = Node::new("document");
     let style = document_style(&items);
     fill(&mut root, &items, style);
-    Document { root }
+    Document {
+        root,
+        vocabulary: crate::lml::Vocabulary::default(),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

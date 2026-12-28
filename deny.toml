@@ -1,6 +1,15 @@
 # cargo-deny configuration — the licence, advisory, ban and source gates of CI.
 [advisories]
 version = 2
+# Pulled transitively by lutaml-rs's generator feature through moxml; none of
+# these code paths are called by the LML model import. Remove each ignore once
+# the dependency resolves to a fixed release.
+ignore = [
+    "RUSTSEC-2023-0071", # rsa Marvin attack: no fixed release
+    "RUSTSEC-2026-0387", # crypto-bigint timing (fixed in 0.7.9; p256 0.13 pins 0.6)
+    "RUSTSEC-2026-0194", # quick-xml quadratic duplicate-attribute check
+    "RUSTSEC-2026-0195", # quick-xml namespace-declaration allocation DoS
+]
 
 [licenses]
 version = 2

@@ -89,6 +89,7 @@ mod tests {
     fn an_unbuilt_projector_names_its_target() {
         let doc = Document {
             root: Node::new("iso-standard.document"),
+            vocabulary: crate::lml::Vocabulary::default(),
         };
         let err = project(&doc, "html").unwrap_err();
         assert_eq!(err[0].code, "SG-Proj");

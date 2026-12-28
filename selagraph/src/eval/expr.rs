@@ -1216,6 +1216,11 @@ fn types_value(document: &Document) -> Value {
             out.push(Value::Text(type_value.to_string()));
         }
     });
+    for type_value in document.vocabulary.type_values() {
+        if seen.insert(type_value.clone()) {
+            out.push(Value::Text(type_value));
+        }
+    }
     let mut map = BTreeMap::new();
     map.insert("available".to_string(), Value::List(out));
     Value::Map(map)
@@ -1249,7 +1254,11 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
         ));
     };
     let mut slots: Vec<Value> = Vec::new();
-    if let Some(Value::Node(node)) = &context.this {
+    if let Some(class) = context.document.vocabulary.class(type_value) {
+        for name in class.slots.keys() {
+            slots.push(Value::Text(name.clone()));
+        }
+    } else if let Some(Value::Node(node)) = &context.this {
         if &node.type_value == type_value {
             for key in node.slots.keys() {
                 slots.push(Value::Text(key.clone()));
@@ -1264,6 +1273,11 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
             subtypes.push(Value::Text(found.to_string()));
         }
     });
+    for found in context.document.vocabulary.type_values() {
+        if found.starts_with(&prefix) && seen.insert(found.clone()) {
+            subtypes.push(Value::Text(found));
+        }
+    }
     let mut map = BTreeMap::new();
     map.insert("type".to_string(), Value::Text(type_value.clone()));
     map.insert("slots".to_string(), Value::List(slots));

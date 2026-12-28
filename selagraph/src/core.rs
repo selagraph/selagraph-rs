@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::lml::Vocabulary;
+
 /// A type value: a dotted name whose first segment names a model and whose
 /// remaining segments name a class of that model (Core I, *Type values*).
 pub type TypeValue = String;
@@ -70,11 +72,14 @@ impl Node {
     }
 }
 
-/// The graph of a document: its root node.
+/// The graph of a document: its root node and its vocabulary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
     /// The root node of the document.
     pub root: Node,
+    /// The vocabulary the document's model imports loaded: its classes and
+    /// slots, by type value.
+    pub vocabulary: Vocabulary,
 }
 
 /// A diagnostic: a stable code, the path of the node, the slot and the value
