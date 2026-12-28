@@ -32,5 +32,29 @@ int main(int argc, char **argv) {
     int graphed = strstr(graph, "\"graph\":") != NULL;
     selagraph_string_free(graph);
 
-    return ok && diagnosed && graphed ? 0 : 1;
+    char *checked = selagraph_check("~~ Scope\ntype: iso-standard.section.scope\n");
+    if (checked == NULL) {
+        return 1;
+    }
+    printf("%s\n", checked);
+    int checked_ok = strstr(checked, "\"diagnostics\":[]") != NULL;
+    selagraph_string_free(checked);
+
+    char *evaluated = selagraph_evaluate("~~ Scope\ntype: iso-standard.section.scope\n", NULL);
+    if (evaluated == NULL) {
+        return 1;
+    }
+    printf("%s\n", evaluated);
+    int evaluated_ok = strstr(evaluated, "\"graph\":") != NULL;
+    selagraph_string_free(evaluated);
+
+    char *projected = selagraph_project("~~ Scope\ntype: iso-standard.section.scope\n", "json");
+    if (projected == NULL) {
+        return 1;
+    }
+    printf("%s\n", projected);
+    int projected_ok = strstr(projected, "\"output\":") != NULL;
+    selagraph_string_free(projected);
+
+    return ok && diagnosed && graphed && checked_ok && evaluated_ok && projected_ok ? 0 : 1;
 }
