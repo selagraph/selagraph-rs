@@ -551,7 +551,7 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                 index += 1;
             }
             Item::OneLineMap { key, body, .. } => {
-                let value = parse_map(body);
+                let value = brace_value(body);
                 node.slots.insert(key.clone(), value);
                 paragraph_open = false;
                 index += 1;
@@ -841,7 +841,7 @@ fn parse_value(raw: &str) -> Value {
         );
     }
     if text.starts_with('{') && text.ends_with('}') {
-        return parse_map(&text[1..text.len() - 1]);
+        return brace_value(&text[1..text.len() - 1]);
     }
     if text.starts_with('"') && text.ends_with('"') && text.len() >= 2 {
         return Value::Text(unescape(&text[1..text.len() - 1]));
@@ -903,6 +903,18 @@ fn split_top_level(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The value of a brace span: a map literal when it has entries (`k: v`), and
+/// an expression value when it is a bare expression (`{ i.index }`).
+fn brace_value(inner: &str) -> Value {
+    if inner.trim().is_empty() {
+        return Value::Map(std::collections::BTreeMap::new());
+    }
+    if split_top_level(inner).iter().any(|part| part.contains(':')) {
+        return parse_map(inner);
+    }
+    Value::Expression(inner.trim().to_string())
+}
+
 fn parse_map(body: &str) -> Value {
     let mut entries = Vec::new();
     for part in split_top_level(body) {
@@ -921,7 +933,7 @@ fn map_from_items(items: &[Item]) -> Value {
                 entries.push((key.clone(), parse_value(value)));
             }
             Item::OneLineMap { key, body, .. } => {
-                entries.push((key.clone(), parse_map(body)));
+                entries.push((key.clone(), brace_value(body)));
             }
             Item::MapBlock { key, body, .. } => {
                 entries.push((key.clone(), map_from_items(body)));
@@ -987,6 +999,10 @@ fn build_one_line_group(head: &str, body: &str) -> Node {
 
 fn build_group(head: &str, items: &[Item], style: Nesting) -> Node {
     let mut node = Node::new(head.split_whitespace().next().unwrap_or("group"));
+    if !is_dotted_name(head) {
+        node.slots
+            .insert("head".to_string(), Value::Text(head.to_string()));
+    }
     fill(&mut node, items, style);
     node
 }

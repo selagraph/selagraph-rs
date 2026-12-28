@@ -73,7 +73,7 @@ fn context_for(document: &Document) -> Result<Context<'_>, Diagnostic> {
 }
 
 /// Evaluate the expression values and interpolations of a node and its
-/// descendants.
+/// descendants; a loop node in the content is expanded in place.
 fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagnostic>) {
     // Code, pseudocode, verbatim and raw content is literal: never evaluated.
     let literal_content = matches!(
@@ -86,11 +86,36 @@ fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagno
             evaluate_value(value, context, errors);
         }
     }
-    for value in &mut node.content {
+    let content = std::mem::take(&mut node.content);
+    let mut out = Vec::new();
+    for value in content {
         if literal_content && matches!(value, Value::Text(_)) {
+            out.push(value);
             continue;
         }
-        evaluate_value(value, context, errors);
+        evaluate_content_value(value, context, errors, &mut out);
+    }
+    node.content = out;
+}
+
+/// Evaluate one content value: a loop node (`for`, `repeat`, `if`) is expanded
+/// into its product; anything else is evaluated and pushed.
+fn evaluate_content_value(
+    mut value: Value,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    match &mut value {
+        Value::Node(child) if child.type_value == "for" => expand_for(child, context, errors, out),
+        Value::Node(child) if child.type_value == "repeat" => {
+            expand_repeat(child, context, errors, out)
+        }
+        Value::Node(child) if child.type_value == "if" => expand_if(child, context, errors, out),
+        _ => {
+            evaluate_value(&mut value, context, errors);
+            out.push(value);
+        }
     }
 }
 
@@ -117,6 +142,242 @@ fn evaluate_value(value: &mut Value, context: &Context<'_>, errors: &mut Vec<Dia
         Value::Node(child) => evaluate_node(child, context, errors),
         _ => {}
     }
+}
+
+fn head_of(child: &Node) -> &str {
+    match child.slots.get("head") {
+        Some(Value::Text(head)) => head.as_str(),
+        _ => "",
+    }
+}
+
+/// The loop object of an iteration: `index`, `first`, `last` and `length`
+/// (Core II, *Iteration*).
+fn loop_object(index: usize, length: usize) -> Value {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("index".to_string(), Value::Number((index + 1) as f64));
+    map.insert("first".to_string(), Value::Boolean(index == 0));
+    map.insert("last".to_string(), Value::Boolean(index + 1 == length));
+    map.insert("length".to_string(), Value::Number(length as f64));
+    Value::Map(map)
+}
+
+fn loop_diagnostic(message: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        code: "SG-Eval-005".to_string(),
+        path: String::new(),
+        slot: None,
+        value: None,
+        message: message.into(),
+    }
+}
+
+/// Push the loop body, evaluated in the given context (once per iteration).
+fn push_body(
+    child: &Node,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    for value in &child.content {
+        evaluate_content_value(value.clone(), context, errors, out);
+    }
+}
+
+/// `for name in expression [limit: n] [offset: n] [reversed] { body }`:
+/// evaluate the body for each element of the list.
+fn expand_for(
+    child: &Node,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    let Some((variable, expression_text, modifiers)) = parse_for_head(head_of(child)) else {
+        errors.push(loop_diagnostic(
+            "a for loop is written `for name in expression`",
+        ));
+        return;
+    };
+    let mut items = match expr::parse(&expression_text).and_then(|e| e.evaluate(context)) {
+        Ok(Value::List(items)) => items,
+        Ok(other) => {
+            errors.push(loop_diagnostic(format!(
+                "a for loop walks a list, not {}",
+                expr::describe_value(&other)
+            )));
+            return;
+        }
+        Err(diagnostic) => {
+            errors.push(diagnostic);
+            return;
+        }
+    };
+    if let Some(offset) = modifiers.offset {
+        items = items.into_iter().skip(offset).collect();
+    }
+    if modifiers.reversed {
+        items.reverse();
+    }
+    if let Some(limit) = modifiers.limit {
+        items.truncate(limit);
+    }
+    let length = items.len();
+    for (index, item) in items.into_iter().enumerate() {
+        let mut inner = context.clone();
+        inner.bindings.insert(variable.clone(), item);
+        inner
+            .bindings
+            .insert("loop".to_string(), loop_object(index, length));
+        push_body(child, &inner, errors, out);
+    }
+}
+
+/// `repeat n as name { body }`: evaluate the body n times, binding the loop
+/// object to `name`.
+fn expand_repeat(
+    child: &Node,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    let Some((count_text, name)) = parse_repeat_head(head_of(child)) else {
+        errors.push(loop_diagnostic(
+            "a repeat loop is written `repeat n as name`",
+        ));
+        return;
+    };
+    let count = match expr::parse(&count_text).and_then(|e| e.evaluate(context)) {
+        Ok(Value::Number(number)) if number >= 0.0 => number as usize,
+        Ok(other) => {
+            errors.push(loop_diagnostic(format!(
+                "a repeat loop repeats a number, not {}",
+                expr::describe_value(&other)
+            )));
+            return;
+        }
+        Err(diagnostic) => {
+            errors.push(diagnostic);
+            return;
+        }
+    };
+    for index in 0..count {
+        let mut inner = context.clone();
+        let object = loop_object(index, count);
+        if !name.is_empty() {
+            inner.bindings.insert(name.clone(), object.clone());
+        }
+        inner.bindings.insert("loop".to_string(), object);
+        push_body(child, &inner, errors, out);
+    }
+}
+
+/// `if condition { body }`: keep the body when the condition is true.
+fn expand_if(
+    child: &Node,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    let Some(condition_text) = head_of(child).trim().strip_prefix("if") else {
+        errors.push(loop_diagnostic("an if block is written `if condition`"));
+        return;
+    };
+    match expr::parse(condition_text.trim()).and_then(|e| e.evaluate(context)) {
+        Ok(Value::Boolean(true)) => push_body(child, context, errors, out),
+        Ok(Value::Boolean(false)) => {}
+        Ok(other) => errors.push(Diagnostic {
+            code: "SG-Type-010".to_string(),
+            path: String::new(),
+            slot: None,
+            value: None,
+            message: format!(
+                "a condition is not a boolean (got {})",
+                expr::describe_value(&other)
+            ),
+        }),
+        Err(diagnostic) => errors.push(diagnostic),
+    }
+}
+
+#[derive(Default)]
+struct LoopModifiers {
+    limit: Option<usize>,
+    offset: Option<usize>,
+    reversed: bool,
+}
+
+fn parse_for_head(head: &str) -> Option<(String, String, LoopModifiers)> {
+    let rest = head.trim().strip_prefix("for ")?;
+    let (variable, after) = rest.split_once(" in ")?;
+    let variable = variable.trim();
+    if variable.is_empty() {
+        return None;
+    }
+    let (expression, modifiers) = split_loop_modifiers(after);
+    Some((
+        variable.to_string(),
+        expression.trim().to_string(),
+        parse_loop_modifiers(modifiers),
+    ))
+}
+
+fn parse_repeat_head(head: &str) -> Option<(String, String)> {
+    let rest = head.trim().strip_prefix("repeat ")?;
+    let (count, name) = rest.split_once(" as ")?;
+    Some((count.trim().to_string(), name.trim().to_string()))
+}
+
+/// Split a `for` expression from its trailing loop modifiers at depth zero.
+fn split_loop_modifiers(text: &str) -> (&str, &str) {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    for (index, character) in text.char_indices() {
+        match character {
+            '"' => in_quotes = !in_quotes,
+            '[' | '(' | '{' if !in_quotes => depth += 1,
+            ']' | ')' | '}' if !in_quotes => depth = depth.saturating_sub(1),
+            ' ' if !in_quotes && depth == 0 => {
+                let rest = &text[index..];
+                if rest.starts_with(" limit:")
+                    || rest.starts_with(" offset:")
+                    || rest == " reversed"
+                    || rest.starts_with(" reversed ")
+                {
+                    return (&text[..index], rest);
+                }
+            }
+            _ => {}
+        }
+    }
+    (text, "")
+}
+
+fn parse_loop_modifiers(text: &str) -> LoopModifiers {
+    let mut modifiers = LoopModifiers::default();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut index = 0usize;
+    while index < tokens.len() {
+        match tokens[index] {
+            "limit:" => {
+                if let Some(value) = tokens.get(index + 1).and_then(|t| t.parse().ok()) {
+                    modifiers.limit = Some(value);
+                }
+                index += 2;
+            }
+            "offset:" => {
+                if let Some(value) = tokens.get(index + 1).and_then(|t| t.parse().ok()) {
+                    modifiers.offset = Some(value);
+                }
+                index += 2;
+            }
+            "reversed" => {
+                modifiers.reversed = true;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    modifiers
 }
 
 /// Evaluate the interpolations of a text: a brace span whose first declaration
@@ -358,5 +619,60 @@ mod tests {
                 "The { type: strong | value } stays.".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn a_for_loop_expands_its_body() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\n~~ Terms\ntype: iso-standard.section.terms\n\nfor c in sections {\n  ~~ { c.title } clone\n  type: iso-standard.section.clause\n}\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        let terms = match &evaluated.root.content[1] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(terms.type_value, "iso-standard.section.terms");
+        assert_eq!(terms.content.len(), 2, "one clause per section");
+        let mut titles = Vec::new();
+        for value in &terms.content {
+            let Value::Node(node) = value else {
+                panic!("expected a node, got {value:?}")
+            };
+            assert_eq!(node.type_value, "iso-standard.section.clause");
+            titles.push(node.slots.get("title").cloned().unwrap_or(Value::Nil));
+        }
+        assert_eq!(
+            titles,
+            vec![
+                Value::Text("Scope clone".to_string()),
+                Value::Text("Terms clone".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn a_repeat_loop_expands_its_loop_object() {
+        let document =
+            document_from("repeat 3 as i {\n  {\n  type: note\n  index: { i.index }\n  }\n}\n");
+        let evaluated = evaluate(&document).unwrap();
+        assert_eq!(evaluated.root.content.len(), 3);
+        for (position, value) in evaluated.root.content.iter().enumerate() {
+            let Value::Node(node) = value else {
+                panic!("expected a node, got {value:?}")
+            };
+            assert_eq!(node.type_value, "note");
+            assert_eq!(
+                node.slots.get("index"),
+                Some(&Value::Number((position + 1) as f64))
+            );
+        }
+    }
+
+    #[test]
+    fn an_if_block_keeps_its_body_when_true_and_drops_it_when_false() {
+        let kept = document_from("if count(sections) == 0 {\n  {\n  type: note\n  }\n}\n");
+        assert_eq!(evaluate(&kept).unwrap().root.content.len(), 1);
+        let dropped = document_from("if count(sections) > 0 {\n  {\n  type: note\n  }\n}\n");
+        assert_eq!(evaluate(&dropped).unwrap().root.content.len(), 0);
     }
 }
