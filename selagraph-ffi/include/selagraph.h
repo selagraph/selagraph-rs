@@ -21,6 +21,13 @@ const char *selagraph_version(void);
  * Free the result with selagraph_string_free. */
 char *selagraph_parse(const char *source);
 
+/* Parse a Selagraph document and return its model graph as JSON.
+ *
+ * Returns {"ok":true,"graph":{…}} when the document reads,
+ * {"ok":false,"diagnostics":[…]} when it does not, and null when `source` is
+ * null or not valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_parse_json(const char *source);
+
 /* Free a string the engine returned. Null is admitted. */
 void selagraph_string_free(char *text);
 
