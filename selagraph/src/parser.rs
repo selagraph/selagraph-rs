@@ -257,6 +257,7 @@ enum Item {
         value: String,
     },
     Statement {
+        keyword: String,
         text: String,
     },
     Paragraph {
@@ -399,11 +400,14 @@ fn parse_item(value: &Json) -> Option<Item> {
             value: field_text(fields, "value").unwrap_or_default(),
         },
         "statement_line" => Item::Statement {
-            text: format!(
-                "{} {}",
-                field_text(fields, "keyword").unwrap_or_default(),
-                field_text(fields, "text").unwrap_or_default().trim()
-            ),
+            keyword: field_text(fields, "keyword")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            text: field_text(fields, "text")
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
         },
         "paragraph" => Item::Paragraph {
             indent: field_indent(fields),
@@ -620,8 +624,9 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                 paragraph_open = false;
                 index += 1;
             }
-            Item::Statement { text } => {
-                node.content.push(Value::Text(text.clone()));
+            Item::Statement { keyword, text } => {
+                node.content
+                    .push(Value::Node(Box::new(statement_node(keyword, text))));
                 paragraph_open = false;
                 index += 1;
             }
@@ -1019,6 +1024,37 @@ fn split_inline_bar(body: &str) -> (&str, Option<&str>) {
         index += 1;
     }
     (body, None)
+}
+
+/// A statement line (`use`, `include`, `data`, `let`, `assert`) as a node of
+/// its own type: `let` carries its binding name and its expression, `assert`
+/// its expression, the others their rest-of-line.
+fn statement_node(keyword: &str, text: &str) -> Node {
+    match keyword {
+        "let" => {
+            let mut node = Node::new("let");
+            let (name, value) = let_binding(text);
+            node.slots
+                .insert("name".to_string(), Value::Text(name.to_string()));
+            node.content.push(Value::Text(value.to_string()));
+            node
+        }
+        other => {
+            let mut node = Node::new(other);
+            node.content.push(Value::Text(text.to_string()));
+            node
+        }
+    }
+}
+
+/// Split `let name = expr` / `let name: expr` into the binding name and the
+/// expression text.
+fn let_binding(text: &str) -> (&str, &str) {
+    let trimmed = text.trim();
+    match trimmed.find(['=', ':']) {
+        Some(index) => (trimmed[..index].trim(), trimmed[index + 1..].trim()),
+        None => (trimmed, ""),
+    }
 }
 
 #[cfg(test)]
