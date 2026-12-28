@@ -1,0 +1,31 @@
+#ifndef SELAGRAPH_H
+#define SELAGRAPH_H
+
+/* The C ABI of the Selagraph engine — the one engine every runtime binds to.
+ *
+ * A result string is JSON. Free every string the engine returns with
+ * selagraph_string_free; the version string is static and is never freed.
+ */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* The version of the engine, as the workspace declares it. */
+const char *selagraph_version(void);
+
+/* Parse a Selagraph document.
+ *
+ * Returns {"ok":true} when the document reads, {"ok":false,"diagnostics":[…]}
+ * when it does not, and null when `source` is null or not valid UTF-8.
+ * Free the result with selagraph_string_free. */
+char *selagraph_parse(const char *source);
+
+/* Free a string the engine returned. Null is admitted. */
+void selagraph_string_free(char *text);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SELAGRAPH_H */

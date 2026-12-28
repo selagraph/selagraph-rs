@@ -1,14 +1,19 @@
 [workspace]
 resolver = "2"
-members = [
-  "crates/selagraph-core",
-  "crates/selagraph-parser",
-  "crates/selagraph-eval",
-  "crates/selagraph-projections",
-  "crates/selagraph-cli",
-]
+members = ["selagraph", "selagraph-ffi", "selagraph-cli"]
 
 [workspace.package]
 version = "0.0.1"
 edition = "2021"
 rust-version = "1.85"
+authors = ["Ribose Inc. <open.source@ribose.com>"]
+license = "MIT"
+repository = "https://github.com/selagraph/selagraph-rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+
+[profile.release.package."*"]
+opt-level = "s"

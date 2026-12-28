@@ -1,0 +1,20 @@
+# Configuration for typos spell checker — https://github.com/crate-ci/typos
+[files]
+extend-exclude = ["target/", ".git/", "testsuite/", "grammar/edition-4/"]
+
+[default.extend-words]
+# Project terms
+selagraph = "selagraph"
+Selagraph = "Selagraph"
+LutaML = "LutaML"
+lutaml = "lutaml"
+LML = "LML"
+parsanol = "parsanol"
+Parsanol = "Parsanol"
+
+# Software engineering terms
+eval = "eval"
+expr = "expr"
+ast = "ast"
+lexer = "lexer"
+memoization = "memoization"

@@ -9,7 +9,7 @@
 //! The projector is tracked in selagraph/selagraph#20. Until it lands,
 //! `project` reports `SG-Proj` for every target.
 
-use selagraph_core::{Diagnostic, Document};
+use crate::core::{Diagnostic, Document};
 
 /// Project a document to a target, as the bytes of the output.
 pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnostic>> {
@@ -26,7 +26,7 @@ pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnos
 #[cfg(test)]
 mod tests {
     use super::*;
-    use selagraph_core::Node;
+    use crate::core::Node;
 
     #[test]
     fn an_unbuilt_projector_names_its_target() {

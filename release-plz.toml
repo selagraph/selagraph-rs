@@ -1,0 +1,26 @@
+# Release-plz configuration for selagraph-rs.
+#
+# Automatic versioning and changelog generation from conventional commits
+# (https://www.conventionalcommits.org/):
+# - feat: minor version bump
+# - fix: patch version bump
+# - feat! or fix!: major version bump (breaking change)
+# - docs, chore, refactor, test: no version bump (just changelog)
+#
+# The version number is the owner's decision: a release runs through this
+# workflow, never by hand-editing a version file.
+
+[workspace]
+git_release_enable = true
+dependencies_update = true
+
+[changelog]
+body = """
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+{% for commit in commits %}
+- {{ commit.message | upper_first }}\
+{% if commit.breaking %} (BREAKING){% endif %}\
+{% endfor %}
+{% endfor %}
+"""

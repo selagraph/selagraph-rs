@@ -1,0 +1,19 @@
+/* C ABI smoke: compile against include/selagraph.h and link libselagraph. */
+#include <stdio.h>
+#include <string.h>
+#include "selagraph.h"
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "--version") == 0) {
+        printf("%s\n", selagraph_version());
+        return 0;
+    }
+    char *result = selagraph_parse("~~ Scope\ntype: iso-standard.section.scope\n");
+    if (result == NULL) {
+        return 1;
+    }
+    printf("%s\n", result);
+    int ok = strstr(result, "\"code\":\"SG-Parser\"") != NULL;
+    selagraph_string_free(result);
+    return ok ? 0 : 1;
+}

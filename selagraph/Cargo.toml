@@ -1,0 +1,11 @@
+[package]
+name = "selagraph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The Selagraph reference implementation: the model graph, the parser, the evaluator and the projections"
+
+[dependencies]

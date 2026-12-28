@@ -1,0 +1,36 @@
+# Pre-commit hooks for selagraph-rs — mirrors .github/workflows/ci.yml.
+#
+#   pip install pre-commit && pre-commit install
+# or:
+#   cp .githooks/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        entry: cargo fmt --all -- --check
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --all-targets -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-doc
+        name: cargo doc
+        entry: bash -c 'RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features'
+        language: system
+        types: [rust]
+        pass_filenames: false
+      - id: conformance-suite
+        name: validate the conformance suite
+        entry: python3 testsuite/tools/validate.py
+        language: system
+        pass_filenames: false
+      - id: typos
+        name: typos
+        entry: typos
+        language: system
+        pass_filenames: false
