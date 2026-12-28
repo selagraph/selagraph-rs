@@ -29,7 +29,9 @@ jobs:
       - name: Run release-plz
         uses: MarcoIeni/release-plz-action@v0.5
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A PAT, as in parsanol-rs: a release must be able to trigger the
+          # docs rebuild workflow, which GITHUB_TOKEN cannot.
+          GITHUB_TOKEN: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   trigger-docs:
@@ -41,7 +43,7 @@ jobs:
       - name: Trigger selagraph.github.io rebuild
         uses: peter-evans/repository-dispatch@v4
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN }}
           repository: selagraph/selagraph.github.io
           event-type: selagraph-rs-update
           client-payload: |
