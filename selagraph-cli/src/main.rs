@@ -4,10 +4,11 @@
 //! `fmt`, `evaluate`, `materialize`, `render`, `test` and `lsp`. Each reads the
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
-//! line is one more consumer of it. The engine is tracked in
-//! selagraph/selagraph#15; until a verb lands, the verb says so and exits with
-//! status 2.
+//! line is one more consumer of it. `test` runs the conformance suite of
+//! Selagraph R8; the other verbs are tracked in selagraph/selagraph#15, and
+//! until a verb lands, the verb says so and exits with status 2.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 /// The verbs of the toolchain.
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
             println!("selagraph {}", env!("CARGO_PKG_VERSION"));
             ExitCode::from(0)
         }
+        Some("test") => run_test(&args[1..]),
         Some(verb) if VERBS.contains(&verb) => {
             eprintln!("selagraph {verb}: not implemented yet — tracked in selagraph/selagraph#15");
             ExitCode::from(2)
@@ -37,6 +39,62 @@ fn main() -> ExitCode {
             ExitCode::from(0)
         }
     }
+}
+
+/// Run the conformance suite: `selagraph test --conformance <dir>`.
+///
+/// Every failing case is reported with its identifier and clause, followed by
+/// the summary `N failed, M passed` (Selagraph R8). The exit status is 0 when
+/// every case passes, 1 when one fails, and 2 when the directory is missing.
+fn run_test(args: &[String]) -> ExitCode {
+    let mut directory: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--conformance" {
+            let Some(value) = args.get(index + 1) else {
+                return usage_error();
+            };
+            directory = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--conformance=") {
+            directory = Some(value.to_string());
+            index += 1;
+        } else {
+            return usage_error();
+        }
+    }
+    let Some(directory) = directory else {
+        return usage_error();
+    };
+    let path = Path::new(&directory);
+    if !path.is_dir() {
+        eprintln!("selagraph test: no conformance directory at `{directory}`");
+        return usage_error();
+    }
+    match selagraph::conformance::run_suite(path) {
+        Ok(report) => {
+            for failure in &report.failures {
+                println!("FAIL {} ({})", failure.id, failure.clause);
+                println!("     {}", failure.message);
+            }
+            println!("{} failed, {} passed", report.failed, report.passed);
+            if report.failed == 0 {
+                ExitCode::from(0)
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(message) => {
+            eprintln!("selagraph test: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn usage_error() -> ExitCode {
+    eprintln!("usage: selagraph test --conformance <dir>");
+    ExitCode::from(2)
 }
 
 fn print_help() {

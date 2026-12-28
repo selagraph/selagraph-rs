@@ -1,0 +1,908 @@
+//! The conformance runner (Selagraph R8, *Conformance suite*).
+//!
+//! The suite is the directory tree `selagraph/testsuite`: one file per clause
+//! under `cases/<document>/`, every file a `cases` sequence of test cases.
+//! [`run_suite`] reads every case, runs it against the engine and reports the
+//! cases that failed with their identifier, their clause and a message.
+//!
+//! A case whose expectation the engine cannot satisfy yet is a failure of that
+//! case with a clear message, never a panic and never an error of the run.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_yaml_ng::{Mapping, Value as Yaml};
+
+use crate::core::{Diagnostic, Document, Node, Value};
+
+/// The expectation keys a `read` case (or an evaluated document) may name.
+const READ_EXPECT_KEYS: &[&str] = &["node", "title", "depth", "id", "locale", "slots", "inlines"];
+
+/// A conformance test case (Selagraph R8, *Test cases*).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Case {
+    /// The test identifier: `<document>/<clause>/<nnn>`.
+    pub id: String,
+    /// The clause the case tests: `<document>#<clause>`.
+    pub clause: String,
+    /// The kind of case: `read`, `diagnose`, `evaluate` or `project`.
+    pub kind: String,
+    /// The Selagraph document the case reads.
+    pub input: String,
+    /// The models loaded for the case.
+    pub modules: Vec<String>,
+    /// The schema files the case loads.
+    pub schemas: Vec<String>,
+    /// The expression an `evaluate` case computes over the input.
+    pub expr: Option<String>,
+    /// The target a `project` case projects to.
+    pub target: Option<String>,
+    /// What a conforming processor produces.
+    pub expect: Yaml,
+}
+
+/// A failing conformance case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    /// The test identifier of the case.
+    pub id: String,
+    /// The clause the case tests.
+    pub clause: String,
+    /// Why the case failed.
+    pub message: String,
+}
+
+/// The result of running a conformance suite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The number of cases that passed.
+    pub passed: usize,
+    /// The number of cases that failed.
+    pub failed: usize,
+    /// The failing cases, in test identifier order.
+    pub failures: Vec<Failure>,
+}
+
+/// Load every case of a conformance suite directory, in test identifier order.
+///
+/// The suite is the directory's `cases/**/*.yaml`, sorted by path; every file
+/// is a YAML mapping whose `cases` sequence holds the test cases (R8, *The
+/// suite*).
+pub fn load_suite(directory: &Path) -> Result<Vec<Case>, String> {
+    let cases_dir = directory.join("cases");
+    if !cases_dir.is_dir() {
+        return Err(format!("{}: no cases directory", cases_dir.display()));
+    }
+    let mut files = Vec::new();
+    collect_yaml_files(&cases_dir, &mut files)?;
+    files.sort();
+    let mut cases = Vec::new();
+    for path in files {
+        let text =
+            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let value: Yaml = serde_yaml_ng::from_str(&text)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mapping = value
+            .as_mapping()
+            .ok_or_else(|| format!("{}: expected a mapping", path.display()))?;
+        let entries = mapping
+            .get("cases")
+            .and_then(Yaml::as_sequence)
+            .ok_or_else(|| format!("{}: expected a `cases` sequence", path.display()))?;
+        for (index, entry) in entries.iter().enumerate() {
+            let case = case_from_yaml(entry)
+                .map_err(|message| format!("{}: case {}: {message}", path.display(), index + 1))?;
+            cases.push(case);
+        }
+    }
+    cases.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(cases)
+}
+
+/// Run every case of a conformance suite directory and report the failures.
+///
+/// Every case is run in a fresh state and a failing case never stops the
+/// suite; failures are reported in test identifier order (R8, *The runner*).
+pub fn run_suite(directory: &Path) -> Result<Report, String> {
+    let cases = load_suite(directory)?;
+    let mut report = Report {
+        passed: 0,
+        failed: 0,
+        failures: Vec::new(),
+    };
+    for case in &cases {
+        match run_case(case) {
+            Ok(()) => report.passed += 1,
+            Err(message) => {
+                report.failed += 1;
+                report.failures.push(Failure {
+                    id: case.id.clone(),
+                    clause: case.clause.clone(),
+                    message,
+                });
+            }
+        }
+    }
+    Ok(report)
+}
+
+fn collect_yaml_files(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("{}: {error}", directory.display()))?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_yaml_files(&path, out)?;
+        } else if path
+            .extension()
+            .is_some_and(|extension| extension == "yaml")
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn case_from_yaml(value: &Yaml) -> Result<Case, String> {
+    let mapping = value
+        .as_mapping()
+        .ok_or_else(|| format!("expected a mapping, got {}", describe_yaml(value)))?;
+    let id = required_string(mapping, "id")?;
+    let clause = required_string(mapping, "clause")?;
+    let kind = required_string(mapping, "kind")?;
+    let input = required_string(mapping, "input")?;
+    let modules = optional_string_list(mapping, "modules")?;
+    let schemas = optional_string_list(mapping, "schemas")?;
+    let expr = optional_string(mapping, "expr")?;
+    let target = optional_string(mapping, "target")?;
+    let expect = mapping
+        .get("expect")
+        .cloned()
+        .ok_or_else(|| "missing field `expect`".to_string())?;
+    Ok(Case {
+        id,
+        clause,
+        kind,
+        input,
+        modules,
+        schemas,
+        expr,
+        target,
+        expect,
+    })
+}
+
+fn required_string(mapping: &Mapping, key: &str) -> Result<String, String> {
+    mapping
+        .get(key)
+        .and_then(Yaml::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing string field `{key}`"))
+}
+
+fn optional_string(mapping: &Mapping, key: &str) -> Result<Option<String>, String> {
+    match mapping.get(key) {
+        None | Some(Yaml::Null) => Ok(None),
+        Some(Yaml::String(text)) => Ok(Some(text.clone())),
+        Some(other) => Err(format!(
+            "field `{key}` must be a string, got {}",
+            describe_yaml(other)
+        )),
+    }
+}
+
+fn optional_string_list(mapping: &Mapping, key: &str) -> Result<Vec<String>, String> {
+    match mapping.get(key) {
+        None | Some(Yaml::Null) => Ok(Vec::new()),
+        Some(value) => string_sequence(value, key),
+    }
+}
+
+fn string_sequence(value: &Yaml, field: &str) -> Result<Vec<String>, String> {
+    let sequence = value.as_sequence().ok_or_else(|| {
+        format!(
+            "{field}: expected a sequence of strings, got {}",
+            describe_yaml(value)
+        )
+    })?;
+    let mut strings = Vec::with_capacity(sequence.len());
+    for item in sequence {
+        let text = item
+            .as_str()
+            .ok_or_else(|| format!("{field}: expected a string, got {}", describe_yaml(item)))?;
+        strings.push(text.to_string());
+    }
+    Ok(strings)
+}
+
+fn run_case(case: &Case) -> Result<(), String> {
+    match case.kind.as_str() {
+        "read" => check_read(case),
+        "diagnose" => check_diagnose(case),
+        "evaluate" => check_evaluate(case),
+        "project" => check_project(case),
+        other => Err(format!("unknown case kind `{other}`")),
+    }
+}
+
+fn expect_mapping(case: &Case) -> Result<&Mapping, String> {
+    case.expect.as_mapping().ok_or_else(|| {
+        format!(
+            "expect: expected a mapping, got {}",
+            describe_yaml(&case.expect)
+        )
+    })
+}
+
+fn check_expect_keys(expect: &Mapping, allowed: &[&str], kind: &str) -> Result<(), String> {
+    for key in expect.keys() {
+        let Some(name) = key.as_str() else {
+            return Err(format!(
+                "{kind} expectation key {} is not a string",
+                describe_yaml(key)
+            ));
+        };
+        if !allowed.contains(&name) {
+            return Err(format!("unsupported {kind} expectation key `{name}`"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_document(source: &str) -> Result<Document, String> {
+    crate::parser::parse(source).map_err(|diagnostics| {
+        format!(
+            "the document does not parse: {}",
+            diagnostics_summary(&diagnostics)
+        )
+    })
+}
+
+fn diagnostics_summary(diagnostics: &[Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(|diagnostic| format!("{}: {}", diagnostic.code, diagnostic.message))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn diagnostic_codes(diagnostics: &[Diagnostic]) -> Vec<String> {
+    diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.code.clone())
+        .collect()
+}
+
+fn check_read(case: &Case) -> Result<(), String> {
+    let expect = expect_mapping(case)?;
+    let document = parse_document(&case.input)?;
+    check_read_expectation(&document, expect, "read")
+}
+
+fn check_read_expectation(document: &Document, expect: &Mapping, kind: &str) -> Result<(), String> {
+    if expect.contains_key("inlines") {
+        return Err("inlines comparison is not implemented".to_string());
+    }
+    check_expect_keys(expect, READ_EXPECT_KEYS, kind)?;
+    let expected_node = expect
+        .get("node")
+        .ok_or_else(|| "the expectation names no node (`node` is missing)".to_string())?;
+    let type_value = expected_node.as_str().ok_or_else(|| {
+        format!(
+            "expect.node: expected a string, got {}",
+            describe_yaml(expected_node)
+        )
+    })?;
+    let node = find_node(&document.root, type_value)
+        .ok_or_else(|| format!("expected node {type_value:?}, got none"))?;
+    if let Some(expected) = expect.get("title") {
+        compare_field("title", node.slots.get("title"), expected)?;
+    }
+    if let Some(expected) = expect.get("depth") {
+        compare_field("depth", node.slots.get("depth"), expected)?;
+    }
+    if let Some(expected) = expect.get("id") {
+        compare_optional_string("id", node.id.as_deref(), expected)?;
+    }
+    if let Some(expected) = expect.get("locale") {
+        compare_optional_string("locale", node.locale.as_deref(), expected)?;
+    }
+    if let Some(expected) = expect.get("slots") {
+        check_slots(node, expected)?;
+    }
+    Ok(())
+}
+
+fn check_slots(node: &Node, expected: &Yaml) -> Result<(), String> {
+    let mapping = expected.as_mapping().ok_or_else(|| {
+        format!(
+            "expect.slots: expected a mapping, got {}",
+            describe_yaml(expected)
+        )
+    })?;
+    for (key, expected_value) in mapping {
+        let Some(key) = key.as_str() else {
+            return Err(format!(
+                "expect.slots: key {} is not a string",
+                describe_yaml(key)
+            ));
+        };
+        match lookup_slot(node, key) {
+            Some(actual) => compare_value(actual, expected_value)
+                .map_err(|message| format!("slot `{key}`: {message}"))?,
+            None => {
+                return Err(format!(
+                    "slot `{key}`: expected {}, got nothing",
+                    describe_yaml(expected_value)
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Follow a slot path through nested nodes and maps.
+///
+/// The path is a slot name, optionally dotted (`verification.method`): the
+/// first segment names a slot of the node, and each remaining segment is read
+/// from the nested node's slots or the map's entries.
+fn lookup_slot<'a>(node: &'a Node, path: &str) -> Option<&'a Value> {
+    if let Some(value) = node.slots.get(path) {
+        return Some(value);
+    }
+    let (head, rest) = path.split_once('.')?;
+    lookup_in_value(node.slots.get(head)?, rest)
+}
+
+fn lookup_in_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    match value {
+        Value::Node(node) => lookup_slot(node, path),
+        Value::Map(map) => {
+            if let Some(value) = map.get(path) {
+                return Some(value);
+            }
+            let (head, rest) = path.split_once('.')?;
+            lookup_in_value(map.get(head)?, rest)
+        }
+        _ => None,
+    }
+}
+
+fn find_node<'a>(node: &'a Node, type_value: &str) -> Option<&'a Node> {
+    if node.type_value == type_value {
+        return Some(node);
+    }
+    for value in &node.content {
+        if let Some(found) = find_node_in_value(value, type_value) {
+            return Some(found);
+        }
+    }
+    for value in node.slots.values() {
+        if let Some(found) = find_node_in_value(value, type_value) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_node_in_value<'a>(value: &'a Value, type_value: &str) -> Option<&'a Node> {
+    match value {
+        Value::Node(node) => find_node(node, type_value),
+        Value::List(items) => items
+            .iter()
+            .find_map(|item| find_node_in_value(item, type_value)),
+        Value::Map(map) => map
+            .values()
+            .find_map(|value| find_node_in_value(value, type_value)),
+        _ => None,
+    }
+}
+
+fn node_contains_text(node: &Node, needle: &str) -> bool {
+    node.slots
+        .values()
+        .any(|value| value_contains_text(value, needle))
+        || node
+            .content
+            .iter()
+            .any(|value| value_contains_text(value, needle))
+}
+
+fn value_contains_text(value: &Value, needle: &str) -> bool {
+    match value {
+        Value::Text(text) => text.contains(needle),
+        Value::List(items) => items.iter().any(|item| value_contains_text(item, needle)),
+        Value::Map(map) => map.values().any(|value| value_contains_text(value, needle)),
+        Value::Node(node) => node_contains_text(node, needle),
+        _ => false,
+    }
+}
+
+fn check_diagnose(case: &Case) -> Result<(), String> {
+    let expect = expect_mapping(case)?;
+    check_expect_keys(expect, &["codes", "nodes", "preserved"], "diagnose")?;
+    let codes_value = expect
+        .get("codes")
+        .ok_or_else(|| "expect.codes is required for a diagnose case".to_string())?;
+    let expected_codes = string_sequence(codes_value, "expect.codes")?;
+
+    let (document, mut codes) = match crate::parser::parse(&case.input) {
+        Ok(document) => (Some(document), Vec::new()),
+        Err(diagnostics) => (None, diagnostic_codes(&diagnostics)),
+    };
+    if let (Some(expression), Some(document)) = (&case.expr, &document) {
+        codes = match crate::eval::evaluate_expression(document, expression) {
+            Ok(_) => Vec::new(),
+            Err(diagnostics) => diagnostic_codes(&diagnostics),
+        };
+    }
+    if codes != expected_codes {
+        return Err(format!(
+            "expected codes {}, got {}",
+            render_codes(&expected_codes),
+            render_codes(&codes)
+        ));
+    }
+
+    if let Some(nodes_value) = expect.get("nodes") {
+        let expected_nodes = string_sequence(nodes_value, "expect.nodes")?;
+        let Some(document) = &document else {
+            return Err(format!(
+                "expected nodes {}, but the document did not parse",
+                render_codes(&expected_nodes)
+            ));
+        };
+        for type_value in &expected_nodes {
+            if find_node(&document.root, type_value).is_none() {
+                return Err(format!("expected node {type_value:?}, got none"));
+            }
+        }
+    }
+    if let Some(preserved_value) = expect.get("preserved") {
+        let preserved = preserved_value.as_str().ok_or_else(|| {
+            format!(
+                "expect.preserved: expected a string, got {}",
+                describe_yaml(preserved_value)
+            )
+        })?;
+        let Some(document) = &document else {
+            return Err(format!(
+                "expected preserved text {preserved:?}, but the document did not parse"
+            ));
+        };
+        if !node_contains_text(&document.root, preserved) {
+            return Err(format!("expected preserved text {preserved:?}, got none"));
+        }
+    }
+    Ok(())
+}
+
+fn check_evaluate(case: &Case) -> Result<(), String> {
+    let expect = expect_mapping(case)?;
+    if expect.contains_key("values") {
+        return Err("interpolation values comparison is not implemented".to_string());
+    }
+    if let Some(expression) = &case.expr {
+        check_expect_keys(expect, &["value"], "evaluate")?;
+        let document = parse_document(&case.input)?;
+        let value =
+            crate::eval::evaluate_expression(&document, expression).map_err(|diagnostics| {
+                format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
+            })?;
+        let expected = expect.get("value").ok_or_else(|| {
+            "expect.value is required for an evaluate case with `expr`".to_string()
+        })?;
+        compare_value(&value, expected).map_err(|message| format!("value: {message}"))
+    } else {
+        check_expect_keys(expect, READ_EXPECT_KEYS, "evaluate")?;
+        let document = parse_document(&case.input)?;
+        let evaluated = crate::eval::evaluate(&document).map_err(|diagnostics| {
+            format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
+        })?;
+        check_read_expectation(&evaluated, expect, "evaluate")
+    }
+}
+
+fn check_project(case: &Case) -> Result<(), String> {
+    let expect = expect_mapping(case)?;
+    check_expect_keys(expect, &["text", "value"], "project")?;
+    let target = case
+        .target
+        .as_deref()
+        .ok_or_else(|| "a project case needs a `target`".to_string())?;
+    let document = parse_document(&case.input)?;
+    let bytes = crate::projections::project(&document, target).map_err(|diagnostics| {
+        format!(
+            "projection to {target:?} failed: {}",
+            diagnostics_summary(&diagnostics)
+        )
+    })?;
+    for key in ["text", "value"] {
+        if let Some(expected) = expect.get(key) {
+            let expected_text = expected.as_str().ok_or_else(|| {
+                format!(
+                    "expect.{key}: expected a string, got {}",
+                    describe_yaml(expected)
+                )
+            })?;
+            if bytes.as_slice() != expected_text.as_bytes() {
+                return Err(format!(
+                    "expected {}, got {}",
+                    describe_yaml(expected),
+                    describe_bytes(&bytes)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_codes(codes: &[String]) -> String {
+    format!("[{}]", codes.join(", "))
+}
+
+fn compare_field(field: &str, actual: Option<&Value>, expected: &Yaml) -> Result<(), String> {
+    match actual {
+        Some(value) => {
+            compare_value(value, expected).map_err(|message| format!("{field}: {message}"))
+        }
+        None => Err(format!(
+            "{field}: expected {}, got nothing",
+            describe_yaml(expected)
+        )),
+    }
+}
+
+fn compare_optional_string(
+    field: &str,
+    actual: Option<&str>,
+    expected: &Yaml,
+) -> Result<(), String> {
+    match (actual, expected) {
+        (Some(actual), Yaml::String(expected)) if actual == expected => Ok(()),
+        (None, Yaml::Null) => Ok(()),
+        (Some(actual), _) => Err(format!(
+            "{field}: expected {}, got {actual:?}",
+            describe_yaml(expected)
+        )),
+        (None, _) => Err(format!(
+            "{field}: expected {}, got nothing",
+            describe_yaml(expected)
+        )),
+    }
+}
+
+/// Compare a core value against the YAML value an expectation names.
+///
+/// Text compares with a string, a number with a YAML number (integers and
+/// floats numerically), a boolean with a boolean, nil with null, a list with a
+/// sequence, a map or a localized value with a mapping, recursively.
+fn compare_value(actual: &Value, expected: &Yaml) -> Result<(), String> {
+    match (actual, expected) {
+        (Value::Text(text), Yaml::String(expected_text)) if text == expected_text => Ok(()),
+        (Value::Number(number), Yaml::Number(expected_number)) => match expected_number.as_f64() {
+            Some(expected_number) if *number == expected_number => Ok(()),
+            _ => Err(mismatch(expected, actual)),
+        },
+        (Value::Boolean(boolean), Yaml::Bool(expected_boolean)) if boolean == expected_boolean => {
+            Ok(())
+        }
+        (Value::Nil, Yaml::Null) => Ok(()),
+        (Value::List(items), Yaml::Sequence(sequence)) => {
+            if items.len() != sequence.len() {
+                return Err(mismatch(expected, actual));
+            }
+            for (index, (item, expected_item)) in items.iter().zip(sequence).enumerate() {
+                compare_value(item, expected_item)
+                    .map_err(|message| format!("[{index}]: {message}"))?;
+            }
+            Ok(())
+        }
+        (Value::Map(map), Yaml::Mapping(mapping)) => {
+            if map.len() != mapping.len() {
+                return Err(mismatch(expected, actual));
+            }
+            for (key, expected_value) in mapping {
+                let Some(key) = key.as_str() else {
+                    return Err(format!(
+                        "expected a string mapping key, got {}",
+                        describe_yaml(key)
+                    ));
+                };
+                let Some(actual_value) = map.get(key) else {
+                    return Err(mismatch(expected, actual));
+                };
+                compare_value(actual_value, expected_value)
+                    .map_err(|message| format!("{key}: {message}"))?;
+            }
+            Ok(())
+        }
+        (Value::Localized(map), Yaml::Mapping(mapping)) => {
+            if map.len() != mapping.len() {
+                return Err(mismatch(expected, actual));
+            }
+            for (key, expected_value) in mapping {
+                let Some(key) = key.as_str() else {
+                    return Err(format!(
+                        "expected a string mapping key, got {}",
+                        describe_yaml(key)
+                    ));
+                };
+                match (map.get(key), expected_value) {
+                    (Some(actual_text), Yaml::String(expected_text))
+                        if actual_text == expected_text => {}
+                    _ => return Err(mismatch(expected, actual)),
+                }
+            }
+            Ok(())
+        }
+        _ => Err(mismatch(expected, actual)),
+    }
+}
+
+fn mismatch(expected: &Yaml, actual: &Value) -> String {
+    format!(
+        "expected {}, got {}",
+        describe_yaml(expected),
+        describe_value(actual)
+    )
+}
+
+fn describe_yaml(value: &Yaml) -> String {
+    match value {
+        Yaml::Null => "null".to_string(),
+        Yaml::Bool(boolean) => boolean.to_string(),
+        Yaml::Number(number) => number.to_string(),
+        Yaml::String(text) => format!("{text:?}"),
+        Yaml::Sequence(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(describe_yaml)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Yaml::Mapping(mapping) => {
+            let entries: Vec<String> = mapping
+                .iter()
+                .map(|(key, value)| format!("{}: {}", describe_yaml(key), describe_yaml(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Yaml::Tagged(tagged) => format!("{tagged:?}"),
+    }
+}
+
+fn describe_value(value: &Value) -> String {
+    match value {
+        Value::Text(text) => format!("{text:?}"),
+        Value::Number(number) => describe_number(*number),
+        Value::Boolean(boolean) => boolean.to_string(),
+        Value::Nil => "nil".to_string(),
+        Value::Localized(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .map(|(locale, text)| format!("{locale}: {text:?}"))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Value::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(describe_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Map(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .map(|(key, value)| format!("{key}: {}", describe_value(value)))
+                .collect();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Value::Reference(id) => format!("#{id}"),
+        Value::Expression(text) => format!("= {text}"),
+        Value::Node(node) => format!("node {}", node.type_value),
+    }
+}
+
+fn describe_number(number: f64) -> String {
+    if number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
+        format!("{}", number as i64)
+    } else {
+        format!("{number}")
+    }
+}
+
+fn describe_bytes(bytes: &[u8]) -> String {
+    format!("{:?}", String::from_utf8_lossy(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temporary suite directory, removed when the guard drops.
+    struct TempSuite {
+        path: PathBuf,
+    }
+
+    impl TempSuite {
+        fn new(label: &str, cases: &str) -> Self {
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default();
+            let path = std::env::temp_dir().join(format!(
+                "selagraph-conformance-{}-{label}-{unique}",
+                std::process::id()
+            ));
+            let case_dir = path.join("cases").join("core-1");
+            fs::create_dir_all(&case_dir).expect("the temporary suite directory is created");
+            fs::write(case_dir.join("probe.yaml"), cases).expect("the case file is written");
+            TempSuite { path }
+        }
+    }
+
+    impl Drop for TempSuite {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn a_suite_counts_passed_and_failed_cases() {
+        let suite = TempSuite::new(
+            "counts",
+            r#"cases:
+  - id: core-1/heading/001
+    clause: core-1#heading
+    kind: read
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+    expect:
+      node: iso-standard.section.scope
+      title: Scope
+      depth: 2
+  - id: core-1/heading/002
+    clause: core-1#heading
+    kind: read
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+    expect:
+      node: iso-standard.section.scope
+      title: Not the title
+  - id: r7/recovery/001
+    clause: r7#recovery-boundaries
+    kind: diagnose
+    input: |
+      {
+      type: rice.sample
+
+      The block never closes.
+    expect:
+      codes: [SG-Lex-002]
+  - id: r7/recovery/002
+    clause: r7#recovery-boundaries
+    kind: diagnose
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+    expect:
+      codes: [SG-Lex-008]
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.passed, 2);
+        assert_eq!(report.failed, 2);
+        assert_eq!(
+            report
+                .failures
+                .iter()
+                .map(|failure| failure.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["core-1/heading/002", "r7/recovery/002"]
+        );
+        assert!(report.failures[0].message.contains("expected"));
+        assert!(report.failures[0].message.contains("got"));
+        assert_eq!(report.failures[0].clause, "core-1#heading");
+    }
+
+    #[test]
+    fn a_dotted_slot_path_walks_nested_nodes() {
+        let suite = TempSuite::new(
+            "dotted",
+            r#"cases:
+  - id: core-1/declaration/004
+    clause: core-1#nesting-style
+    kind: read
+    input: |
+      nesting: indentation
+
+      {
+      type: rice.sample
+      verification:
+        method: inspection
+      }
+    expect:
+      node: rice.sample
+      slots:
+        verification.method: inspection
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 1);
+    }
+
+    #[test]
+    fn an_inlines_expectation_fails_clearly() {
+        let suite = TempSuite::new(
+            "inlines",
+            r#"cases:
+  - id: core-1/inline/001
+    clause: core-1#inline-constructs
+    kind: read
+    input: |
+      The mass fraction of moisture{ type: footnote | determined as in ISO 712 }
+      shall not exceed 15 %.
+    expect:
+      inlines:
+        - type: footnote
+          content: determined as in ISO 712
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.passed, 0);
+        assert_eq!(report.failed, 1);
+        assert_eq!(
+            report.failures[0].message,
+            "inlines comparison is not implemented"
+        );
+    }
+
+    #[test]
+    fn evaluate_cases_compare_expression_values() {
+        let suite = TempSuite::new(
+            "evaluate",
+            r#"cases:
+  - id: core-1/expression/001
+    clause: core-1#predicates
+    kind: evaluate
+    input: |
+      ~~ Normative references
+      type: iso-standard.section.normref
+      obligation: normative
+
+      ~~ Terms
+      type: iso-standard.section.terms
+      obligation: informative
+    expr: sections[? obligation == "normative"] |> count
+    expect:
+      value: 1
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 1);
+    }
+
+    #[test]
+    fn values_compare_by_yaml_type() {
+        assert!(compare_value(&Value::Number(2.0), &serde_yaml_ng::from_str("2").unwrap()).is_ok());
+        assert!(compare_value(&Value::Text("Scope".into()), &Yaml::String("Scope".into())).is_ok());
+        assert!(compare_value(&Value::Nil, &Yaml::Null).is_ok());
+        assert!(compare_value(&Value::Number(2.0), &Yaml::String("2".into())).is_err());
+        assert!(
+            compare_value(&Value::Text("Scope ".into()), &Yaml::String("Scope".into())).is_err()
+        );
+    }
+}

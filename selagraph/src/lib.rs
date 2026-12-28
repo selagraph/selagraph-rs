@@ -12,6 +12,7 @@
 //! WebAssembly build, and no runtime re-implements a rule of the language.
 //!
 //! - [`core`] — the model graph: nodes, values and diagnostics.
+//! - [`conformance`] — runs the conformance suite.
 //! - [`grammar`] — the PARG grammar source and its sealed artifact.
 //! - [`parser`] — reads a document through the sealed grammar artifact.
 //! - [`eval`] — evaluates the graph: expressions, rules, assertions.
@@ -24,6 +25,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod conformance;
 pub mod core;
 pub mod eval;
 pub mod grammar;
