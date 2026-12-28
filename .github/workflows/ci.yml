@@ -53,7 +53,7 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             echo "should_run=true" >> $GITHUB_OUTPUT
-          elif git diff --name-only HEAD^ HEAD | grep -qE '\.(rs|toml)$|^\.github/|^grammar/|^testsuite/'; then
+          elif git diff --name-only HEAD^ HEAD | grep -qE '\.(rs|toml)$|^\.github/|(^|/)grammar/|^testsuite/'; then
             echo "should_run=true" >> $GITHUB_OUTPUT
           else
             echo "should_run=false" >> $GITHUB_OUTPUT
@@ -156,7 +156,8 @@ jobs:
           cc selagraph-ffi/examples/parse.c -I selagraph-ffi/include \
             -o /tmp/selagraph_parse_c -L target/release -lselagraph
           LD_LIBRARY_PATH=target/release /tmp/selagraph_parse_c | tee /tmp/c.out
-          grep -q 'SG-Parser' /tmp/c.out
+          grep -q '"ok":true' /tmp/c.out
+          grep -q 'SG-Lex-002' /tmp/c.out
           LD_LIBRARY_PATH=target/release /tmp/selagraph_parse_c --version | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'
 
   wasm:
@@ -188,7 +189,7 @@ jobs:
         rust: [stable]
         include:
           - os: ubuntu-22.04
-            rust: "1.85"
+            rust: "1.86"
             name: Test MSRV
           - os: ubuntu-22.04
             rust: beta
@@ -203,6 +204,8 @@ jobs:
     continue-on-error: ${{ matrix.continue-on-error || false }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Install Rust ${{ matrix.rust }}
         uses: dtolnay/rust-toolchain@v1
         with:
@@ -226,6 +229,8 @@ jobs:
     if: needs.preflight.outputs.should_run == 'true'
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -40,7 +40,7 @@ passes.
 ## Architecture
 
 ```
-      grammar/*.parg ──parsanol──▶ sealed artifact
+      selagraph/grammar/*.parg ──parsanol──▶ sealed artifact
                                       │
                  selagraph (engine)   ▼
    ┌────────────────────────────────────────────────────┐
@@ -58,8 +58,10 @@ passes.
 
 - **Parser** — the Selagraph grammar in PARG, compiled by
   [parsanol](https://github.com/parsanol/parsanol-rs) to the sealed artifact the
-  parser loads. R7, *Grammar reference*, states the grammar; `grammar/` holds
-  its source (`grammar/edition-4/` is the baseline carried from ceradoc-rs).
+  parser loads. R7, *Grammar reference*, states the grammar;
+  `selagraph/grammar/` holds its source — `edition-4/` is the baseline carried
+  from ceradoc-rs, `selagraph.parg` the edition-5 grammar and
+  `selagraph.artifact.json` its sealed artifact.
 - **Model import** — `use <module> from "<path>.lml"` and the schema imports
   (JSON Schema, XSD, RELAX NG) delegate to
   [lutaml-rs](https://github.com/lutaml/lutaml-rs). No LML or schema parsing
@@ -74,9 +76,9 @@ passes.
 ## Usage
 
 ```rust
-use selagraph::{Document, Node};
+use selagraph::parser;
 
-let document = Document { root: Node::new("iso-standard.document") };
+let document = parser::parse("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
 let _ = document; // the document is the model graph of Selagraph Core 0
 ```
 
@@ -89,16 +91,16 @@ The C ABI (`selagraph-ffi`, header `selagraph-ffi/include/selagraph.h`):
 
 ```c
 char *result = selagraph_parse("~~ Scope\ntype: iso-standard.section.scope\n");
-/* {"ok":false,"diagnostics":[{"code":"SG-Parser",…}]} */
+/* {"ok":true} — or {"ok":false,"diagnostics":[{"code":"SG-Lex-001",…}]} when it does not read */
 selagraph_string_free(result);
 ```
 
 ## Layout
 
-- `selagraph/` — the engine crate (`core`, `parser`, `eval`, `projections`).
+- `selagraph/` — the engine crate (`core`, `parser`, `eval`, `projections`) and
+  its grammar (`selagraph/grammar/`; `edition-4/` the baseline).
 - `selagraph-ffi/` — the C ABI cdylib and its header (`include/selagraph.h`).
 - `selagraph-cli/` — the `selagraph` command line (G5, *The toolchain*).
-- `grammar/` — the PARG grammar source; `grammar/edition-4/` the baseline.
 - `testsuite/` — the submodule of selagraph/testsuite.
 - `deny.toml`, `typos.toml`, `release-plz.toml`, `.pre-commit-config.yaml`,
   `.githooks/pre-commit` — the gates and the processes.
@@ -124,10 +126,11 @@ green, merges itself. See [CONTRIBUTING.md](CONTRIBUTING.md) and
 
 ## Status
 
-A skeleton: the crates compile, every entry point reports one stable diagnostic
-until its issue lands, and nothing parses, evaluates or projects yet.
+The parser reads the edition-5 grammar through its sealed artifact: the 21
+syntax-v2 samples parse. Evaluation, templates, projections and model import
+are stubs until their issues land.
 
-- [ ] Parser: the edition-5 grammar and its sealed artifact — selagraph/selagraph#16
+- [x] Parser: the edition-5 grammar and its sealed artifact — selagraph/selagraph#16
 - [ ] LML and schema import through lutaml-rs — selagraph/selagraph#17
 - [ ] Evaluator — selagraph/selagraph#18
 - [ ] Templates and views — selagraph/selagraph#19

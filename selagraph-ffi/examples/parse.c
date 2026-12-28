@@ -13,7 +13,16 @@ int main(int argc, char **argv) {
         return 1;
     }
     printf("%s\n", result);
-    int ok = strstr(result, "\"code\":\"SG-Parser\"") != NULL;
+    int ok = strstr(result, "\"ok\":true") != NULL;
     selagraph_string_free(result);
-    return ok ? 0 : 1;
+
+    char *broken = selagraph_parse("{\ntype: note\n");
+    if (broken == NULL) {
+        return 1;
+    }
+    printf("%s\n", broken);
+    int diagnosed = strstr(broken, "\"code\":\"SG-Lex-002\"") != NULL;
+    selagraph_string_free(broken);
+
+    return ok && diagnosed ? 0 : 1;
 }

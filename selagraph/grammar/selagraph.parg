@@ -1,0 +1,124 @@
+# Selagraph edition-5 grammar — PARG single source of truth.
+#
+# The grammar of Selagraph Core I (syntax v2). Selagraph R7, *Grammar
+# reference*, states the same productions in EBNF; this file is the source
+# parsanol compiles into `selagraph.artifact.json`, the sealed artifact the
+# engine loads (selagraph/selagraph#16).
+#
+# The block layer (`document` entry) is line oriented: every construct is one
+# rule with typed captures, and the engine nests sections by their depth,
+# resolves declarations by their context and reads values by their form. The
+# inline layer (`inline` entry) reads inline content: inline constructs
+# beginning with `type:`, interpolations, and plain text between them.
+#
+# Syntax v1 forms are not productions of this grammar: there is no preamble
+# marker, no mode directive, no bracket declaration list, no single-bar
+# pipeline and no `when`.
+
+grammar Selagraph version "5.0.0" {
+
+  # ---- terminals ----
+  any_char = %x00-10FFFF
+  newline = ("\n" / "\r\n")
+  line_char = (!("\n" / "\r") any_char)
+  line_text = (1*line_char)
+  rest_of_line = (*line_char)
+  space = (" " / "\t")
+  spaces = (*space)
+  blank_line = ((spaces newline) / (1*space !any_char))
+
+  name_char = (%x41-5A / %x61-7A / %x30-39 / "_" / "-")
+  name_segment = (1*name_char)
+  dotted_name = (name_segment *(1*("." name_segment)))
+
+  tilde_run = ((2*6"~") !"~")
+  over_deep = ((7*"~") !"~")
+
+  # A balanced brace span on one line: a literal or inline `{ … }` inside
+  # content, nested to any depth. A backslash escape (`\{`, `\}`, `\|` …)
+  # makes the next character literal.
+  braced_text = ("{" (*(braced_text / escape_seq / !("}" / "{" / "\n" / "\r") any_char)) "}")
+  escape_seq = ("\\" any_char)
+  one_line_content = (1*(braced_text / escape_seq / !("}" / "{" / "\n" / "\r") any_char))
+
+  close_brace = ((spaces "}" spaces newline) as close_brace)
+
+  # ---- the document title ----
+  document_title = (((spaces as indent) "=" !("=") 1*" " (rest_of_line as title) newline) as document_title)
+
+  # ---- headings ----
+  # `~~ Title` opens a section; its depth is the tilde count (two to six).
+  # A bare tilde run opens an untitled heading. Seven or more tildes is a
+  # diagnostic (SG-Lex-008), captured so the reader can report it.
+  heading = (((spaces as indent) (tilde_run as depth) 1*" " (rest_of_line as title) newline) as heading)
+  bare_heading = (((spaces as indent) (tilde_run as depth) spaces newline) as bare_heading)
+  bad_heading = (((spaces as indent) (over_deep as depth) spaces (rest_of_line as title) newline) as bad_heading)
+
+  # ---- comments and anchors ----
+  comment = (((spaces as indent) "//" (rest_of_line as text) newline) as comment)
+  anchor = (((spaces as indent) "[[" ((1*(!("]]" / "\n" / "\r") any_char)) as id) "]]" spaces newline) as anchor)
+
+  # ---- code fences ----
+  code_fence = (((spaces as indent) "```" [(name_segment as language)] spaces newline) (*(code_line) as lines) (spaces "```" spaces newline)) as code_fence
+  code_line = (!(spaces "```" spaces newline) ((rest_of_line as text) newline))
+
+  # ---- tables and lists ----
+  table_row = (((spaces as indent) "|" (rest_of_line as text) newline) as table_row)
+  list_marker = ("*" / "-" / (1*(%x30-39) "."))
+  list_item = (((spaces as indent) (list_marker as marker) 1*" " (rest_of_line as text) newline) as list_item)
+
+  # ---- declarations and the brace forms ----
+  # `key: value` — the value is one of the forms of Core I: phrase, list,
+  # map, expression (`= expr`), text block (`|`), or empty (`key:` opens an
+  # indented body in the indentation style).
+  declaration = (((spaces as indent) (dotted_name as key) spaces ":" (rest_of_line as value) newline) as declaration)
+
+  # `key: {` … `}` — a map literal in the delimiter style.
+  map_block = (((spaces as indent) (dotted_name as key) spaces ":" spaces "{" spaces newline) (block_body as body) (close_brace)) as map_block
+
+  # `head {` … `}` — a group or component, or a statement block (a loop,
+  # a template or a view): the head decides which (the engine reads it).
+  group_head = (1*(!("{" / "\n" / "\r") any_char))
+  group_block = (((spaces as indent) (group_head as head) spaces "{" spaces newline) (block_body as body) (close_brace)) as group_block
+
+  # One-line forms: `{ type: note | … }`, `key: { x: 1, y: 2 }`,
+  # `verification { method: inspection }`.
+  one_line_block = (((spaces as indent) "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_block)
+  one_line_map = (((spaces as indent) (dotted_name as key) spaces ":" spaces "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_map)
+  one_line_group = (((spaces as indent) (group_head as head) spaces "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_group)
+
+  # ---- statement lines ----
+  # `use iso-standard`, `use rice from "models/rice.selm"`, `include "path"`
+  # `as name`, `data limits from "limits.yaml" as limit-set`, `let answer =
+  # expr`, `assert expr`. The rest of the line is captured for the engine.
+  statement_keyword = ("use" / "include" / "data" / "let" / "assert")
+  statement_line = (((spaces as indent) (statement_keyword as keyword) 1*" " (rest_of_line as text) newline) as statement_line)
+
+  # ---- the block body and its items ----
+  # A brace block: `{` alone on its line, the body, `}` alone on its line.
+  brace_block = (((spaces as indent) "{" spaces newline) (block_body as body) (close_brace)) as brace_block
+
+  blank = (blank_line as blank)
+
+  block_item = (blank / comment / bad_heading / heading / bare_heading / anchor / brace_block / map_block / group_block / one_line_block / one_line_map / one_line_group / code_fence / table_row / list_item / declaration / statement_line / paragraph)
+  block_body = (*(block_item))
+
+  # A paragraph line that begins with `{` is valid only when the brace span
+  # balances on the line (an inline construct, an interpolation, a one-line
+  # block): a bare unmatched `{` is not text.
+  paragraph = (((spaces as indent) (one_line_content as text) newline) as paragraph)
+
+  document = ((*(block_item)) as body)
+  entry document: document
+
+  # ---- the inline layer ----
+  # An inline construct begins with a `type:` declaration: `{ type: … |
+  # content }`. Any other brace span is an interpolation `{ expr }`.
+  inline_brace_content = (*(braced_text / !("}" / "\n" / "\r") any_char))
+  inline_construct = ("{" spaces "type" spaces ":" ((1*(!("|" / "}" / "\n" / "\r") any_char)) as head) [( "|" (inline_brace_content as content))] "}" ) as inline_construct
+  interpolation = ("{" spaces ((1*(!("}" / "\n" / "\r") any_char)) as expr) "}" ) as interpolation
+  text_run = ((1*(!(("{" / "\n" / "\r")) any_char)) as text)
+
+  inline_document = ((*(inline_construct / interpolation / text_run)) as pieces)
+  entry inline: inline_document
+}
