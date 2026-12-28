@@ -42,3 +42,51 @@ fn every_syntax_v2_sample_parses() {
         "the syntax-v2 sample corpus has 21 documents: {names:?}"
     );
 }
+
+#[test]
+fn the_templating_sample_evaluates_and_splices_its_term_nodes() {
+    let path = samples_dir().join("templating.sel");
+    let source = fs::read_to_string(&path).expect("the sample reads");
+    let document = selagraph::parser::parse(&source)
+        .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
+    let evaluated = selagraph::eval::evaluate(&document)
+        .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
+    let terms = evaluated
+        .root
+        .content
+        .iter()
+        .find_map(|value| match value {
+            selagraph::Value::Node(node) if node.type_value == "iso-standard.section.terms" => {
+                Some(node)
+            }
+            _ => None,
+        })
+        .expect("the terms section is in the evaluated graph");
+    let count = terms
+        .content
+        .iter()
+        .filter(|value| {
+            matches!(value, selagraph::Value::Node(node) if node.type_value == "iso-standard.term")
+        })
+        .count();
+    assert_eq!(count, 2, "one term node per template call");
+}
+
+#[test]
+fn the_template_sample_reports_its_unresolved_reference() {
+    // `template.sel` calls `{ term-entry(#paddy) }` without declaring a node
+    // with the identifier `paddy`: the call is a reference to no node
+    // (SG-Ref-001).
+    let path = samples_dir().join("template.sel");
+    let source = fs::read_to_string(&path).expect("the sample reads");
+    let document = selagraph::parser::parse(&source)
+        .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
+    let diagnostics = selagraph::eval::evaluate(&document).expect_err("the call names no node");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-Ref-001"),
+        "{}: {diagnostics:?}",
+        path.display()
+    );
+}

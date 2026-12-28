@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::templates::{self, Templates};
 use crate::core::{Diagnostic, Document, Node, Value};
 
 /// An expression of Core I.
@@ -204,6 +205,10 @@ pub struct Context<'a> {
     pub parent: Option<Value>,
     /// The visible bindings, by name.
     pub bindings: BTreeMap<String, Value>,
+    /// The templates and views the document declares.
+    pub templates: Templates,
+    /// The template recursion depth.
+    pub depth: usize,
 }
 
 impl<'a> Context<'a> {
@@ -215,6 +220,8 @@ impl<'a> Context<'a> {
             this: Some(Value::Node(Box::new(document.root.clone()))),
             parent: None,
             bindings: BTreeMap::new(),
+            templates: Templates::from_document(document),
+            depth: 0,
         }
     }
 
@@ -225,6 +232,8 @@ impl<'a> Context<'a> {
             this: Some(this),
             parent: self.parent.clone(),
             bindings: self.bindings.clone(),
+            templates: self.templates.clone(),
+            depth: self.depth,
         }
     }
 }
@@ -957,7 +966,7 @@ impl Expr {
             Expr::Text(text) => Ok(Value::Text(text.clone())),
             Expr::Boolean(boolean) => Ok(Value::Boolean(*boolean)),
             Expr::Nil => Ok(Value::Nil),
-            Expr::Reference(reference) => Ok(Value::Reference(reference.clone())),
+            Expr::Reference(reference) => resolve_reference(reference, context),
             Expr::List(items) => {
                 let mut values = Vec::new();
                 for item in items {
@@ -1005,7 +1014,13 @@ impl Expr {
                     values.push(argument.value.evaluate(context)?);
                 }
                 match callee.as_ref() {
-                    Expr::Name(name) => apply_function(name, &values),
+                    Expr::Name(name) => {
+                        if let Some(template) = context.templates.template(name) {
+                            templates::call_template(template, args, &values, context)
+                        } else {
+                            apply_function(name, &values)
+                        }
+                    }
                     Expr::Step { target, name } => {
                         if let Some(dotted) = type_name(callee) {
                             if let Some(result) = apply_dotted(&dotted, &values, context) {
@@ -1121,6 +1136,44 @@ fn not_a_number(value: &Value) -> Diagnostic {
         "SG-Eval-005",
         format!("expected a number, got {}", describe(value)),
     )
+}
+
+/// Resolve a reference `#id` to the node carrying the identifier (Core I,
+/// *References*); a reference that names no node is `SG-Ref-001`.
+fn resolve_reference(reference: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    match find_node_by_id(&context.document.root, reference) {
+        Some(node) => Ok(Value::Node(Box::new(node.clone()))),
+        None => Err(diagnostic(
+            "SG-Ref-001",
+            format!("the reference `#{reference}` names no node"),
+        )),
+    }
+}
+
+fn find_node_by_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
+    if node.id.as_deref() == Some(id) {
+        return Some(node);
+    }
+    for value in &node.content {
+        if let Some(found) = find_node_in_value(value, id) {
+            return Some(found);
+        }
+    }
+    for value in node.slots.values() {
+        if let Some(found) = find_node_in_value(value, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_node_in_value<'a>(value: &'a Value, id: &str) -> Option<&'a Node> {
+    match value {
+        Value::Node(node) => find_node_by_id(node, id),
+        Value::List(items) => items.iter().find_map(|item| find_node_in_value(item, id)),
+        Value::Map(map) => map.values().find_map(|value| find_node_in_value(value, id)),
+        _ => None,
+    }
 }
 
 fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
@@ -1761,5 +1814,38 @@ mod tests {
             .evaluate(&context)
             .unwrap();
         assert_eq!(value, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_reference_resolves_to_the_node_carrying_its_id() {
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\nid: clause-1\n\nBody.\n");
+        let context = Context::new(&document);
+        let value = parse("#clause-1").unwrap().evaluate(&context).unwrap();
+        let Value::Node(node) = value else {
+            panic!("expected a node, got {value:?}");
+        };
+        assert_eq!(node.type_value, "iso-standard.section.scope");
+        assert_eq!(node.id.as_deref(), Some("clause-1"));
+    }
+
+    #[test]
+    fn a_step_walks_from_a_reference() {
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\nid: clause-1\n\nBody.\n");
+        let context = Context::new(&document);
+        let value = parse("#clause-1.title")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert_eq!(value, Value::Text("Scope".to_string()));
+    }
+
+    #[test]
+    fn an_unresolved_reference_is_sg_ref_001() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let context = Context::new(&document);
+        let error = parse("#nosuch").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Ref-001");
     }
 }
