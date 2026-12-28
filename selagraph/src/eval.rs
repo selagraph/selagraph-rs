@@ -112,6 +112,9 @@ fn evaluate_content_value(
             expand_repeat(child, context, errors, out)
         }
         Value::Node(child) if child.type_value == "if" => expand_if(child, context, errors, out),
+        Value::Node(child) if child.type_value == "rule" => {
+            expand_rule(child, context, errors, out)
+        }
         _ => {
             evaluate_value(&mut value, context, errors);
             out.push(value);
@@ -269,6 +272,17 @@ fn expand_repeat(
         inner.bindings.insert("loop".to_string(), object);
         push_body(child, &inner, errors, out);
     }
+}
+
+/// `rule name { body }`: the rule's body is the derivation, spliced at the
+/// position of the rule (Core II, *Rules and derivation*).
+fn expand_rule(
+    child: &Node,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    push_body(child, context, errors, out);
 }
 
 /// `if condition { body }`: keep the body when the condition is true.
@@ -674,6 +688,30 @@ mod tests {
         assert_eq!(evaluate(&kept).unwrap().root.content.len(), 1);
         let dropped = document_from("if count(sections) > 0 {\n  {\n  type: note\n  }\n}\n");
         assert_eq!(evaluate(&dropped).unwrap().root.content.len(), 0);
+    }
+
+    #[test]
+    fn a_rule_splices_its_derivation() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nrule copy {\n  for s in sections {\n    {\n    type: outline.entry\n    title: { s.title }\n    }\n  }\n}\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        let scope = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        let entry = scope
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.type_value == "outline.entry" => Some(node),
+                _ => None,
+            })
+            .expect("the derived entry is spliced inside the scope");
+        assert_eq!(
+            entry.slots.get("title"),
+            Some(&Value::Text("Scope".to_string()))
+        );
     }
 
     #[test]
