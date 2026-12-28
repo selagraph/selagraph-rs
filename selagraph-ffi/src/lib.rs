@@ -45,15 +45,49 @@ pub unsafe extern "C" fn selagraph_parse(source: *const c_char) -> *mut c_char {
     };
     let result = match selagraph::parser::parse(text) {
         Ok(_) => "{\"ok\":true}".to_string(),
-        Err(diagnostics) => {
-            let items: Vec<String> = diagnostics.iter().map(diagnostic_json).collect();
-            format!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","))
-        }
+        Err(diagnostics) => diagnostics_result(&diagnostics),
     };
     match CString::new(result) {
         Ok(text) => text.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// Parse a Selagraph document and return its model graph as JSON.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"graph":{…}}` when the document reads,
+/// `{"ok":false,"diagnostics":[…]}` when it does not, and null when `source`
+/// is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_parse_json(source: *const c_char) -> *mut c_char {
+    if source.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(source).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::parser::parse(text) {
+        Ok(document) => format!(
+            "{{\"ok\":true,\"graph\":{}}}",
+            selagraph::projections::to_json(&document)
+        ),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn diagnostics_result(diagnostics: &[Diagnostic]) -> String {
+    let items: Vec<String> = diagnostics.iter().map(diagnostic_json).collect();
+    format!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","))
 }
 
 /// Allocate `len` bytes of engine memory.
@@ -164,6 +198,21 @@ mod tests {
         let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
         unsafe { selagraph_string_free(raw) };
         assert_eq!(text, "{\"ok\":true}");
+    }
+
+    #[test]
+    fn a_parse_json_returns_the_graph() {
+        let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_parse_json(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(
+            text.starts_with("{\"ok\":true,\"graph\":{\"type\":\"document\""),
+            "got {text}"
+        );
+        assert!(text.contains("\"type\":\"iso-standard.section.scope\""));
     }
 
     #[test]

@@ -24,5 +24,13 @@ int main(int argc, char **argv) {
     int diagnosed = strstr(broken, "\"code\":\"SG-Lex-002\"") != NULL;
     selagraph_string_free(broken);
 
-    return ok && diagnosed ? 0 : 1;
+    char *graph = selagraph_parse_json("~~ Scope\ntype: iso-standard.section.scope\n");
+    if (graph == NULL) {
+        return 1;
+    }
+    printf("%s\n", graph);
+    int graphed = strstr(graph, "\"graph\":") != NULL;
+    selagraph_string_free(graph);
+
+    return ok && diagnosed && graphed ? 0 : 1;
 }
