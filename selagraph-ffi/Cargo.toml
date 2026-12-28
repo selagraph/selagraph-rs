@@ -1,0 +1,19 @@
+[package]
+name = "selagraph-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "C-ABI cdylib for selagraph: the one engine every runtime binds"
+publish = false
+
+[lib]
+name = "selagraph"
+crate-type = ["cdylib"]
+# rustdoc output would collide with the real selagraph crate's
+doc = false
+
+[dependencies]
+selagraph = { path = "../selagraph" }

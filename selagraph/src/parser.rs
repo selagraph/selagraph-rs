@@ -10,7 +10,7 @@
 //! baseline it starts from is under `grammar/edition-4/`. Until the edition-5
 //! artifact exists, `parse` reports `SG-Parser` for every input.
 
-use selagraph_core::{Diagnostic, Document};
+use crate::core::{Diagnostic, Document};
 
 /// Parse a Selagraph document into its model graph.
 ///

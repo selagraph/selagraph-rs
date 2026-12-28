@@ -1,0 +1,17 @@
+[package]
+name = "selagraph-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The selagraph command line"
+
+[[bin]]
+name = "selagraph"
+path = "src/main.rs"
+
+# The engine is a dependency of the CLI from the first verb that runs it
+# (selagraph/selagraph#15); cargo-machete keeps an unused dependency out.
+[dependencies]

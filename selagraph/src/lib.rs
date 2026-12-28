@@ -1,0 +1,31 @@
+//! The Selagraph reference implementation.
+//!
+//! Selagraph is a model graph authoring language: a document is a programmable
+//! model graph — the text model, LutaML models and imported models as nodes of
+//! one graph — computed by a pure evaluator and projected and flattened into
+//! every output form (Selagraph Core 0, *The model graph*). The specification
+//! is the Core and Extension series at <https://www.selagraph.org/docs/>; the
+//! conformance suite every runtime runs is [selagraph/testsuite].
+//!
+//! Rust-first: the engine is written once here. Every runtime — Ruby, Python,
+//! TypeScript — binds to it through `selagraph-ffi` (the C ABI) or its
+//! WebAssembly build, and no runtime re-implements a rule of the language.
+//!
+//! - [`core`] — the model graph: nodes, values and diagnostics.
+//! - [`parser`] — reads a document through the sealed grammar artifact.
+//! - [`eval`] — evaluates the graph: expressions, rules, assertions.
+//! - [`projections`] — projects and flattens the graph.
+//!
+//! Each module reports one stable diagnostic until the issue that fills it
+//! lands (selagraph/selagraph#15–#22).
+//!
+//! [selagraph/testsuite]: https://github.com/selagraph/testsuite
+
+#![deny(unsafe_code)]
+
+pub mod core;
+pub mod eval;
+pub mod parser;
+pub mod projections;
+
+pub use core::{Diagnostic, Document, Node, TypeValue, Value};

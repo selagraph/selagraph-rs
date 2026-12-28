@@ -1,0 +1,143 @@
+//! The C ABI of the Selagraph engine.
+//!
+//! Every runtime binds to the engine through this cdylib: Ruby, Python and the
+//! other bindings load `libselagraph` and call the functions of
+//! `include/selagraph.h`. The ABI is register-once with batch results: a caller
+//! passes a document, receives a JSON result and frees it. No runtime
+//! re-implements a rule of the language — Rust-first.
+//!
+//! The ABI is tracked in selagraph/selagraph#15. Today it exposes the engine
+//! version and a parse entry point that returns the parser's diagnostics as
+//! JSON until the edition-5 grammar lands (selagraph/selagraph#16).
+
+use std::ffi::{c_char, CStr, CString};
+
+use selagraph::core::Diagnostic;
+
+/// The version of the engine, as the workspace declares it.
+///
+/// # Safety
+///
+/// The returned pointer is static and must not be freed.
+#[no_mangle]
+pub extern "C" fn selagraph_version() -> *const c_char {
+    static VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
+    VERSION.as_ptr() as *const c_char
+}
+
+/// Parse a Selagraph document.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true}` when the document reads, `{"ok":false,"diagnostics":[…]}`
+/// when it does not, and null when `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_parse(source: *const c_char) -> *mut c_char {
+    if source.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(source).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::parser::parse(text) {
+        Ok(_) => "{\"ok\":true}".to_string(),
+        Err(diagnostics) => {
+            let items: Vec<String> = diagnostics.iter().map(diagnostic_json).collect();
+            format!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","))
+        }
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Free a string the engine returned.
+///
+/// # Safety
+///
+/// `text` must be a pointer returned by this library and not yet freed, or
+/// null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_string_free(text: *mut c_char) {
+    if !text.is_null() {
+        drop(CString::from_raw(text));
+    }
+}
+
+fn diagnostic_json(diagnostic: &Diagnostic) -> String {
+    let slot = diagnostic
+        .slot
+        .as_deref()
+        .map(|slot| format!(",\"slot\":{}", json_string(slot)))
+        .unwrap_or_default();
+    let value = diagnostic
+        .value
+        .as_deref()
+        .map(|value| format!(",\"value\":{}", json_string(value)))
+        .unwrap_or_default();
+    format!(
+        "{{\"code\":{},\"path\":{}{slot}{value},\"message\":{}}}",
+        json_string(&diagnostic.code),
+        json_string(&diagnostic.path),
+        json_string(&diagnostic.message)
+    )
+}
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", control as u32))
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_is_the_workspace_version() {
+        // SAFETY: the pointer is static and null-terminated.
+        let version = unsafe { CStr::from_ptr(selagraph_version()) };
+        assert_eq!(version.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn a_parse_reports_its_diagnostic_as_json() {
+        let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_parse(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":false,\"diagnostics\":[{\"code\":\"SG-Parser\""));
+    }
+
+    #[test]
+    fn a_null_source_is_null() {
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_parse(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        assert_eq!(json_string("a \"b\"\n"), "\"a \\\"b\\\"\\n\"");
+    }
+}

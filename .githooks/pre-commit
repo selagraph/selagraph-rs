@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Pre-commit checks for selagraph-rs — mirrors .github/workflows/ci.yml.
+set -e
+
+if [ -n "$SKIP_PRECOMMIT" ] || [ -f ".skip-precommit" ]; then
+  echo "Skipping pre-commit checks (SKIP_PRECOMMIT set or .skip-precommit exists)"
+  exit 0
+fi
+
+FAILED=0
+
+echo "[1/6] cargo fmt"
+cargo fmt --all -- --check || FAILED=1
+
+echo "[2/6] cargo clippy"
+cargo clippy --all-targets -- -D warnings || FAILED=1
+
+echo "[3/6] cargo doc"
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features || FAILED=1
+
+echo "[4/6] cargo machete"
+if command -v cargo-machete >/dev/null 2>&1; then
+  cargo machete || FAILED=1
+else
+  echo "cargo-machete not installed: cargo install cargo-machete"
+  FAILED=1
+fi
+
+echo "[5/6] typos"
+if command -v typos >/dev/null 2>&1; then
+  typos || FAILED=1
+else
+  echo "typos not installed: cargo install typos-cli"
+  FAILED=1
+fi
+
+echo "[6/6] conformance suite"
+python3 testsuite/tools/validate.py || FAILED=1
+
+if [ "$FAILED" -ne 0 ]; then
+  echo "pre-commit checks failed; commit not made"
+  exit 1
+fi

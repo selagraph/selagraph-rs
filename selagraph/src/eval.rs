@@ -9,7 +9,7 @@
 //! The evaluator is tracked in selagraph/selagraph#18. Until it lands,
 //! `evaluate` reports `SG-Eval` for every document.
 
-use selagraph_core::{Diagnostic, Document};
+use crate::core::{Diagnostic, Document};
 
 /// Evaluate a document into its evaluated graph.
 pub fn evaluate(document: &Document) -> Result<Document, Vec<Diagnostic>> {
@@ -26,7 +26,7 @@ pub fn evaluate(document: &Document) -> Result<Document, Vec<Diagnostic>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use selagraph_core::Node;
+    use crate::core::Node;
 
     #[test]
     fn an_unbuilt_evaluator_is_one_stable_diagnostic() {

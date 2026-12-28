@@ -1,6 +1,12 @@
-# selagraph-rs
+# Selagraph-rs
 
 The Selagraph reference implementation, written once in Rust.
+
+[![CI](https://github.com/selagraph/selagraph-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/selagraph/selagraph-rs/actions/workflows/ci.yml)
+[![Rustdoc](https://github.com/selagraph/selagraph-rs/actions/workflows/docs.yml/badge.svg)](https://selagraph.github.io/selagraph-rs/)
+[![License](https://img.shields.io/github/license/selagraph/selagraph-rs.svg)](https://github.com/selagraph/selagraph-rs/blob/main/LICENSE)
+
+## Purpose
 
 Selagraph is a model graph authoring language: a document is a *programmable
 model graph* — the text model, LutaML models and imported models (Relaton,
@@ -9,15 +15,51 @@ and projected and flattened into every output form. The normative specification
 is the Core and Extension series at
 [selagraph.org/docs](https://www.selagraph.org/docs/), published from
 [selagraph/docs](https://github.com/selagraph/docs). This repository is the
-engine that specification describes, owned by the language and versioned with
-it.
+engine that specification describes.
 
-## Layering
+**Rust-first.** The language is implemented once, here. Every runtime — Ruby,
+Python, TypeScript — binds to this engine through `selagraph-ffi` (the C ABI)
+or its WebAssembly build, and no runtime re-implements a rule of the language.
+
+**One conformance suite.** [selagraph/testsuite](https://github.com/selagraph/testsuite)
+is the suite every runtime runs, as the `testsuite/` submodule of this
+repository. A runtime conforms to a clause when every case of that clause
+passes.
+
+## The organization
+
+| Repository | What it is |
+|---|---|
+| `selagraph/selagraph-rs` | this engine: the Rust workspace and the PARG grammar |
+| `selagraph/testsuite` | the single conformance suite every runtime runs (R8) |
+| `selagraph/docs` | the specification series (Metanorma) and the sample corpus |
+| `selagraph/selagraph` | the design statement and the reference corpus, the engine issues |
+| `selagraph/selagraph.github.io` | the website |
+| `selagraph-ruby`, `selagraph-py`, `selagraph-ts` | the runtime bindings (planned with the FFI) |
+
+## Architecture
+
+```
+      grammar/*.parg ──parsanol──▶ sealed artifact
+                                      │
+                 selagraph (engine)   ▼
+   ┌────────────────────────────────────────────────────┐
+   │ core        the model graph: nodes, values, diags  │
+   │ parser      reads a document through the artifact  │
+   │ eval        expressions, rules, assertions; pure   │
+   │ projections projections and flattening             │
+   └────────────────────────────────────────────────────┘
+        │                    │                    │
+  selagraph-ffi        selagraph-cli        wasm (planned)
+   (C ABI cdylib)        (binaries)          selagraph-ts
+        │
+  selagraph-ruby · selagraph-py
+```
 
 - **Parser** — the Selagraph grammar in PARG, compiled by
   [parsanol](https://github.com/parsanol/parsanol-rs) to the sealed artifact the
   parser loads. R7, *Grammar reference*, states the grammar; `grammar/` holds
-  its source.
+  its source (`grammar/edition-4/` is the baseline carried from ceradoc-rs).
 - **Model import** — `use <module> from "<path>.lml"` and the schema imports
   (JSON Schema, XSD, RELAX NG) delegate to
   [lutaml-rs](https://github.com/lutaml/lutaml-rs). No LML or schema parsing
@@ -28,45 +70,69 @@ it.
   view as default projection.
 - **Projections and flattening** — declared mappings to JSON, YAML, XML, CSV,
   text and the HTML/PDF/SVG targets (Extension 3).
-- **Bindings** — Ruby, Python and TypeScript from the one engine.
 
-Ceradoc is a consumer of this crate: its Selagraph spoke becomes an adapter
-over the engine. The work it carried (ceradoc/ceradoc-rs#33,
-ceradoc/ceradoc-ruby#630) migrates here as it lands.
+## Usage
+
+```rust
+use selagraph::{Document, Node};
+
+let document = Document { root: Node::new("iso-standard.document") };
+let _ = document; // the document is the model graph of Selagraph Core 0
+```
+
+```sh
+cargo run -p selagraph-cli -- --help
+cargo run -p selagraph-cli -- --version
+```
+
+The C ABI (`selagraph-ffi`, header `selagraph-ffi/include/selagraph.h`):
+
+```c
+char *result = selagraph_parse("~~ Scope\ntype: iso-standard.section.scope\n");
+/* {"ok":false,"diagnostics":[{"code":"SG-Parser",…}]} */
+selagraph_string_free(result);
+```
 
 ## Layout
 
-- `crates/selagraph-core` — the model graph: nodes, values, diagnostics.
-- `crates/selagraph-parser` — the parser over the sealed artifact.
-- `crates/selagraph-eval` — the evaluator.
-- `crates/selagraph-projections` — projections and flattening.
-- `crates/selagraph-cli` — the `selagraph` command line (G5, *The toolchain*).
-- `grammar/` — the PARG grammar source and the edition-4 baseline it starts
-  from.
+- `selagraph/` — the engine crate (`core`, `parser`, `eval`, `projections`).
+- `selagraph-ffi/` — the C ABI cdylib and its header (`include/selagraph.h`).
+- `selagraph-cli/` — the `selagraph` command line (G5, *The toolchain*).
+- `grammar/` — the PARG grammar source; `grammar/edition-4/` the baseline.
+- `testsuite/` — the submodule of selagraph/testsuite.
+- `deny.toml`, `typos.toml`, `release-plz.toml`, `.pre-commit-config.yaml`,
+  `.githooks/pre-commit` — the gates and the processes.
+
+## Development
+
+```sh
+cargo build --workspace
+cargo test --workspace
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all -- --check
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+python3 testsuite/tools/validate.py
+```
+
+The gates of `ci.yml` mirror the parsanol-rs stack: typos, pre-flight, security
+(`cargo-audit`, `cargo-deny`), format and lint, rustdoc, `cargo-machete`, a
+publish dry run, a multi-platform test matrix with MSRV and beta, the C ABI
+smoke, the suite gate and coverage. Releases go through `release-plz` on `main`
+(conventional commits); a pull request labelled `auto-merge`, approved and
+green, merges itself. See [CONTRIBUTING.md](CONTRIBUTING.md) and
+[SECURITY.md](SECURITY.md).
 
 ## Status
 
-A skeleton: the crates compile, each states the issue that fills it, and every
-verb and entry point reports a single stable diagnostic until its issue lands.
-Nothing parses, evaluates or projects yet.
+A skeleton: the crates compile, every entry point reports one stable diagnostic
+until its issue lands, and nothing parses, evaluates or projects yet.
 
 - [ ] Parser: the edition-5 grammar and its sealed artifact — selagraph/selagraph#16
 - [ ] LML and schema import through lutaml-rs — selagraph/selagraph#17
 - [ ] Evaluator — selagraph/selagraph#18
 - [ ] Templates and views — selagraph/selagraph#19
 - [ ] Projections and flattening — selagraph/selagraph#20
-- [ ] Conformance suite over the sample corpus — selagraph/selagraph#21
+- [ ] The conformance runner over the suite — selagraph/selagraph#21
 - [ ] `rice.sel` as a model fill-in — selagraph/selagraph#22
 
 The umbrella is selagraph/selagraph#15.
-
-## Building
-
-```sh
-cargo build --workspace
-cargo test --workspace
-cargo run -p selagraph-cli -- --help
-```
-
-`cargo build` needs the Rust toolchain only; parsanol and lutaml-rs are added
-with the parser and the model import, not before.
