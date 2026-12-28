@@ -11,6 +11,9 @@ description = "The selagraph command line"
 [[bin]]
 name = "selagraph"
 path = "src/main.rs"
+# The binary shares the library's name; without this rustdoc writes both to
+# target/doc/selagraph and the two jobs race to remove each other's directory.
+doc = false
 
 # The engine is a dependency of the CLI from the first verb that runs it
 # (selagraph/selagraph#15); cargo-machete keeps an unused dependency out.
