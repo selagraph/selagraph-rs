@@ -1055,6 +1055,11 @@ fn as_boolean(value: &Value) -> Result<bool, Diagnostic> {
     }
 }
 
+/// A short description of a value, for diagnostics.
+pub fn describe_value(value: &Value) -> &'static str {
+    describe(value)
+}
+
 fn describe(value: &Value) -> &'static str {
     match value {
         Value::Text(_) => "a text",
@@ -1114,6 +1119,10 @@ fn is_section(node: &Node) -> bool {
 fn collect_sections(node: &Node, out: &mut Vec<Value>) {
     for child in &node.content {
         if let Value::Node(child) = child {
+            // A loop body is a template until the evaluator expands it.
+            if matches!(child.type_value.as_str(), "for" | "repeat" | "if") {
+                continue;
+            }
             if is_section(child) {
                 out.push(Value::Node(child.clone()));
             }
