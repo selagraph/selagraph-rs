@@ -34,6 +34,9 @@ pub enum Value {
     /// A reference to a node by identifier: `#id`, `#id.slot` or
     /// `#alias#anchor` (Core I, *References*).
     Reference(String),
+    /// An expression value: the expression of `key: = expr` (Core I,
+    /// *Expression values*), evaluated by the evaluator.
+    Expression(String),
     /// A nested node.
     Node(Box<Node>),
 }
