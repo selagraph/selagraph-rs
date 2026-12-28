@@ -675,4 +675,39 @@ mod tests {
         let dropped = document_from("if count(sections) > 0 {\n  {\n  type: note\n  }\n}\n");
         assert_eq!(evaluate(&dropped).unwrap().root.content.len(), 0);
     }
+
+    #[test]
+    fn modules_loaded_lists_the_use_modules() {
+        let document = document_from("use iso-standard\nuse glossarist\n");
+        let value = evaluate_expression(&document, "modules.loaded |> join(\", \")").unwrap();
+        assert_eq!(value, Value::Text("iso-standard, glossarist".to_string()));
+    }
+
+    #[test]
+    fn types_available_lists_the_document_types() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let value = evaluate_expression(&document, "types.available |> count").unwrap();
+        assert_eq!(value, Value::Number(1.0));
+    }
+
+    #[test]
+    fn model_describe_reports_the_type_and_its_slots() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let value =
+            evaluate_expression(&document, "model.describe(this.type).slots |> count").unwrap();
+        assert_eq!(value, Value::Number(0.0));
+        let value = evaluate_expression(
+            &document,
+            "model.describe(\"iso-standard.section.scope\").type",
+        )
+        .unwrap();
+        assert_eq!(value, Value::Text("iso-standard.section.scope".to_string()));
+    }
+
+    #[test]
+    fn a_method_call_passes_its_receiver_as_the_first_argument() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let value = evaluate_expression(&document, "sections.count()").unwrap();
+        assert_eq!(value, Value::Number(1.0));
+    }
 }

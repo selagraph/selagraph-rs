@@ -5,7 +5,7 @@
 //! expression into its tree; [`Expr::evaluate`] evaluates the tree over a
 //! [`Context`] — the document, the node in scope and the bindings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{Diagnostic, Document, Node, Value};
 
@@ -703,10 +703,21 @@ impl Parser {
             if self.eat(&Token::Dot) {
                 match self.bump() {
                     Some(Token::Name(name)) => {
-                        value = Expr::Step {
-                            target: Box::new(value),
-                            name,
-                        };
+                        if self.eat(&Token::LParen) {
+                            let args = self.parse_arguments()?;
+                            value = Expr::Call {
+                                callee: Box::new(Expr::Step {
+                                    target: Box::new(value),
+                                    name,
+                                }),
+                                args,
+                            };
+                        } else {
+                            value = Expr::Step {
+                                target: Box::new(value),
+                                name,
+                            };
+                        }
                     }
                     Some(Token::Star) => {
                         value = Expr::Step {
@@ -964,12 +975,6 @@ impl Expr {
                 filter(target, predicate, context)
             }
             Expr::Call { callee, args } => {
-                let Expr::Name(name) = callee.as_ref() else {
-                    return Err(diagnostic(
-                        "SG-Eval-005",
-                        "only a named function can be called",
-                    ));
-                };
                 let mut values = Vec::new();
                 for argument in args {
                     if let Expr::Lambda { .. } = argument.value {
@@ -980,7 +985,24 @@ impl Expr {
                     }
                     values.push(argument.value.evaluate(context)?);
                 }
-                apply_function(name, &values)
+                match callee.as_ref() {
+                    Expr::Name(name) => apply_function(name, &values),
+                    Expr::Step { target, name } => {
+                        if let Some(dotted) = type_name(callee) {
+                            if let Some(result) = apply_dotted(&dotted, &values, context) {
+                                return result;
+                            }
+                        }
+                        let receiver = target.evaluate(context)?;
+                        let mut receiver_args = vec![receiver];
+                        receiver_args.extend(values);
+                        apply_function(name, &receiver_args)
+                    }
+                    _ => Err(diagnostic(
+                        "SG-Eval-005",
+                        "only a named function can be called",
+                    )),
+                }
             }
             Expr::Unary { operator, operand } => {
                 let value = operand.evaluate(context)?;
@@ -1087,6 +1109,8 @@ fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> 
         "this" | "self" => Ok(context.this.clone().unwrap_or(Value::Nil)),
         "root" | "doc" => Ok(Value::Node(Box::new(context.document.root.clone()))),
         "sections" => Ok(sections_of(context.document)),
+        "modules" => Ok(modules_value(context.document)),
+        "types" => Ok(types_value(context.document)),
         _ => {
             if let Some(value) = context.bindings.get(name) {
                 return Ok(value.clone());
@@ -1136,6 +1160,95 @@ pub fn sections_of(document: &Document) -> Value {
     let mut out = Vec::new();
     collect_sections(&document.root, &mut out);
     Value::List(out)
+}
+
+fn modules_value(document: &Document) -> Value {
+    let mut loaded: Vec<Value> = Vec::new();
+    collect_use_modules(&document.root, &mut loaded);
+    let mut map = BTreeMap::new();
+    map.insert("loaded".to_string(), Value::List(loaded));
+    Value::Map(map)
+}
+
+fn collect_use_modules(node: &Node, out: &mut Vec<Value>) {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            if child.type_value == "use" {
+                if let Some(Value::Text(text)) = child.content.first() {
+                    let module = text.split_whitespace().next().unwrap_or("");
+                    if !module.is_empty()
+                        && !out.iter().any(|v| v == &Value::Text(module.to_string()))
+                    {
+                        out.push(Value::Text(module.to_string()));
+                    }
+                }
+            }
+            collect_use_modules(child, out);
+        }
+    }
+}
+
+fn types_value(document: &Document) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    collect_type_values(&document.root, &mut |type_value| {
+        if seen.insert(type_value.to_string()) {
+            out.push(Value::Text(type_value.to_string()));
+        }
+    });
+    let mut map = BTreeMap::new();
+    map.insert("available".to_string(), Value::List(out));
+    Value::Map(map)
+}
+
+fn collect_type_values(node: &Node, visit: &mut impl FnMut(&str)) {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            visit(&child.type_value);
+            collect_type_values(child, visit);
+        }
+    }
+}
+
+fn apply_dotted(
+    name: &str,
+    args: &[Value],
+    context: &Context<'_>,
+) -> Option<Result<Value, Diagnostic>> {
+    match name {
+        "model.describe" => Some(describe_type(args, context)),
+        _ => None,
+    }
+}
+
+fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let Some(Value::Text(type_value)) = args.first() else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "model.describe takes a type value",
+        ));
+    };
+    let mut slots: Vec<Value> = Vec::new();
+    if let Some(Value::Node(node)) = &context.this {
+        if &node.type_value == type_value {
+            for key in node.slots.keys() {
+                slots.push(Value::Text(key.clone()));
+            }
+        }
+    }
+    let prefix = format!("{type_value}.");
+    let mut subtypes: Vec<Value> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    collect_type_values(&context.document.root, &mut |found| {
+        if found.starts_with(&prefix) && seen.insert(found.to_string()) {
+            subtypes.push(Value::Text(found.to_string()));
+        }
+    });
+    let mut map = BTreeMap::new();
+    map.insert("type".to_string(), Value::Text(type_value.clone()));
+    map.insert("slots".to_string(), Value::List(slots));
+    map.insert("subtypes".to_string(), Value::List(subtypes));
+    Ok(Value::Map(map))
 }
 
 fn step(value: &Value, name: &str) -> Result<Value, Diagnostic> {
