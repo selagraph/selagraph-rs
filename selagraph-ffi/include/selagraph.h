@@ -28,6 +28,22 @@ char *selagraph_parse(const char *source);
  * null or not valid UTF-8. Free the result with selagraph_string_free. */
 char *selagraph_parse_json(const char *source);
 
+/* Check a Selagraph document: read it and evaluate its assertions.
+ *
+ * Returns {"ok":true,"diagnostics":[]} when the document is well-formed,
+ * {"ok":false,"diagnostics":[…]} otherwise, and null when `source` is null or
+ * not valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_check(const char *source);
+
+/* Evaluate a Selagraph document; returns the evaluated graph as JSON:
+ * {"ok":true,"graph":{…}} or {"ok":false,"diagnostics":[…]}. `options_json`
+ * is reserved for the evaluation options; pass NULL. */
+char *selagraph_evaluate(const char *source, const char *options_json);
+
+/* Project a Selagraph document to a target (`json` today): returns
+ * {"ok":true,"output":"…"} or {"ok":false,"diagnostics":[…]}. */
+char *selagraph_project(const char *source, const char *target);
+
 /* Free a string the engine returned. Null is admitted. */
 void selagraph_string_free(char *text);
 

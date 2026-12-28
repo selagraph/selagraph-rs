@@ -85,6 +85,119 @@ pub unsafe extern "C" fn selagraph_parse_json(source: *const c_char) -> *mut c_c
     }
 }
 
+/// Check a Selagraph document: read it and evaluate its assertions.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"diagnostics":[]}` when the document is well-formed,
+/// `{"ok":false,"diagnostics":[…]}` otherwise, and null when `source` is null
+/// or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_check(source: *const c_char) -> *mut c_char {
+    if source.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(source).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::parser::parse(text) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(document) => match selagraph::eval::evaluate(&document) {
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+            Ok(_) => "{\"ok\":true,\"diagnostics\":[]}".to_string(),
+        },
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Evaluate a Selagraph document and return its evaluated model graph as JSON.
+///
+/// `options_json` reserves the evaluation options; pass null. Returns
+/// `{"ok":true,"graph":{…}}` or `{"ok":false,"diagnostics":[…]}`, or null
+/// when `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_evaluate(
+    source: *const c_char,
+    _options_json: *const c_char,
+) -> *mut c_char {
+    if source.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(source).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::parser::parse(text) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(document) => match selagraph::eval::evaluate(&document) {
+            Ok(evaluated) => format!(
+                "{{\"ok\":true,\"graph\":{}}}",
+                selagraph::projections::to_json(&evaluated)
+            ),
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+        },
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Project a Selagraph document to a target (`json` today).
+///
+/// Returns `{"ok":true,"output":"…"}` — the projected text — or
+/// `{"ok":false,"diagnostics":[…]}`, or null when `source` or `target` is
+/// null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` and `target` must be valid, null-terminated UTF-8 strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_project(
+    source: *const c_char,
+    target: *const c_char,
+) -> *mut c_char {
+    if source.is_null() || target.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(source).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let target = match CStr::from_ptr(target).to_str() {
+        Ok(target) => target,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::parser::parse(text) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(document) => match selagraph::eval::evaluate(&document) {
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+            Ok(evaluated) => match selagraph::projections::project(&evaluated, target) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(output) => format!("{{\"ok\":true,\"output\":{}}}", json_string(&output)),
+                    Err(_) => return std::ptr::null_mut(),
+                },
+                Err(diagnostics) => diagnostics_result(&diagnostics),
+            },
+        },
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
 fn diagnostics_result(diagnostics: &[Diagnostic]) -> String {
     let items: Vec<String> = diagnostics.iter().map(diagnostic_json).collect();
     format!("{{\"ok\":false,\"diagnostics\":[{}]}}", items.join(","))
@@ -213,6 +326,62 @@ mod tests {
             "got {text}"
         );
         assert!(text.contains("\"type\":\"iso-standard.section.scope\""));
+    }
+
+    #[test]
+    fn a_check_reports_no_diagnostics_for_a_well_formed_document() {
+        let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_check(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert_eq!(text, "{\"ok\":true,\"diagnostics\":[]}");
+    }
+
+    #[test]
+    fn a_check_reports_a_false_assertion() {
+        let source = CString::new(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nassert count(sections) == 0\n",
+        )
+        .unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_check(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(
+            text.starts_with("{\"ok\":false,\"diagnostics\":[{\"code\":\"SG-Eval-002\""),
+            "got {text}"
+        );
+    }
+
+    #[test]
+    fn an_evaluate_returns_the_evaluated_graph() {
+        let source = CString::new(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nThere are { count(sections) } sections.\n",
+        )
+        .unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_evaluate(source.as_ptr(), std::ptr::null()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":true,\"graph\":"), "got {text}");
+        assert!(text.contains("There are 1 sections."), "got {text}");
+    }
+
+    #[test]
+    fn a_project_returns_the_json_output() {
+        let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        let target = CString::new("json").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let raw = unsafe { selagraph_project(source.as_ptr(), target.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":true,\"output\":"), "got {text}");
+        assert!(text.contains("iso-standard.section.scope"), "got {text}");
     }
 
     #[test]
