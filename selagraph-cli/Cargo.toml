@@ -12,5 +12,6 @@ description = "The selagraph command line"
 name = "selagraph"
 path = "src/main.rs"
 
+# The engine is a dependency of the CLI from the first verb that runs it
+# (selagraph/selagraph#15); cargo-machete keeps an unused dependency out.
 [dependencies]
-selagraph = { path = "../selagraph" }
