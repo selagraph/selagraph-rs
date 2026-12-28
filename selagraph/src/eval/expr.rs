@@ -200,6 +200,8 @@ pub struct Context<'a> {
     pub document: &'a Document,
     /// The node in scope (`this`), where there is one.
     pub this: Option<Value>,
+    /// The parent of the node in scope (`parent`), where there is one.
+    pub parent: Option<Value>,
     /// The visible bindings, by name.
     pub bindings: BTreeMap<String, Value>,
 }
@@ -211,6 +213,7 @@ impl<'a> Context<'a> {
         Context {
             document,
             this: Some(Value::Node(Box::new(document.root.clone()))),
+            parent: None,
             bindings: BTreeMap::new(),
         }
     }
@@ -220,6 +223,7 @@ impl<'a> Context<'a> {
         Context {
             document: self.document,
             this: Some(this),
+            parent: self.parent.clone(),
             bindings: self.bindings.clone(),
         }
     }
@@ -1123,6 +1127,7 @@ fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> 
     match name {
         "this" | "self" => Ok(context.this.clone().unwrap_or(Value::Nil)),
         "root" | "doc" => Ok(Value::Node(Box::new(context.document.root.clone()))),
+        "parent" => Ok(context.parent.clone().unwrap_or(Value::Nil)),
         "sections" => Ok(sections_of(context.document)),
         "modules" => Ok(modules_value(context.document)),
         "types" => Ok(types_value(context.document)),

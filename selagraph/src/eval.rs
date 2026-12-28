@@ -27,6 +27,11 @@ pub fn evaluate(document: &Document) -> Result<Document, Vec<Diagnostic>> {
         Ok(context) => context,
         Err(diagnostic) => return Err(vec![diagnostic]),
     };
+    // The root node becomes `this` in `evaluate_node`, with no parent.
+    let context = Context {
+        this: None,
+        ..context
+    };
     let mut evaluated = document.clone();
     let mut errors = Vec::new();
     evaluate_node(&mut evaluated.root, &context, &mut errors);
@@ -75,6 +80,15 @@ fn context_for(document: &Document) -> Result<Context<'_>, Diagnostic> {
 /// Evaluate the expression values and interpolations of a node and its
 /// descendants; a loop node in the content is expanded in place.
 fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagnostic>) {
+    // This node is in scope: `this` is the node and `parent` is the node the
+    // context named before it.
+    let node_context = Context {
+        document: context.document,
+        this: Some(Value::Node(Box::new(node.clone()))),
+        parent: context.this.clone(),
+        bindings: context.bindings.clone(),
+    };
+    let context = &node_context;
     // Code, pseudocode, verbatim and raw content is literal: never evaluated.
     let literal_content = matches!(
         node.type_value.as_str(),
@@ -711,6 +725,43 @@ mod tests {
         assert_eq!(
             entry.slots.get("title"),
             Some(&Value::Text("Scope".to_string()))
+        );
+    }
+
+    #[test]
+    fn this_is_the_node_in_scope() {
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\n\nAt { this.type }.\n");
+        let evaluated = evaluate(&document).unwrap();
+        let scope = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(
+            scope.content,
+            vec![Value::Text("At iso-standard.section.scope.".to_string())]
+        );
+    }
+
+    #[test]
+    fn parent_is_the_parent_node() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\n~~~ Inner\ntype: iso-standard.section.clause\n\nParent is { parent.type }.\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        let scope = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        let inner = match &scope.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(
+            inner.content,
+            vec![Value::Text(
+                "Parent is iso-standard.section.scope.".to_string()
+            )]
         );
     }
 
