@@ -975,14 +975,29 @@ impl Expr {
                 filter(target, predicate, context)
             }
             Expr::Call { callee, args } => {
-                let mut values = Vec::new();
-                for argument in args {
-                    if let Expr::Lambda { .. } = argument.value {
+                if let Expr::Name(name) = callee.as_ref() {
+                    let has_lambda = args
+                        .iter()
+                        .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
+                    if has_lambda {
+                        if let Some(first) = args
+                            .iter()
+                            .find(|argument| !matches!(argument.value, Expr::Lambda { .. }))
+                        {
+                            let value = first.value.evaluate(context)?;
+                            if let Some(result) = apply_list_function(name, &value, args, context)?
+                            {
+                                return Ok(result);
+                            }
+                        }
                         return Err(diagnostic(
                             "SG-Eval-005",
-                            "a lambda argument is not supported yet",
+                            "a lambda argument is not supported here",
                         ));
                     }
+                }
+                let mut values = Vec::new();
+                for argument in args {
                     values.push(argument.value.evaluate(context)?);
                 }
                 match callee.as_ref() {
@@ -1515,6 +1530,14 @@ fn pipeline(value: &Value, operation: &Expr, context: &Context<'_>) -> Result<Va
                     "only a named function can be a pipeline step",
                 ));
             };
+            let has_lambda = args
+                .iter()
+                .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
+            if has_lambda || name == "sort" {
+                if let Some(result) = apply_list_function(name, value, args, context)? {
+                    return Ok(result);
+                }
+            }
             let mut values = vec![value.clone()];
             for argument in args {
                 values.push(argument.value.evaluate(context)?);
@@ -1522,6 +1545,82 @@ fn pipeline(value: &Value, operation: &Expr, context: &Context<'_>) -> Result<Va
             apply_function(name, &values)
         }
         _ => Err(diagnostic("SG-Eval-005", "a pipeline step is a function")),
+    }
+}
+
+/// The higher-order functions: `filter(list, (x) -> …)`, `map(list, (x) -> …)`
+/// and `sort(list, by: "slot")`. `value` is the list the function receives
+/// (the pipeline value, or the first non-lambda argument of a call).
+fn apply_list_function(
+    name: &str,
+    value: &Value,
+    args: &[Argument],
+    context: &Context<'_>,
+) -> Result<Option<Value>, Diagnostic> {
+    match name {
+        "filter" | "map" => {
+            let Some(Argument {
+                value: Expr::Lambda { parameters, body },
+                ..
+            }) = args
+                .iter()
+                .find(|argument| matches!(argument.value, Expr::Lambda { .. }))
+            else {
+                return Ok(None);
+            };
+            let Value::List(items) = value else {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    format!("`{name}` applies to a list"),
+                ));
+            };
+            let parameter = parameters
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "it".to_string());
+            let mut out = Vec::new();
+            for item in items {
+                let mut inner = context.clone();
+                inner.bindings.insert(parameter.clone(), item.clone());
+                let result = body.evaluate(&inner)?;
+                if name == "filter" {
+                    if as_boolean(&result)? {
+                        out.push(item.clone());
+                    }
+                } else {
+                    out.push(result);
+                }
+            }
+            Ok(Some(Value::List(out)))
+        }
+        "sort" => {
+            let field = args
+                .iter()
+                .find_map(|argument| match (&argument.name, &argument.value) {
+                    (Some(name), Expr::Text(text)) if name == "by" => Some(text.clone()),
+                    _ => None,
+                });
+            let Some(field) = field else {
+                return Ok(None);
+            };
+            let Value::List(items) = value else {
+                return Err(diagnostic("SG-Eval-005", "`sort` applies to a list"));
+            };
+            let mut keyed: Vec<(String, Value)> = Vec::new();
+            for item in items {
+                let key = step(item, &field)?;
+                let text = match key {
+                    Value::Text(text) => text,
+                    other => format!("{other:?}"),
+                };
+                keyed.push((text, item.clone()));
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(Some(Value::List(
+                keyed.into_iter().map(|(_, value)| value).collect(),
+            )))
+        }
+        _ => Ok(None),
     }
 }
 

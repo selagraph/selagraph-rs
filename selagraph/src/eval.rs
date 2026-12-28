@@ -715,6 +715,41 @@ mod tests {
     }
 
     #[test]
+    fn a_pipeline_filters_with_a_lambda() {
+        let document = document_from(
+            "~~ Normative references\ntype: iso-standard.section.normref\nobligation: normative\n\n~~ Terms\ntype: iso-standard.section.terms\nobligation: informative\n",
+        );
+        let value = evaluate_expression(
+            &document,
+            "sections |> filter((s) -> s.obligation == \"normative\") |> count",
+        )
+        .unwrap();
+        assert_eq!(value, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_pipeline_maps_and_joins_with_lambdas() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let value =
+            evaluate_expression(&document, "sections |> map((s) -> s.title) |> join(\", \")")
+                .unwrap();
+        assert_eq!(value, Value::Text("Scope".to_string()));
+    }
+
+    #[test]
+    fn a_sort_orders_by_a_slot() {
+        let document = document_from(
+            "~~ Zebra\ntype: iso-standard.section.clause\norder: 2\n\n~~ Alpha\ntype: iso-standard.section.clause\norder: 1\n",
+        );
+        let value = evaluate_expression(
+            &document,
+            "sections |> sort(by: \"title\") |> map((s) -> s.title) |> join(\", \")",
+        )
+        .unwrap();
+        assert_eq!(value, Value::Text("Alpha, Zebra".to_string()));
+    }
+
+    #[test]
     fn modules_loaded_lists_the_use_modules() {
         let document = document_from("use iso-standard\nuse glossarist\n");
         let value = evaluate_expression(&document, "modules.loaded |> join(\", \")").unwrap();
