@@ -604,8 +604,13 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                 index += 1;
             }
             Item::OneLineBlock { body, .. } => {
-                let child = build_one_line_block(body);
-                node.content.push(Value::Node(Box::new(child)));
+                match interpolation_line(body) {
+                    Some(text) => node.content.push(Value::Text(text)),
+                    None => {
+                        let child = build_one_line_block(body);
+                        node.content.push(Value::Node(Box::new(child)));
+                    }
+                }
                 paragraph_open = false;
                 index += 1;
             }
@@ -1009,6 +1014,21 @@ fn looks_like_locale(tag: &str) -> bool {
         && parts.all(|part| {
             !part.is_empty() && part.len() <= 8 && part.chars().all(|c| c.is_ascii_alphanumeric())
         })
+}
+
+/// A one-line brace span that declares nothing and carries no bar is an
+/// interpolation (`{ expr }`, Core I): the line is content whose text is the
+/// span, evaluated with the enclosing node in scope.
+fn interpolation_line(body: &str) -> Option<String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.starts_with("type:") || is_annotation_entry(trimmed) {
+        return None;
+    }
+    let (head, content) = split_inline_bar(trimmed);
+    if content.is_some() || !declaration_pairs(head).is_empty() {
+        return None;
+    }
+    Some(format!("{{{trimmed}}}"))
 }
 
 fn build_one_line_block(body: &str) -> Node {

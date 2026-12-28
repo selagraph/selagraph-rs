@@ -15,6 +15,7 @@ use crate::core::{Diagnostic, Document, Node, Value};
 use expr::Context;
 
 pub mod expr;
+pub mod templates;
 
 /// Evaluate a document over its own graph.
 ///
@@ -79,7 +80,13 @@ fn context_for(document: &Document) -> Result<Context<'_>, Diagnostic> {
 
 /// Evaluate the expression values and interpolations of a node and its
 /// descendants; a loop node in the content is expanded in place.
+///
+/// A `template` or `view` declaration is not evaluated: its body is a
+/// declaration evaluated at the call site of the template.
 fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagnostic>) {
+    if matches!(node.type_value.as_str(), "template" | "view") {
+        return;
+    }
     // This node is in scope: `this` is the node and `parent` is the node the
     // context named before it.
     let node_context = Context {
@@ -87,20 +94,31 @@ fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagno
         this: Some(Value::Node(Box::new(node.clone()))),
         parent: context.this.clone(),
         bindings: context.bindings.clone(),
+        templates: context.templates.clone(),
+        depth: context.depth,
     };
     let context = &node_context;
-    // Code, pseudocode, verbatim and raw content is literal: never evaluated.
-    let literal_content = matches!(
-        node.type_value.as_str(),
-        "code" | "verbatim" | "raw" | "pseudocode"
-    );
     let keys: Vec<String> = node.slots.keys().cloned().collect();
     for key in keys {
         if let Some(value) = node.slots.get_mut(&key) {
             evaluate_value(value, context, errors);
         }
     }
+    let type_value = node.type_value.clone();
     let content = std::mem::take(&mut node.content);
+    node.content = evaluate_content(&type_value, content, context, errors);
+}
+
+/// Evaluate the content of a node of `type_value`: code, pseudocode,
+/// verbatim and raw content is literal and never evaluated, a loop node is
+/// expanded into its product, an interpolation is spliced as content.
+pub(super) fn evaluate_content(
+    type_value: &str,
+    content: Vec<Value>,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<Value> {
+    let literal_content = matches!(type_value, "code" | "verbatim" | "raw" | "pseudocode");
     let mut out = Vec::new();
     for value in content {
         if literal_content && matches!(value, Value::Text(_)) {
@@ -109,11 +127,12 @@ fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagno
         }
         evaluate_content_value(value, context, errors, &mut out);
     }
-    node.content = out;
+    out
 }
 
 /// Evaluate one content value: a loop node (`for`, `repeat`, `if`) is expanded
-/// into its product; anything else is evaluated and pushed.
+/// into its product; a text is interpolated and a node result spliced in place
+/// of the interpolation; anything else is evaluated and pushed.
 fn evaluate_content_value(
     mut value: Value,
     context: &Context<'_>,
@@ -129,6 +148,10 @@ fn evaluate_content_value(
         Value::Node(child) if child.type_value == "rule" => {
             expand_rule(child, context, errors, out)
         }
+        Value::Text(text) => match interpolate_values(text, context) {
+            Ok(values) => out.extend(values),
+            Err(diagnostic) => errors.push(diagnostic),
+        },
         _ => {
             evaluate_value(&mut value, context, errors);
             out.push(value);
@@ -408,26 +431,29 @@ fn parse_loop_modifiers(text: &str) -> LoopModifiers {
     modifiers
 }
 
-/// Evaluate the interpolations of a text: a brace span whose first declaration
-/// is not `type:` is an expression; an inline construct and a CHAM annotation
-/// entry are left as written.
-fn interpolate(text: &str, context: &Context<'_>) -> Result<String, Diagnostic> {
+/// Evaluate the interpolations of a text into segments: a brace span whose
+/// first declaration is not `type:` is an expression; an inline construct and
+/// a CHAM annotation entry are left as written. A node result stands as a
+/// `Value::Node` segment where the interpolation stood; any other result is
+/// rendered into the surrounding text.
+fn interpolate_values(text: &str, context: &Context<'_>) -> Result<Vec<Value>, Diagnostic> {
     if !text.contains('{') {
-        return Ok(text.to_string());
+        return Ok(vec![Value::Text(text.to_string())]);
     }
     let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
+    let mut out: Vec<Value> = Vec::new();
+    let mut literal = String::new();
     let mut index = 0usize;
     while index < chars.len() {
         let character = chars[index];
         if character == '\\' && index + 1 < chars.len() {
-            out.push(character);
-            out.push(chars[index + 1]);
+            literal.push(character);
+            literal.push(chars[index + 1]);
             index += 2;
             continue;
         }
         if character != '{' {
-            out.push(character);
+            literal.push(character);
             index += 1;
             continue;
         }
@@ -443,12 +469,35 @@ fn interpolate(text: &str, context: &Context<'_>) -> Result<String, Diagnostic> 
         let inner: String = chars[index + 1..end].iter().collect();
         let trimmed = inner.trim();
         if trimmed.is_empty() || trimmed.starts_with("type:") || is_annotation_entry(trimmed) {
-            out.extend(&chars[index..=end]);
+            literal.extend(&chars[index..=end]);
         } else {
             let value = expr::parse(trimmed)?.evaluate(context)?;
-            out.push_str(&render_value(&value));
+            match value {
+                Value::Node(node) => {
+                    if !literal.is_empty() {
+                        out.push(Value::Text(std::mem::take(&mut literal)));
+                    }
+                    out.push(Value::Node(node));
+                }
+                other => literal.push_str(&render_value(&other)),
+            }
         }
         index = end + 1;
+    }
+    if !literal.is_empty() || out.is_empty() {
+        out.push(Value::Text(literal));
+    }
+    Ok(out)
+}
+
+/// Evaluate the interpolations of a text into one string.
+fn interpolate(text: &str, context: &Context<'_>) -> Result<String, Diagnostic> {
+    if !text.contains('{') {
+        return Ok(text.to_string());
+    }
+    let mut out = String::new();
+    for value in interpolate_values(text, context)? {
+        out.push_str(&render_value(&value));
     }
     Ok(out)
 }
@@ -497,7 +546,65 @@ pub fn render_value(value: &Value) -> String {
             .map(render_value)
             .collect::<Vec<_>>()
             .join(", "),
+        Value::Node(node) => node_text(node),
         other => format!("{other:?}"),
+    }
+}
+
+/// The text contents of a node: its `text` slot, else its content, else its
+/// `title` slot, else its text-bearing slot values.
+fn node_text(node: &Node) -> String {
+    if let Some(Value::Text(text)) = node.slots.get("text") {
+        return text.clone();
+    }
+    if !node.content.is_empty() {
+        let parts: Vec<String> = node
+            .content
+            .iter()
+            .filter_map(node_part_text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+    if let Some(Value::Text(title)) = node.slots.get("title") {
+        return title.clone();
+    }
+    let parts: Vec<String> = node
+        .slots
+        .values()
+        .filter_map(node_part_text)
+        .filter(|text| !text.is_empty())
+        .collect();
+    parts.join(" ")
+}
+
+/// The text of a value inside a node, where it has one.
+fn node_part_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Text(text) => Some(text.clone()),
+        Value::Number(_) | Value::Boolean(_) => Some(render_value(value)),
+        Value::List(items) => {
+            let parts: Vec<String> = items.iter().filter_map(node_part_text).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        Value::Map(map) => {
+            let parts: Vec<String> = map.values().filter_map(node_part_text).collect();
+            (!parts.is_empty()).then(|| parts.join(" "))
+        }
+        Value::Localized(map) => {
+            let parts: Vec<&String> = map.values().filter(|text| !text.is_empty()).collect();
+            (!parts.is_empty()).then(|| {
+                parts
+                    .iter()
+                    .map(|text| text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        }
+        Value::Node(node) => Some(node_text(node)),
+        Value::Nil | Value::Reference(_) | Value::Expression(_) => None,
     }
 }
 

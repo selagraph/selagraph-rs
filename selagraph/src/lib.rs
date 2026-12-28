@@ -16,7 +16,7 @@
 //! - [`grammar`] — the PARG grammar source and its sealed artifact.
 //! - [`parser`] — reads a document through the sealed grammar artifact.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
-//! - [`eval`] — evaluates the graph: expressions, rules, assertions.
+//! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`projections`] — projects and flattens the graph.
 //!
 //! Each module reports one stable diagnostic until the issue that fills it
@@ -35,4 +35,5 @@ pub mod parser;
 pub mod projections;
 
 pub use core::{Diagnostic, Document, Node, TypeValue, Value};
+pub use eval::templates::{Parameter, Template, Templates, View};
 pub use lml::Vocabulary;
