@@ -17,3 +17,8 @@ codegen-units = 1
 
 [profile.release.package."*"]
 opt-level = "s"
+
+[patch.crates-io]
+# x86_64 Darwin CPU detection: leptris-rs#161 (the 1.10.18 re-vendor dropped
+# the sysctl guard; not released yet).
+leptris = { git = "https://github.com/leptris/leptris-rs", rev = "e13d7ce8e6eaf62ce945c256fee6ba62135f40f0" }

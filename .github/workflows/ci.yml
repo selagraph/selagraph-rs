@@ -72,6 +72,9 @@ jobs:
         uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # lutaml-rs generator → moxml: advisories in code paths the LML import
+          # does not call (see deny.toml).
+          ignore: RUSTSEC-2023-0071,RUSTSEC-2026-0387,RUSTSEC-2026-0194,RUSTSEC-2026-0195
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
