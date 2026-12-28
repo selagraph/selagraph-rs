@@ -15,6 +15,7 @@
 //! - [`conformance`] — runs the conformance suite.
 //! - [`grammar`] — the PARG grammar source and its sealed artifact.
 //! - [`parser`] — reads a document through the sealed grammar artifact.
+//! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
 //! - [`eval`] — evaluates the graph: expressions, rules, assertions.
 //! - [`projections`] — projects and flattens the graph.
 //!
@@ -29,7 +30,9 @@ pub mod conformance;
 pub mod core;
 pub mod eval;
 pub mod grammar;
+pub mod lml;
 pub mod parser;
 pub mod projections;
 
 pub use core::{Diagnostic, Document, Node, TypeValue, Value};
+pub use lml::Vocabulary;
