@@ -1,6 +1,10 @@
 # Release-plz: version and changelog from conventional commits, publish to
 # crates.io, create the GitHub release and tag. The version number is the
 # owner's decision; this workflow is the release path.
+#
+# Until the repository secrets exist (SELAGRAPH_CI_PAT_TOKEN,
+# CARGO_REGISTRY_TOKEN — selagraph/selagraph-rs#7) the jobs skip cleanly and
+# main stays green.
 name: Release
 
 permissions:
@@ -19,6 +23,8 @@ jobs:
   release-plz:
     name: Release-plz
     runs-on: ubuntu-latest
+    env:
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,12 +32,22 @@ jobs:
           fetch-depth: 0
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Check the registry token
+        id: token
+        run: |
+          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "CARGO_REGISTRY_TOKEN is not set (selagraph/selagraph-rs#7): skipping release-plz"
+          fi
       - name: Run release-plz
+        if: steps.token.outputs.ready == 'true'
         uses: MarcoIeni/release-plz-action@v0.5
         env:
-          # A PAT, as in parsanol-rs: a release must be able to trigger the
-          # docs rebuild workflow, which GITHUB_TOKEN cannot.
-          GITHUB_TOKEN: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN }}
+          # A PAT, as in parsanol-rs, so a release can trigger the docs
+          # rebuild; GITHUB_TOKEN is the fallback when the PAT is absent.
+          GITHUB_TOKEN: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN || secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
 
   trigger-docs:
@@ -39,8 +55,20 @@ jobs:
     runs-on: ubuntu-latest
     needs: release-plz
     if: success()
+    env:
+      DISPATCH_TOKEN: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN }}
     steps:
+      - name: Check the dispatch token
+        id: token
+        run: |
+          if [ -n "$DISPATCH_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "SELAGRAPH_CI_PAT_TOKEN is not set (selagraph/selagraph-rs#7): skipping the docs trigger"
+          fi
       - name: Trigger selagraph.github.io rebuild
+        if: steps.token.outputs.ready == 'true'
         uses: peter-evans/repository-dispatch@v4
         with:
           token: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN }}
