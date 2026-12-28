@@ -1,0 +1,1524 @@
+//! Selagraph expressions: the syntax tree and its evaluation.
+//!
+//! Core I, *Expressions*, states the operators and their precedence; Core II,
+//! *Evaluation*, states the context the expressions read. [`parse`] reads an
+//! expression into its tree; [`Expr::evaluate`] evaluates the tree over a
+//! [`Context`] — the document, the node in scope and the bindings.
+
+use std::collections::BTreeMap;
+
+use crate::core::{Diagnostic, Document, Node, Value};
+
+/// An expression of Core I.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    /// A literal number.
+    Number(f64),
+    /// A literal string.
+    Text(String),
+    /// A literal boolean.
+    Boolean(bool),
+    /// The literal `nil`.
+    Nil,
+    /// A reference to a node: `#id`.
+    Reference(String),
+    /// A list literal: `[a, b]`.
+    List(Vec<Expr>),
+    /// A name: a binding, an axis, a slot or a function name.
+    Name(String),
+    /// A path step: `target.name`.
+    Step {
+        /// The expression the step walks from.
+        target: Box<Expr>,
+        /// The name of the step.
+        name: String,
+    },
+    /// An index: `target[index]`.
+    Index {
+        /// The expression the index selects from.
+        target: Box<Expr>,
+        /// The index expression.
+        index: Box<Expr>,
+    },
+    /// A bracket predicate: `target[? predicate]`.
+    Predicate {
+        /// The expression the predicate filters.
+        target: Box<Expr>,
+        /// The predicate.
+        predicate: Box<Expr>,
+    },
+    /// A `where` predicate: `target where predicate`.
+    Where {
+        /// The expression the predicate filters.
+        target: Box<Expr>,
+        /// The predicate.
+        predicate: Box<Expr>,
+    },
+    /// A call: `callee(args)`.
+    Call {
+        /// The callee.
+        callee: Box<Expr>,
+        /// The arguments.
+        args: Vec<Argument>,
+    },
+    /// A unary operation: `-x` or `not x`.
+    Unary {
+        /// The operator.
+        operator: UnaryOperator,
+        /// The operand.
+        operand: Box<Expr>,
+    },
+    /// A binary operation.
+    Binary {
+        /// The operator.
+        operator: BinaryOperator,
+        /// The left operand.
+        left: Box<Expr>,
+        /// The right operand.
+        right: Box<Expr>,
+    },
+    /// A pipeline: `value |> operation`.
+    Pipeline {
+        /// The value passed to the operation.
+        value: Box<Expr>,
+        /// The operation applied to the value.
+        operation: Box<Expr>,
+    },
+    /// A conditional: `if condition then then else otherwise`.
+    If {
+        /// The condition.
+        condition: Box<Expr>,
+        /// The result when the condition is true.
+        then: Box<Expr>,
+        /// The result when the condition is false.
+        otherwise: Box<Expr>,
+    },
+    /// A `match` expression.
+    Match {
+        /// The value matched.
+        value: Box<Expr>,
+        /// The arms, in order.
+        arms: Vec<Arm>,
+        /// The `else` arm, where written.
+        otherwise: Option<Box<Expr>>,
+    },
+    /// A lambda: `(x) -> body`.
+    Lambda {
+        /// The parameters.
+        parameters: Vec<String>,
+        /// The body.
+        body: Box<Expr>,
+    },
+}
+
+/// A call argument: a value, with a name where it is named.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Argument {
+    /// The name of the argument, where written as `name: value`.
+    pub name: Option<String>,
+    /// The value of the argument.
+    pub value: Expr,
+}
+
+/// A pattern of a `match` arm.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    /// A literal the matched value must equal.
+    Literal(Value),
+}
+
+/// One arm of a `match` expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arm {
+    /// The pattern of the arm.
+    pub pattern: Pattern,
+    /// The result of the arm.
+    pub result: Expr,
+}
+
+/// A unary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnaryOperator {
+    /// `-`
+    Negate,
+    /// `not`
+    Not,
+}
+
+/// A binary operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryOperator {
+    /// `or`
+    Or,
+    /// `and`
+    And,
+    /// `??`
+    Coalesce,
+    /// `in`
+    In,
+    /// `not in`
+    NotIn,
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `<:`
+    Subtype,
+    /// `~=`
+    Matches,
+    /// `..`
+    Range,
+    /// `..<`
+    RangeExclusive,
+    /// `+`
+    Add,
+    /// `-`
+    Subtract,
+    /// `*`
+    Multiply,
+    /// `/`
+    Divide,
+    /// `mod`
+    Modulo,
+    /// `^`
+    Power,
+}
+
+/// The context an expression is evaluated in: the document, the node in scope
+/// and the visible bindings.
+#[derive(Debug, Clone)]
+pub struct Context<'a> {
+    /// The document the expression reads.
+    pub document: &'a Document,
+    /// The node in scope (`this`), where there is one.
+    pub this: Option<Value>,
+    /// The visible bindings, by name.
+    pub bindings: BTreeMap<String, Value>,
+}
+
+impl<'a> Context<'a> {
+    /// A context over a document: the document root is in scope and no name
+    /// is bound.
+    pub fn new(document: &'a Document) -> Self {
+        Context {
+            document,
+            this: Some(Value::Node(Box::new(document.root.clone()))),
+            bindings: BTreeMap::new(),
+        }
+    }
+
+    /// The same context with another node in scope.
+    pub fn with_this(&self, this: Value) -> Self {
+        Context {
+            document: self.document,
+            this: Some(this),
+            bindings: self.bindings.clone(),
+        }
+    }
+}
+
+fn diagnostic(code: &str, message: impl Into<String>) -> Diagnostic {
+    Diagnostic {
+        code: code.to_string(),
+        path: String::new(),
+        slot: None,
+        value: None,
+        message: message.into(),
+    }
+}
+
+// ---- tokens ----
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    Name(String),
+    Number(f64),
+    Text(String),
+    Reference(String),
+    And,
+    Or,
+    Not,
+    In,
+    If,
+    Then,
+    Else,
+    Match,
+    True,
+    False,
+    Nil,
+    Where,
+    Mod,
+    PipeGt,
+    Coalesce,
+    Arrow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Subtype,
+    Matches,
+    Range,
+    RangeExclusive,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
+    Dot,
+    Question,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Caret,
+}
+
+fn is_name_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '-'
+}
+
+fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if character.is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if character == '"' {
+            let (value, next) = lex_text(&chars, index)?;
+            tokens.push(Token::Text(value));
+            index = next;
+            continue;
+        }
+        if character == '#' {
+            let mut cursor = index + 1;
+            let mut name = String::new();
+            while cursor < chars.len() && is_name_char(chars[cursor]) {
+                name.push(chars[cursor]);
+                cursor += 1;
+            }
+            if name.is_empty() {
+                return Err(diagnostic(
+                    "SG-Lex-001",
+                    "a reference needs an identifier after `#`",
+                ));
+            }
+            tokens.push(Token::Reference(name));
+            index = cursor;
+            continue;
+        }
+        if character.is_ascii_digit() {
+            let mut cursor = index;
+            let mut number = String::new();
+            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                number.push(chars[cursor]);
+                cursor += 1;
+            }
+            if cursor + 1 < chars.len()
+                && chars[cursor] == '.'
+                && chars[cursor + 1].is_ascii_digit()
+            {
+                number.push('.');
+                cursor += 1;
+                while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                    number.push(chars[cursor]);
+                    cursor += 1;
+                }
+            }
+            let value: f64 = number
+                .parse()
+                .map_err(|_| diagnostic("SG-Lex-001", format!("invalid number `{number}`")))?;
+            tokens.push(Token::Number(value));
+            index = cursor;
+            continue;
+        }
+        if character.is_alphabetic() || character == '_' {
+            let mut cursor = index;
+            let mut name = String::new();
+            while cursor < chars.len() && is_name_char(chars[cursor]) {
+                name.push(chars[cursor]);
+                cursor += 1;
+            }
+            tokens.push(match name.as_str() {
+                "and" => Token::And,
+                "or" => Token::Or,
+                "not" => Token::Not,
+                "in" => Token::In,
+                "if" => Token::If,
+                "then" => Token::Then,
+                "else" => Token::Else,
+                "match" => Token::Match,
+                "true" => Token::True,
+                "false" => Token::False,
+                "nil" => Token::Nil,
+                "where" => Token::Where,
+                "mod" => Token::Mod,
+                _ => Token::Name(name),
+            });
+            index = cursor;
+            continue;
+        }
+        let next = chars.get(index + 1).copied();
+        let next2 = chars.get(index + 2).copied();
+        let (token, length) = match (character, next) {
+            ('|', Some('>')) => (Token::PipeGt, 2),
+            ('?', Some('?')) => (Token::Coalesce, 2),
+            ('-', Some('>')) => (Token::Arrow, 2),
+            ('=', Some('=')) => (Token::Eq, 2),
+            ('!', Some('=')) => (Token::Ne, 2),
+            ('<', Some('=')) => (Token::Le, 2),
+            ('>', Some('=')) => (Token::Ge, 2),
+            ('<', Some(':')) => (Token::Subtype, 2),
+            ('~', Some('=')) => (Token::Matches, 2),
+            ('.', Some('.')) => {
+                if next2 == Some('<') {
+                    (Token::RangeExclusive, 3)
+                } else {
+                    (Token::Range, 2)
+                }
+            }
+            ('(', _) => (Token::LParen, 1),
+            (')', _) => (Token::RParen, 1),
+            ('[', _) => (Token::LBracket, 1),
+            (']', _) => (Token::RBracket, 1),
+            ('{', _) => (Token::LBrace, 1),
+            ('}', _) => (Token::RBrace, 1),
+            (',', _) => (Token::Comma, 1),
+            (':', _) => (Token::Colon, 1),
+            ('.', _) => (Token::Dot, 1),
+            ('?', _) => (Token::Question, 1),
+            ('+', _) => (Token::Plus, 1),
+            ('-', _) => (Token::Minus, 1),
+            ('*', _) => (Token::Star, 1),
+            ('/', _) => (Token::Slash, 1),
+            ('^', _) => (Token::Caret, 1),
+            ('<', _) => (Token::Lt, 1),
+            ('>', _) => (Token::Gt, 1),
+            _ => {
+                return Err(diagnostic(
+                    "SG-Lex-001",
+                    format!("unexpected character `{character}` in an expression"),
+                ))
+            }
+        };
+        tokens.push(token);
+        index += length;
+    }
+    Ok(tokens)
+}
+
+fn lex_text(chars: &[char], start: usize) -> Result<(String, usize), Diagnostic> {
+    let mut out = String::new();
+    let mut index = start + 1;
+    while index < chars.len() {
+        match chars[index] {
+            '"' => return Ok((out, index + 1)),
+            '\\' => {
+                index += 1;
+                let Some(&escaped) = chars.get(index) else {
+                    break;
+                };
+                out.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                });
+                index += 1;
+            }
+            other => {
+                out.push(other);
+                index += 1;
+            }
+        }
+    }
+    Err(diagnostic(
+        "SG-Lex-001",
+        "unterminated string in an expression",
+    ))
+}
+
+// ---- parser ----
+
+/// Parse an expression.
+pub fn parse(text: &str) -> Result<Expr, Diagnostic> {
+    let mut parser = Parser {
+        tokens: lex(text)?,
+        position: 0,
+    };
+    let expression = parser.parse_expr()?;
+    if let Some(token) = parser.peek() {
+        return Err(diagnostic(
+            "SG-Lex-001",
+            format!("unexpected token {token:?} after the expression"),
+        ));
+    }
+    Ok(expression)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    position: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.position)
+    }
+
+    fn bump(&mut self) -> Option<Token> {
+        let token = self.tokens.get(self.position).cloned();
+        if token.is_some() {
+            self.position += 1;
+        }
+        token
+    }
+
+    fn at(&self, token: &Token) -> bool {
+        self.peek() == Some(token)
+    }
+
+    fn eat(&mut self, token: &Token) -> bool {
+        if self.at(token) {
+            self.position += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, token: &Token) -> Result<(), Diagnostic> {
+        if self.eat(token) {
+            Ok(())
+        } else {
+            Err(diagnostic(
+                "SG-Lex-001",
+                format!("expected {token:?} in an expression"),
+            ))
+        }
+    }
+
+    fn parse_expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.parse_pipeline()
+    }
+
+    fn parse_pipeline(&mut self) -> Result<Expr, Diagnostic> {
+        let mut value = self.parse_where()?;
+        while self.eat(&Token::PipeGt) {
+            let operation = self.parse_where()?;
+            value = Expr::Pipeline {
+                value: Box::new(value),
+                operation: Box::new(operation),
+            };
+        }
+        Ok(value)
+    }
+
+    fn parse_where(&mut self) -> Result<Expr, Diagnostic> {
+        let mut value = self.parse_or()?;
+        while self.eat(&Token::Where) {
+            let predicate = self.parse_or()?;
+            value = Expr::Where {
+                target: Box::new(value),
+                predicate: Box::new(predicate),
+            };
+        }
+        Ok(value)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_and()?;
+        while self.eat(&Token::Or) {
+            let right = self.parse_and()?;
+            left = binary(BinaryOperator::Or, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_coalesce()?;
+        while self.eat(&Token::And) {
+            let right = self.parse_coalesce()?;
+            left = binary(BinaryOperator::And, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_coalesce(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_membership()?;
+        while self.eat(&Token::Coalesce) {
+            let right = self.parse_membership()?;
+            left = binary(BinaryOperator::Coalesce, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_membership(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_comparison()?;
+        loop {
+            if self.eat(&Token::In) {
+                let right = self.parse_comparison()?;
+                left = binary(BinaryOperator::In, left, right);
+            } else if self.at(&Token::Not) && self.tokens.get(self.position + 1) == Some(&Token::In)
+            {
+                self.position += 2;
+                let right = self.parse_comparison()?;
+                left = binary(BinaryOperator::NotIn, left, right);
+            } else {
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn parse_comparison(&mut self) -> Result<Expr, Diagnostic> {
+        let left = self.parse_subtype()?;
+        let operator = match self.peek() {
+            Some(Token::Eq) => Some(BinaryOperator::Eq),
+            Some(Token::Ne) => Some(BinaryOperator::Ne),
+            Some(Token::Lt) => Some(BinaryOperator::Lt),
+            Some(Token::Le) => Some(BinaryOperator::Le),
+            Some(Token::Gt) => Some(BinaryOperator::Gt),
+            Some(Token::Ge) => Some(BinaryOperator::Ge),
+            _ => None,
+        };
+        if let Some(operator) = operator {
+            self.position += 1;
+            let right = self.parse_subtype()?;
+            Ok(binary(operator, left, right))
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_subtype(&mut self) -> Result<Expr, Diagnostic> {
+        let left = self.parse_range()?;
+        let operator = match self.peek() {
+            Some(Token::Subtype) => Some(BinaryOperator::Subtype),
+            Some(Token::Matches) => Some(BinaryOperator::Matches),
+            _ => None,
+        };
+        if let Some(operator) = operator {
+            self.position += 1;
+            let right = self.parse_range()?;
+            Ok(binary(operator, left, right))
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_range(&mut self) -> Result<Expr, Diagnostic> {
+        let left = self.parse_additive()?;
+        let operator = match self.peek() {
+            Some(Token::Range) => Some(BinaryOperator::Range),
+            Some(Token::RangeExclusive) => Some(BinaryOperator::RangeExclusive),
+            _ => None,
+        };
+        if let Some(operator) = operator {
+            self.position += 1;
+            let right = self.parse_additive()?;
+            Ok(binary(operator, left, right))
+        } else {
+            Ok(left)
+        }
+    }
+
+    fn parse_additive(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_multiplicative()?;
+        loop {
+            let operator = match self.peek() {
+                Some(Token::Plus) => BinaryOperator::Add,
+                Some(Token::Minus) => BinaryOperator::Subtract,
+                _ => break,
+            };
+            self.position += 1;
+            let right = self.parse_multiplicative()?;
+            left = binary(operator, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_multiplicative(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_power()?;
+        loop {
+            let operator = match self.peek() {
+                Some(Token::Star) => BinaryOperator::Multiply,
+                Some(Token::Slash) => BinaryOperator::Divide,
+                Some(Token::Mod) => BinaryOperator::Modulo,
+                _ => break,
+            };
+            self.position += 1;
+            let right = self.parse_power()?;
+            left = binary(operator, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_power(&mut self) -> Result<Expr, Diagnostic> {
+        let mut left = self.parse_unary()?;
+        while self.eat(&Token::Caret) {
+            let right = self.parse_unary()?;
+            left = binary(BinaryOperator::Power, left, right);
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, Diagnostic> {
+        let operator = match self.peek() {
+            Some(Token::Minus) => Some(UnaryOperator::Negate),
+            Some(Token::Not) => Some(UnaryOperator::Not),
+            _ => None,
+        };
+        if let Some(operator) = operator {
+            self.position += 1;
+            let operand = self.parse_unary()?;
+            Ok(Expr::Unary {
+                operator,
+                operand: Box::new(operand),
+            })
+        } else {
+            self.parse_postfix()
+        }
+    }
+
+    fn parse_postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let mut value = self.parse_primary()?;
+        loop {
+            if self.eat(&Token::Dot) {
+                match self.bump() {
+                    Some(Token::Name(name)) => {
+                        value = Expr::Step {
+                            target: Box::new(value),
+                            name,
+                        };
+                    }
+                    Some(Token::Star) => {
+                        value = Expr::Step {
+                            target: Box::new(value),
+                            name: "*".to_string(),
+                        };
+                    }
+                    _ => {
+                        return Err(diagnostic(
+                            "SG-Lex-001",
+                            "expected a name after `.` in an expression",
+                        ))
+                    }
+                }
+            } else if self.eat(&Token::LBracket) {
+                if self.eat(&Token::Question) {
+                    let predicate = self.parse_expr()?;
+                    self.expect(&Token::RBracket)?;
+                    value = Expr::Predicate {
+                        target: Box::new(value),
+                        predicate: Box::new(predicate),
+                    };
+                } else {
+                    let index = self.parse_expr()?;
+                    self.expect(&Token::RBracket)?;
+                    value = Expr::Index {
+                        target: Box::new(value),
+                        index: Box::new(index),
+                    };
+                }
+            } else if self.eat(&Token::Question) {
+                // an optional step; carries no change of value here
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
+        match self.bump() {
+            Some(Token::Number(number)) => Ok(Expr::Number(number)),
+            Some(Token::Text(text)) => Ok(Expr::Text(text)),
+            Some(Token::True) => Ok(Expr::Boolean(true)),
+            Some(Token::False) => Ok(Expr::Boolean(false)),
+            Some(Token::Nil) => Ok(Expr::Nil),
+            Some(Token::Reference(reference)) => Ok(Expr::Reference(reference)),
+            Some(Token::Name(name)) => {
+                if self.eat(&Token::LParen) {
+                    let args = self.parse_arguments()?;
+                    Ok(Expr::Call {
+                        callee: Box::new(Expr::Name(name)),
+                        args,
+                    })
+                } else {
+                    Ok(Expr::Name(name))
+                }
+            }
+            Some(Token::LParen) => {
+                let saved = self.position;
+                if let Some(lambda) = self.try_lambda()? {
+                    Ok(lambda)
+                } else {
+                    self.position = saved;
+                    let expression = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    Ok(expression)
+                }
+            }
+            Some(Token::LBracket) => {
+                let mut items = Vec::new();
+                if !self.eat(&Token::RBracket) {
+                    loop {
+                        items.push(self.parse_expr()?);
+                        if self.eat(&Token::Comma) {
+                            continue;
+                        }
+                        self.expect(&Token::RBracket)?;
+                        break;
+                    }
+                }
+                Ok(Expr::List(items))
+            }
+            Some(Token::If) => {
+                let condition = self.parse_expr()?;
+                self.expect(&Token::Then)?;
+                let then = self.parse_expr()?;
+                self.expect(&Token::Else)?;
+                let otherwise = self.parse_expr()?;
+                Ok(Expr::If {
+                    condition: Box::new(condition),
+                    then: Box::new(then),
+                    otherwise: Box::new(otherwise),
+                })
+            }
+            Some(Token::Match) => {
+                let value = self.parse_expr()?;
+                self.expect(&Token::LBrace)?;
+                let mut arms = Vec::new();
+                let mut otherwise = None;
+                while !self.eat(&Token::RBrace) {
+                    if self.eat(&Token::Else) {
+                        self.expect(&Token::Arrow)?;
+                        otherwise = Some(Box::new(self.parse_expr()?));
+                    } else {
+                        let pattern = self.parse_pattern()?;
+                        self.expect(&Token::Arrow)?;
+                        let result = self.parse_expr()?;
+                        arms.push(Arm { pattern, result });
+                    }
+                    self.eat(&Token::Comma);
+                }
+                Ok(Expr::Match {
+                    value: Box::new(value),
+                    arms,
+                    otherwise,
+                })
+            }
+            other => Err(diagnostic(
+                "SG-Lex-001",
+                format!("unexpected token {other:?} in an expression"),
+            )),
+        }
+    }
+
+    fn try_lambda(&mut self) -> Result<Option<Expr>, Diagnostic> {
+        let saved = self.position;
+        let mut parameters = Vec::new();
+        loop {
+            match self.peek() {
+                Some(Token::Name(name)) => {
+                    parameters.push(name.clone());
+                    self.position += 1;
+                }
+                Some(Token::RParen) => {
+                    self.position += 1;
+                    break;
+                }
+                _ => {
+                    self.position = saved;
+                    return Ok(None);
+                }
+            }
+            match self.peek() {
+                Some(Token::Comma) => self.position += 1,
+                Some(Token::RParen) => {
+                    self.position += 1;
+                    break;
+                }
+                _ => {
+                    self.position = saved;
+                    return Ok(None);
+                }
+            }
+        }
+        if !self.eat(&Token::Arrow) {
+            self.position = saved;
+            return Ok(None);
+        }
+        let body = self.parse_expr()?;
+        Ok(Some(Expr::Lambda {
+            parameters,
+            body: Box::new(body),
+        }))
+    }
+
+    fn parse_arguments(&mut self) -> Result<Vec<Argument>, Diagnostic> {
+        let mut args = Vec::new();
+        if self.eat(&Token::RParen) {
+            return Ok(args);
+        }
+        loop {
+            let named = matches!(
+                (self.peek(), self.tokens.get(self.position + 1)),
+                (Some(Token::Name(_)), Some(Token::Colon))
+            );
+            let argument = if named {
+                let Some(Token::Name(name)) = self.bump() else {
+                    unreachable!("checked above")
+                };
+                self.expect(&Token::Colon)?;
+                let value = self.parse_expr()?;
+                Argument {
+                    name: Some(name),
+                    value,
+                }
+            } else {
+                Argument {
+                    name: None,
+                    value: self.parse_expr()?,
+                }
+            };
+            args.push(argument);
+            if self.eat(&Token::Comma) {
+                continue;
+            }
+            self.expect(&Token::RParen)?;
+            break;
+        }
+        Ok(args)
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        match self.bump() {
+            Some(Token::Text(text)) => Ok(Pattern::Literal(Value::Text(text))),
+            Some(Token::Number(number)) => Ok(Pattern::Literal(Value::Number(number))),
+            Some(Token::True) => Ok(Pattern::Literal(Value::Boolean(true))),
+            Some(Token::False) => Ok(Pattern::Literal(Value::Boolean(false))),
+            Some(Token::Nil) => Ok(Pattern::Literal(Value::Nil)),
+            other => Err(diagnostic(
+                "SG-Lex-001",
+                format!("unexpected pattern {other:?} in a match"),
+            )),
+        }
+    }
+}
+
+fn binary(operator: BinaryOperator, left: Expr, right: Expr) -> Expr {
+    Expr::Binary {
+        operator,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
+}
+
+// ---- evaluation ----
+
+impl Expr {
+    /// Evaluate the expression in a context.
+    pub fn evaluate(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
+        match self {
+            Expr::Number(number) => Ok(Value::Number(*number)),
+            Expr::Text(text) => Ok(Value::Text(text.clone())),
+            Expr::Boolean(boolean) => Ok(Value::Boolean(*boolean)),
+            Expr::Nil => Ok(Value::Nil),
+            Expr::Reference(reference) => Ok(Value::Reference(reference.clone())),
+            Expr::List(items) => {
+                let mut values = Vec::new();
+                for item in items {
+                    values.push(item.evaluate(context)?);
+                }
+                Ok(Value::List(values))
+            }
+            Expr::Name(name) => resolve_name(name, context),
+            Expr::Step { target, name } => {
+                let value = target.evaluate(context)?;
+                step(&value, name)
+            }
+            Expr::Index { target, index } => {
+                let value = target.evaluate(context)?;
+                let index = index.evaluate(context)?;
+                index_value(&value, &index)
+            }
+            Expr::Predicate { target, predicate } | Expr::Where { target, predicate } => {
+                filter(target, predicate, context)
+            }
+            Expr::Call { callee, args } => {
+                let Expr::Name(name) = callee.as_ref() else {
+                    return Err(diagnostic(
+                        "SG-Eval-005",
+                        "only a named function can be called",
+                    ));
+                };
+                let mut values = Vec::new();
+                for argument in args {
+                    if let Expr::Lambda { .. } = argument.value {
+                        return Err(diagnostic(
+                            "SG-Eval-005",
+                            "a lambda argument is not supported yet",
+                        ));
+                    }
+                    values.push(argument.value.evaluate(context)?);
+                }
+                apply_function(name, &values)
+            }
+            Expr::Unary { operator, operand } => {
+                let value = operand.evaluate(context)?;
+                match operator {
+                    UnaryOperator::Negate => match value {
+                        Value::Number(number) => Ok(Value::Number(-number)),
+                        other => Err(not_a_number(&other)),
+                    },
+                    UnaryOperator::Not => Ok(Value::Boolean(not(as_boolean(&value)?))),
+                }
+            }
+            Expr::Binary {
+                operator,
+                left,
+                right,
+            } => evaluate_binary(*operator, left, right, context),
+            Expr::Pipeline { value, operation } => {
+                let value = value.evaluate(context)?;
+                pipeline(&value, operation, context)
+            }
+            Expr::If {
+                condition,
+                then,
+                otherwise,
+            } => {
+                let condition = condition.evaluate(context)?;
+                if as_boolean(&condition)? {
+                    then.evaluate(context)
+                } else {
+                    otherwise.evaluate(context)
+                }
+            }
+            Expr::Match {
+                value,
+                arms,
+                otherwise,
+            } => {
+                let value = value.evaluate(context)?;
+                for arm in arms {
+                    let Pattern::Literal(literal) = &arm.pattern;
+                    if *literal == value {
+                        return arm.result.evaluate(context);
+                    }
+                }
+                match otherwise {
+                    Some(otherwise) => otherwise.evaluate(context),
+                    None => Err(diagnostic(
+                        "SG-Eval-005",
+                        "no arm of the match matches the value and there is no else",
+                    )),
+                }
+            }
+            Expr::Lambda { .. } => Err(diagnostic(
+                "SG-Eval-005",
+                "a lambda is only an argument of a function",
+            )),
+        }
+    }
+}
+
+fn not(boolean: bool) -> bool {
+    !boolean
+}
+
+fn as_boolean(value: &Value) -> Result<bool, Diagnostic> {
+    match value {
+        Value::Boolean(boolean) => Ok(*boolean),
+        other => Err(diagnostic(
+            "SG-Type-010",
+            format!("a condition is not a boolean (got {})", describe(other)),
+        )),
+    }
+}
+
+fn describe(value: &Value) -> &'static str {
+    match value {
+        Value::Text(_) => "a text",
+        Value::Number(_) => "a number",
+        Value::Boolean(_) => "a boolean",
+        Value::Nil => "nil",
+        Value::Localized(_) => "a localized value",
+        Value::List(_) => "a list",
+        Value::Map(_) => "a map",
+        Value::Reference(_) => "a reference",
+        Value::Node(_) => "a node",
+    }
+}
+
+fn not_a_number(value: &Value) -> Diagnostic {
+    diagnostic(
+        "SG-Eval-005",
+        format!("expected a number, got {}", describe(value)),
+    )
+}
+
+fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    match name {
+        "this" | "self" => Ok(context.this.clone().unwrap_or(Value::Nil)),
+        "root" | "doc" => Ok(Value::Node(Box::new(context.document.root.clone()))),
+        "sections" => Ok(sections_of(context.document)),
+        _ => {
+            if let Some(value) = context.bindings.get(name) {
+                return Ok(value.clone());
+            }
+            if let Some(Value::Node(node)) = &context.this {
+                if let Some(value) = node.slots.get(name) {
+                    return Ok(value.clone());
+                }
+                match name {
+                    "type" => return Ok(Value::Text(node.type_value.clone())),
+                    "id" => return Ok(node.id.clone().map(Value::Text).unwrap_or(Value::Nil)),
+                    "locale" => {
+                        return Ok(node.locale.clone().map(Value::Text).unwrap_or(Value::Nil))
+                    }
+                    _ => {}
+                }
+            }
+            Err(diagnostic(
+                "SG-Unresolved-002",
+                format!("`{name}` resolves to no slot of the node's type"),
+            ))
+        }
+    }
+}
+
+fn is_section(node: &Node) -> bool {
+    node.slots.contains_key("depth") || node.type_value.contains("section")
+}
+
+fn collect_sections(node: &Node, out: &mut Vec<Value>) {
+    for child in &node.content {
+        if let Value::Node(child) = child {
+            if is_section(child) {
+                out.push(Value::Node(child.clone()));
+            }
+            collect_sections(child, out);
+        }
+    }
+}
+
+/// The sections of a document: its section nodes, in document order.
+pub fn sections_of(document: &Document) -> Value {
+    let mut out = Vec::new();
+    collect_sections(&document.root, &mut out);
+    Value::List(out)
+}
+
+fn step(value: &Value, name: &str) -> Result<Value, Diagnostic> {
+    match value {
+        Value::Node(node) => {
+            if name == "*" {
+                return Ok(Value::List(node.content.clone()));
+            }
+            match name {
+                "type" => Ok(Value::Text(node.type_value.clone())),
+                "id" => Ok(node.id.clone().map(Value::Text).unwrap_or(Value::Nil)),
+                "locale" => Ok(node.locale.clone().map(Value::Text).unwrap_or(Value::Nil)),
+                _ => node.slots.get(name).cloned().ok_or_else(|| {
+                    diagnostic(
+                        "SG-Unresolved-002",
+                        format!("`{name}` resolves to no slot of the node's type"),
+                    )
+                }),
+            }
+        }
+        Value::Map(map) => map
+            .get(name)
+            .cloned()
+            .ok_or_else(|| diagnostic("SG-Eval-004", format!("the map has no entry `{name}`"))),
+        Value::List(items) => {
+            let mut out = Vec::new();
+            for item in items {
+                out.push(step(item, name)?);
+            }
+            Ok(Value::List(out))
+        }
+        other => Err(diagnostic(
+            "SG-Eval-004",
+            format!("a step `{name}` does not apply to {}", describe(other)),
+        )),
+    }
+}
+
+fn index_value(value: &Value, index: &Value) -> Result<Value, Diagnostic> {
+    let Value::Number(number) = index else {
+        return Err(diagnostic("SG-Type-001", "an index must be an integer"));
+    };
+    let index = *number as i64;
+    match value {
+        Value::List(items) => {
+            let position = if index < 0 {
+                items.len() as i64 + index
+            } else {
+                index
+            };
+            if position < 0 || position as usize >= items.len() {
+                return Ok(Value::Nil);
+            }
+            Ok(items[position as usize].clone())
+        }
+        other => Err(diagnostic(
+            "SG-Eval-004",
+            format!("an index does not apply to {}", describe(other)),
+        )),
+    }
+}
+
+fn filter(target: &Expr, predicate: &Expr, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let value = target.evaluate(context)?;
+    let Value::List(items) = value else {
+        return Err(diagnostic("SG-Eval-005", "a predicate applies to a list"));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let inner = context.with_this(item.clone());
+        let keep = predicate.evaluate(&inner)?;
+        if as_boolean(&keep)? {
+            out.push(item);
+        }
+    }
+    Ok(Value::List(out))
+}
+
+fn evaluate_binary(
+    operator: BinaryOperator,
+    left: &Expr,
+    right: &Expr,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    match operator {
+        BinaryOperator::Coalesce => {
+            let left = left.evaluate(context)?;
+            if left == Value::Nil {
+                right.evaluate(context)
+            } else {
+                Ok(left)
+            }
+        }
+        BinaryOperator::And | BinaryOperator::Or => {
+            let left_value = left.evaluate(context)?;
+            let left_boolean = as_boolean(&left_value)?;
+            let right_value = right.evaluate(context)?;
+            let right_boolean = as_boolean(&right_value)?;
+            let result = match operator {
+                BinaryOperator::And => left_boolean && right_boolean,
+                _ => left_boolean || right_boolean,
+            };
+            Ok(Value::Boolean(result))
+        }
+        BinaryOperator::Subtype => {
+            let left = left.evaluate(context)?;
+            let Some(right_name) = type_name(right) else {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    "the right side of `<:` is a type value",
+                ));
+            };
+            let Value::Text(left_type) = left else {
+                return Err(diagnostic("SG-Eval-005", "`<:` tests a type value"));
+            };
+            let matched =
+                left_type == right_name || left_type.starts_with(&format!("{right_name}."));
+            Ok(Value::Boolean(matched))
+        }
+        BinaryOperator::Matches => {
+            let left = left.evaluate(context)?;
+            let right = right.evaluate(context)?;
+            let (Value::Text(value), Value::Text(pattern)) = (left, right) else {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    "`~=` compares a type value with a type pattern",
+                ));
+            };
+            Ok(Value::Boolean(glob_match(&pattern, &value)))
+        }
+        BinaryOperator::In | BinaryOperator::NotIn => {
+            let left = left.evaluate(context)?;
+            let right = right.evaluate(context)?;
+            let contained = match &right {
+                Value::List(items) => items.contains(&left),
+                Value::Text(text) => match &left {
+                    Value::Text(needle) => text.contains(needle.as_str()),
+                    _ => false,
+                },
+                other => {
+                    return Err(diagnostic(
+                        "SG-Eval-005",
+                        format!("`in` looks in a list or a text, not {}", describe(other)),
+                    ))
+                }
+            };
+            let result = if operator == BinaryOperator::In {
+                contained
+            } else {
+                !contained
+            };
+            Ok(Value::Boolean(result))
+        }
+        _ => {
+            let left_value = left.evaluate(context)?;
+            let right_value = right.evaluate(context)?;
+            match operator {
+                BinaryOperator::Eq => Ok(Value::Boolean(left_value == right_value)),
+                BinaryOperator::Ne => Ok(Value::Boolean(left_value != right_value)),
+                BinaryOperator::Lt
+                | BinaryOperator::Le
+                | BinaryOperator::Gt
+                | BinaryOperator::Ge => {
+                    let ordering = compare(&left_value, &right_value)?;
+                    let result = match operator {
+                        BinaryOperator::Lt => ordering.is_lt(),
+                        BinaryOperator::Le => ordering.is_le(),
+                        BinaryOperator::Gt => ordering.is_gt(),
+                        _ => ordering.is_ge(),
+                    };
+                    Ok(Value::Boolean(result))
+                }
+                BinaryOperator::Add => match (left_value, right_value) {
+                    (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a + b)),
+                    (Value::Text(a), Value::Text(b)) => Ok(Value::Text(a + &b)),
+                    (a, b) => Err(diagnostic(
+                        "SG-Eval-005",
+                        format!("`+` cannot add {} and {}", describe(&a), describe(&b)),
+                    )),
+                },
+                BinaryOperator::Subtract
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::Power => {
+                    let (Value::Number(a), Value::Number(b)) = (&left_value, &right_value) else {
+                        return Err(diagnostic(
+                            "SG-Eval-005",
+                            format!(
+                                "an arithmetic operation needs numbers, got {} and {}",
+                                describe(&left_value),
+                                describe(&right_value)
+                            ),
+                        ));
+                    };
+                    let result = match operator {
+                        BinaryOperator::Subtract => a - b,
+                        BinaryOperator::Multiply => a * b,
+                        BinaryOperator::Divide => a / b,
+                        BinaryOperator::Modulo => a % b,
+                        _ => a.powf(*b),
+                    };
+                    Ok(Value::Number(result))
+                }
+                BinaryOperator::Range | BinaryOperator::RangeExclusive => Err(diagnostic(
+                    "SG-Eval-005",
+                    "a range value is not supported yet",
+                )),
+                _ => unreachable!("handled above"),
+            }
+        }
+    }
+}
+
+fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, Diagnostic> {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => {
+            Ok(a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+        }
+        (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
+        _ => Err(diagnostic(
+            "SG-Eval-005",
+            format!("cannot order {} and {}", describe(left), describe(right)),
+        )),
+    }
+}
+
+fn type_name(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Name(name) => Some(name.clone()),
+        Expr::Step { target, name } => Some(format!("{}.{name}", type_name(target)?)),
+        _ => None,
+    }
+}
+
+/// Glob matching for type patterns: `*` matches any run of characters.
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let first = parts[0];
+    let last = parts[parts.len() - 1];
+    if !text.starts_with(first) || !text.ends_with(last) {
+        return false;
+    }
+    let mut rest = &text[first.len()..text.len().saturating_sub(last.len())];
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(position) => rest = &rest[position + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+fn pipeline(value: &Value, operation: &Expr, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    match operation {
+        Expr::Name(name) => apply_function(name, std::slice::from_ref(value)),
+        Expr::Call { callee, args } => {
+            let Expr::Name(name) = callee.as_ref() else {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    "only a named function can be a pipeline step",
+                ));
+            };
+            let mut values = vec![value.clone()];
+            for argument in args {
+                values.push(argument.value.evaluate(context)?);
+            }
+            apply_function(name, &values)
+        }
+        _ => Err(diagnostic("SG-Eval-005", "a pipeline step is a function")),
+    }
+}
+
+fn apply_function(name: &str, args: &[Value]) -> Result<Value, Diagnostic> {
+    match (name, args) {
+        ("count", [Value::List(items)]) => Ok(Value::Number(items.len() as f64)),
+        ("count", [Value::Text(text)]) => Ok(Value::Number(text.chars().count() as f64)),
+        ("first", [Value::List(items)]) => Ok(items.first().cloned().unwrap_or(Value::Nil)),
+        ("last", [Value::List(items)]) => Ok(items.last().cloned().unwrap_or(Value::Nil)),
+        ("join", [Value::List(items), Value::Text(separator)]) => {
+            let mut parts = Vec::new();
+            for item in items {
+                match item {
+                    Value::Text(text) => parts.push(text.clone()),
+                    other => parts.push(describe(other).to_string()),
+                }
+            }
+            Ok(Value::Text(parts.join(separator)))
+        }
+        ("sum", [Value::List(items)]) => {
+            let mut total = 0.0;
+            for item in items {
+                let Value::Number(number) = item else {
+                    return Err(set_error("sum", "a list of numbers"));
+                };
+                total += number;
+            }
+            Ok(Value::Number(total))
+        }
+        ("exists", [Value::List(items)]) => Ok(Value::Boolean(!items.is_empty())),
+        ("empty", [Value::List(items)]) => Ok(Value::Boolean(items.is_empty())),
+        (other, _) => Err(diagnostic(
+            "SG-Unresolved-010",
+            format!("`{other}` resolves to no function"),
+        )),
+    }
+}
+
+fn set_error(name: &str, expectation: &str) -> Diagnostic {
+    diagnostic("SG-Eval-005", format!("`{name}` expects {expectation}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document_from(source: &str) -> Document {
+        crate::parser::parse(source).expect("the document parses")
+    }
+
+    #[test]
+    fn a_path_selects_a_slot() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let context = Context::new(&document);
+        let value = parse("sections[0].title")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert_eq!(value, Value::Text("Scope".to_string()));
+    }
+
+    #[test]
+    fn a_bracket_predicate_filters_and_a_pipeline_counts() {
+        let document = document_from(
+            "~~ Normative references\ntype: iso-standard.section.normref\nobligation: normative\n\n~~ Terms\ntype: iso-standard.section.terms\nobligation: informative\n",
+        );
+        let context = Context::new(&document);
+        let value = parse("sections[? obligation == \"normative\"] |> count")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert_eq!(value, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_where_predicate_matches_the_bracket_form() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\n~~ Terms\ntype: iso-standard.section.terms\n",
+        );
+        let context = Context::new(&document);
+        let value = parse("sections where type ~= \"*.terms\" |> count")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert_eq!(value, Value::Number(1.0));
+    }
+
+    #[test]
+    fn a_match_expression_selects_an_arm() {
+        let document = document_from("");
+        let mut context = Context::new(&document);
+        context
+            .bindings
+            .insert("kind".to_string(), Value::Text("annex".to_string()));
+        let value = parse("match kind { \"clause\" -> 1, \"annex\" -> 2, else -> 3 }")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert_eq!(value, Value::Number(2.0));
+    }
+
+    #[test]
+    fn an_unknown_slot_is_a_diagnostic() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let context = Context::new(&document);
+        let error = parse("sections[0].nosuchslot")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Unresolved-002");
+    }
+
+    #[test]
+    fn count_of_sections_is_the_length() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let context = Context::new(&document);
+        let value = parse("count(sections)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert_eq!(value, Value::Number(1.0));
+    }
+}
