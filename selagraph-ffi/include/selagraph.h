@@ -24,6 +24,10 @@ char *selagraph_parse(const char *source);
 /* Free a string the engine returned. Null is admitted. */
 void selagraph_string_free(char *text);
 
+/* Allocate `len` bytes of engine memory; free with selagraph_free(ptr, len). */
+unsigned char *selagraph_alloc(size_t len);
+void selagraph_free(unsigned char *ptr, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

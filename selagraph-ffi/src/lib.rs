@@ -56,6 +56,42 @@ pub unsafe extern "C" fn selagraph_parse(source: *const c_char) -> *mut c_char {
     }
 }
 
+/// Allocate `len` bytes of engine memory.
+///
+/// The caller writes text into the block and passes its pointer to
+/// [`selagraph_parse`]; it frees the block with [`selagraph_free`]. On wasm32
+/// the JavaScript runtime uses this to write a string into linear memory.
+///
+/// # Safety
+///
+/// The returned block must be freed with [`selagraph_free`] and the same
+/// `len`.
+#[no_mangle]
+pub extern "C" fn selagraph_alloc(len: usize) -> *mut u8 {
+    let size = len.max(1);
+    match std::alloc::Layout::from_size_align(size, 1) {
+        Ok(layout) => unsafe { std::alloc::alloc(layout) },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Free a block returned by [`selagraph_alloc`].
+///
+/// # Safety
+///
+/// `ptr` must come from [`selagraph_alloc`] with the same `len` and not have
+/// been freed.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let size = len.max(1);
+    if let Ok(layout) = std::alloc::Layout::from_size_align(size, 1) {
+        std::alloc::dealloc(ptr, layout);
+    }
+}
+
 /// Free a string the engine returned.
 ///
 /// # Safety
@@ -134,6 +170,20 @@ mod tests {
     fn a_null_source_is_null() {
         // SAFETY: null is admitted and returns null.
         assert!(unsafe { selagraph_parse(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn a_string_can_be_written_into_engine_memory() {
+        // SAFETY: the block is allocated with its length and freed with it.
+        let block = selagraph_alloc(6);
+        assert!(!block.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(c"hello".as_ptr() as *const u8, block, 6);
+            let raw = selagraph_parse(block as *const c_char);
+            assert!(!raw.is_null());
+            selagraph_string_free(raw);
+            selagraph_free(block, 6);
+        }
     }
 
     #[test]
