@@ -53,7 +53,7 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             echo "should_run=true" >> $GITHUB_OUTPUT
-          elif git diff --name-only HEAD^ HEAD | grep -qE '\.(rs|toml)$|^grammar/|^testsuite/'; then
+          elif git diff --name-only HEAD^ HEAD | grep -qE '\.(rs|toml)$|^\.github/|^grammar/|^testsuite/'; then
             echo "should_run=true" >> $GITHUB_OUTPUT
           else
             echo "should_run=false" >> $GITHUB_OUTPUT
@@ -183,7 +183,7 @@ jobs:
           - ubuntu-22.04
           - ubuntu-22.04-arm
           - windows-latest
-          - macos-14
+          - macos-15
           - macos-15-intel
         rust: [stable]
         include:
@@ -193,6 +193,12 @@ jobs:
           - os: ubuntu-22.04
             rust: beta
             name: Test Beta
+            continue-on-error: true
+          # GitHub-hosted macOS arm64 runners are capacity-constrained
+          # ("The job was not acquired by Runner of type hosted even after
+          # multiple attempts"); a cancelled leg must not block the run.
+          - os: macos-15
+            rust: stable
             continue-on-error: true
     continue-on-error: ${{ matrix.continue-on-error || false }}
     steps:
