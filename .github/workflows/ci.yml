@@ -159,6 +159,18 @@ jobs:
           grep -q 'SG-Parser' /tmp/c.out
           LD_LIBRARY_PATH=target/release /tmp/selagraph_parse_c --version | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'
 
+  wasm:
+    name: Build wasm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust with the wasm target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Build the wasm cdylib
+        run: cargo build -p selagraph-ffi --target wasm32-unknown-unknown --release
+
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.rust }})
     runs-on: ${{ matrix.os }}
