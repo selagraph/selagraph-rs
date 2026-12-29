@@ -12,7 +12,9 @@
 //! value. The vocabulary is attached to the parsed [`Document`], so the
 //! evaluator answers `types.available` and `model.describe(<type>)` from the
 //! same table and the parser validates the typed nodes of the document
-//! against it (R3: `SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`).
+//! against it (R3: `SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`), and
+//! reports a media node without alternative text (`SG-IO-005`, Extension 3,
+//! *Accessible projections*).
 //!
 //! A model import is a `use <module> from "<path>"` whose path carries the
 //! `.lml` suffix (an imported LML schema) or the `.selm` suffix (a Selagraph
@@ -1179,6 +1181,11 @@ fn resolve_component_value(value: &mut Value, slot_name: &str, expected: &str) {
 /// model, `SG-Type-002` for a required slot that is not filled, and
 /// `SG-Type-004` for a value outside the permitted values of its slot.
 ///
+/// A media node (`figure`, `image` or `media`) without non-empty alternative
+/// text is reported as `SG-IO-005` (Extension 3, *Accessible projections*:
+/// a conforming processor SHALL report a media node without its required
+/// alternative text as a diagnostic), naming the slot `alt`.
+///
 /// Only what the loaded LML declares is checked: a type value naming no
 /// loaded model, an unknown slot name, cardinality and patterns are left to
 /// the full validator.
@@ -1191,12 +1198,47 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     );
 }
 
+/// Whether a node is a media node: a `figure`, `image` or `media` class,
+/// either as the whole type value or as its last segment.
+fn is_media_node(node: &Node) -> bool {
+    let type_value = node.type_value.as_str();
+    let leaf = type_value.rsplit('.').next().unwrap_or(type_value);
+    matches!(leaf, "figure" | "image" | "media")
+}
+
+/// Whether a media node carries alternative text: a non-empty `alt` slot
+/// (a non-empty text, or a localized value with a non-empty entry).
+fn has_alternative_text(node: &Node) -> bool {
+    match node.slots.get("alt") {
+        Some(Value::Text(text)) => !text.trim().is_empty(),
+        Some(Value::Localized(map)) => map.values().any(|text| !text.trim().is_empty()),
+        _ => false,
+    }
+}
+
+fn validate_media_alt(node: &Node, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if !is_media_node(node) || has_alternative_text(node) {
+        return;
+    }
+    diagnostics.push(Diagnostic {
+        code: "SG-IO-005".to_string(),
+        path: path.to_string(),
+        slot: Some("alt".to_string()),
+        value: Some(node.type_value.clone()),
+        message: format!(
+            "the media node `{}` declares no alternative text",
+            node.type_value
+        ),
+    });
+}
+
 fn validate_node(
     node: &Node,
     path: &str,
     vocabulary: &Vocabulary,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    validate_media_alt(node, path, diagnostics);
     if let Some((module_name, class_path)) = node.type_value.split_once('.') {
         if let Some(module) = vocabulary.module(module_name) {
             match module.class(class_path) {
@@ -2009,5 +2051,67 @@ models M {
         assert!(class.slots.contains_key("b"));
         assert!(!document.vocabulary.is_subtype("m.loop-a", "m.nosuch"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_figure_with_alt_text_parses_without_diagnostics() {
+        let source = "~~ Scope\ntype: iso-standard.section.scope\n\n{\ntype: figure\nid: fig-1\nalt: \"Moisture loss in hulling\"\n\n! grain.png\n}\n";
+        let document =
+            crate::parser::parse(source).expect("a figure carrying alt parses without diagnostics");
+        let figure = match &document.root.content[0] {
+            Value::Node(scope) => match &scope.content[0] {
+                Value::Node(node) => node,
+                other => panic!("expected a node, got {other:?}"),
+            },
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(figure.type_value, "figure");
+        assert_eq!(
+            figure.slots.get("alt"),
+            Some(&Value::Text("Moisture loss in hulling".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_figure_without_alt_text_is_sg_io_005() {
+        let source = "~~ Scope\ntype: iso-standard.section.scope\n\n{\ntype: figure\nid: fig-1\n\n! grain.png\n}\n";
+        let error = crate::parser::parse(source).expect_err("the figure declares no alt");
+        let diagnostic = error
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-IO-005")
+            .unwrap_or_else(|| panic!("expected SG-IO-005, got {error:?}"));
+        assert_eq!(diagnostic.slot.as_deref(), Some("alt"));
+        assert_eq!(
+            diagnostic.path,
+            "document.iso-standard.section.scope.#fig-1"
+        );
+        assert_eq!(diagnostic.value.as_deref(), Some("figure"));
+
+        let recovered =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document still parses");
+        assert!(recovered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-IO-005"));
+        assert!(recovered.document.root.content.len() == 1);
+    }
+
+    #[test]
+    fn a_media_node_with_empty_alt_text_is_sg_io_005() {
+        for source in [
+            "{\ntype: figure\nid: fig-1\nalt: \"\"\n\n! grain.png\n}\n",
+            "{\ntype: figure\nid: fig-1\nalt: \"   \"\n\n! grain.png\n}\n",
+            "{\ntype: image\nid: img-1\n\n! grain.png\n}\n",
+            "{\ntype: iso-standard.media\nid: media-1\n\n! grain.mp4\n}\n",
+        ] {
+            let error = crate::parser::parse(source)
+                .expect_err("the media node carries no alternative text");
+            let diagnostic = error
+                .iter()
+                .find(|diagnostic| diagnostic.code == "SG-IO-005")
+                .unwrap_or_else(|| panic!("expected SG-IO-005, got {error:?}"));
+            assert_eq!(diagnostic.slot.as_deref(), Some("alt"));
+        }
     }
 }

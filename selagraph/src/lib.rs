@@ -21,6 +21,8 @@
 //! - [`inline`] — inline constructs read from content.
 //! - [`collection`] — collections and cross-document references.
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
+//! - [`message`] — message formatting: `plural` and `select` variants
+//!   resolved by the locale of the node (Extension 6, *Message formatting*).
 //! - [`projections`] — projects and flattens the graph (including the `pdf`
 //!   and `svg` presentation targets).
 //! - [`mod@canonical`] — the deterministic canonical serialization of the graph
@@ -51,6 +53,7 @@ pub mod grammar;
 pub mod inline;
 pub mod lml;
 pub mod materialize;
+pub mod message;
 pub mod modules;
 pub mod parser;
 pub mod projections;

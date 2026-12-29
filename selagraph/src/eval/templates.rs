@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 
 use super::evaluate_content;
 use super::expr::{self, Argument, Context};
+use super::is_message_value;
 use crate::core::{Diagnostic, Document, Node, Value};
 
 /// A template declaration: `template name(parameters) -> type { body }`.
@@ -627,6 +628,9 @@ fn check_body_slots(template: &Template, context: &Context<'_>) -> Result<(), Di
 
 /// Evaluate a template body value in the scope of the parameters.
 fn evaluate_body_value(value: &Value, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    if is_message_value(value) {
+        return crate::message::resolve(value, &context.locale, context);
+    }
     match value {
         Value::Expression(text) => expr::parse(text)?.evaluate(context),
         Value::Text(text) => evaluate_text_expression(text, context),
