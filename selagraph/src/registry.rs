@@ -51,6 +51,12 @@ pub const DEFAULT_VERSION: &str = "0.0.0";
 /// The environment variable naming the local registry directory.
 pub const REGISTRY_ENV: &str = "SELAGRAPH_REGISTRY";
 
+/// Serializes tests that read or write the process-wide [`REGISTRY_ENV`]
+/// variable, so a test parsing a bare `use` import does not observe a registry
+/// another test set while it runs.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A lockfile entry: the version, location and checksum a model resolved to
 /// (Extension 1, *The lockfile*).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -859,10 +865,8 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::Mutex;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_dir(name: &str) -> PathBuf {
         let unique = NEXT.fetch_add(1, AtomicOrdering::SeqCst);
