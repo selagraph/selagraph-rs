@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Resolve models through a registry and verify them against selagraph.lock
+
+### Added
+
 - Add the round-trip verb printing the loss report
 
 ### Added
