@@ -171,14 +171,177 @@ fn materialize_projects_the_graph() {
 }
 
 #[test]
-fn render_says_it_is_not_implemented() {
-    let output = run(&["render", "document.sel"]);
-    assert_eq!(output.status.code(), Some(2));
+fn render_writes_the_target_into_the_out_directory() {
+    let document = TempDocument::new("render", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let out = document.directory.join("out");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "json",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let rendered =
+        fs::read_to_string(out.join("render.json")).expect("the rendered file is written");
     assert!(
-        stderr(&output).contains("not implemented yet"),
+        rendered.contains("iso-standard.section.scope"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn render_prints_the_target_to_stdout() {
+    let document = TempDocument::new("render", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "text",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("iso-standard.section.scope"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn render_reports_an_unknown_target() {
+    let document = TempDocument::new("render", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "nope",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("SG-Unresolved-006"),
         "{}",
         stderr(&output)
     );
+}
+
+fn lsp_frame(value: &serde_json::Value) -> String {
+    let text = value.to_string();
+    format!("Content-Length: {}\r\n\r\n{}", text.len(), text)
+}
+
+fn lsp_read(reader: &mut std::io::BufReader<std::process::ChildStdout>) -> serde_json::Value {
+    use std::io::{BufRead, Read};
+    let mut length = 0usize;
+    loop {
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .expect("the server header reads");
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some(rest) = line.trim().strip_prefix("Content-Length:") {
+            length = rest.trim().parse().expect("a content length");
+        }
+    }
+    let mut body = vec![0u8; length];
+    reader.read_exact(&mut body).expect("the server body reads");
+    serde_json::from_slice(&body).expect("the server body is JSON")
+}
+
+fn lsp_send(stdin: &mut std::process::ChildStdin, value: &serde_json::Value) {
+    use std::io::Write;
+    stdin
+        .write_all(lsp_frame(value).as_bytes())
+        .expect("the message writes");
+    stdin.flush().expect("the message flushes");
+}
+
+#[test]
+fn lsp_answers_initialize_diagnostics_formatting_and_shutdown() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let response = lsp_read(&mut reader);
+    assert_eq!(response["id"], 1);
+    assert!(
+        response["result"]["capabilities"]["documentFormattingProvider"].is_boolean(),
+        "{response}"
+    );
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": "file:///tmp/selagraph-lsp-test.sel", "languageId": "selagraph", "version": 1, "text": "{\ntype: note\n"}}
+        }),
+    );
+    let diagnostics = lsp_read(&mut reader);
+    assert_eq!(diagnostics["method"], "textDocument/publishDiagnostics");
+    assert_eq!(
+        diagnostics["params"]["diagnostics"][0]["code"],
+        "SG-Lex-002"
+    );
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {"textDocument": {"uri": "file:///tmp/selagraph-lsp-test.sel", "version": 2}, "contentChanges": [{"text": "~~ Scope\ntype:   iso-standard.section.scope\n"}]}
+        }),
+    );
+    let clean = lsp_read(&mut reader);
+    assert_eq!(clean["method"], "textDocument/publishDiagnostics");
+    assert!(
+        clean["params"]["diagnostics"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "{clean}"
+    );
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/formatting",
+            "params": {"textDocument": {"uri": "file:///tmp/selagraph-lsp-test.sel"}}
+        }),
+    );
+    let formatted = lsp_read(&mut reader);
+    assert_eq!(formatted["id"], 2);
+    assert!(formatted["result"].is_array(), "{formatted}");
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "shutdown", "params": null}),
+    );
+    let shutdown = lsp_read(&mut reader);
+    assert_eq!(shutdown["id"], 3);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the server exits");
+    assert_eq!(status.code(), Some(0));
 }
 
 #[test]
