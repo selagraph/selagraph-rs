@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Materialize the filled model instance through the schema's own mappings
+
+### Added
+
 - Run the suite from an in-memory file map
 - Superclass chains, views as default projection, block parameters
 
