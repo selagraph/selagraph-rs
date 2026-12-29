@@ -142,8 +142,7 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
 /// passes the files in; on a host the map is a separate synthetic tree and
 /// never shadows the real filesystem.
 pub fn run_suite_from_files(files: &BTreeMap<String, String>) -> Result<Report, String> {
-    static IN_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = IN_MEMORY
+    let guard = crate::vfs::INSTALL_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let root = Path::new("suite");

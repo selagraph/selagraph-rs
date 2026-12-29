@@ -319,6 +319,9 @@ mod tests {
 
     #[test]
     fn an_edit_that_keeps_the_use_set_reuses_the_vocabulary() {
+        let _vfs = crate::vfs::INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("reuse");
         std::fs::write(dir.join("models/m.lml"), MODEL).expect("the model writes");
         let mut cache = VocabularyCache::new(8);
@@ -360,6 +363,9 @@ mod tests {
 
     #[test]
     fn a_changed_model_file_reloads_the_vocabulary() {
+        let _vfs = crate::vfs::INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("changed-model");
         let model_path = dir.join("models/m.lml");
         std::fs::write(&model_path, MODEL).expect("the model writes");
@@ -391,6 +397,9 @@ mod tests {
 
     #[test]
     fn a_changed_use_set_is_a_miss() {
+        let _vfs = crate::vfs::INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("use-set");
         std::fs::write(dir.join("models/m.lml"), MODEL).expect("the model writes");
         let other =
@@ -419,6 +428,9 @@ mod tests {
 
     #[test]
     fn a_model_file_that_appears_or_disappears_invalidates_the_entry() {
+        let _vfs = crate::vfs::INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("appears");
         let model_path = dir.join("models/m.lml");
         let source = "use m from \"models/m.lml\"\n";
@@ -464,6 +476,9 @@ mod tests {
 
     #[test]
     fn a_changed_lockfile_is_a_miss() {
+        let _vfs = crate::vfs::INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("lockfile");
         std::fs::write(dir.join("models/m.lml"), MODEL).expect("the model writes");
         let source = "use m from \"models/m.lml\"\n";
@@ -497,6 +512,9 @@ mod tests {
 
     #[test]
     fn the_cache_evicts_the_least_recently_used_vocabulary() {
+        let _vfs = crate::vfs::INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let dir = temp_dir("evict");
         for name in ["a", "b", "c"] {
             std::fs::write(dir.join(format!("models/{name}.lml")), MODEL)
