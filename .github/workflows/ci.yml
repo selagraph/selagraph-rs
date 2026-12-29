@@ -9,6 +9,8 @@
 # - test matrix: platforms, MSRV, beta
 # - the conformance suite gate (testsuite/ submodule)
 # - the C ABI smoke (selagraph-ffi)
+# - the benchmark compile and one-pass smoke (criterion)
+# - the deterministic fuzz smoke (fixed iteration count)
 # - coverage (cargo-llvm-cov)
 
 name: CI
@@ -53,7 +55,7 @@ jobs:
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
             echo "should_run=true" >> $GITHUB_OUTPUT
-          elif git diff --name-only HEAD^ HEAD | grep -qE '\.(rs|toml)$|^\.github/|(^|/)grammar/|^testsuite/'; then
+          elif git diff --name-only HEAD^ HEAD | grep -qE '\.(rs|toml|py)$|^\.github/|(^|/)grammar/|^testsuite/|^fuzz/|^scripts/'; then
             echo "should_run=true" >> $GITHUB_OUTPUT
           else
             echo "should_run=false" >> $GITHUB_OUTPUT
@@ -221,6 +223,44 @@ jobs:
         run: cargo test --workspace --verbose
       - name: Run doc tests
         run: cargo test --doc --workspace
+
+  bench:
+    name: Benchmarks
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    if: needs.preflight.outputs.should_run == 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Compile the benchmarks
+        run: cargo bench --no-run
+      - name: Run the benchmark smoke
+        run: timeout 900 cargo bench --bench benchmarks -- --test
+
+  fuzz:
+    name: Fuzz Smoke
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    if: needs.preflight.outputs.should_run == 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Run the deterministic fuzz smoke
+        run: SELAGRAPH_FUZZ_ROUNDS=16 cargo test -p selagraph --test fuzz_smoke -- --nocapture
 
   coverage:
     name: Code Coverage

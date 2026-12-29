@@ -113,16 +113,53 @@ cargo test --workspace
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+cargo bench --no-run
 python3 testsuite/tools/validate.py
 ```
+
+### Benchmarks, fuzzing and property tests
+
+- **Benchmarks** — `selagraph/benches/benchmarks.rs` (Criterion): parsing the
+  conformance samples and `rice.sel` when the reference corpus is beside the
+  checkout, evaluating the samples, projecting every target, and the language
+  server's format/diagnose path.
+
+  ```sh
+  cargo bench --no-run                        # benches compile (CI)
+  cargo bench                                 # the full run
+  cargo bench --bench benchmarks -- --test    # one-pass smoke run (CI)
+  cargo bench -- --save-baseline main         # record a baseline
+  cargo bench -- --baseline main              # compare against it (writes `new`)
+  python3 scripts/bench-compare.py --baseline main --current new
+  ```
+
+  `scripts/bench-compare.py` reads two Criterion baselines and fails when a
+  benchmark's mean regresses past `--threshold` (default 2.0x, ignoring means
+  under `--min-time`). CI compiles the benchmarks and runs the one-pass smoke;
+  it does not hold a machine-specific baseline.
+
+- **Property tests** — `selagraph/tests/properties.rs` (proptest, part of
+  `cargo test --workspace`): `parse(format(x)) == parse(x)` and idempotent
+  formatting for documents from a syntax-v2 generator, deterministic
+  projections, an exhaustive `loss_report`, equal `canonical` for equal graphs,
+  message selection always returning a string, and arbitrary text never
+  panicking.
+- **Fuzzing** — the `cargo-fuzz` targets under `fuzz/` (`parser`, `expr`,
+  `eval`, `schema`, `message`) and the deterministic fuzz smoke
+  `selagraph/tests/fuzz_smoke.rs`, which CI runs with a fixed iteration count.
+  See [fuzz/README.md](fuzz/README.md).
+- **Performance budget** — `selagraph/tests/performance.rs` asserts generous
+  debug-build time budgets (10 s per operation, overridable with
+  `SELAGRAPH_PERF_BUDGET_SECS`) so a pathological regression fails without
+  flaking on a loaded shared runner.
 
 The gates of `ci.yml` mirror the parsanol-rs stack: typos, pre-flight, security
 (`cargo-audit`, `cargo-deny`), format and lint, rustdoc, `cargo-machete`, a
 publish dry run, a multi-platform test matrix with MSRV and beta, the C ABI
-smoke, the suite gate and coverage. Releases go through `release-plz` on `main`
-(conventional commits); a pull request labelled `auto-merge`, approved and
-green, merges itself. See [CONTRIBUTING.md](CONTRIBUTING.md) and
-[SECURITY.md](SECURITY.md).
+smoke, the suite gate, the benchmark compile and smoke, the fuzz smoke and
+coverage. Releases go through `release-plz` on `main` (conventional commits); a
+pull request labelled `auto-merge`, approved and green, merges itself. See
+[CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## Status
 

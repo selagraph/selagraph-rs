@@ -8,8 +8,8 @@
 //! does not declare is SG-Schema-003 and one that cannot be imported is
 //! SG-Schema-002 (R3).
 
-mod schema;
-mod xml;
+pub mod schema;
+pub mod xml;
 
 use std::path::{Path, PathBuf};
 
