@@ -51,6 +51,12 @@ pub const DEFAULT_VERSION: &str = "0.0.0";
 /// The environment variable naming the local registry directory.
 pub const REGISTRY_ENV: &str = "SELAGRAPH_REGISTRY";
 
+/// Serializes tests that read or write the process-wide [`REGISTRY_ENV`]
+/// variable, so a test parsing a bare `use` import does not observe a registry
+/// another test set while it runs.
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A lockfile entry: the version, location and checksum a model resolved to
 /// (Extension 1, *The lockfile*).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -440,7 +446,9 @@ fn lock_diagnostic(path: &Path, message: String) -> Diagnostic {
     }
 }
 
-fn registry_dir() -> Option<PathBuf> {
+/// The model registry directory the [`REGISTRY_ENV`] variable names, where it
+/// is set.
+pub(crate) fn registry_dir() -> Option<PathBuf> {
     let value = std::env::var_os(REGISTRY_ENV)?;
     if value.is_empty() {
         return None;
@@ -779,24 +787,43 @@ fn constraint_label(constraint: Option<&str>) -> &str {
     constraint.unwrap_or("any")
 }
 
-fn resolve_path(module: &str, from: &str, base: Option<&Path>) -> Result<PathBuf, Diagnostic> {
+/// The file a `from` location names relative to `base`; `None` when the
+/// location is relative and there is no base to resolve it against (the
+/// declaration is `SG-Unresolved-003` whatever the filesystem holds).
+pub(crate) fn from_path(from: &str, base: Option<&Path>) -> Option<PathBuf> {
     let path = Path::new(from);
-    let resolved = if path.is_absolute() {
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        base.map(|base| base.join(path))
+    }
+}
+
+/// The file a recorded location names: an absolute path as written, a
+/// relative one against `base`, or against the working directory when there
+/// is no base.
+pub(crate) fn model_path(location: &str, base: Option<&Path>) -> PathBuf {
+    let path = Path::new(location);
+    if path.is_absolute() {
         path.to_path_buf()
     } else {
         match base {
             Some(base) => base.join(path),
-            None => {
-                return Err(lml::import_diagnostic(
-                    "SG-Unresolved-003",
-                    from,
-                    format!(
-                        "`use {module} from \"{from}\"` cannot be resolved: \
-                         the path is relative and no base directory is given"
-                    ),
-                ))
-            }
+            None => path.to_path_buf(),
         }
+    }
+}
+
+fn resolve_path(module: &str, from: &str, base: Option<&Path>) -> Result<PathBuf, Diagnostic> {
+    let Some(resolved) = from_path(from, base) else {
+        return Err(lml::import_diagnostic(
+            "SG-Unresolved-003",
+            from,
+            format!(
+                "`use {module} from \"{from}\"` cannot be resolved: \
+                 the path is relative and no base directory is given"
+            ),
+        ));
     };
     if crate::vfs::is_file(&resolved).unwrap_or(false) {
         return Ok(resolved);
@@ -831,15 +858,7 @@ fn resolve_path(module: &str, from: &str, base: Option<&Path>) -> Result<PathBuf
 }
 
 fn readable_location(location: &str, base: Option<&Path>) -> Option<PathBuf> {
-    let path = Path::new(location);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match base {
-            Some(base) => base.join(path),
-            None => path.to_path_buf(),
-        }
-    };
+    let resolved = model_path(location, base);
     if crate::vfs::is_file(&resolved).unwrap_or(false) || resolved.is_file() {
         Some(resolved)
     } else {
@@ -859,10 +878,8 @@ mod tests {
     use super::*;
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-    use std::sync::Mutex;
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     fn temp_dir(name: &str) -> PathBuf {
         let unique = NEXT.fetch_add(1, AtomicOrdering::SeqCst);

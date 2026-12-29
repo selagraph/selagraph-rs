@@ -105,7 +105,14 @@ enum Kind {
     Paragraph,
 }
 
-fn format_text(source: &str) -> String {
+/// The canonical text of a source that has already parsed: the text pass of
+/// [`format()`] without its parse gate.
+///
+/// The caller is responsible for the parse: [`format_with_base`] parses the
+/// source first so a document with diagnostics returns them, while a caller
+/// that already holds the parse result (the language server's document cache)
+/// formats without parsing again.
+pub fn format_text(source: &str) -> String {
     let lines: Vec<&str> = source
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -832,6 +839,12 @@ mod tests {
 
     #[test]
     fn every_sample_round_trips_to_the_same_graph() {
+        // Samples declare bare `use relaton` imports; hold the registry env
+        // lock so a registry test's temporary `SELAGRAPH_REGISTRY` is not
+        // observed while this test parses them.
+        let _env = crate::registry::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite/samples");
         let entries = std::fs::read_dir(&directory).expect("the samples directory reads");
         let parse = |source: &str| {

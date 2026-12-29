@@ -9,6 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Static checking of expressions and template calls against the resolved vocabulary ([#78](https://github.com/selagraph/selagraph-rs/pull/78))
+- Resolve message formatting by locale and report media nodes without alt text
+
+### Fixed
+
+- Serialize the registry env tests with the sample round-trip test
+
+### Other
+
+- Release v0.0.10
+
+### Added
+
+- Static checking of expressions and template calls against the resolved vocabulary ([#78](https://github.com/selagraph/selagraph-rs/pull/78))
+- Resolve message formatting by locale and report media nodes without alt text
+
+### Fixed
+
+- Serialize the registry env tests with the sample round-trip test
+
+### Added
+
 - Resolve models through a registry and verify them against selagraph.lock
 - Semantic diff, canonical diff, three-way merge, change sets and review annotations ([#64](https://github.com/selagraph/selagraph-rs/pull/64))
 - Serve pdf and svg targets, project model descriptions to json-schema and serialize the graph canonically ([#63](https://github.com/selagraph/selagraph-rs/pull/63))
