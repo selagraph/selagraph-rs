@@ -149,7 +149,8 @@ pub fn parse_recovering(
         if let Some(schema) = &module.schema {
             vocabulary
                 .modules
-                .insert(module.name.clone(), schema.clone());
+                .entry(module.name.clone())
+                .or_insert_with(|| schema.clone());
         }
     }
     document.vocabulary = vocabulary;
@@ -157,7 +158,7 @@ pub fn parse_recovering(
     crate::lml::resolve_slot_components(&mut document);
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
     let locale = document_locale(&document.root);
-    resolve_titles(&mut document.root, &active, &locale);
+    resolve_titles(&mut document.root, &active, &document.vocabulary, &locale);
     crate::lml::validate(&document, &mut diagnostics);
     crate::collection::validate(&document, options.base, &mut diagnostics);
     Ok(ParseOutput {
@@ -183,7 +184,7 @@ fn active_modules(
         let Some(statement) = crate::lml::parse_use_statement(text) else {
             continue;
         };
-        if statement.from.is_none() && library.has_module(&statement.module) {
+        if library.has_module(&statement.module) {
             active.extend(&library.select(&[statement.module]));
         }
     }
@@ -217,48 +218,59 @@ pub(crate) fn document_locale(root: &Node) -> String {
     "en".to_string()
 }
 
-/// Resolve a `title-from` slot to the title of the named region in the locale
-/// of the node (Core I, *Title delegation to a region*); a literal title
-/// stays the override.
-fn resolve_titles(node: &mut Node, library: &crate::modules::ModuleLibrary, document_locale: &str) {
+/// Resolve a `title-from` slot (or the region a class binds its title to) to
+/// the title of the named region in the locale of the node (Core I, *Title
+/// delegation to a region*); a literal title stays the override. The region
+/// is looked up in the loaded model that declares it, then in the built-in
+/// module library.
+fn resolve_titles(
+    node: &mut Node,
+    library: &crate::modules::ModuleLibrary,
+    vocabulary: &crate::lml::Vocabulary,
+    document_locale: &str,
+) {
     if !node.slots.contains_key("title") {
         let region = match node.slots.get("title-from") {
             Some(Value::Text(region)) => Some(region.trim().to_string()),
-            _ => None,
+            _ => vocabulary.class_title_region(&node.type_value),
         };
         if let Some(region) = region {
             let locale = node
                 .locale
                 .clone()
                 .unwrap_or_else(|| document_locale.to_string());
-            if let Some(title) = library.region_title(&region, &locale) {
+            if let Some(title) = vocabulary
+                .region_title(&region, &locale)
+                .or_else(|| library.region_title(&region, &locale))
+            {
                 node.slots.insert("title".to_string(), Value::Text(title));
             }
         }
     }
     for value in node.slots.values_mut() {
-        resolve_titles_in_value(value, library, document_locale);
+        resolve_titles_in_value(value, library, vocabulary, document_locale);
     }
     for value in node.content.iter_mut() {
-        resolve_titles_in_value(value, library, document_locale);
+        resolve_titles_in_value(value, library, vocabulary, document_locale);
     }
 }
 
 fn resolve_titles_in_value(
     value: &mut Value,
     library: &crate::modules::ModuleLibrary,
+    vocabulary: &crate::lml::Vocabulary,
     document_locale: &str,
 ) {
     match value {
-        Value::Node(child) => resolve_titles(child, library, document_locale),
+        Value::Node(child) => resolve_titles(child, library, vocabulary, document_locale),
         Value::List(items) => {
             for item in items {
-                resolve_titles_in_value(item, library, document_locale);
+                resolve_titles_in_value(item, library, vocabulary, document_locale);
             }
         }
         Value::Map(map) => {
             for item in map.values_mut() {
-                resolve_titles_in_value(item, library, document_locale);
+                resolve_titles_in_value(item, library, vocabulary, document_locale);
             }
         }
         _ => {}
