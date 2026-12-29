@@ -8,9 +8,9 @@
 //!
 //! This slice of the projector (selagraph/selagraph#20) serves the flattening
 //! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text` and
-//! `jsonld` — and the `html` presentation target: [`project`] resolves them
-//! all. The remaining presentation targets (`pdf`, `svg`, `rxl`) are
-//! projections of the hub and are not served here: an unknown target is the
+//! `jsonld` — and the `html`, `pdf` and `svg` presentation targets: [`project`]
+//! resolves them all. The remaining presentation target (`rxl`) is a
+//! projection of the hub and is not served here: an unknown target is the
 //! diagnostic `SG-Unresolved-006` naming the target (R3, *Unresolved names*).
 //!
 //! # Output shapes
@@ -28,6 +28,13 @@
 //! namespace (`@type: "prefix:class-path"`) and generates the root
 //! `@context` from the loaded namespaces, binding a prefix to its base IRI;
 //! a model that declares no namespace is bound under its module name.
+//!
+//! `pdf` and `svg` are presentation projections of the graph's text: [`to_pdf`]
+//! lays the graph out on A4 pages with the standard 14 PDF fonts and writes a
+//! deterministic PDF document (correct xref offsets, no timestamps), and
+//! [`to_svg`] writes a deterministic standalone SVG document with the graph's
+//! lines in document order. Both skip raw blocks and render headings,
+//! paragraphs, table rows and code in their presentation form.
 //!
 //! A schema's declared mapping is consulted where the vocabulary carries one:
 //! for `csv`, a class's key-value field mappings select the columns, their
@@ -67,8 +74,9 @@
 //! their serializers, XML text and attribute escaping, CSV quoting per RFC
 //! 4180) and never relies on the document to escape for it.
 //!
-//! `json`, `yaml` and `xml` carry the whole graph; `html` carries the graph
-//! as the structure of an HTML document (see [`to_html`]); `jsonld` carries
+//! `json`, `yaml` and `xml` carry the whole graph; `html`, `pdf` and `svg`
+//! carry the graph as the structure of a presentation document (see
+//! [`to_html`], [`to_pdf`] and [`to_svg`]); `jsonld` carries
 //! the graph as a typed semantic resource and is lossy only in that it does
 //! not repeat the `@context` on nested nodes. `csv` and `text` are lossy
 //! flattenings: a compound slot value (a localized value, list, map or node)
@@ -87,8 +95,12 @@ use crate::lml::{
 };
 use serde_json::{Map as JsonMap, Value as Json};
 
+pub use crate::canonical::canonical;
+
 /// The target names this slice of the projector serves.
-pub const TARGETS: &[&str] = &["json", "yaml", "xml", "csv", "text", "jsonld", "html"];
+pub const TARGETS: &[&str] = &[
+    "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg",
+];
 
 /// The base IRI a model's namespace takes in the JSON-LD `@context` when the
 /// model declares no namespace of its own.
@@ -97,9 +109,10 @@ const DEFAULT_NAMESPACE_BASE: &str = "https://www.selagraph.org/ns/";
 /// Project a document to a target, as the bytes of the output.
 ///
 /// The targets of [`TARGETS`] produce the shapes documented on [`to_json`],
-/// [`to_yaml`], [`to_xml`], [`to_csv`], [`to_text`], [`to_jsonld`] and
-/// [`to_html`]. An unknown target returns `SG-Unresolved-006` naming the
-/// target and the projected node (Extension 3, *Unknown targets*; R3).
+/// [`to_yaml`], [`to_xml`], [`to_csv`], [`to_text`], [`to_jsonld`], [`to_html`],
+/// [`to_pdf`] and [`to_svg`]. An unknown target returns `SG-Unresolved-006`
+/// naming the target and the projected node (Extension 3, *Unknown targets*;
+/// R3).
 ///
 /// The projection is deterministic: the same graph and target produce the
 /// same bytes. Where a target flattens the graph beyond recovery (`csv` and
@@ -111,16 +124,18 @@ pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnos
     }
     let projected = apply_views(document, target)?;
     let output = match target {
-        "json" => to_json(&projected),
-        "yaml" => to_yaml(&projected),
-        "xml" => to_xml(&projected),
-        "csv" => to_csv(&projected),
-        "text" => to_text(&projected),
-        "jsonld" => to_jsonld(&projected),
-        "html" => to_html(&projected),
+        "json" => to_json(&projected).into_bytes(),
+        "yaml" => to_yaml(&projected).into_bytes(),
+        "xml" => to_xml(&projected).into_bytes(),
+        "csv" => to_csv(&projected).into_bytes(),
+        "text" => to_text(&projected).into_bytes(),
+        "jsonld" => to_jsonld(&projected).into_bytes(),
+        "html" => to_html(&projected).into_bytes(),
+        "pdf" => to_pdf(&projected),
+        "svg" => to_svg(&projected).into_bytes(),
         _ => unreachable!("the target was checked against TARGETS"),
     };
-    Ok(output.into_bytes())
+    Ok(output)
 }
 
 /// A projection named by a view or an output directive: a template the
@@ -411,13 +426,21 @@ fn render_node_with_target(document: &Document, node: &Node, target: &str) -> St
         "text" => to_text(&single),
         "jsonld" => to_jsonld(&single),
         "html" => to_html(&single),
+        "svg" => to_svg(&single),
+        "pdf" => String::from_utf8_lossy(&to_pdf(&single)).into_owned(),
         _ => String::new(),
     }
 }
 
 /// The diagnostic of a target no projection serves: `SG-Unresolved-006`.
 fn unknown_target(document: &Document, target: &str) -> Vec<Diagnostic> {
-    vec![Diagnostic {
+    vec![unknown_target_diagnostic(document, target)]
+}
+
+/// The `SG-Unresolved-006` diagnostic for an unserved target, shared with the
+/// evaluator's `project` function.
+pub(crate) fn unknown_target_diagnostic(document: &Document, target: &str) -> Diagnostic {
+    Diagnostic {
         code: "SG-Unresolved-006".to_string(),
         path: String::new(),
         slot: None,
@@ -426,7 +449,7 @@ fn unknown_target(document: &Document, target: &str) -> Vec<Diagnostic> {
             "the target `{target}` resolves to no projection of `{}`",
             document.root.type_value
         ),
-    }]
+    }
 }
 
 /// Serialize a document's graph to JSON: the typed graph — each node its
@@ -1585,6 +1608,617 @@ fn html_value(value: &Value) -> String {
     }
 }
 
+// --- PDF and SVG -------------------------------------------------------------
+
+/// A semantic block of the graph the page targets lay out: a heading, a
+/// paragraph, a table row or a code block.
+enum FlowBlock {
+    /// A section heading with its level (`depth - 1`).
+    Heading { level: usize, text: String },
+    /// A wrapped paragraph of text.
+    Paragraph(String),
+    /// The cells of a table row, joined for display.
+    TableRow(Vec<String>),
+    /// A code-like block, its lines separated by newlines.
+    Code(String),
+}
+
+/// Extract the blocks of a node's graph in document order: headings,
+/// paragraphs, table rows and code blocks; raw blocks are skipped.
+fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>) {
+    let kind = type_segment(&node.type_value);
+    if kind == "raw" {
+        return;
+    }
+    if node.slots.contains_key("depth") {
+        if let Some(Value::Text(title)) = node.slots.get("title") {
+            if !title.trim().is_empty() {
+                blocks.push(FlowBlock::Heading {
+                    level: section_heading_level(node),
+                    text: title.trim().to_string(),
+                });
+            }
+        }
+        flow_value_blocks(&node.content, blocks);
+        return;
+    }
+    if kind == "table"
+        || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
+    {
+        if let Some(Value::Text(title)) = node.slots.get("title") {
+            if !title.trim().is_empty() {
+                blocks.push(FlowBlock::Paragraph(title.trim().to_string()));
+            }
+        }
+        for value in &node.content {
+            match value {
+                Value::Text(text) => {
+                    let cells = table_cells(text);
+                    if !cells.is_empty() {
+                        blocks.push(FlowBlock::TableRow(cells));
+                    }
+                }
+                Value::Node(child) => flow_blocks(child, blocks),
+                other => {
+                    let text = value_inline(other);
+                    if !text.trim().is_empty() {
+                        blocks.push(FlowBlock::Paragraph(text));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if is_code_kind(kind) {
+        let text = node
+            .content
+            .iter()
+            .filter_map(|value| match value {
+                Value::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            blocks.push(FlowBlock::Code(text));
+        }
+        return;
+    }
+    if kind == "list" {
+        for value in &node.content {
+            match value {
+                Value::Node(child) => flow_blocks(child, blocks),
+                Value::Text(text) => {
+                    if !text.trim().is_empty() {
+                        blocks.push(FlowBlock::Paragraph(format!("- {}", text.trim())));
+                    }
+                }
+                other => {
+                    let text = value_inline(other);
+                    if !text.trim().is_empty() {
+                        blocks.push(FlowBlock::Paragraph(text));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if is_admonition_kind(kind) {
+        if let Some(Value::Text(title)) = node.slots.get("title") {
+            if !title.trim().is_empty() {
+                blocks.push(FlowBlock::Paragraph(title.trim().to_string()));
+            }
+        }
+        flow_value_blocks(&node.content, blocks);
+        return;
+    }
+    flow_value_blocks(&node.content, blocks);
+}
+
+fn flow_value_blocks(content: &[Value], blocks: &mut Vec<FlowBlock>) {
+    for value in content {
+        match value {
+            Value::Node(child) => flow_blocks(child, blocks),
+            Value::Text(text) => {
+                if !text.trim().is_empty() {
+                    blocks.push(FlowBlock::Paragraph(text.clone()));
+                }
+            }
+            Value::List(items) => {
+                if items.iter().all(|item| matches!(item, Value::Node(_))) {
+                    flow_value_blocks(items, blocks);
+                } else {
+                    let text = value_inline(value);
+                    if !text.trim().is_empty() {
+                        blocks.push(FlowBlock::Paragraph(text));
+                    }
+                }
+            }
+            Value::Nil => {}
+            other => {
+                let text = value_inline(other);
+                if !text.trim().is_empty() {
+                    blocks.push(FlowBlock::Paragraph(text));
+                }
+            }
+        }
+    }
+}
+
+/// Wrap text to `max_chars` characters per line: existing newlines split
+/// lines, words break at spaces and a word longer than a line is split at a
+/// character boundary.
+fn wrap_flow_text(text: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut lines = Vec::new();
+    for source_line in text.split('\n') {
+        let source_line = source_line.trim_end_matches('\r');
+        if source_line.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_chars = 0usize;
+        let mut saw_word = false;
+        for word in source_line.split_whitespace() {
+            saw_word = true;
+            let word_chars = word.chars().count();
+            if current_chars == 0 {
+                if word_chars <= max_chars {
+                    current.push_str(word);
+                    current_chars = word_chars;
+                    continue;
+                }
+            } else if current_chars + 1 + word_chars <= max_chars {
+                current.push(' ');
+                current.push_str(word);
+                current_chars += 1 + word_chars;
+                continue;
+            } else {
+                lines.push(std::mem::take(&mut current));
+                if word_chars <= max_chars {
+                    current.push_str(word);
+                    current_chars = word_chars;
+                    continue;
+                }
+            }
+            let mut chunk = String::new();
+            let mut chunk_chars = 0usize;
+            for character in word.chars() {
+                chunk.push(character);
+                chunk_chars += 1;
+                if chunk_chars == max_chars {
+                    lines.push(std::mem::take(&mut chunk));
+                    chunk_chars = 0;
+                }
+            }
+            current = chunk;
+            current_chars = chunk_chars;
+        }
+        if current_chars > 0 {
+            lines.push(current);
+        } else if !saw_word {
+            lines.push(String::new());
+        }
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+// --- PDF --------------------------------------------------------------------
+
+const PDF_PAGE_WIDTH: f64 = 595.0;
+const PDF_PAGE_HEIGHT: f64 = 842.0;
+const PDF_MARGIN: f64 = 50.0;
+const PDF_CONTENT_WIDTH: f64 = PDF_PAGE_WIDTH - 2.0 * PDF_MARGIN;
+const PDF_BODY_SIZE: f64 = 11.0;
+const PDF_LINE_FACTOR: f64 = 1.35;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfFont {
+    Regular,
+    Bold,
+    Mono,
+}
+
+impl PdfFont {
+    fn resource(self) -> &'static str {
+        match self {
+            PdfFont::Regular => "F1",
+            PdfFont::Bold => "F2",
+            PdfFont::Mono => "F3",
+        }
+    }
+
+    fn base_font(self) -> &'static str {
+        match self {
+            PdfFont::Regular => "Helvetica",
+            PdfFont::Bold => "Helvetica-Bold",
+            PdfFont::Mono => "Courier",
+        }
+    }
+
+    fn char_width(self) -> f64 {
+        match self {
+            PdfFont::Mono => 0.6,
+            PdfFont::Regular | PdfFont::Bold => 0.5,
+        }
+    }
+}
+
+struct PdfLine {
+    font: PdfFont,
+    size: f64,
+    text: String,
+    space_before: f64,
+}
+
+struct PdfDraw {
+    font: PdfFont,
+    size: f64,
+    y: f64,
+    text: String,
+}
+
+fn pdf_heading_size(level: usize) -> f64 {
+    match level {
+        1 => 20.0,
+        2 => 17.0,
+        3 => 15.0,
+        4 => 13.0,
+        5 => 12.0,
+        _ => 11.5,
+    }
+}
+
+fn pdf_max_chars(size: f64, factor: f64) -> usize {
+    ((PDF_CONTENT_WIDTH / (size * factor)).floor() as usize).max(1)
+}
+
+fn pdf_lines(blocks: &[FlowBlock]) -> Vec<PdfLine> {
+    let mut lines = Vec::new();
+    for block in blocks {
+        match block {
+            FlowBlock::Heading { level, text } => {
+                let size = pdf_heading_size(*level);
+                let max = pdf_max_chars(size, PdfFont::Bold.char_width());
+                let space_before = if lines.is_empty() { 0.0 } else { size * 0.5 };
+                for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
+                    lines.push(PdfLine {
+                        font: PdfFont::Bold,
+                        size,
+                        text: line_text,
+                        space_before: if index == 0 { space_before } else { 0.0 },
+                    });
+                }
+            }
+            FlowBlock::Paragraph(text) => {
+                let max = pdf_max_chars(PDF_BODY_SIZE, PdfFont::Regular.char_width());
+                let space_before = if lines.is_empty() { 0.0 } else { 4.0 };
+                for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
+                    lines.push(PdfLine {
+                        font: PdfFont::Regular,
+                        size: PDF_BODY_SIZE,
+                        text: line_text,
+                        space_before: if index == 0 { space_before } else { 0.0 },
+                    });
+                }
+            }
+            FlowBlock::TableRow(cells) => {
+                let text = cells.join(" | ");
+                let max = pdf_max_chars(PDF_BODY_SIZE, PdfFont::Regular.char_width());
+                let space_before = if lines.is_empty() { 0.0 } else { 2.0 };
+                for (index, line_text) in wrap_flow_text(&text, max).into_iter().enumerate() {
+                    lines.push(PdfLine {
+                        font: PdfFont::Regular,
+                        size: PDF_BODY_SIZE,
+                        text: line_text,
+                        space_before: if index == 0 { space_before } else { 0.0 },
+                    });
+                }
+            }
+            FlowBlock::Code(text) => {
+                let size = 9.0;
+                let max = pdf_max_chars(size, PdfFont::Mono.char_width());
+                let space_before = if lines.is_empty() { 0.0 } else { 4.0 };
+                let mut first = true;
+                for source_line in text.split('\n') {
+                    let source_line = source_line.trim_end_matches('\r');
+                    let wrapped = if source_line.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        wrap_flow_text(source_line, max)
+                    };
+                    for line_text in wrapped {
+                        lines.push(PdfLine {
+                            font: PdfFont::Mono,
+                            size,
+                            text: line_text,
+                            space_before: if first { space_before } else { 0.0 },
+                        });
+                        first = false;
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn pdf_paginate(lines: &[PdfLine]) -> Vec<Vec<PdfDraw>> {
+    let top = PDF_PAGE_HEIGHT - PDF_MARGIN;
+    let bottom = PDF_MARGIN;
+    let mut pages: Vec<Vec<PdfDraw>> = Vec::new();
+    let mut current: Vec<PdfDraw> = Vec::new();
+    let mut cursor = top;
+    let mut fresh = true;
+    for line in lines {
+        let height = line.size * PDF_LINE_FACTOR;
+        if !fresh {
+            let gap = line.space_before;
+            if cursor - gap - height < bottom {
+                pages.push(std::mem::take(&mut current));
+                cursor = top;
+                fresh = true;
+            }
+        }
+        let gap = if fresh { 0.0 } else { line.space_before };
+        let baseline = cursor - gap - line.size;
+        current.push(PdfDraw {
+            font: line.font,
+            size: line.size,
+            y: baseline,
+            text: line.text.clone(),
+        });
+        cursor = baseline - (height - line.size);
+        fresh = false;
+    }
+    if !current.is_empty() || pages.is_empty() {
+        pages.push(current);
+    }
+    pages
+}
+
+/// The content stream of one page: one text object per line.
+fn pdf_content_stream(draws: &[PdfDraw]) -> String {
+    let mut out = String::new();
+    for draw in draws {
+        out.push_str("BT\n");
+        out.push_str(&format!(
+            "/{} {} Tf\n",
+            draw.font.resource(),
+            pdf_number(draw.size)
+        ));
+        out.push_str(&format!(
+            "1 0 0 1 {} {} Tm\n",
+            pdf_number(PDF_MARGIN),
+            pdf_number(draw.y)
+        ));
+        out.push_str(&format!("({}) Tj\n", pdf_text(&draw.text)));
+        out.push_str("ET\n");
+    }
+    out
+}
+
+fn pdf_number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Escape a text run for a PDF literal string: `\`, `(` and `)` are escaped,
+/// printable ASCII is written as-is, code points 0x80–0xFF are octal escapes
+/// for the standard fonts' WinAnsi/Latin-1 encoding, and any other character
+/// is substituted with `?`.
+fn pdf_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\t' | '\n' | '\r' => out.push(' '),
+            ' '..='~' => out.push(character),
+            '\u{80}'..='\u{FF}' => out.push_str(&format!("\\{:03o}", character as u32)),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Project a document's graph to a deterministic PDF document.
+///
+/// The graph is laid out on A4 pages (595 × 842 pt) with the standard 14 PDF
+/// fonts: Helvetica for body text, Helvetica-Bold for headings (sized by the
+/// heading level, the section depth less one) and Courier for code. Paragraphs
+/// wrap to the page width, table rows are their cells joined by ` | `, and
+/// raw blocks are skipped. A line that would overflow the page starts a new
+/// page. The output has no timestamps: the same graph produces byte-identical
+/// bytes.
+///
+/// The file is `%PDF-1.4`: the catalog, the page tree, the three font objects,
+/// one page and one content stream per page, a cross-reference table with the
+/// exact byte offset of every object, the trailer and `%%EOF`.
+pub fn to_pdf(document: &Document) -> Vec<u8> {
+    let mut blocks = Vec::new();
+    flow_blocks(&document.root, &mut blocks);
+    let lines = pdf_lines(&blocks);
+    let pages = pdf_paginate(&lines);
+    let page_count = pages.len();
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let kids = (0..page_count)
+        .map(|index| format!("{} 0 R", 6 + 2 * index))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
+    for font in [PdfFont::Regular, PdfFont::Bold, PdfFont::Mono] {
+        objects.push(
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
+                font.base_font()
+            )
+            .into_bytes(),
+        );
+    }
+    for draws in &pages {
+        let content_id = objects.len() + 2;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {content_id} 0 R >>",
+                PDF_PAGE_WIDTH as i64, PDF_PAGE_HEIGHT as i64
+            )
+            .into_bytes(),
+        );
+        let stream = pdf_content_stream(draws);
+        let bytes = stream.as_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("<< /Length {} >>\nstream\n", bytes.len()).as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\nendstream");
+        objects.push(body);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len() + 1);
+    offsets.push(0usize);
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_offset = out.len();
+    let size = objects.len() + 1;
+    out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF")
+            .as_bytes(),
+    );
+    out
+}
+
+// --- SVG --------------------------------------------------------------------
+
+struct SvgLine {
+    text: String,
+    kind: SvgKind,
+}
+
+enum SvgKind {
+    Heading(usize),
+    Body,
+    Code,
+}
+
+fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
+    let mut lines = Vec::new();
+    for block in blocks {
+        match block {
+            FlowBlock::Heading { level, text } => lines.push(SvgLine {
+                text: text.clone(),
+                kind: SvgKind::Heading(*level),
+            }),
+            FlowBlock::Paragraph(text) => {
+                for line in wrap_flow_text(text, 96) {
+                    lines.push(SvgLine {
+                        text: line,
+                        kind: SvgKind::Body,
+                    });
+                }
+            }
+            FlowBlock::TableRow(cells) => {
+                let text = cells.join(" | ");
+                for line in wrap_flow_text(&text, 96) {
+                    lines.push(SvgLine {
+                        text: line,
+                        kind: SvgKind::Body,
+                    });
+                }
+            }
+            FlowBlock::Code(text) => {
+                for source_line in text.split('\n') {
+                    let source_line = source_line.trim_end_matches('\r');
+                    let wrapped = if source_line.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        wrap_flow_text(source_line, 92)
+                    };
+                    for line in wrapped {
+                        lines.push(SvgLine {
+                            text: line,
+                            kind: SvgKind::Code,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
+/// Project a document's graph to a deterministic standalone SVG document.
+///
+/// The graph's text is rendered in document order on a fixed layout: an 800
+/// pixel wide canvas whose height is derived from the line count (22 pixels
+/// per line). Headings are larger and bold (sized by their level), paragraphs
+/// and table rows (` | `-joined cells) are body text, code lines are
+/// monospace, and raw blocks are skipped. Every text run is XML-escaped (`&`,
+/// `<`, `>`, `"`), so the same graph produces the same SVG bytes.
+pub fn to_svg(document: &Document) -> String {
+    const WIDTH: usize = 800;
+    const LINE_HEIGHT: usize = 22;
+    const MARGIN: usize = 24;
+    let mut blocks = Vec::new();
+    flow_blocks(&document.root, &mut blocks);
+    let lines = svg_lines(&blocks);
+    let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\">\n"
+    );
+    out.push_str(&format!(
+        "<rect width=\"{WIDTH}\" height=\"{height}\" fill=\"#ffffff\"/>\n"
+    ));
+    for (index, line) in lines.iter().enumerate() {
+        let (size, family, weight) = match line.kind {
+            SvgKind::Heading(level) => {
+                let size = match level {
+                    1 => 24,
+                    2 => 21,
+                    3 => 19,
+                    4 => 17,
+                    5 => 16,
+                    _ => 15,
+                };
+                (size, "Helvetica, Arial, sans-serif", Some("bold"))
+            }
+            SvgKind::Body => (14, "Helvetica, Arial, sans-serif", None),
+            SvgKind::Code => (13, "Courier, monospace", None),
+        };
+        let y = MARGIN + 16 + index * LINE_HEIGHT;
+        out.push_str(&format!(
+            "<text x=\"{MARGIN}\" y=\"{y}\" font-family=\"{family}\" font-size=\"{size}\""
+        ));
+        if let Some(weight) = weight {
+            out.push_str(&format!(" font-weight=\"{weight}\""));
+        }
+        out.push_str(&format!(
+            " fill=\"#000000\">{}</text>\n",
+            html_escape(&line.text)
+        ));
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
 // --- loss report ------------------------------------------------------------
 
 /// A difference a projection cannot carry: the path of the node (or node
@@ -1601,7 +2235,8 @@ pub struct Loss {
 /// report*; Extension 3, *Determinism, escaping and lossiness*): one [`Loss`]
 /// per difference the projection cannot carry.
 ///
-/// `json`, `yaml`, `xml` and `html` carry the whole graph and report nothing.
+/// `json`, `yaml`, `xml`, `html`, `pdf` and `svg` carry the whole graph and
+/// report nothing.
 /// `jsonld` reports the `@context` it writes once, on the root. `csv` reports
 /// the content it has no column for and every compound slot value it writes
 /// as compact JSON in one cell; `text` reports every compound slot value it
@@ -1774,11 +2409,11 @@ mod tests {
             root: Node::new("iso-standard.document"),
             vocabulary: Vocabulary::default(),
         };
-        let err = project(&doc, "pdf").unwrap_err();
+        let err = project(&doc, "rxl").unwrap_err();
         assert_eq!(err.len(), 1);
         assert_eq!(err[0].code, "SG-Unresolved-006");
-        assert_eq!(err[0].value.as_deref(), Some("pdf"));
-        assert!(err[0].message.contains("pdf"));
+        assert_eq!(err[0].value.as_deref(), Some("rxl"));
+        assert!(err[0].message.contains("rxl"));
         assert!(err[0].message.contains("iso-standard.document"));
     }
 
@@ -2177,6 +2812,8 @@ models rice {
         assert!(loss_report(&document, "yaml").unwrap().is_empty());
         assert!(loss_report(&document, "xml").unwrap().is_empty());
         assert!(loss_report(&document, "html").unwrap().is_empty());
+        assert!(loss_report(&document, "pdf").unwrap().is_empty());
+        assert!(loss_report(&document, "svg").unwrap().is_empty());
         let csv = loss_report(&document, "csv").unwrap();
         assert!(
             csv.iter()
@@ -2202,7 +2839,7 @@ models rice {
         let jsonld = loss_report(&document, "jsonld").unwrap();
         assert_eq!(jsonld.len(), 1);
         assert_eq!(jsonld[0].path, "@context");
-        let err = loss_report(&document, "pdf").unwrap_err();
+        let err = loss_report(&document, "rxl").unwrap_err();
         assert_eq!(err[0].code, "SG-Unresolved-006");
     }
 
@@ -2243,6 +2880,162 @@ models rice {
             ]
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_document_projects_to_pdf() {
+        let document = scope_document();
+        let pdf = to_pdf(&document);
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(pdf.ends_with(b"%%EOF"));
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("(Scope) Tj"), "{text}");
+        assert!(text.contains("(Body.) Tj"), "{text}");
+        assert_eq!(
+            to_pdf(&document),
+            pdf,
+            "the pdf projection is deterministic"
+        );
+        assert_eq!(project(&document, "pdf").unwrap(), pdf);
+    }
+
+    #[test]
+    fn the_pdf_projection_has_valid_xref_offsets_and_escapes_text() {
+        let document = crate::parser::parse("~~ Scope\n\nRice is (a) \\ grain µ and 漢.\n")
+            .expect("the document parses");
+        let pdf = to_pdf(&document);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(
+            text.contains("(Rice is \\(a\\) \\\\ grain \\265 and ?.) Tj"),
+            "{text}"
+        );
+        let xref_start = text
+            .rfind("\nxref\n")
+            .expect("the PDF carries a cross-reference table")
+            + 1;
+        let mut lines = text[xref_start..].lines();
+        assert_eq!(lines.next(), Some("xref"));
+        let header = lines.next().expect("the xref subsection header");
+        let mut counts = header.split_whitespace();
+        assert_eq!(counts.next(), Some("0"));
+        let count: usize = counts
+            .next()
+            .expect("the xref entry count")
+            .parse()
+            .expect("the xref entry count is a number");
+        lines.next().expect("the free entry");
+        for object_id in 1..count {
+            let entry = lines.next().expect("an xref in-use entry");
+            let mut fields = entry.split_whitespace();
+            let offset: usize = fields
+                .next()
+                .expect("an offset")
+                .parse()
+                .expect("the offset is a number");
+            assert_eq!(fields.next(), Some("00000"));
+            assert_eq!(fields.next(), Some("n"));
+            let expected = format!("{object_id} 0 obj\n");
+            assert!(
+                pdf[offset..].starts_with(expected.as_bytes()),
+                "object {object_id} offset {offset} points at {:?}",
+                String::from_utf8_lossy(&pdf[offset..offset + expected.len().min(20)])
+            );
+        }
+        let startxref = text
+            .rfind("startxref\n")
+            .expect("the PDF carries startxref");
+        let offset: usize = text[startxref + "startxref\n".len()..]
+            .lines()
+            .next()
+            .expect("the startxref offset")
+            .trim()
+            .parse()
+            .expect("the startxref offset is a number");
+        assert!(pdf[offset..].starts_with(b"xref\n"));
+    }
+
+    #[test]
+    fn the_pdf_projection_breaks_pages_when_overflowing() {
+        let mut root = Node::new("document");
+        for index in 0..120 {
+            root.content.push(Value::Text(format!(
+                "Paragraph {index} with enough words to occupy a full line of the page."
+            )));
+        }
+        let document = Document {
+            root,
+            vocabulary: Vocabulary::default(),
+        };
+        let pdf = to_pdf(&document);
+        let text = String::from_utf8_lossy(&pdf);
+        let pages = text.matches("/Type /Page /Parent").count();
+        assert!(pages >= 2, "expected more than one page, got {pages}");
+        assert!(
+            text.contains(&format!("/Count {pages}")),
+            "the page tree counts the pages: {text}"
+        );
+        assert!(pdf.ends_with(b"%%EOF"));
+        assert_eq!(to_pdf(&document), pdf);
+    }
+
+    #[test]
+    fn the_pdf_projection_renders_headings_tables_code_and_skips_raw() {
+        let document = crate::parser::parse(
+            "~~ Scope\n\nBody.\n\n{\ntype: table\nheader-rows: 1\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: code\n\nputs \"x\"\n}\n\n{\ntype: raw\ntarget: pdf\n\n<pdf-only/>\n}\n",
+        )
+        .expect("the document parses");
+        let pdf = to_pdf(&document);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(
+            text.contains("/F2 20 Tf"),
+            "the heading is Helvetica-Bold at level 1: {text}"
+        );
+        assert!(text.contains("(Sample | Moisture) Tj"), "{text}");
+        assert!(text.contains("(A | 14.2 %) Tj"), "{text}");
+        assert!(text.contains("/F3 9 Tf"), "code is Courier: {text}");
+        assert!(
+            text.contains("(puts \\\"x\\\") Tj") || text.contains("(puts \"x\") Tj"),
+            "{text}"
+        );
+        assert!(!text.contains("pdf-only"), "raw blocks are skipped: {text}");
+    }
+
+    #[test]
+    fn a_document_projects_to_svg() {
+        let document = scope_document();
+        let svg = to_svg(&document);
+        assert!(
+            svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\""),
+            "{svg}"
+        );
+        assert!(svg.contains("width=\"800\""), "{svg}");
+        assert!(svg.contains("font-weight=\"bold\""), "{svg}");
+        assert!(svg.contains(">Scope</text>"), "{svg}");
+        assert!(svg.contains(">Body.</text>"), "{svg}");
+        assert!(svg.ends_with("</svg>\n"));
+        assert_eq!(
+            to_svg(&document),
+            svg,
+            "the svg projection is deterministic"
+        );
+        assert_eq!(project(&document, "svg").unwrap(), svg.into_bytes());
+    }
+
+    #[test]
+    fn the_svg_projection_escapes_text_and_skips_raw() {
+        let document = crate::parser::parse(
+            "~~ Scope\n\nRice is < a > grain & \"more\".\n\n{\ntype: table\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: code\n\nputs \"x\"\n}\n\n{\ntype: raw\ntarget: svg\n\n<raw-only/>\n}\n",
+        )
+        .expect("the document parses");
+        let svg = to_svg(&document);
+        assert!(
+            svg.contains("Rice is &lt; a &gt; grain &amp; &quot;more&quot;."),
+            "{svg}"
+        );
+        assert!(svg.contains(">Sample | Moisture</text>"), "{svg}");
+        assert!(svg.contains("font-family=\"Courier, monospace\""), "{svg}");
+        assert!(!svg.contains("raw-only"), "raw blocks are skipped: {svg}");
+        assert!(svg.contains("height=\""), "{svg}");
     }
 
     #[test]

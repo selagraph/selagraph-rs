@@ -23,7 +23,12 @@
 //! - [`change`] — semantic diff, canonical diff, three-way merge, change sets
 //!   and review annotations (Extension 10).
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
-//! - [`projections`] — projects and flattens the graph.
+//! - [`projections`] — projects and flattens the graph (including the `pdf`
+//!   and `svg` presentation targets).
+//! - [`mod@canonical`] — the deterministic canonical serialization of the graph
+//!   (Core II, *Canonical serialization of the graph*).
+//! - [`schema`] — machine-readable model descriptions and their JSON Schema
+//!   projection (Core II, *Machine-readable model descriptions*).
 //! - [`vfs`] — the in-memory file map the conformance suite runs from on
 //!   targets without a filesystem.
 //!
@@ -37,6 +42,7 @@
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod canonical;
 pub mod change;
 pub mod collection;
 pub mod conformance;
@@ -51,7 +57,10 @@ pub mod materialize;
 pub mod modules;
 pub mod parser;
 pub mod projections;
+pub mod schema;
 pub mod vfs;
+
+pub use canonical::canonical;
 
 pub use core::{Diagnostic, Document, Node, Quantity, TypeValue, Value};
 pub use eval::templates::{Parameter, Template, Templates, View};
