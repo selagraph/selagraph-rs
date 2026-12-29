@@ -38,6 +38,7 @@ pub mod expr;
 pub mod templates;
 
 pub use expr::Limits;
+pub use expr::{TraceKind, TraceSink, TraceStep};
 
 /// Evaluate a document over its own graph.
 ///
@@ -61,10 +62,34 @@ pub fn evaluate_with_limits(
     document: &Document,
     limits: &Limits,
 ) -> Result<Document, Vec<Diagnostic>> {
+    evaluate_traced_with_limits(document, limits, None).0
+}
+
+/// Evaluate a document over its own graph and record its evaluation steps.
+///
+/// The trace records the `let` bindings the evaluation binds, every rule and
+/// template it applies, and every expression it evaluates, each with the
+/// value after it (or the diagnostic it failed with), in evaluation order.
+/// The result is the same as [`evaluate`], and the trace is a pure function
+/// of the document: the same document yields the same steps.
+pub fn evaluate_traced(document: &Document) -> (Result<Document, Vec<Diagnostic>>, Vec<TraceStep>) {
+    evaluate_traced_with_limits(document, &Limits::default(), Some(TraceSink::default()))
+}
+
+fn evaluate_traced_with_limits(
+    document: &Document,
+    limits: &Limits,
+    trace: Option<TraceSink>,
+) -> (Result<Document, Vec<Diagnostic>>, Vec<TraceStep>) {
     let limits = Limits::for_document_over(document, *limits);
-    let context = match context_for(document, limits) {
+    let context = match context_for_traced(document, limits, trace.clone()) {
         Ok(context) => context,
-        Err(diagnostic) => return Err(vec![diagnostic]),
+        Err(diagnostic) => {
+            return (
+                Err(vec![diagnostic]),
+                trace.map(|s| s.borrow().clone()).unwrap_or_default(),
+            )
+        }
     };
     // The root node becomes `this` in `evaluate_node`, with no parent.
     let context = Context {
@@ -75,11 +100,13 @@ pub fn evaluate_with_limits(
     let mut errors = Vec::new();
     evaluate_node(&mut evaluated.root, &context, &mut errors);
     check_assertions(&evaluated, &context, &mut errors);
-    if errors.is_empty() {
+    let result = if errors.is_empty() {
         Ok(evaluated)
     } else {
         Err(errors)
-    }
+    };
+    let steps = trace.map(|s| s.borrow().clone()).unwrap_or_default();
+    (result, steps)
 }
 
 /// Evaluate one expression over a document.
@@ -90,12 +117,43 @@ pub fn evaluate_expression(
     document: &Document,
     expression: &str,
 ) -> Result<Value, Vec<Diagnostic>> {
-    let context = context_for(document, Limits::for_document(document))
-        .map_err(|diagnostic| vec![diagnostic])?;
-    let expression = expr::parse(expression).map_err(|diagnostic| vec![diagnostic])?;
-    expression
-        .evaluate(&context)
-        .map_err(|diagnostic| vec![diagnostic])
+    evaluate_expression_traced(document, expression).0
+}
+
+/// Evaluate one expression over a document and record the steps of its
+/// evaluation.
+///
+/// Returns the result and the steps recorded, in evaluation order. The steps
+/// are recorded up to and including the failing step when the expression
+/// fails, so a caller can report where it stopped. The result is the same as
+/// [`evaluate_expression`], and the trace is a pure function of the document
+/// and the expression: the same expression yields the same steps.
+pub fn evaluate_expression_traced(
+    document: &Document,
+    expression: &str,
+) -> (Result<Value, Vec<Diagnostic>>, Vec<TraceStep>) {
+    let trace: TraceSink = TraceSink::default();
+    let result = match context_for_traced(
+        document,
+        Limits::for_document(document),
+        Some(trace.clone()),
+    ) {
+        Err(diagnostic) => Err(vec![diagnostic]),
+        Ok(context) => match expr::parse(expression) {
+            Err(diagnostic) => {
+                context.record(
+                    TraceKind::Expression,
+                    expression.to_string(),
+                    None,
+                    Some(diagnostic.clone()),
+                );
+                Err(vec![diagnostic])
+            }
+            Ok(parsed) => parsed.evaluate(&context).map_err(|d| vec![d]),
+        },
+    };
+    let steps = trace.borrow().clone();
+    (result, steps)
 }
 
 /// The values of the document's interpolations (`{ expr }`), in document
@@ -106,7 +164,7 @@ pub fn evaluate_expression(
 /// values are returned as evaluated, before rendering into the surrounding
 /// text.
 pub fn interpolation_values(document: &Document) -> Result<Vec<Value>, Vec<Diagnostic>> {
-    let context = context_for(document, Limits::for_document(document))
+    let context = context_for_traced(document, Limits::for_document(document), None)
         .map_err(|diagnostic| vec![diagnostic])?;
     let context = Context {
         this: None,
@@ -161,6 +219,8 @@ fn collect_interpolations_in_node_at(
         depth: context.depth,
         limits: context.limits,
         usage: Rc::clone(&context.usage),
+        trace: context.trace.clone(),
+        trace_path: context.trace_path.clone(),
     };
     for (slot, value) in &node.slots {
         let base = format!("{}.{}", node_context.path, slot);
@@ -242,10 +302,16 @@ fn collect_text_interpolations(
 }
 
 /// The evaluation context of a document: the document root in scope and its
-/// `let` bindings, evaluated in document order.
-fn context_for(document: &Document, limits: Limits) -> Result<Context<'_>, Diagnostic> {
+/// `let` bindings, evaluated in document order. Where `trace` is attached,
+/// each binding is recorded with the value it takes.
+fn context_for_traced(
+    document: &Document,
+    limits: Limits,
+    trace: Option<TraceSink>,
+) -> Result<Context<'_>, Diagnostic> {
     let mut context = Context::new(document);
     context.limits = limits;
+    context.trace = trace;
     let mut let_nodes = Vec::new();
     collect_typed(&document.root, "let", &mut let_nodes);
     for binding in let_nodes {
@@ -255,8 +321,22 @@ fn context_for(document: &Document, limits: Limits) -> Result<Context<'_>, Diagn
         let Some(Value::Text(text)) = binding.content.first() else {
             continue;
         };
-        let value = expr::parse(text)?.evaluate(&context)?;
-        context.bindings.insert(name.clone(), value);
+        let label = format!("let {name} = {text}");
+        match expr::parse(text).and_then(|expression| expression.evaluate(&context)) {
+            Ok(value) => {
+                context.record(
+                    TraceKind::Let,
+                    label,
+                    Some(expr::render_trace_value(&value)),
+                    None,
+                );
+                context.bindings.insert(name.clone(), value);
+            }
+            Err(diagnostic) => {
+                context.record(TraceKind::Let, label, None, Some(diagnostic.clone()));
+                return Err(diagnostic);
+            }
+        }
     }
     Ok(context)
 }
@@ -306,6 +386,8 @@ fn evaluate_node_at(
         depth: context.depth,
         limits: context.limits,
         usage: Rc::clone(&context.usage),
+        trace: context.trace.clone(),
+        trace_path: None,
     };
     let keys: Vec<String> = node.slots.keys().cloned().collect();
     for key in keys {
@@ -436,18 +518,44 @@ fn evaluate_value(
     slot: Option<&str>,
     errors: &mut Vec<Diagnostic>,
 ) {
+    // A traced evaluation names the slot path in the steps of its expression
+    // and interpolation, without changing the path a diagnostic names.
+    let traced_context = context.is_traced().then(|| Context {
+        trace_path: Some(base_path.to_string()),
+        ..context.clone()
+    });
+    let context = traced_context.as_ref().unwrap_or(context);
     if is_message_value(value) {
         resolve_message(value, context, base_path, slot, errors);
         return;
     }
     match value {
-        Value::Expression(text) => match expr::parse(text).and_then(|e| e.evaluate(context)) {
-            Ok(result) => *value = result,
-            Err(diagnostic) => errors.push(diagnostic),
+        Value::Expression(text) => match expr::parse(text) {
+            Ok(expression) => match expression.evaluate(context) {
+                Ok(result) => *value = result,
+                Err(diagnostic) => errors.push(diagnostic),
+            },
+            Err(diagnostic) => {
+                context.record(
+                    TraceKind::Expression,
+                    format!("= {text}"),
+                    None,
+                    Some(diagnostic.clone()),
+                );
+                errors.push(diagnostic);
+            }
         },
         Value::Text(text) => match interpolate(text, context) {
             Ok(result) => *text = result,
-            Err(diagnostic) => errors.push(diagnostic),
+            Err(diagnostic) => {
+                context.record(
+                    TraceKind::Expression,
+                    text.clone(),
+                    None,
+                    Some(diagnostic.clone()),
+                );
+                errors.push(diagnostic);
+            }
         },
         Value::List(items) => {
             for item in items {
@@ -645,18 +753,54 @@ fn expand_rule_body(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
 ) {
+    let label = format!("rule {name}");
     if context.depth >= context.limits.depth {
-        errors.push(context.depth_exceeded("rule", name));
+        let diagnostic = context.depth_exceeded("rule", name);
+        context.record(TraceKind::Rule, label, None, Some(diagnostic.clone()));
+        errors.push(diagnostic);
         return;
     }
     if let Err(diagnostic) = context.tick() {
+        context.record(TraceKind::Rule, label, None, Some(diagnostic.clone()));
         errors.push(diagnostic);
         return;
     }
     let mut inner = context.clone();
     inner.depth = context.depth + 1;
+    let start_values = out.len();
+    let start_errors = errors.len();
     for value in body {
         evaluate_content_value(value.clone(), &inner, errors, out);
+    }
+    if errors.len() > start_errors {
+        let diagnostic = errors[start_errors].clone();
+        context.record(TraceKind::Rule, label, None, Some(diagnostic));
+    } else {
+        context.record(
+            TraceKind::Rule,
+            label,
+            Some(trace_values(&out[start_values..])),
+            None,
+        );
+    }
+}
+
+/// The value a rule step records: the content values the body spliced, each
+/// rendered for a trace, bounded to the first eight.
+fn trace_values(values: &[Value]) -> String {
+    if values.is_empty() {
+        return "0 content values".to_string();
+    }
+    let shown: Vec<String> = values
+        .iter()
+        .take(8)
+        .map(expr::render_trace_value)
+        .collect();
+    let noun = if values.len() == 1 { "value" } else { "values" };
+    if values.len() > shown.len() {
+        format!("{} {noun}: {}, …", values.len(), shown.join(", "))
+    } else {
+        format!("{} {noun}: {}", values.len(), shown.join(", "))
     }
 }
 
@@ -1657,5 +1801,89 @@ mod tests {
             }),
             "{error:?}"
         );
+    }
+
+    #[test]
+    fn a_traced_expression_records_its_steps_and_value() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\n~~ Terms\ntype: iso-standard.section.terms\n",
+        );
+        let (result, trace) = evaluate_expression_traced(&document, "count(sections)");
+        assert_eq!(result.unwrap(), Value::Number(2.0));
+        assert!(
+            trace.iter().any(|step| step.kind == TraceKind::Expression
+                && step.label == "sections"
+                && step.value.is_some()),
+            "{trace:?}"
+        );
+        let last = trace.last().expect("the trace records the final step");
+        assert_eq!(last.label, "count(sections)");
+        assert_eq!(last.value.as_deref(), Some("2"));
+        let (_, again) = evaluate_expression_traced(&document, "count(sections)");
+        assert_eq!(trace, again, "the trace is a pure function of the input");
+    }
+
+    #[test]
+    fn a_failing_expression_records_the_failing_step() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n");
+        let (result, trace) = evaluate_expression_traced(&document, "sections.nope");
+        assert!(result.is_err());
+        let last = trace.last().expect("the trace records the failing step");
+        assert_eq!(last.label, "sections.nope");
+        assert!(last.value.is_none());
+        assert!(last.diagnostic.is_some(), "{trace:?}");
+    }
+
+    #[test]
+    fn a_traced_evaluation_records_rule_applications_and_keeps_the_result() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nrule copy {\n  for s in sections {\n    {\n    type: outline.entry\n    title: { s.title }\n    }\n  }\n}\n",
+        );
+        let (result, trace) = evaluate_traced(&document);
+        let evaluated = result.expect("the document evaluates");
+        assert_eq!(evaluated, evaluate(&document).unwrap());
+        let rule = trace
+            .iter()
+            .find(|step| step.kind == TraceKind::Rule)
+            .unwrap_or_else(|| panic!("a rule step: {trace:?}"));
+        assert_eq!(rule.label, "rule copy");
+        assert!(
+            rule.value
+                .as_deref()
+                .is_some_and(|value| value.contains("outline.entry")),
+            "{rule:?}"
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|step| step.kind == TraceKind::Expression && step.label.contains("s.title")),
+            "{trace:?}"
+        );
+    }
+
+    #[test]
+    fn a_traced_expression_records_a_template_call() {
+        let document =
+            document_from("template note(text: string) -> iso-standard.note {\n  text: text\n}\n");
+        let (result, trace) = evaluate_expression_traced(&document, "note(\"hi\")");
+        assert!(result.is_ok(), "{result:?}");
+        let template = trace
+            .iter()
+            .find(|step| step.kind == TraceKind::Template)
+            .unwrap_or_else(|| panic!("a template step: {trace:?}"));
+        assert_eq!(template.label, "template note");
+    }
+
+    #[test]
+    fn a_traced_evaluation_names_a_slot_path_in_its_steps() {
+        let document = document_from("{\ntype: demo.section\nid: s1\nvalue: = 1 + 2\n}\n");
+        let (result, trace) = evaluate_traced(&document);
+        assert!(result.is_ok());
+        let step = trace
+            .iter()
+            .find(|step| step.kind == TraceKind::Expression && step.label == "1 + 2")
+            .unwrap_or_else(|| panic!("an expression step: {trace:?}"));
+        assert_eq!(step.path, "document.#s1.value");
+        assert_eq!(step.value.as_deref(), Some("3"));
     }
 }

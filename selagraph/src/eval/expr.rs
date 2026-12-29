@@ -314,6 +314,58 @@ fn limit_field(node: &Node, name: &str) -> Option<usize> {
     }
 }
 
+/// The kind of a traced evaluation step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceKind {
+    /// A `let` binding evaluated into the context.
+    Let,
+    /// A rule application: a rule declaration spliced, or a `rule name`
+    /// invocation.
+    Rule,
+    /// A template call.
+    Template,
+    /// An expression evaluation.
+    Expression,
+}
+
+impl TraceKind {
+    /// The name of the kind in a trace report: `let`, `rule`, `template` or
+    /// `expression`.
+    pub fn name(self) -> &'static str {
+        match self {
+            TraceKind::Let => "let",
+            TraceKind::Rule => "rule",
+            TraceKind::Template => "template",
+            TraceKind::Expression => "expression",
+        }
+    }
+}
+
+/// One step recorded by a traced evaluation: what ran, where, and what it
+/// produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraceStep {
+    /// The kind of step.
+    pub kind: TraceKind,
+    /// The expression, binding, rule or template the step evaluated.
+    pub label: String,
+    /// The path of the node in scope when the step ran.
+    pub path: String,
+    /// The template or rule nesting depth of the step.
+    pub depth: usize,
+    /// The value after the step, rendered, where the step succeeded.
+    pub value: Option<String>,
+    /// The diagnostic of the step, where it failed.
+    pub diagnostic: Option<Diagnostic>,
+}
+
+/// The steps a traced evaluation records, shared by every frame of its
+/// context stack.
+pub type TraceSink = Rc<RefCell<Vec<TraceStep>>>;
+
+/// The most steps a traced evaluation records; later steps are dropped.
+pub const TRACE_LIMIT: usize = 10_000;
+
 /// The context an expression is evaluated in: the document, the node in scope
 /// and the visible bindings.
 #[derive(Debug, Clone)]
@@ -344,6 +396,12 @@ pub struct Context<'a> {
     pub limits: Limits,
     /// The budget counters, shared by every frame of one evaluation.
     pub usage: Rc<RefCell<Usage>>,
+    /// The trace sink of a traced evaluation, where one is attached; `None`
+    /// for an untraced evaluation.
+    pub trace: Option<TraceSink>,
+    /// The path a recorded trace step names where it differs from `path`: the
+    /// slot path while a slot's expression or interpolation is evaluated.
+    pub trace_path: Option<String>,
 }
 
 impl<'a> Context<'a> {
@@ -362,7 +420,48 @@ impl<'a> Context<'a> {
             depth: 0,
             limits: Limits::for_document(document),
             usage: Rc::new(RefCell::new(Usage::default())),
+            trace: None,
+            trace_path: None,
         }
+    }
+
+    /// Whether the evaluation records its steps in a trace sink.
+    pub fn is_traced(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    /// The path a trace step names: the slot path while a slot expression is
+    /// evaluated, the path of the node in scope otherwise.
+    pub fn trace_path(&self) -> String {
+        self.trace_path.clone().unwrap_or_else(|| self.path.clone())
+    }
+
+    /// Record one step in the trace sink, where the evaluation is traced.
+    ///
+    /// A step after the [`TRACE_LIMIT`]th is dropped, so a traced evaluation
+    /// is bounded like the untraced one; an untraced context records nothing.
+    pub fn record(
+        &self,
+        kind: TraceKind,
+        label: impl Into<String>,
+        value: Option<String>,
+        diagnostic: Option<Diagnostic>,
+    ) {
+        let Some(sink) = &self.trace else {
+            return;
+        };
+        let mut steps = sink.borrow_mut();
+        if steps.len() >= TRACE_LIMIT {
+            return;
+        }
+        steps.push(TraceStep {
+            kind,
+            label: label.into(),
+            path: self.trace_path(),
+            depth: self.depth,
+            value,
+            diagnostic,
+        });
     }
 
     /// The same context with another node in scope.
@@ -389,6 +488,8 @@ impl<'a> Context<'a> {
             depth: self.depth,
             limits: self.limits,
             usage: Rc::clone(&self.usage),
+            trace: self.trace.clone(),
+            trace_path: self.trace_path.clone(),
         }
     }
 
@@ -1372,8 +1473,30 @@ fn binary(operator: BinaryOperator, left: Expr, right: Expr) -> Expr {
 
 impl Expr {
     /// Evaluate the expression in a context.
+    ///
+    /// Where the context carries a trace sink, the step and its value (or the
+    /// diagnostic it failed with) are recorded after it evaluates; the result
+    /// itself is the same as an untraced evaluation.
     pub fn evaluate(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
-        context.tick()?;
+        let result = context.tick().and_then(|()| self.evaluate_inner(context));
+        if context.is_traced() {
+            let label = render_expression(self);
+            match &result {
+                Ok(value) => context.record(
+                    TraceKind::Expression,
+                    label,
+                    Some(render_trace_value(value)),
+                    None,
+                ),
+                Err(diagnostic) => {
+                    context.record(TraceKind::Expression, label, None, Some(diagnostic.clone()))
+                }
+            }
+        }
+        result
+    }
+
+    fn evaluate_inner(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
         match self {
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::Quantity(quantity) => Ok(Value::Quantity(quantity.clone())),
@@ -1555,6 +1678,200 @@ fn as_boolean(value: &Value) -> Result<bool, Diagnostic> {
 /// A short description of a value, for diagnostics.
 pub fn describe_value(value: &Value) -> &'static str {
     describe(value)
+}
+
+/// The source-like text of an expression: the operands and operators of the
+/// tree in order, with text literals quoted.
+///
+/// It is the label a traced evaluation records for a step, and is a pure
+/// function of the tree.
+pub fn render_expression(expr: &Expr) -> String {
+    match expr {
+        Expr::Number(number) => super::render_value(&Value::Number(*number)),
+        Expr::Quantity(quantity) => quantity.render(),
+        Expr::Text(text) => format!("{text:?}"),
+        Expr::Boolean(boolean) => boolean.to_string(),
+        Expr::Nil => "nil".to_string(),
+        Expr::Reference(reference) => format!("#{reference}"),
+        Expr::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(render_expression)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Expr::Name(name) => name.clone(),
+        Expr::Step { target, name } => format!("{}.{}", render_expression(target), name),
+        Expr::Index { target, index } => {
+            format!(
+                "{}[{}]",
+                render_expression(target),
+                render_expression(index)
+            )
+        }
+        Expr::Predicate { target, predicate } => format!(
+            "{}[? {}]",
+            render_expression(target),
+            render_expression(predicate)
+        ),
+        Expr::Where { target, predicate } => format!(
+            "{} where {}",
+            render_expression(target),
+            render_expression(predicate)
+        ),
+        Expr::Call {
+            callee,
+            args,
+            block,
+        } => {
+            let arguments: Vec<String> = args
+                .iter()
+                .map(|argument| match &argument.name {
+                    Some(name) => format!("{name}: {}", render_expression(&argument.value)),
+                    None => render_expression(&argument.value),
+                })
+                .collect();
+            let mut text = format!("{}({})", render_expression(callee), arguments.join(", "));
+            if block.is_some() {
+                text.push_str(" { … }");
+            }
+            text
+        }
+        Expr::Unary { operator, operand } => match operator {
+            UnaryOperator::Negate => format!("-{}", render_expression(operand)),
+            UnaryOperator::Not => format!("not {}", render_expression(operand)),
+        },
+        Expr::Binary {
+            operator,
+            left,
+            right,
+        } => format!(
+            "{} {} {}",
+            render_expression(left),
+            operator_symbol(*operator),
+            render_expression(right)
+        ),
+        Expr::Pipeline { value, operation } => format!(
+            "{} |> {}",
+            render_expression(value),
+            render_expression(operation)
+        ),
+        Expr::If {
+            condition,
+            then,
+            otherwise,
+        } => format!(
+            "if {} then {} else {}",
+            render_expression(condition),
+            render_expression(then),
+            render_expression(otherwise)
+        ),
+        Expr::Match {
+            value,
+            arms,
+            otherwise,
+        } => {
+            let mut parts: Vec<String> = arms
+                .iter()
+                .map(|arm| {
+                    let pattern = match &arm.pattern {
+                        Pattern::Literal(literal) => render_trace_value(literal),
+                    };
+                    format!("{pattern} -> {}", render_expression(&arm.result))
+                })
+                .collect();
+            if let Some(otherwise) = otherwise {
+                parts.push(format!("else -> {}", render_expression(otherwise)));
+            }
+            format!(
+                "match {} {{ {} }}",
+                render_expression(value),
+                parts.join(", ")
+            )
+        }
+        Expr::Lambda { parameters, body } => {
+            format!("({}) -> {}", parameters.join(", "), render_expression(body))
+        }
+    }
+}
+
+fn operator_symbol(operator: BinaryOperator) -> &'static str {
+    match operator {
+        BinaryOperator::Or => "or",
+        BinaryOperator::And => "and",
+        BinaryOperator::Coalesce => "??",
+        BinaryOperator::In => "in",
+        BinaryOperator::NotIn => "not in",
+        BinaryOperator::Eq => "==",
+        BinaryOperator::Ne => "!=",
+        BinaryOperator::Lt => "<",
+        BinaryOperator::Le => "<=",
+        BinaryOperator::Gt => ">",
+        BinaryOperator::Ge => ">=",
+        BinaryOperator::Subtype => "<:",
+        BinaryOperator::Matches => "~=",
+        BinaryOperator::Range => "..",
+        BinaryOperator::RangeExclusive => "..<",
+        BinaryOperator::Add => "+",
+        BinaryOperator::Subtract => "-",
+        BinaryOperator::Multiply => "*",
+        BinaryOperator::Divide => "/",
+        BinaryOperator::Modulo => "mod",
+        BinaryOperator::Power => "^",
+    }
+}
+
+/// The entries of a list or map a trace step renders before eliding the rest.
+const TRACE_VALUE_ITEMS: usize = 8;
+
+/// Render a value for a trace step: a number or quantity as written, text
+/// quoted, a list or map bounded to its first eight entries, a node as
+/// `<type #id>`, and `nil` as `nil`.
+pub fn render_trace_value(value: &Value) -> String {
+    match value {
+        Value::Text(text) => format!("{text:?}"),
+        Value::Nil => "nil".to_string(),
+        Value::Localized(map) => {
+            let entries: Vec<String> = map
+                .iter()
+                .take(TRACE_VALUE_ITEMS)
+                .map(|(locale, text)| format!("{locale}: {text:?}"))
+                .collect();
+            bounded('{', '}', &entries, map.len(), "entries")
+        }
+        Value::List(items) => {
+            let rendered: Vec<String> = items
+                .iter()
+                .take(TRACE_VALUE_ITEMS)
+                .map(render_trace_value)
+                .collect();
+            bounded('[', ']', &rendered, items.len(), "items")
+        }
+        Value::Map(map) => {
+            let rendered: Vec<String> = map
+                .iter()
+                .take(TRACE_VALUE_ITEMS)
+                .map(|(key, item)| format!("{key}: {}", render_trace_value(item)))
+                .collect();
+            bounded('{', '}', &rendered, map.len(), "entries")
+        }
+        Value::Node(node) => match &node.id {
+            Some(id) => format!("<{} #{}>", node.type_value, id),
+            None => format!("<{}>", node.type_value),
+        },
+        Value::Reference(reference) => format!("#{reference}"),
+        Value::Expression(text) => format!("= {text}"),
+        Value::Number(_) | Value::Quantity(_) | Value::Boolean(_) => super::render_value(value),
+    }
+}
+
+fn bounded(open: char, close: char, shown: &[String], total: usize, noun: &str) -> String {
+    if total > shown.len() {
+        format!("{open}{}, … ({total} {noun}){close}", shown.join(", "))
+    } else {
+        format!("{open}{}{close}", shown.join(", "))
+    }
 }
 
 fn describe(value: &Value) -> &'static str {
