@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- This.path, backrefs, budgets and recursive rules ([#35](https://github.com/selagraph/selagraph-rs/pull/35))
+- Selagraph_fmt and selagraph_test; CLI check, evaluate, materialize, fmt ([#34](https://github.com/selagraph/selagraph-rs/pull/34))
+- Make the conformance suite pass (23/23) ([#32](https://github.com/selagraph/selagraph-rs/pull/32))
+- Flatten the graph to yaml, xml, csv, text and json-ld ([#31](https://github.com/selagraph/selagraph-rs/pull/31))
+
 ### Other
 
 - Adopt the parsanol-rs structure: one engine crate, the FFI, the gate stack, the processes and the single testsuite ([#1](https://github.com/selagraph/selagraph-rs/pull/1))
