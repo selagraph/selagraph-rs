@@ -328,6 +328,10 @@ pub struct Context<'a> {
     /// a node carrying an identifier and `.type_value` otherwise, the form
     /// diagnostics name.
     pub path: String,
+    /// The locale in scope: the locale of the nearest enclosing node that
+    /// declares one, else the document's locale (`locale` of the root or its
+    /// `meta` node), else `en` (Core I, *Locale and localized values*).
+    pub locale: String,
     /// The visible bindings, by name.
     pub bindings: BTreeMap<String, Value>,
     /// The templates and views the document declares.
@@ -351,6 +355,7 @@ impl<'a> Context<'a> {
             this: Some(Value::Node(Box::new(document.root.clone()))),
             parent: None,
             path: "document".to_string(),
+            locale: crate::parser::document_locale(&document.root),
             bindings: BTreeMap::new(),
             templates: Templates::from_document(document),
             rules: super::collect_rule_declarations(document),
@@ -368,11 +373,16 @@ impl<'a> Context<'a> {
             }
             _ => self.path.clone(),
         };
+        let locale = match &this {
+            Value::Node(node) => node.locale.clone().unwrap_or_else(|| self.locale.clone()),
+            _ => self.locale.clone(),
+        };
         Context {
             document: self.document,
             this: Some(this),
             parent: self.parent.clone(),
             path,
+            locale,
             bindings: self.bindings.clone(),
             templates: self.templates.clone(),
             rules: self.rules.clone(),

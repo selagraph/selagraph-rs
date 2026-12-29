@@ -9,6 +9,12 @@
 //! The expression language is in [`expr`]: `parse` reads an expression into
 //! its tree and the tree evaluates over a [`expr::Context`].
 //!
+//! A message value (`message(plural(…))` or `message(select(…))`, Extension 6,
+//! *Message formatting*) is resolved in the locale of the node — its `locale`,
+//! inherited from the nearest enclosing node that declares one, else the
+//! document's locale, else `en` — and the selected text replaces the value as
+//! a [`Value::Text`]; see [`crate::message`].
+//!
 //! Introspection reports the path of the node in scope (`this.path`) in the
 //! form diagnostics name — `document`, then `.#id` for a node carrying an
 //! identifier and `.type_value` otherwise, and `.slot` for a nested node held
@@ -145,6 +151,10 @@ fn collect_interpolations_in_node_at(
         this: Some(Value::Node(Box::new(node.clone()))),
         parent: context.this.clone(),
         path,
+        locale: node
+            .locale
+            .clone()
+            .unwrap_or_else(|| context.locale.clone()),
         bindings: context.bindings.clone(),
         templates: context.templates.clone(),
         rules: context.rules.clone(),
@@ -278,12 +288,18 @@ fn evaluate_node_at(
         return;
     }
     // This node is in scope: `this` is the node and `parent` is the node the
-    // context named before it; `path` is the node's path from the root.
+    // context named before it; `path` is the node's path from the root. The
+    // locale of the node, where it declares one, is the locale in scope for
+    // its messages; otherwise the enclosing locale is inherited.
     let node_context = Context {
         document: context.document,
         this: Some(Value::Node(Box::new(node.clone()))),
         parent: context.this.clone(),
         path,
+        locale: node
+            .locale
+            .clone()
+            .unwrap_or_else(|| context.locale.clone()),
         bindings: context.bindings.clone(),
         templates: context.templates.clone(),
         rules: context.rules.clone(),
@@ -295,7 +311,7 @@ fn evaluate_node_at(
     for key in keys {
         let slot_base = format!("{}.{}", node_context.path, key);
         if let Some(value) = node.slots.get_mut(&key) {
-            evaluate_value(value, &node_context, &slot_base, errors);
+            evaluate_value(value, &node_context, &slot_base, Some(&key), errors);
         }
     }
     let type_value = node.type_value.clone();
@@ -325,8 +341,9 @@ pub(super) fn evaluate_content(
 }
 
 /// Evaluate one content value: a loop node (`for`, `repeat`, `if`) is expanded
-/// into its product; a text is interpolated and a node result spliced in place
-/// of the interpolation; anything else is evaluated and pushed.
+/// into its product; a message is resolved to its selected text; a text is
+/// interpolated and a node result spliced in place of the interpolation;
+/// anything else is evaluated and pushed.
 fn evaluate_content_value(
     mut value: Value,
     context: &Context<'_>,
@@ -342,6 +359,23 @@ fn evaluate_content_value(
         Value::Node(child) if child.type_value == "rule" => {
             expand_rule(child, context, errors, out)
         }
+        Value::Text(text) if crate::message::is_message(text) => {
+            match crate::message::resolve(&Value::Text(text.clone()), &context.locale, context) {
+                Ok(resolved) => {
+                    if let Err(diagnostic) = context.produce(1) {
+                        errors.push(diagnostic);
+                        return;
+                    }
+                    out.push(resolved);
+                }
+                Err(mut diagnostic) => {
+                    if diagnostic.path.is_empty() {
+                        diagnostic.path = context.path.clone();
+                    }
+                    errors.push(diagnostic);
+                }
+            }
+        }
         Value::Text(text) => match interpolate_values(text, context) {
             Ok(values) => {
                 if let Err(diagnostic) = context.produce(values.len()) {
@@ -353,7 +387,7 @@ fn evaluate_content_value(
             Err(diagnostic) => errors.push(diagnostic),
         },
         _ => {
-            evaluate_value(&mut value, context, &context.path, errors);
+            evaluate_value(&mut value, context, &context.path, None, errors);
             if let Err(diagnostic) = context.produce(1) {
                 errors.push(diagnostic);
                 return;
@@ -363,12 +397,49 @@ fn evaluate_content_value(
     }
 }
 
+/// Whether a value is a message expression to resolve: a message text, or a
+/// localized value carrying a message in one of its locales.
+pub(super) fn is_message_value(value: &Value) -> bool {
+    match value {
+        Value::Text(text) => crate::message::is_message(text),
+        Value::Localized(map) => map.values().any(|text| crate::message::is_message(text)),
+        _ => false,
+    }
+}
+
+/// Resolve a message value in the locale in scope; the selected text
+/// replaces the value as a [`Value::Text`], and a diagnostic names the path
+/// and slot of the value.
+fn resolve_message(
+    value: &mut Value,
+    context: &Context<'_>,
+    base_path: &str,
+    slot: Option<&str>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    match crate::message::resolve(value, &context.locale, context) {
+        Ok(resolved) => *value = resolved,
+        Err(mut diagnostic) => {
+            diagnostic.path = base_path.to_string();
+            if diagnostic.slot.is_none() {
+                diagnostic.slot = slot.map(str::to_string);
+            }
+            errors.push(diagnostic);
+        }
+    }
+}
+
 fn evaluate_value(
     value: &mut Value,
     context: &Context<'_>,
     base_path: &str,
+    slot: Option<&str>,
     errors: &mut Vec<Diagnostic>,
 ) {
+    if is_message_value(value) {
+        resolve_message(value, context, base_path, slot, errors);
+        return;
+    }
     match value {
         Value::Expression(text) => match expr::parse(text).and_then(|e| e.evaluate(context)) {
             Ok(result) => *value = result,
@@ -380,12 +451,12 @@ fn evaluate_value(
         },
         Value::List(items) => {
             for item in items {
-                evaluate_value(item, context, base_path, errors);
+                evaluate_value(item, context, base_path, slot, errors);
             }
         }
         Value::Map(map) => {
             for item in map.values_mut() {
-                evaluate_value(item, context, base_path, errors);
+                evaluate_value(item, context, base_path, slot, errors);
             }
         }
         Value::Node(child) => {
@@ -1447,6 +1518,144 @@ mod tests {
                 Value::Text("Clause".to_string()),
                 Value::Text("Clause".to_string())
             ]
+        );
+    }
+
+    fn node_slot<'a>(document: &'a Document, type_value: &str, slot: &str) -> &'a Value {
+        fn find<'a>(node: &'a Node, type_value: &str, slot: &str) -> Option<&'a Value> {
+            if node.type_value == type_value {
+                return node.slots.get(slot);
+            }
+            for value in &node.content {
+                if let Value::Node(child) = value {
+                    if let Some(found) = find(child, type_value, slot) {
+                        return Some(found);
+                    }
+                }
+            }
+            None
+        }
+        find(&document.root, type_value, slot).expect("the slot is in the evaluated graph")
+    }
+
+    #[test]
+    fn a_slot_message_is_resolved_in_the_locale_of_the_node() {
+        let document = document_from(
+            "{\ntype: demo.requirement\nobligation: normative\ntext: message(select(obligation) { normative: \"shall\", recommended: \"should\" })\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.requirement", "text"),
+            &Value::Text("shall".to_string())
+        );
+    }
+
+    #[test]
+    fn a_localized_message_resolves_the_entry_of_the_node_locale() {
+        let document = document_from(
+            "{\ntype: demo.section\nid: s1\nlocale: \"fr\"\ntitle: {\n  en: message(plural(1) { one: \"1 clause\", other: \"{n} clauses\" })\n  fr: message(plural(1) { one: \"1 article\", other: \"{n} articles\" })\n}\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.section", "title"),
+            &Value::Text("1 article".to_string())
+        );
+    }
+
+    #[test]
+    fn a_plural_message_substitutes_the_count_and_selects_the_category() {
+        let document = document_from(
+            "{\ntype: demo.section\nid: s1\ncount: 5\ntitle: message(plural(count) { one: \"1 clause\", other: \"{n} clauses\" })\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.section", "title"),
+            &Value::Text("5 clauses".to_string())
+        );
+        let japanese = document_from(
+            "{\ntype: demo.section\nid: s1\nlocale: \"ja\"\ntitle: message(plural(1) { one: \"1 clause\", other: \"{n} clauses\" })\n}\n",
+        );
+        let evaluated = evaluate(&japanese).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.section", "title"),
+            &Value::Text("1 clauses".to_string())
+        );
+    }
+
+    #[test]
+    fn a_message_inherits_the_locale_of_its_ancestor_and_the_document() {
+        let document = document_from(
+            "meta { locale: \"fr\" }\n\n{\ntype: demo.section\nid: s1\ntitle: {\n  en: message(plural(1) { one: \"1 clause\", other: \"{n} clauses\" })\n  fr: message(plural(1) { one: \"1 article\", other: \"{n} articles\" })\n}\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.section", "title"),
+            &Value::Text("1 article".to_string())
+        );
+        let nested = document_from(
+            "~~ Scope\ntype: demo.section\nlocale: fr\n\n{\ntype: demo.subsection\ntitle: {\n  en: message(plural(1) { one: \"1 clause\", other: \"{n} clauses\" })\n  fr: message(plural(1) { one: \"1 article\", other: \"{n} articles\" })\n}\n}\n",
+        );
+        let evaluated = evaluate(&nested).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.subsection", "title"),
+            &Value::Text("1 article".to_string())
+        );
+    }
+
+    #[test]
+    fn a_nested_message_resolves_in_the_selected_variant() {
+        let document = document_from(
+            "{\ntype: demo.section\nid: s1\nlocale: \"en\"\ncount: 5\nkind: five\ntitle: message(plural(count) { one: \"one clause\", other: message(select(kind) { five: \"five clauses\", other: \"{n} clauses\" }) })\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        assert_eq!(
+            node_slot(&evaluated, "demo.section", "title"),
+            &Value::Text("five clauses".to_string())
+        );
+    }
+
+    #[test]
+    fn a_message_in_content_is_resolved() {
+        let document = document_from(
+            "{\ntype: note\nmessage(plural(2) { one: \"1 clause\", other: \"{n} clauses\" })\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        let note = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(note.content, vec![Value::Text("2 clauses".to_string())]);
+    }
+
+    #[test]
+    fn a_plural_message_without_other_is_sg_type_002_at_the_slot() {
+        let document = document_from(
+            "{\ntype: demo.section\nid: s1\ntitle: message(plural(1) { one: \"1 clause\" })\n}\n",
+        );
+        let error = evaluate(&document).unwrap_err();
+        assert!(
+            error.iter().any(|diagnostic| {
+                diagnostic.code == "SG-Type-002"
+                    && diagnostic.slot.as_deref() == Some("other")
+                    && diagnostic.path == "document.#s1.title"
+            }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_message_is_sg_lex_003_at_the_slot() {
+        let document = document_from(
+            "{\ntype: demo.section\nid: s1\ntitle: message(plural(1) { one: \"1 clause\", other: \"clauses\" }\n}\n",
+        );
+        let error = evaluate(&document).unwrap_err();
+        assert!(
+            error.iter().any(|diagnostic| {
+                diagnostic.code == "SG-Lex-003"
+                    && diagnostic.slot.as_deref() == Some("title")
+                    && diagnostic.path == "document.#s1.title"
+            }),
+            "{error:?}"
         );
     }
 }

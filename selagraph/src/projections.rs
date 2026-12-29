@@ -2793,6 +2793,20 @@ models rice {
     }
 
     #[test]
+    fn the_html_projection_of_a_figure_without_alt_text_still_renders() {
+        let source = "{\ntype: figure\nid: fig-1\n\n! grain.png\n}\n";
+        let output =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document parses with its diagnostic");
+        assert!(output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-IO-005"));
+        let html = to_html(&output.document);
+        assert!(html.contains("<img src=\"grain.png\" alt=\"\">"), "{html}");
+    }
+
+    #[test]
     fn a_heading_level_is_the_section_depth_less_one() {
         let document = crate::parser::parse("~~ Scope\n\n~~~ Clause\n\n~~~~ Subclause\n\nBody.\n")
             .expect("the document parses");

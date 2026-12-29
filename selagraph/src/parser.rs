@@ -65,7 +65,8 @@ pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {
 /// [`Document`]; a path that cannot be resolved (`SG-Unresolved-003`,
 /// `SG-IO-001`, `SG-IO-002`), a model file that does not load
 /// (`SG-Lex-001`), and a typed node that violates the loaded vocabulary
-/// (`SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`) are diagnostics.
+/// (`SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`), and a media node
+/// without alternative text (`SG-IO-005`) are diagnostics.
 pub fn parse_with_base(source: &str, base: Option<&Path>) -> Result<Document, Vec<Diagnostic>> {
     let options = ParseOptions {
         base,
@@ -200,7 +201,7 @@ fn collect_use_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
     }
 }
 
-fn document_locale(root: &Node) -> String {
+pub(crate) fn document_locale(root: &Node) -> String {
     if let Some(locale) = &root.locale {
         return locale.clone();
     }
