@@ -285,6 +285,7 @@ fn value_json(value: &Value) -> Json {
         Value::Number(number) => serde_json::Number::from_f64(*number)
             .map(Json::Number)
             .unwrap_or(Json::Null),
+        Value::Quantity(quantity) => Json::String(quantity.render()),
         Value::Boolean(boolean) => Json::Bool(*boolean),
         Value::Nil => Json::Null,
         Value::Localized(map) => Json::Object(

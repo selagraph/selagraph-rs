@@ -111,7 +111,7 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
         failures: Vec::new(),
     };
     for case in &cases {
-        match run_case(case) {
+        match run_case(case, directory) {
             Ok(()) => report.passed += 1,
             Err(message) => {
                 report.failed += 1;
@@ -220,12 +220,12 @@ fn string_sequence(value: &Yaml, field: &str) -> Result<Vec<String>, String> {
     Ok(strings)
 }
 
-fn run_case(case: &Case) -> Result<(), String> {
+fn run_case(case: &Case, directory: &Path) -> Result<(), String> {
     match case.kind.as_str() {
-        "read" => check_read(case),
-        "diagnose" => check_diagnose(case),
-        "evaluate" => check_evaluate(case),
-        "project" => check_project(case),
+        "read" => check_read(case, directory),
+        "diagnose" => check_diagnose(case, directory),
+        "evaluate" => check_evaluate(case, directory),
+        "project" => check_project(case, directory),
         other => Err(format!("unknown case kind `{other}`")),
     }
 }
@@ -254,8 +254,21 @@ fn check_expect_keys(expect: &Mapping, allowed: &[&str], kind: &str) -> Result<(
     Ok(())
 }
 
-fn parse_document(source: &str) -> Result<Document, String> {
-    crate::parser::parse(source).map_err(|diagnostics| {
+/// The parse options of a case: the suite directory is the base of the
+/// document (model imports, schemas and collection members resolve relative
+/// to it), and the case names the modules and schema files the document
+/// loads.
+fn parse_options<'a>(case: &'a Case, directory: &'a Path) -> crate::parser::ParseOptions<'a> {
+    crate::parser::ParseOptions {
+        base: Some(directory),
+        modules: &case.modules,
+        schemas: &case.schemas,
+    }
+}
+
+fn parse_document(case: &Case, directory: &Path) -> Result<Document, String> {
+    let options = parse_options(case, directory);
+    crate::parser::parse_with_options(&case.input, &options).map_err(|diagnostics| {
         format!(
             "the document does not parse: {}",
             diagnostics_summary(&diagnostics)
@@ -278,20 +291,29 @@ fn diagnostic_codes(diagnostics: &[Diagnostic]) -> Vec<String> {
         .collect()
 }
 
-fn check_read(case: &Case) -> Result<(), String> {
+fn check_read(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
-    let document = parse_document(&case.input)?;
+    let document = parse_document(case, directory)?;
     check_read_expectation(&document, expect, "read")
 }
 
 fn check_read_expectation(document: &Document, expect: &Mapping, kind: &str) -> Result<(), String> {
-    if expect.contains_key("inlines") {
-        return Err("inlines comparison is not implemented".to_string());
-    }
     check_expect_keys(expect, READ_EXPECT_KEYS, kind)?;
-    let expected_node = expect
-        .get("node")
-        .ok_or_else(|| "the expectation names no node (`node` is missing)".to_string())?;
+    if let Some(expected_inlines) = expect.get("inlines") {
+        check_inlines(document, expected_inlines)?;
+    }
+    let Some(expected_node) = expect.get("node") else {
+        let names_fields = expect.keys().any(|key| {
+            matches!(
+                key.as_str(),
+                Some("title" | "depth" | "id" | "locale" | "slots")
+            )
+        });
+        if names_fields || !expect.contains_key("inlines") {
+            return Err("the expectation names no node (`node` is missing)".to_string());
+        }
+        return Ok(());
+    };
     let type_value = expected_node.as_str().ok_or_else(|| {
         format!(
             "expect.node: expected a string, got {}",
@@ -314,6 +336,71 @@ fn check_read_expectation(document: &Document, expect: &Mapping, kind: &str) -> 
     }
     if let Some(expected) = expect.get("slots") {
         check_slots(node, expected)?;
+    }
+    Ok(())
+}
+
+fn check_inlines(document: &Document, expected: &Yaml) -> Result<(), String> {
+    let sequence = expected.as_sequence().ok_or_else(|| {
+        format!(
+            "expect.inlines: expected a sequence, got {}",
+            describe_yaml(expected)
+        )
+    })?;
+    let actual = crate::inline::inlines(document);
+    if actual.len() != sequence.len() {
+        return Err(format!(
+            "inlines: expected {} inline constructs, got {}",
+            sequence.len(),
+            actual.len()
+        ));
+    }
+    for (index, (inline, expected_item)) in actual.iter().zip(sequence).enumerate() {
+        let mapping = expected_item.as_mapping().ok_or_else(|| {
+            format!(
+                "expect.inlines[{index}]: expected a mapping, got {}",
+                describe_yaml(expected_item)
+            )
+        })?;
+        for (key, value) in mapping {
+            let Some(key) = key.as_str() else {
+                return Err(format!(
+                    "expect.inlines[{index}]: key {} is not a string",
+                    describe_yaml(key)
+                ));
+            };
+            match key {
+                "type" => {
+                    let expected_type = value.as_str().ok_or_else(|| {
+                        format!(
+                            "expect.inlines[{index}].type: expected a string, got {}",
+                            describe_yaml(value)
+                        )
+                    })?;
+                    if inline.type_value != expected_type {
+                        return Err(format!(
+                            "inlines[{index}].type: expected {expected_type:?}, got {:?}",
+                            inline.type_value
+                        ));
+                    }
+                }
+                "content" => {
+                    let expected_content = value.as_str().ok_or_else(|| {
+                        format!(
+                            "expect.inlines[{index}].content: expected a string, got {}",
+                            describe_yaml(value)
+                        )
+                    })?;
+                    let actual_content = inline.content.as_deref().unwrap_or("");
+                    if actual_content != expected_content {
+                        return Err(format!(
+                            "inlines[{index}].content: expected {expected_content:?}, got {actual_content:?}"
+                        ));
+                    }
+                }
+                other => return Err(format!("unsupported inline expectation key `{other}`")),
+            }
+        }
     }
     Ok(())
 }
@@ -423,7 +510,7 @@ fn value_contains_text(value: &Value, needle: &str) -> bool {
     }
 }
 
-fn check_diagnose(case: &Case) -> Result<(), String> {
+fn check_diagnose(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
     check_expect_keys(expect, &["codes", "nodes", "preserved"], "diagnose")?;
     let codes_value = expect
@@ -431,8 +518,9 @@ fn check_diagnose(case: &Case) -> Result<(), String> {
         .ok_or_else(|| "expect.codes is required for a diagnose case".to_string())?;
     let expected_codes = string_sequence(codes_value, "expect.codes")?;
 
-    let (document, mut codes) = match crate::parser::parse(&case.input) {
-        Ok(document) => (Some(document), Vec::new()),
+    let options = parse_options(case, directory);
+    let (document, mut codes) = match crate::parser::parse_recovering(&case.input, &options) {
+        Ok(output) => (Some(output.document), diagnostic_codes(&output.diagnostics)),
         Err(diagnostics) => (None, diagnostic_codes(&diagnostics)),
     };
     if let (Some(expression), Some(document)) = (&case.expr, &document) {
@@ -482,14 +570,11 @@ fn check_diagnose(case: &Case) -> Result<(), String> {
     Ok(())
 }
 
-fn check_evaluate(case: &Case) -> Result<(), String> {
+fn check_evaluate(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
-    if expect.contains_key("values") {
-        return Err("interpolation values comparison is not implemented".to_string());
-    }
     if let Some(expression) = &case.expr {
         check_expect_keys(expect, &["value"], "evaluate")?;
-        let document = parse_document(&case.input)?;
+        let document = parse_document(case, directory)?;
         let value =
             crate::eval::evaluate_expression(&document, expression).map_err(|diagnostics| {
                 format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
@@ -498,9 +583,16 @@ fn check_evaluate(case: &Case) -> Result<(), String> {
             "expect.value is required for an evaluate case with `expr`".to_string()
         })?;
         compare_value(&value, expected).map_err(|message| format!("value: {message}"))
+    } else if let Some(expected_values) = expect.get("values") {
+        check_expect_keys(expect, &["values"], "evaluate")?;
+        let document = parse_document(case, directory)?;
+        let values = crate::eval::interpolation_values(&document).map_err(|diagnostics| {
+            format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
+        })?;
+        compare_interpolation_values(&values, expected_values)
     } else {
         check_expect_keys(expect, READ_EXPECT_KEYS, "evaluate")?;
-        let document = parse_document(&case.input)?;
+        let document = parse_document(case, directory)?;
         let evaluated = crate::eval::evaluate(&document).map_err(|diagnostics| {
             format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
         })?;
@@ -508,14 +600,45 @@ fn check_evaluate(case: &Case) -> Result<(), String> {
     }
 }
 
-fn check_project(case: &Case) -> Result<(), String> {
+fn compare_interpolation_values(actual: &[Value], expected: &Yaml) -> Result<(), String> {
+    let sequence = expected.as_sequence().ok_or_else(|| {
+        format!(
+            "expect.values: expected a sequence, got {}",
+            describe_yaml(expected)
+        )
+    })?;
+    if actual.len() != sequence.len() {
+        return Err(format!(
+            "values: expected {} values, got {}",
+            sequence.len(),
+            actual.len()
+        ));
+    }
+    for (index, (value, expected_value)) in actual.iter().zip(sequence).enumerate() {
+        match expected_value {
+            Yaml::String(text) => {
+                let rendered = crate::eval::render_value(value);
+                if &rendered != text {
+                    return Err(format!(
+                        "values[{index}]: expected {text:?}, got {rendered:?}"
+                    ));
+                }
+            }
+            other => compare_value(value, other)
+                .map_err(|message| format!("values[{index}]: {message}"))?,
+        }
+    }
+    Ok(())
+}
+
+fn check_project(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
     check_expect_keys(expect, &["text", "value"], "project")?;
     let target = case
         .target
         .as_deref()
         .ok_or_else(|| "a project case needs a `target`".to_string())?;
-    let document = parse_document(&case.input)?;
+    let document = parse_document(case, directory)?;
     let bytes = crate::projections::project(&document, target).map_err(|diagnostics| {
         format!(
             "projection to {target:?} failed: {}",
@@ -589,6 +712,11 @@ fn compare_value(actual: &Value, expected: &Yaml) -> Result<(), String> {
             Some(expected_number) if *number == expected_number => Ok(()),
             _ => Err(mismatch(expected, actual)),
         },
+        (Value::Quantity(quantity), Yaml::String(expected_text))
+            if quantity.render() == *expected_text =>
+        {
+            Ok(())
+        }
         (Value::Boolean(boolean), Yaml::Bool(expected_boolean)) if boolean == expected_boolean => {
             Ok(())
         }
@@ -682,6 +810,7 @@ fn describe_value(value: &Value) -> String {
     match value {
         Value::Text(text) => format!("{text:?}"),
         Value::Number(number) => describe_number(*number),
+        Value::Quantity(quantity) => format!("{:?}", quantity.render()),
         Value::Boolean(boolean) => boolean.to_string(),
         Value::Nil => "nil".to_string(),
         Value::Localized(map) => {
@@ -844,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inlines_expectation_fails_clearly() {
+    fn an_inlines_expectation_compares_inline_constructs() {
         let suite = TempSuite::new(
             "inlines",
             r#"cases:
@@ -861,12 +990,31 @@ mod tests {
 "#,
         );
         let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 1);
+    }
+
+    #[test]
+    fn an_inlines_expectation_that_differs_fails() {
+        let suite = TempSuite::new(
+            "inlines-mismatch",
+            r#"cases:
+  - id: core-1/inline/001
+    clause: core-1#inline-constructs
+    kind: read
+    input: |
+      The mass fraction of moisture{ type: footnote | determined as in ISO 712 }
+      shall not exceed 15 %.
+    expect:
+      inlines:
+        - type: footnote
+          content: determined as in ISO 7301
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
         assert_eq!(report.passed, 0);
         assert_eq!(report.failed, 1);
-        assert_eq!(
-            report.failures[0].message,
-            "inlines comparison is not implemented"
-        );
+        assert!(report.failures[0].message.contains("inlines[0].content"));
     }
 
     #[test]

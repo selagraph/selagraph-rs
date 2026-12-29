@@ -17,6 +17,34 @@ use serde_json::Value as Json;
 
 use crate::core::{Diagnostic, Document, Node, Value};
 
+/// The options of a parse entry point.
+///
+/// The built-in modules the engine ships with ([`crate::modules`]) are
+/// selected by name: a module named in `modules` is loaded for the document
+/// beyond the modules its own `use` declarations name. `schemas` names the
+/// schema files the document declares, relative to `base`; a data block that
+/// names a schema the document does not declare is `SG-Schema-003`.
+#[derive(Debug, Clone, Default)]
+pub struct ParseOptions<'a> {
+    /// The directory of the document: model imports, schemas and collection
+    /// members resolve relative to it.
+    pub base: Option<&'a Path>,
+    /// The built-in modules loaded for the document.
+    pub modules: &'a [String],
+    /// The schema files the document declares, relative to `base`.
+    pub schemas: &'a [String],
+}
+
+/// The result of reading a document: the model graph and the diagnostics the
+/// reader recovered from (R7, *Error recovery*).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParseOutput {
+    /// The model graph the reader built.
+    pub document: Document,
+    /// The diagnostics the reader reported, in document order.
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 /// Parse a Selagraph document into its model graph.
 ///
 /// Every construct the reader could not read is a diagnostic with a stable
@@ -39,6 +67,37 @@ pub fn parse(source: &str) -> Result<Document, Vec<Diagnostic>> {
 /// (`SG-Lex-001`), and a typed node that violates the loaded vocabulary
 /// (`SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`) are diagnostics.
 pub fn parse_with_base(source: &str, base: Option<&Path>) -> Result<Document, Vec<Diagnostic>> {
+    let options = ParseOptions {
+        base,
+        ..ParseOptions::default()
+    };
+    parse_with_options(source, &options)
+}
+
+/// Parse a document with the modules and schemas the options select.
+pub fn parse_with_options(
+    source: &str,
+    options: &ParseOptions<'_>,
+) -> Result<Document, Vec<Diagnostic>> {
+    let output = parse_recovering(source, options)?;
+    if output.diagnostics.is_empty() {
+        Ok(output.document)
+    } else {
+        Err(output.diagnostics)
+    }
+}
+
+/// Parse a document and return both the model graph and the diagnostics.
+///
+/// Recovery continues at the construct boundaries R7 names: a heading whose
+/// depth is outside two to six tildes is reported as `SG-Lex-008` and read as
+/// a section, an unclosed brace block is reported as `SG-Lex-002` with its
+/// text preserved in the graph, and validation, schema and collection
+/// diagnostics are reported alongside the document they belong to.
+pub fn parse_recovering(
+    source: &str,
+    options: &ParseOptions<'_>,
+) -> Result<ParseOutput, Vec<Diagnostic>> {
     let rejected = edition_four_forms(source);
     if !rejected.is_empty() {
         return Err(rejected);
@@ -48,27 +107,158 @@ pub fn parse_with_base(source: &str, base: Option<&Path>) -> Result<Document, Ve
             "the grammar artifact does not load: {message}"
         ))]
     })?;
-    let shape = artifact.parse_shape("document", source).map_err(|error| {
-        if let Some(line) = unclosed_brace_line(source) {
-            vec![Diagnostic {
+    let mut diagnostics = Vec::new();
+    let shape = match artifact.parse_shape("document", source) {
+        Ok(shape) => shape,
+        Err(error) => {
+            let Some((line, unclosed)) = unclosed_braces(source) else {
+                return Err(vec![syntax_diagnostic(&error)]);
+            };
+            diagnostics.push(Diagnostic {
                 code: "SG-Lex-002".to_string(),
                 path: String::new(),
                 slot: None,
                 value: None,
                 message: format!("line {line}: a brace block is opened and not closed"),
-            }]
-        } else {
-            vec![syntax_diagnostic(&error)]
+            });
+            let mut recovered = source.to_string();
+            if !recovered.ends_with('\n') {
+                recovered.push('\n');
+            }
+            for _ in 0..unclosed {
+                recovered.push_str("}\n");
+            }
+            match artifact.parse_shape("document", &recovered) {
+                Ok(shape) => shape,
+                Err(recovered_error) => {
+                    if let Ok(shape) = artifact.parse_shape_recovering("document", &recovered) {
+                        shape
+                    } else {
+                        return Err(vec![syntax_diagnostic(&recovered_error)]);
+                    }
+                }
+            }
         }
-    })?;
-    let mut document = build_document(&shape);
-    let mut diagnostics = Vec::new();
-    document.vocabulary = crate::lml::load_imports(&document.root, base, &mut diagnostics);
+    };
+    let mut document = build_document(&shape, &mut diagnostics);
+    let mut vocabulary = crate::lml::load_imports(&document.root, options.base, &mut diagnostics);
+    let library = crate::modules::ModuleLibrary::builtin();
+    let active = active_modules(&library, &document.root, options.modules);
+    for module in active.modules() {
+        if let Some(schema) = &module.schema {
+            vocabulary
+                .modules
+                .insert(module.name.clone(), schema.clone());
+        }
+    }
+    document.vocabulary = vocabulary;
+    crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
+    let locale = document_locale(&document.root);
+    resolve_titles(&mut document.root, &active, &locale);
     crate::lml::validate(&document, &mut diagnostics);
-    if diagnostics.is_empty() {
-        Ok(document)
-    } else {
-        Err(diagnostics)
+    crate::collection::validate(&document, options.base, &mut diagnostics);
+    Ok(ParseOutput {
+        document,
+        diagnostics,
+    })
+}
+
+/// The modules active for a document: the ones the options select and the
+/// built-in modules the document's `use` declarations name without a path.
+fn active_modules(
+    library: &crate::modules::ModuleLibrary,
+    root: &Node,
+    selected: &[String],
+) -> crate::modules::ModuleLibrary {
+    let mut active = library.select(selected);
+    let mut uses = Vec::new();
+    collect_use_nodes(root, &mut uses);
+    for node in uses {
+        let Some(Value::Text(text)) = node.content.first() else {
+            continue;
+        };
+        let Some(statement) = crate::lml::parse_use_statement(text) else {
+            continue;
+        };
+        if statement.from.is_none() && library.has_module(&statement.module) {
+            active.extend(&library.select(&[statement.module]));
+        }
+    }
+    active
+}
+
+fn collect_use_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            if child.type_value == "use" {
+                out.push(child);
+            }
+            collect_use_nodes(child, out);
+        }
+    }
+}
+
+fn document_locale(root: &Node) -> String {
+    if let Some(locale) = &root.locale {
+        return locale.clone();
+    }
+    for value in root.content.iter().chain(root.slots.values()) {
+        if let Value::Node(child) = value {
+            if child.type_value == "meta" {
+                if let Some(locale) = &child.locale {
+                    return locale.clone();
+                }
+            }
+        }
+    }
+    "en".to_string()
+}
+
+/// Resolve a `title-from` slot to the title of the named region in the locale
+/// of the node (Core I, *Title delegation to a region*); a literal title
+/// stays the override.
+fn resolve_titles(node: &mut Node, library: &crate::modules::ModuleLibrary, document_locale: &str) {
+    if !node.slots.contains_key("title") {
+        let region = match node.slots.get("title-from") {
+            Some(Value::Text(region)) => Some(region.trim().to_string()),
+            _ => None,
+        };
+        if let Some(region) = region {
+            let locale = node
+                .locale
+                .clone()
+                .unwrap_or_else(|| document_locale.to_string());
+            if let Some(title) = library.region_title(&region, &locale) {
+                node.slots.insert("title".to_string(), Value::Text(title));
+            }
+        }
+    }
+    for value in node.slots.values_mut() {
+        resolve_titles_in_value(value, library, document_locale);
+    }
+    for value in node.content.iter_mut() {
+        resolve_titles_in_value(value, library, document_locale);
+    }
+}
+
+fn resolve_titles_in_value(
+    value: &mut Value,
+    library: &crate::modules::ModuleLibrary,
+    document_locale: &str,
+) {
+    match value {
+        Value::Node(child) => resolve_titles(child, library, document_locale),
+        Value::List(items) => {
+            for item in items {
+                resolve_titles_in_value(item, library, document_locale);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values_mut() {
+                resolve_titles_in_value(item, library, document_locale);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -82,9 +272,9 @@ fn diagnostic(message: impl Into<String>) -> Diagnostic {
     }
 }
 
-/// The line of an unclosed brace block, where the source opens more braces
-/// than it closes outside code fences and strings (R3, SG-Lex-002).
-fn unclosed_brace_line(source: &str) -> Option<usize> {
+/// The line of the outermost unclosed brace block and the number of braces
+/// left open outside code fences and strings (R3, SG-Lex-002).
+fn unclosed_braces(source: &str) -> Option<(usize, usize)> {
     let mut depth = 0usize;
     let mut opened_at = 0usize;
     let mut in_fence = false;
@@ -116,7 +306,7 @@ fn unclosed_brace_line(source: &str) -> Option<usize> {
             }
         }
     }
-    (depth > 0).then_some(opened_at)
+    (depth > 0).then_some((opened_at, depth))
 }
 
 fn syntax_diagnostic(error: &parsanol::parg::PargError) -> Diagnostic {
@@ -268,6 +458,8 @@ enum Item {
     },
     BadHeading {
         indent: usize,
+        depth: usize,
+        title: Option<String>,
     },
     Anchor {
         id: String,
@@ -329,7 +521,7 @@ impl Item {
     fn indent(&self) -> Option<usize> {
         match self {
             Item::Heading { indent, .. }
-            | Item::BadHeading { indent }
+            | Item::BadHeading { indent, .. }
             | Item::Declaration { indent, .. }
             | Item::Paragraph { indent, .. }
             | Item::BraceBlock { indent, .. }
@@ -396,6 +588,8 @@ fn parse_item(value: &Json) -> Option<Item> {
         },
         "bad_heading" => Item::BadHeading {
             indent: field_indent(fields),
+            depth: field_text(fields, "depth")?.chars().count(),
+            title: field_text(fields, "title").map(|title| title.trim().to_string()),
         },
         "anchor" => Item::Anchor {
             id: field_text(fields, "id")?.trim().to_string(),
@@ -477,11 +671,11 @@ fn parse_item(value: &Json) -> Option<Item> {
     Some(item)
 }
 
-fn build_document(shape: &Json) -> Document {
+fn build_document(shape: &Json, diagnostics: &mut Vec<Diagnostic>) -> Document {
     let items = parse_items(shape.get("body"));
     let mut root = Node::new("document");
     let style = document_style(&items);
-    fill(&mut root, &items, style);
+    fill(&mut root, &items, style, diagnostics);
     Document {
         root,
         vocabulary: crate::lml::Vocabulary::default(),
@@ -518,7 +712,7 @@ fn document_style(items: &[Item]) -> Nesting {
     style
 }
 
-fn fill(node: &mut Node, items: &[Item], style: Nesting) {
+fn fill(node: &mut Node, items: &[Item], style: Nesting, diagnostics: &mut Vec<Diagnostic>) {
     let mut index = 0usize;
     let mut paragraph_open = false;
     let mut pending_anchor: Option<String> = None;
@@ -540,9 +734,18 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                     .insert("title".to_string(), Value::Text(title.clone()));
                 index += 1;
             }
-            Item::Heading { .. } => {
+            Item::Heading { .. } | Item::BadHeading { .. } => {
+                if matches!(&items[index], Item::BadHeading { .. }) {
+                    diagnostics.push(Diagnostic {
+                        code: "SG-Lex-008".to_string(),
+                        path: String::new(),
+                        slot: None,
+                        value: None,
+                        message: "a heading has a depth outside two to six tildes".to_string(),
+                    });
+                }
                 let end = section_end(items, index, style);
-                let mut section = build_section(&items[index..end], style);
+                let mut section = build_section(&items[index..end], style, diagnostics);
                 if section.id.is_none() {
                     section.id = pending_anchor.take();
                 }
@@ -550,14 +753,11 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                 paragraph_open = false;
                 index = end;
             }
-            Item::BadHeading { .. } => {
-                index += 1;
-            }
             Item::Declaration { indent, key, value } => {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     if let Some((run, next)) = indented_run(items, index, *indent) {
-                        let nested = build_opened(key, run, style);
+                        let nested = build_opened(key, run, style, diagnostics);
                         attach_slot(node, key, nested);
                         index = next;
                         continue;
@@ -576,8 +776,8 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                 };
                 match key.as_str() {
                     "type" => node.type_value = trimmed.to_string(),
-                    "id" => node.id = Some(trimmed.to_string()),
-                    "locale" => node.locale = Some(trimmed.to_string()),
+                    "id" => node.id = Some(declaration_name(trimmed)),
+                    "locale" => node.locale = Some(declaration_name(trimmed)),
                     "nesting" => {}
                     _ => insert_slot(node, key, value),
                 }
@@ -598,17 +798,23 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
             }
             Item::BraceBlock { body, .. } => {
                 let mut child = Node::new("block");
-                fill(&mut child, body, style);
+                fill(&mut child, body, style, diagnostics);
                 node.content.push(Value::Node(Box::new(child)));
                 paragraph_open = false;
                 index += 1;
             }
             Item::OneLineBlock { body, .. } => {
-                match interpolation_line(body) {
-                    Some(text) => node.content.push(Value::Text(text)),
-                    None => {
-                        let child = build_one_line_block(body);
-                        node.content.push(Value::Node(Box::new(child)));
+                if node.slots.contains_key("format") {
+                    // The content line of a data block: keep the raw data
+                    // (`{ … }` included) for the data reader.
+                    node.content.push(Value::Text(format!("{{{body}}}")));
+                } else {
+                    match interpolation_line(body) {
+                        Some(text) => node.content.push(Value::Text(text)),
+                        None => {
+                            let child = build_one_line_block(body);
+                            node.content.push(Value::Node(Box::new(child)));
+                        }
                     }
                 }
                 paragraph_open = false;
@@ -619,7 +825,7 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
                     index += 1;
                     continue;
                 }
-                let child = build_group(head, body, style);
+                let child = build_group(head, body, style, diagnostics);
                 attach_group(node, head, child);
                 paragraph_open = false;
                 index += 1;
@@ -675,20 +881,21 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting) {
 
 fn section_end(items: &[Item], start: usize, style: Nesting) -> usize {
     let (depth, base_indent) = match &items[start] {
-        Item::Heading { depth, indent, .. } => (*depth, *indent),
+        Item::Heading { depth, indent, .. } | Item::BadHeading { depth, indent, .. } => {
+            (*depth, *indent)
+        }
         _ => return start + 1,
     };
     let mut index = start + 1;
     while index < items.len() {
         match &items[index] {
             Item::Blank | Item::Comment => index += 1,
-            Item::Heading { depth: nested, .. } => {
+            Item::Heading { depth: nested, .. } | Item::BadHeading { depth: nested, .. } => {
                 if *nested <= depth {
                     break;
                 }
                 index += 1;
             }
-            Item::BadHeading { .. } => index += 1,
             other => {
                 if style == Nesting::Indentation {
                     if let Some(indent) = other.indent() {
@@ -704,14 +911,18 @@ fn section_end(items: &[Item], start: usize, style: Nesting) -> usize {
     index
 }
 
-fn build_section(slice: &[Item], style: Nesting) -> Node {
+fn build_section(slice: &[Item], style: Nesting, diagnostics: &mut Vec<Diagnostic>) -> Node {
     let (depth, title) = match &slice[0] {
-        Item::Heading { depth, title, .. } => (*depth, title.clone()),
+        Item::Heading { depth, title, .. } | Item::BadHeading { depth, title, .. } => {
+            (*depth, title.clone())
+        }
         _ => (2, None),
     };
     let mut node = Node::new("section");
     if let Some(title) = title {
-        node.slots.insert("title".to_string(), Value::Text(title));
+        if !title.is_empty() {
+            node.slots.insert("title".to_string(), Value::Text(title));
+        }
     }
     node.slots
         .insert("depth".to_string(), Value::Number(depth as f64));
@@ -724,15 +935,24 @@ fn build_section(slice: &[Item], style: Nesting) -> Node {
             break;
         }
     }
-    fill(&mut node, &slice[index..], style);
+    fill(&mut node, &slice[index..], style, diagnostics);
     node
+}
+
+/// The text of a structural declaration (`id`, `locale`): a quoted string is
+/// unquoted, a phrase stays as written.
+fn declaration_name(raw: &str) -> String {
+    match parse_value(raw) {
+        Value::Text(text) => text,
+        _ => raw.trim().to_string(),
+    }
 }
 
 fn attach_declaration(node: &mut Node, key: &str, value: &str) {
     match key {
         "type" => node.type_value = value.to_string(),
-        "id" => node.id = Some(value.to_string()),
-        "locale" => node.locale = Some(value.to_string()),
+        "id" => node.id = Some(declaration_name(value)),
+        "locale" => node.locale = Some(declaration_name(value)),
         "nesting" => {}
         _ => {
             let parsed = parse_value(value);
@@ -820,9 +1040,14 @@ fn indented_run(items: &[Item], index: usize, indent: usize) -> Option<(&[Item],
     }
 }
 
-fn build_opened(key: &str, run: &[Item], style: Nesting) -> Value {
+fn build_opened(
+    key: &str,
+    run: &[Item],
+    style: Nesting,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Value {
     let mut child = Node::new(key);
-    fill(&mut child, run, style);
+    fill(&mut child, run, style, diagnostics);
     Value::Node(Box::new(child))
 }
 
@@ -1051,13 +1276,18 @@ fn build_one_line_group(head: &str, body: &str) -> Node {
     node
 }
 
-fn build_group(head: &str, items: &[Item], style: Nesting) -> Node {
+fn build_group(
+    head: &str,
+    items: &[Item],
+    style: Nesting,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Node {
     let mut node = Node::new(head.split_whitespace().next().unwrap_or("group"));
     if !is_dotted_name(head) {
         node.slots
             .insert("head".to_string(), Value::Text(head.to_string()));
     }
-    fill(&mut node, items, style);
+    fill(&mut node, items, style, diagnostics);
     node
 }
 

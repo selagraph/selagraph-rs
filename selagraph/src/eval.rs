@@ -59,6 +59,120 @@ pub fn evaluate_expression(
         .map_err(|diagnostic| vec![diagnostic])
 }
 
+/// The values of the document's interpolations (`{ expr }`), in document
+/// order (Core I, *Interpolation*).
+///
+/// The document's `let` bindings are in scope and each interpolation is
+/// evaluated with its enclosing node as `this`, as [`evaluate`] does; the
+/// values are returned as evaluated, before rendering into the surrounding
+/// text.
+pub fn interpolation_values(document: &Document) -> Result<Vec<Value>, Vec<Diagnostic>> {
+    let context = context_for(document).map_err(|diagnostic| vec![diagnostic])?;
+    let context = Context {
+        this: None,
+        ..context
+    };
+    let mut values = Vec::new();
+    let mut errors = Vec::new();
+    collect_interpolations_in_node(&document.root, &context, &mut values, &mut errors);
+    if errors.is_empty() {
+        Ok(values)
+    } else {
+        Err(errors)
+    }
+}
+
+fn collect_interpolations_in_node(
+    node: &Node,
+    context: &Context<'_>,
+    values: &mut Vec<Value>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    if matches!(node.type_value.as_str(), "template" | "view") {
+        return;
+    }
+    let node_context = Context {
+        document: context.document,
+        this: Some(Value::Node(Box::new(node.clone()))),
+        parent: context.this.clone(),
+        bindings: context.bindings.clone(),
+        templates: context.templates.clone(),
+        depth: context.depth,
+    };
+    for value in node.slots.values() {
+        collect_interpolations_in_value(value, &node_context, values, errors);
+    }
+    for value in &node.content {
+        collect_interpolations_in_value(value, &node_context, values, errors);
+    }
+}
+
+fn collect_interpolations_in_value(
+    value: &Value,
+    context: &Context<'_>,
+    values: &mut Vec<Value>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    match value {
+        Value::Text(text) => collect_text_interpolations(text, context, values, errors),
+        Value::Node(child) => collect_interpolations_in_node(child, context, values, errors),
+        Value::List(items) => {
+            for item in items {
+                collect_interpolations_in_value(item, context, values, errors);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_interpolations_in_value(item, context, values, errors);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_text_interpolations(
+    text: &str,
+    context: &Context<'_>,
+    values: &mut Vec<Value>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    if !text.contains('{') {
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '\\' && index + 1 < chars.len() {
+            index += 2;
+            continue;
+        }
+        if character != '{' {
+            index += 1;
+            continue;
+        }
+        let Some(end) = matching_brace(&chars, index) else {
+            errors.push(Diagnostic {
+                code: "SG-Lex-004".to_string(),
+                path: String::new(),
+                slot: None,
+                value: None,
+                message: "a brace span is opened and not closed".to_string(),
+            });
+            return;
+        };
+        let inner: String = chars[index + 1..end].iter().collect();
+        let trimmed = inner.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("type:") && !is_annotation_entry(trimmed) {
+            match expr::parse(trimmed).and_then(|expression| expression.evaluate(context)) {
+                Ok(value) => values.push(value),
+                Err(diagnostic) => errors.push(diagnostic),
+            }
+        }
+        index = end + 1;
+    }
+}
+
 /// The evaluation context of a document: the document root in scope and its
 /// `let` bindings, evaluated in document order.
 fn context_for(document: &Document) -> Result<Context<'_>, Diagnostic> {
@@ -539,6 +653,7 @@ pub fn render_value(value: &Value) -> String {
                 format!("{number}")
             }
         }
+        Value::Quantity(quantity) => quantity.render(),
         Value::Boolean(boolean) => boolean.to_string(),
         Value::Nil => String::new(),
         Value::List(items) => items
@@ -584,7 +699,7 @@ fn node_text(node: &Node) -> String {
 fn node_part_text(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => Some(text.clone()),
-        Value::Number(_) | Value::Boolean(_) => Some(render_value(value)),
+        Value::Number(_) | Value::Quantity(_) | Value::Boolean(_) => Some(render_value(value)),
         Value::List(items) => {
             let parts: Vec<String> = items.iter().filter_map(node_part_text).collect();
             (!parts.is_empty()).then(|| parts.join(" "))

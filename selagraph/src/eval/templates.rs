@@ -646,9 +646,12 @@ fn uses_binding(expression: &expr::Expr, context: &Context<'_>) -> bool {
     use expr::Expr;
     match expression {
         Expr::Name(name) => context.bindings.contains_key(name),
-        Expr::Number(_) | Expr::Text(_) | Expr::Boolean(_) | Expr::Nil | Expr::Reference(_) => {
-            false
-        }
+        Expr::Number(_)
+        | Expr::Quantity(_)
+        | Expr::Text(_)
+        | Expr::Boolean(_)
+        | Expr::Nil
+        | Expr::Reference(_) => false,
         Expr::List(items) => items.iter().any(|item| uses_binding(item, context)),
         Expr::Step { target, .. } => uses_binding(target, context),
         Expr::Index { target, index } => {
