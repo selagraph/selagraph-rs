@@ -15,6 +15,8 @@
 //! - [`conformance`] — runs the conformance suite.
 //! - [`grammar`] — the PARG grammar source and its sealed artifact.
 //! - [`parser`] — reads a document through the sealed grammar artifact.
+//! - [`cache`] — the vocabulary cache: imported model schemas loaded once and
+//!   reused while the document's imports and model files are unchanged.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
 //! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
 //! - [`registry`] — the model registry and the lockfile (Extension 1, *The
@@ -48,6 +50,7 @@
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod cache;
 pub mod canonical;
 pub mod change;
 pub mod check;

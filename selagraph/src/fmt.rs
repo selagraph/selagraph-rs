@@ -105,7 +105,14 @@ enum Kind {
     Paragraph,
 }
 
-fn format_text(source: &str) -> String {
+/// The canonical text of a source that has already parsed: the text pass of
+/// [`format()`] without its parse gate.
+///
+/// The caller is responsible for the parse: [`format_with_base`] parses the
+/// source first so a document with diagnostics returns them, while a caller
+/// that already holds the parse result (the language server's document cache)
+/// formats without parsing again.
+pub fn format_text(source: &str) -> String {
     let lines: Vec<&str> = source
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))

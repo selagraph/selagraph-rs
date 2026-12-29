@@ -29,7 +29,7 @@
 //! entry: a mismatch is `SG-Model-002` and the model is not loaded.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
@@ -690,16 +690,72 @@ fn take_quoted(text: &str) -> Option<(String, &str)> {
 /// a mismatch with the lock entry's checksum is `SG-Model-002` and the model
 /// is not loaded. The path of a `use` with a suffix other than `.lml` or
 /// `.selm` is left to the model layer.
+///
+/// The load goes through the engine's vocabulary cache ([`crate::cache`]): a
+/// document whose `use` set, lockfile and model files are unchanged reuses the
+/// vocabulary without reading the model files again.
 pub fn load_imports(
     root: &Node,
     base: Option<&Path>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vocabulary {
+    crate::cache::load_imports(root, base, diagnostics)
+}
+
+/// The result of loading a document's imports without the vocabulary cache.
+pub(crate) struct ImportLoad {
+    /// The vocabulary of the loaded modules.
+    pub vocabulary: Vocabulary,
+    /// The diagnostics of resolving and loading the imports, including a
+    /// malformed lockfile.
+    pub diagnostics: Vec<Diagnostic>,
+    /// The model files the load consulted — the resolved model files and the
+    /// expected paths of `use` declarations whose model did not resolve — so
+    /// a change to any of them invalidates a cached vocabulary.
+    pub files: Vec<PathBuf>,
+    /// How many model files were resolved, read and loaded.
+    pub model_loads: u64,
+    /// Whether the result depends only on the `use` set, the lockfile and
+    /// `files`; `false` when a named import may resolve through the mutable
+    /// model registry.
+    pub cacheable: bool,
+}
+
+/// Load the model schemas the `use` statements name, reading every model file,
+/// and report which files the result depends on.
+pub(crate) fn load_imports_uncached(
+    statements: &[UseStatement],
+    base: Option<&Path>,
+) -> ImportLoad {
     let mut vocabulary = Vocabulary::default();
-    let lock = crate::registry::read_lockfile_for(base, diagnostics);
-    for statement in collect_use_statements(root) {
-        match crate::registry::resolve_import(&statement, base, &lock) {
+    let mut diagnostics = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut model_loads = 0u64;
+    let mut cacheable = true;
+    let lock = crate::registry::read_lockfile_for(base, &mut diagnostics);
+    let registry = crate::registry::registry_dir();
+    let builtin = crate::modules::ModuleLibrary::builtin();
+    for statement in statements {
+        watch_import(
+            statement,
+            base,
+            &lock,
+            registry.as_deref(),
+            &builtin,
+            &mut files,
+            &mut cacheable,
+        );
+        match crate::registry::resolve_import_with_registry(
+            statement,
+            base,
+            &lock,
+            registry.as_deref(),
+        ) {
             Ok(crate::registry::ImportResolution::Resolved(resolved)) => {
+                model_loads += 1;
+                if !files.contains(&resolved.path) {
+                    files.push(resolved.path.clone());
+                }
                 match load_module(&statement.module, &resolved.location, &resolved.bytes) {
                     Ok(module) => {
                         vocabulary.modules.insert(statement.module.clone(), module);
@@ -711,7 +767,50 @@ pub fn load_imports(
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
     }
-    vocabulary
+    ImportLoad {
+        vocabulary,
+        diagnostics,
+        files,
+        model_loads,
+        cacheable,
+    }
+}
+
+/// Record the file path a `use` statement depends on, even where the file is
+/// missing so its creation invalidates the cache, and mark the load uncacheable
+/// where a named import may resolve through the model registry.
+fn watch_import(
+    statement: &UseStatement,
+    base: Option<&Path>,
+    lock: &BTreeMap<String, crate::registry::LockEntry>,
+    registry: Option<&Path>,
+    builtin: &crate::modules::ModuleLibrary,
+    files: &mut Vec<PathBuf>,
+    cacheable: &mut bool,
+) {
+    if let Some(from) = statement.from.as_deref() {
+        if is_model_path(from) {
+            if let Some(path) = crate::registry::from_path(from, base) {
+                if !files.contains(&path) {
+                    files.push(path);
+                }
+            }
+        }
+        return;
+    }
+    if builtin.has_module(&statement.module) {
+        return;
+    }
+    if registry.is_some() {
+        *cacheable = false;
+        return;
+    }
+    if let Some(entry) = lock.get(&statement.module) {
+        let path = crate::registry::model_path(&entry.location, base);
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    }
 }
 
 /// The `use` statements a document declares, in document order.
