@@ -60,12 +60,16 @@ pub enum Expr {
         /// The predicate.
         predicate: Box<Expr>,
     },
-    /// A call: `callee(args)`.
+    /// A call: `callee(args)`, with the brace body of a template call where
+    /// one is supplied (`callout("warning") { … }`; Extension 4, *Block
+    /// parameters*).
     Call {
         /// The callee.
         callee: Box<Expr>,
         /// The arguments.
         args: Vec<Argument>,
+        /// The content of the block parameter, where the call supplies one.
+        block: Option<String>,
     },
     /// A unary operation: `-x` or `not x`.
     Unary {
@@ -765,6 +769,19 @@ fn lex_text(chars: &[char], start: usize) -> Result<(String, usize), Diagnostic>
 
 /// Parse an expression.
 pub fn parse(text: &str) -> Result<Expr, Diagnostic> {
+    if let Some((call_text, block)) = split_call_block(text) {
+        if let Ok(mut expression) = parse_tokens(call_text) {
+            if let Expr::Call { block: slot, .. } = &mut expression {
+                *slot = Some(block);
+                return Ok(expression);
+            }
+        }
+    }
+    parse_tokens(text)
+}
+
+/// Parse an expression's tokens, without a trailing block body.
+fn parse_tokens(text: &str) -> Result<Expr, Diagnostic> {
     let mut parser = Parser {
         tokens: lex(text)?,
         position: 0,
@@ -777,6 +794,94 @@ pub fn parse(text: &str) -> Result<Expr, Diagnostic> {
         ));
     }
     Ok(expression)
+}
+
+/// Split a template call's trailing brace body off the expression text:
+/// `callout("warning") { Do not exceed the stated dose. }` splits into the
+/// call text and the content of the block parameter. A brace at the top
+/// level that follows a closing parenthesis and runs to the end of the text
+/// is a block body; anything else (`match kind { … }`) is left to the
+/// expression parser.
+fn split_call_block(text: &str) -> Option<(&str, String)> {
+    let bytes = text.as_bytes();
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b'(' => parens += 1,
+            b')' => parens = parens.saturating_sub(1),
+            b'[' => brackets += 1,
+            b']' => brackets = brackets.saturating_sub(1),
+            b'{' if parens == 0 && brackets == 0 => {
+                let previous = bytes[..index]
+                    .iter()
+                    .rev()
+                    .find(|candidate| !candidate.is_ascii_whitespace())
+                    .copied();
+                if previous != Some(b')') {
+                    index += 1;
+                    continue;
+                }
+                let end = matching_brace_bytes(bytes, index)?;
+                if !text[end + 1..].trim().is_empty() {
+                    return None;
+                }
+                let body = text[index + 1..end].trim().to_string();
+                return Some((&text[..index], body));
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The index of the `}` matching the `{` at `start`, respecting quotes and
+/// nested braces.
+fn matching_brace_bytes(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (offset, &byte) in bytes[start..].iter().enumerate() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_quotes = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(start + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 struct Parser {
@@ -1018,6 +1123,7 @@ impl Parser {
                                     name,
                                 }),
                                 args,
+                                block: None,
                             };
                         } else {
                             value = Expr::Step {
@@ -1079,6 +1185,7 @@ impl Parser {
                     Ok(Expr::Call {
                         callee: Box::new(Expr::Name(name)),
                         args,
+                        block: None,
                     })
                 } else {
                     Ok(Expr::Name(name))
@@ -1284,7 +1391,11 @@ impl Expr {
             Expr::Predicate { target, predicate } | Expr::Where { target, predicate } => {
                 filter(target, predicate, context)
             }
-            Expr::Call { callee, args } => {
+            Expr::Call {
+                callee,
+                args,
+                block,
+            } => {
                 if let Expr::Name(name) = callee.as_ref() {
                     let has_lambda = args
                         .iter()
@@ -1313,7 +1424,20 @@ impl Expr {
                 match callee.as_ref() {
                     Expr::Name(name) => {
                         if let Some(template) = context.templates.template(name) {
-                            templates::call_template(template, args, &values, context)
+                            templates::call_template(
+                                template,
+                                args,
+                                &values,
+                                context,
+                                block.as_deref(),
+                            )
+                        } else if block.is_some() {
+                            Err(diagnostic(
+                                "SG-Type-011",
+                                format!(
+                                    "`{name}` is not a template: only a template takes a block parameter"
+                                ),
+                            ))
                         } else {
                             apply_function(name, &values, context)
                         }
@@ -1637,7 +1761,10 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
         }
     });
     for found in context.document.vocabulary.type_values() {
-        if found.starts_with(&prefix) && seen.insert(found.clone()) {
+        if (found.starts_with(&prefix)
+            || (found != *type_value && context.document.vocabulary.is_subtype(&found, type_value)))
+            && seen.insert(found.clone())
+        {
             subtypes.push(Value::Text(found));
         }
     }
@@ -1775,8 +1902,15 @@ fn evaluate_binary(
             let Value::Text(left_type) = left else {
                 return Err(diagnostic("SG-Eval-005", "`<:` tests a type value"));
             };
-            let matched =
-                left_type == right_name || left_type.starts_with(&format!("{right_name}."));
+            let vocabulary = &context.document.vocabulary;
+            let matched = left_type == right_name
+                || left_type.starts_with(&format!("{right_name}."))
+                || vocabulary.is_subtype(&left_type, &right_name)
+                || left_type.split_once('.').is_some_and(|(module, _)| {
+                    vocabulary
+                        .resolve_type_name(module, &right_name)
+                        .is_some_and(|expected| vocabulary.is_subtype(&left_type, &expected))
+                });
             Ok(Value::Boolean(matched))
         }
         BinaryOperator::Matches => {
@@ -1984,7 +2118,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 fn pipeline(value: &Value, operation: &Expr, context: &Context<'_>) -> Result<Value, Diagnostic> {
     match operation {
         Expr::Name(name) => apply_function(name, std::slice::from_ref(value), context),
-        Expr::Call { callee, args } => {
+        Expr::Call { callee, args, .. } => {
             let Expr::Name(name) = callee.as_ref() else {
                 return Err(diagnostic(
                     "SG-Eval-005",

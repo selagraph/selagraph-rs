@@ -18,7 +18,7 @@
 //! `from` is resolved by the model registry, and a Selagraph model file
 //! (`.selm`) is imported by the model layer — both are outside this slice.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
@@ -64,7 +64,9 @@ pub struct ClassSchema {
     pub name: String,
     /// The type value of the class (`rice.iso-identifier`).
     pub type_value: String,
-    /// The superclass, where the class declares one.
+    /// The superclass as the model declares it: a class name of the same
+    /// module (`Grain`), or a type value where the model qualifies it
+    /// (`edoxen.meeting`).
     pub parent: Option<String>,
     /// Whether the class is abstract and is not instantiated.
     pub is_abstract: bool,
@@ -159,12 +161,232 @@ impl Vocabulary {
         }
         out
     }
+
+    /// The type value a type name names relative to `module`: a qualified
+    /// name is a type value of a loaded module (`edoxen.meeting`), a bare
+    /// name is a class of `module` matched by class name or class path
+    /// (`Grain` → `rice.grain`).
+    pub fn resolve_type_name(&self, module: &str, name: &str) -> Option<String> {
+        let name = name.trim();
+        let name = name.strip_suffix("[]").unwrap_or(name).trim();
+        if name.is_empty() {
+            return None;
+        }
+        if name.contains('.') {
+            return self.class(name).map(|class| class.type_value.clone());
+        }
+        let schema = self.modules.get(module)?;
+        schema
+            .class_path_for(name)
+            .map(|path| format!("{module}.{path}"))
+    }
+
+    /// The superclasses of a type value, nearest first, followed through the
+    /// loaded vocabulary. A cycle in the `parent` declarations stops the
+    /// walk.
+    pub fn superclasses(&self, type_value: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        seen.insert(type_value.to_string());
+        let mut current = type_value.to_string();
+        while let Some((module_name, _)) = current.split_once('.') {
+            let Some(class) = self.class(&current) else {
+                break;
+            };
+            let Some(module) = self.modules.get(module_name) else {
+                break;
+            };
+            let Some(parent) = module.parent_type_value(class) else {
+                break;
+            };
+            if !seen.insert(parent.clone()) {
+                break;
+            }
+            out.push(parent.clone());
+            current = parent;
+        }
+        out
+    }
+
+    /// Whether `subtype` is `supertype` or inherits from it: a subclass
+    /// satisfies a slot or parameter typed by its superclass (Core II,
+    /// *Inheritance*; Extension 4, *A subclass argument*).
+    pub fn is_subtype(&self, subtype: &str, supertype: &str) -> bool {
+        if type_matches(subtype, supertype) {
+            return true;
+        }
+        self.superclasses(subtype)
+            .iter()
+            .any(|ancestor| type_matches(ancestor, supertype))
+    }
+
+    /// Resolve the superclass chains across the loaded modules: every class
+    /// inherits the slots, slot order and field mappings of its ancestors.
+    /// A cycle in the declarations stops the walk.
+    pub fn resolve_inheritance(&mut self) {
+        let snapshot = self.clone();
+        for module in self.modules.values_mut() {
+            for class in module.classes.values_mut() {
+                let ancestors: Vec<&ClassSchema> = snapshot
+                    .superclasses(&class.type_value)
+                    .into_iter()
+                    .filter_map(|ancestor| snapshot.class(&ancestor))
+                    .collect();
+                merge_inheritance(class, &ancestors);
+            }
+        }
+    }
 }
 
 impl ModuleSchema {
     /// The class at `class_path` (kebab-case, dotted for a nested path).
     pub fn class(&self, class_path: &str) -> Option<&ClassSchema> {
         self.classes.get(class_path)
+    }
+
+    /// The class path in this module a type name names: a class path, a class
+    /// name (`Grain`), or the kebab-case spelling of a class name.
+    pub fn class_path_for(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if self.classes.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let kebab = kebab_case(name);
+        if self.classes.contains_key(&kebab) {
+            return Some(kebab);
+        }
+        self.classes
+            .iter()
+            .find(|(_, class)| class.name == name)
+            .map(|(path, _)| path.clone())
+    }
+
+    /// The type value of the superclass of `class`: a qualified parent is a
+    /// type value already (`edoxen.meeting`), a bare parent names a class of
+    /// this module.
+    pub fn parent_type_value(&self, class: &ClassSchema) -> Option<String> {
+        let parent = class.parent.as_deref()?.trim();
+        if parent.is_empty() {
+            return None;
+        }
+        if parent.contains('.') {
+            return Some(parent.to_string());
+        }
+        let path = self
+            .class_path_for(parent)
+            .unwrap_or_else(|| kebab_case(parent));
+        Some(format!("{}.{path}", self.name))
+    }
+}
+
+/// Whether a type value is `expected` or lies under it in the dotted type
+/// namespace (`a.b.c` under `a.b`).
+fn type_matches(candidate: &str, expected: &str) -> bool {
+    candidate == expected || candidate.starts_with(&format!("{expected}."))
+}
+
+/// Merge the ancestors of a class into it, root first: inherited slots fill
+/// slots the class does not declare, inherited field mappings precede the
+/// class's own mappings (a mapping of the same slot and format overridden),
+/// and the ancestor slot order precedes the class's own order.
+fn merge_inheritance(class: &mut ClassSchema, ancestors: &[&ClassSchema]) {
+    if ancestors.is_empty() {
+        return;
+    }
+    let own_slots = std::mem::take(&mut class.slots);
+    let own_order = std::mem::take(&mut class.slot_order);
+    let own_mappings = std::mem::take(&mut class.field_mappings);
+    for ancestor in ancestors.iter().rev() {
+        for (name, slot) in &ancestor.slots {
+            class.slots.insert(name.clone(), slot.clone());
+        }
+        for slot in &ancestor.slot_order {
+            if !class.slot_order.contains(slot) {
+                class.slot_order.push(slot.clone());
+            }
+        }
+        for mapping in &ancestor.field_mappings {
+            merge_field_mapping(&mut class.field_mappings, mapping.clone());
+        }
+    }
+    for (name, slot) in own_slots {
+        class.slots.insert(name, slot);
+    }
+    for slot in own_order {
+        if !class.slot_order.contains(&slot) {
+            class.slot_order.push(slot);
+        }
+    }
+    for slot in class.slots.keys() {
+        if !class.slot_order.contains(slot) {
+            class.slot_order.push(slot.clone());
+        }
+    }
+    for mapping in own_mappings {
+        merge_field_mapping(&mut class.field_mappings, mapping);
+    }
+}
+
+/// Merge one field mapping into a list: a mapping of the same slot and wire
+/// format is overridden in place, any other is appended.
+fn merge_field_mapping(mappings: &mut Vec<FieldMapping>, mapping: FieldMapping) {
+    if let Some(existing) = mappings
+        .iter_mut()
+        .find(|candidate| candidate.format == mapping.format && candidate.slot == mapping.slot)
+    {
+        existing.wire_name = mapping.wire_name;
+    } else {
+        mappings.push(mapping);
+    }
+}
+
+/// The ancestors of a class within its own module, nearest first, guarded
+/// against cycles. A qualified parent (a type value of another module) is
+/// resolved by [`Vocabulary::resolve_inheritance`], not here.
+fn local_ancestors<'a>(
+    classes: &'a BTreeMap<String, ClassSchema>,
+    path: &str,
+) -> Vec<&'a ClassSchema> {
+    let mut chain = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    seen.insert(path.to_string());
+    let Some(start) = classes.get(path) else {
+        return chain;
+    };
+    let mut parent = start.parent.clone();
+    while let Some(name) = parent {
+        let name = name.trim();
+        if name.is_empty() || name.contains('.') {
+            break;
+        }
+        let found = classes.iter().find_map(|(candidate, class)| {
+            (candidate == name || class.name == name || *candidate == kebab_case(name))
+                .then(|| candidate.clone())
+        });
+        let Some(found_path) = found else {
+            break;
+        };
+        if !seen.insert(found_path.clone()) {
+            break;
+        }
+        let Some(ancestor) = classes.get(&found_path) else {
+            break;
+        };
+        chain.push(ancestor);
+        parent = ancestor.parent.clone();
+    }
+    chain
+}
+
+/// Resolve the superclass chains of a module's classes.
+fn resolve_local_inheritance(classes: &mut BTreeMap<String, ClassSchema>) {
+    let snapshot = classes.clone();
+    for (path, class) in classes.iter_mut() {
+        let ancestors = local_ancestors(&snapshot, path);
+        merge_inheritance(class, &ancestors);
     }
 }
 
@@ -238,6 +460,7 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
             },
         );
     }
+    resolve_local_inheritance(&mut classes);
     let namespaces = model
         .namespaces
         .iter()
@@ -587,7 +810,7 @@ fn validate_node(
                         node.type_value
                     ),
                 }),
-                Some(class) => validate_slots(node, path, class, diagnostics),
+                Some(class) => validate_slots(node, path, class, vocabulary, diagnostics),
             }
         }
     }
@@ -637,7 +860,13 @@ fn validate_value(
     }
 }
 
-fn validate_slots(node: &Node, path: &str, class: &ClassSchema, diagnostics: &mut Vec<Diagnostic>) {
+fn validate_slots(
+    node: &Node,
+    path: &str,
+    class: &ClassSchema,
+    vocabulary: &Vocabulary,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     for slot in class.slots.values() {
         let filled = node
             .slots
@@ -655,6 +884,26 @@ fn validate_slots(node: &Node, path: &str, class: &ClassSchema, diagnostics: &mu
                 ),
             });
             continue;
+        }
+        if let Some(value) = node.slots.get(&slot.name) {
+            if let Some(expected) =
+                slot_class_type(vocabulary, &class.type_value, slot.type_name.as_deref())
+            {
+                for candidate in slot_node_types(value) {
+                    if !vocabulary.is_subtype(candidate, &expected) {
+                        diagnostics.push(Diagnostic {
+                            code: "SG-Type-001".to_string(),
+                            path: format!("{path}.{}", slot.name),
+                            slot: Some(slot.name.clone()),
+                            value: Some(candidate.to_string()),
+                            message: format!(
+                                "`{candidate}` is not a `{expected}`, the type of slot `{}` of `{}`",
+                                slot.name, class.type_value
+                            ),
+                        });
+                    }
+                }
+            }
         }
         if slot.values.is_empty() {
             continue;
@@ -678,6 +927,43 @@ fn validate_slots(node: &Node, path: &str, class: &ClassSchema, diagnostics: &mu
                 });
             }
         }
+    }
+}
+
+/// The type value of a class a slot requires: the slot type resolved in the
+/// module of the node's class, where it names a loaded class. A primitive,
+/// an enum or a type of an unloaded model names no class and is not checked
+/// here.
+fn slot_class_type(
+    vocabulary: &Vocabulary,
+    class_type_value: &str,
+    type_name: Option<&str>,
+) -> Option<String> {
+    let type_name = type_name?.trim();
+    let type_name = type_name.strip_suffix("[]").unwrap_or(type_name).trim();
+    if type_name.is_empty() {
+        return None;
+    }
+    let (module_name, _) = class_type_value.split_once('.')?;
+    if type_name.contains('.') {
+        return vocabulary
+            .class(type_name)
+            .map(|class| class.type_value.clone());
+    }
+    let module = vocabulary.module(module_name)?;
+    module
+        .class_path_for(type_name)
+        .map(|path| format!("{module_name}.{path}"))
+}
+
+/// The type values of the nodes a slot value holds: the node itself, or the
+/// nodes of a list or map value.
+fn slot_node_types(value: &Value) -> Vec<&str> {
+    match value {
+        Value::Node(node) => vec![node.type_value.as_str()],
+        Value::List(items) => items.iter().flat_map(slot_node_types).collect(),
+        Value::Map(map) => map.values().flat_map(slot_node_types).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -887,6 +1173,160 @@ models M {
                 .any(|diagnostic| diagnostic.code == "SG-IO-001"),
             "got {error:?}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const INHERITANCE_MODEL: &str = r#"lml "1.0"
+
+models M {
+  class Grain {
+    attribute variety, String { cardinality 1 }
+
+    attribute note {
+      type String
+      default = "none"
+    }
+
+    mapping key_value {
+      map grainVariety to: variety
+    }
+  }
+
+  class MilledGrain < Grain {
+    attribute degree, String { cardinality 1 }
+
+    mapping key_value {
+      map millingDegree to: degree
+    }
+  }
+
+  class FinerGrain < MilledGrain {
+    attribute fineness, String
+  }
+
+  class Bag {
+    attribute contents, Grain { cardinality 0..n }
+  }
+
+  class Pebble {
+    attribute size, String
+  }
+}
+"#;
+
+    #[test]
+    fn a_subclass_inherits_slots_defaults_and_mappings_through_the_chain() {
+        let (dir, _) = temp_model(INHERITANCE_MODEL);
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.finer-grain\nvariety: basmati\ndegree: 60\nfineness: fine\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let class = document
+            .vocabulary
+            .class("m.finer-grain")
+            .expect("the subclass is in the vocabulary");
+        for slot in ["variety", "note", "degree", "fineness"] {
+            assert!(
+                class.slots.contains_key(slot),
+                "inherited slot `{slot}` is missing: {:?}",
+                class.slots.keys().collect::<Vec<_>>()
+            );
+        }
+        let position = |name: &str| {
+            class
+                .slot_order
+                .iter()
+                .position(|slot| slot == name)
+                .unwrap_or_else(|| panic!("slot `{name}` is not in the slot order"))
+        };
+        assert!(position("variety") < position("degree"));
+        assert!(position("degree") < position("fineness"));
+        assert_eq!(
+            class.slots["note"].default,
+            Some(Value::Text("none".to_string()))
+        );
+        assert!(class.slots["variety"].required);
+        assert!(class.slots["degree"].required);
+        let mapping = |slot: &str| {
+            class
+                .field_mappings
+                .iter()
+                .find(|mapping| mapping.slot == slot)
+                .map(|mapping| mapping.wire_name.as_str())
+        };
+        assert_eq!(mapping("variety"), Some("grainVariety"));
+        assert_eq!(mapping("degree"), Some("millingDegree"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_inherited_required_slot_is_sg_type_002() {
+        let (dir, _) = temp_model(INHERITANCE_MODEL);
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.finer-grain\ndegree: 60\nfineness: fine\n}\n";
+        let error = crate::parser::parse_with_base(source, Some(&dir)).unwrap_err();
+        let diagnostic = error
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Type-002")
+            .unwrap_or_else(|| panic!("expected SG-Type-002, got {error:?}"));
+        assert_eq!(diagnostic.slot.as_deref(), Some("variety"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_subclass_satisfies_a_slot_typed_by_its_superclass() {
+        let (dir, _) = temp_model(INHERITANCE_MODEL);
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.bag\ncontents {\n  type: m.milled-grain\n  variety: basmati\n  degree: 60\n}\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("a subclass value satisfies a slot typed by its superclass");
+        assert!(document.vocabulary.class("m.bag").is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_value_of_an_unrelated_class_in_a_typed_slot_is_sg_type_001() {
+        let (dir, _) = temp_model(INHERITANCE_MODEL);
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.bag\ncontents {\n  type: m.pebble\n  size: 2\n}\n}\n";
+        let error = crate::parser::parse_with_base(source, Some(&dir)).unwrap_err();
+        let diagnostic = error
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Type-001")
+            .unwrap_or_else(|| panic!("expected SG-Type-001, got {error:?}"));
+        assert_eq!(diagnostic.slot.as_deref(), Some("contents"));
+        assert_eq!(diagnostic.value.as_deref(), Some("m.pebble"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_subtype_operator_follows_the_superclass_chain() {
+        let (dir, _) = temp_model(INHERITANCE_MODEL);
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.finer-grain\nvariety: basmati\ndegree: 60\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let value = crate::eval::evaluate_expression(&document, "\"m.finer-grain\" <: m.grain")
+            .expect("the subtype test evaluates");
+        assert_eq!(value, Value::Boolean(true));
+        let value = crate::eval::evaluate_expression(&document, "\"m.milled-grain\" <: m.grain")
+            .expect("the subtype test evaluates");
+        assert_eq!(value, Value::Boolean(true));
+        let value = crate::eval::evaluate_expression(&document, "\"m.pebble\" <: m.grain")
+            .expect("the subtype test evaluates");
+        assert_eq!(value, Value::Boolean(false));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_cycle_in_the_superclass_declarations_stops_the_walk() {
+        let (dir, _) = temp_model(
+            "lml \"1.0\"\n\nmodels M {\n  class LoopA < LoopB {\n    attribute a, String\n  }\n\n  class LoopB < LoopA {\n    attribute b, String\n  }\n}\n",
+        );
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.loop-a\na: one\nb: two\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("a cyclic superclass declaration reads without looping");
+        let class = document
+            .vocabulary
+            .class("m.loop-a")
+            .expect("the class is in the vocabulary");
+        assert!(class.slots.contains_key("b"));
+        assert!(!document.vocabulary.is_subtype("m.loop-a", "m.nosuch"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

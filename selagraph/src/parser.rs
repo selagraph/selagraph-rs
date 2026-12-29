@@ -152,6 +152,7 @@ pub fn parse_recovering(
         }
     }
     document.vocabulary = vocabulary;
+    document.vocabulary.resolve_inheritance();
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
     let locale = document_locale(&document.root);
     resolve_titles(&mut document.root, &active, &locale);
@@ -821,7 +822,13 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting, diagnostics: &mut Vec<D
                 index += 1;
             }
             Item::GroupBlock { head, body, .. } => {
-                if head == "document" {
+                if head == "document" && node.type_value == "document" {
+                    // The document context group fills the document node: its
+                    // declarations configure the document (an `output`
+                    // directive, `toc`, …). `nesting` is read by
+                    // `document_style` and ignored here.
+                    fill(node, body, style, diagnostics);
+                    paragraph_open = false;
                     index += 1;
                     continue;
                 }

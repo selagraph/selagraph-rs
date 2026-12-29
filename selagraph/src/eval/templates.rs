@@ -295,23 +295,51 @@ fn split_top_level(text: &str) -> Vec<String> {
     parts
 }
 
-/// Call a template: bind the arguments to the parameters, check them, evaluate
-/// the body and yield a node of the result type (or a list of nodes where the
-/// result type is a list).
+/// Call a template: bind the arguments to the parameters, bind the call's
+/// brace body to the block (`content`) parameter where one is supplied, check
+/// the arguments, evaluate the body and yield a node of the result type (or a
+/// list of nodes where the result type is a list).
 pub fn call_template(
     template: &Template,
     arguments: &[Argument],
     values: &[Value],
     context: &Context<'_>,
+    block: Option<&str>,
 ) -> Result<Value, Diagnostic> {
     if context.depth >= context.limits.depth {
         return Err(context.depth_exceeded("template", &template.name));
     }
     context.tick()?;
-    let bindings = bind_parameters(template, arguments, values, context)?;
+    let mut bindings = bind_parameters(template, arguments, values, context)?;
+    if let Some(block) = block {
+        match template
+            .parameters
+            .iter()
+            .find(|parameter| parameter.is_content())
+        {
+            Some(parameter) => {
+                bindings.insert(
+                    parameter.name.clone(),
+                    Value::Text(block.trim().to_string()),
+                );
+            }
+            None => {
+                return Err(Diagnostic {
+                    code: "SG-Type-011".to_string(),
+                    path: String::new(),
+                    slot: None,
+                    value: Some(template.name.clone()),
+                    message: format!(
+                        "the template `{}` declares no block parameter",
+                        template.name
+                    ),
+                })
+            }
+        }
+    }
     for parameter in &template.parameters {
         if let Some(value) = bindings.get(&parameter.name) {
-            check_argument_type(template, parameter, value)?;
+            check_argument_type(template, parameter, value, context)?;
         }
     }
     check_body_slots(template, context)?;
@@ -508,6 +536,7 @@ fn check_argument_type(
     template: &Template,
     parameter: &Parameter,
     value: &Value,
+    context: &Context<'_>,
 ) -> Result<(), Diagnostic> {
     let Some(type_name) = parameter.type_name.as_deref() else {
         return Ok(());
@@ -524,11 +553,11 @@ fn check_argument_type(
             return Err(type_error(template, parameter, type_name, value));
         };
         for item in items {
-            check_value_type(template, parameter, inner.trim(), item)?;
+            check_value_type(template, parameter, inner.trim(), item, context)?;
         }
         return Ok(());
     }
-    check_value_type(template, parameter, type_name, value)
+    check_value_type(template, parameter, type_name, value, context)
 }
 
 fn check_value_type(
@@ -536,23 +565,35 @@ fn check_value_type(
     parameter: &Parameter,
     type_name: &str,
     value: &Value,
+    context: &Context<'_>,
 ) -> Result<(), Diagnostic> {
-    let matches = match type_name {
-        "string" | "text" | "String" | "Text" => matches!(value, Value::Text(_)),
-        "number" | "integer" | "int" | "float" | "Number" | "Integer" => {
-            matches!(value, Value::Number(_))
-        }
-        "boolean" | "bool" | "Boolean" => matches!(value, Value::Boolean(_)),
-        "nil" | "null" => matches!(value, Value::Nil),
-        "content" | "any" | "value" => true,
-        _ => match value {
-            Value::Node(node) => {
-                node.type_value == type_name
-                    || node.type_value.starts_with(&format!("{type_name}."))
+    let matches =
+        match type_name {
+            "string" | "text" | "String" | "Text" => matches!(value, Value::Text(_)),
+            "number" | "integer" | "int" | "float" | "Number" | "Integer" => {
+                matches!(value, Value::Number(_))
             }
-            _ => false,
-        },
-    };
+            "boolean" | "bool" | "Boolean" => matches!(value, Value::Boolean(_)),
+            "nil" | "null" => matches!(value, Value::Nil),
+            "content" | "any" | "value" => true,
+            _ => match value {
+                Value::Node(node) => {
+                    // A subclass satisfies a parameter typed by its superclass
+                    // (Extension 4, *A subclass argument*): the type value is
+                    // checked directly and through the superclass chain.
+                    let vocabulary = &context.document.vocabulary;
+                    node.type_value == type_name
+                        || node.type_value.starts_with(&format!("{type_name}."))
+                        || vocabulary.is_subtype(&node.type_value, type_name)
+                        || node.type_value.split_once('.').is_some_and(|(module, _)| {
+                            vocabulary.resolve_type_name(module, type_name).is_some_and(
+                                |expected| vocabulary.is_subtype(&node.type_value, &expected),
+                            )
+                        })
+                }
+                _ => false,
+            },
+        };
     if matches {
         Ok(())
     } else {
@@ -649,7 +690,7 @@ fn uses_binding(expression: &expr::Expr, context: &Context<'_>) -> bool {
         Expr::Predicate { target, predicate } | Expr::Where { target, predicate } => {
             uses_binding(target, context) || uses_binding(predicate, context)
         }
-        Expr::Call { callee, args } => {
+        Expr::Call { callee, args, .. } => {
             uses_binding(callee, context)
                 || args
                     .iter()
@@ -1143,5 +1184,47 @@ call: = entries([#paddy])
             term.slots.get("term"),
             Some(&Value::Text("paddy".to_string()))
         );
+    }
+
+    #[test]
+    fn a_call_body_fills_the_block_parameter() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\ntemplate callout(kind: string, body: content) -> iso-standard.admonition {\n  kind: kind\n  body: body\n}\n\n{ callout(\"warning\") { Do not exceed the stated dose. } }\n",
+        );
+        let evaluated = crate::eval::evaluate(&document).expect("the document evaluates");
+        let admonition = evaluated
+            .root
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.type_value == "iso-standard.section.scope" => {
+                    node.content.iter().find_map(|value| match value {
+                        Value::Node(node) if node.type_value == "iso-standard.admonition" => {
+                            Some(node)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            })
+            .expect("the call result is spliced as a node");
+        assert_eq!(
+            admonition.slots.get("kind"),
+            Some(&Value::Text("warning".to_string()))
+        );
+        assert_eq!(
+            admonition.slots.get("body"),
+            Some(&Value::Text("Do not exceed the stated dose.".to_string()))
+        );
+    }
+
+    #[test]
+    fn content_on_a_template_with_no_block_parameter_is_sg_type_011() {
+        let document = document_from(TEMPLATING);
+        let error = crate::eval::evaluate_expression(&document, "term-entry(#paddy) { extra }")
+            .unwrap_err();
+        assert_eq!(error[0].code, "SG-Type-011");
+        assert!(error[0].message.contains("term-entry"));
+        assert!(error[0].message.contains("block parameter"));
     }
 }
