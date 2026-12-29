@@ -17,6 +17,8 @@
 //! - [`parser`] — reads a document through the sealed grammar artifact.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
 //! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
+//! - [`registry`] — the model registry and the lockfile (Extension 1, *The
+//!   model registry and the lockfile*).
 //! - [`data`] — data blocks, their formats and their schemas.
 //! - [`inline`] — inline constructs read from content.
 //! - [`collection`] — collections and cross-document references.
@@ -57,6 +59,7 @@ pub mod materialize;
 pub mod modules;
 pub mod parser;
 pub mod projections;
+pub mod registry;
 pub mod schema;
 pub mod vfs;
 
