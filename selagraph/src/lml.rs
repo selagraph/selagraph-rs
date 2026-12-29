@@ -628,6 +628,7 @@ fn validate_value(
         }
         Value::Text(_)
         | Value::Number(_)
+        | Value::Quantity(_)
         | Value::Boolean(_)
         | Value::Nil
         | Value::Localized(_)
@@ -691,6 +692,7 @@ fn value_texts(value: &Value) -> Vec<String> {
     match value {
         Value::Text(text) => vec![text.clone()],
         Value::Number(number) => vec![number.to_string()],
+        Value::Quantity(quantity) => vec![quantity.render()],
         Value::Boolean(flag) => vec![flag.to_string()],
         Value::List(items) => items.iter().flat_map(value_texts).collect(),
         Value::Node(_)

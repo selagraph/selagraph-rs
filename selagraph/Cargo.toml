@@ -11,5 +11,6 @@ description = "The Selagraph reference implementation: the model graph, the pars
 [dependencies]
 lutaml-rs = "0.1.8"
 parsanol = "=1.8.31"
+regex = "1"
 serde_json = "1"
 serde_yaml_ng = "0.10"

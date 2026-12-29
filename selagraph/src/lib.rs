@@ -16,6 +16,10 @@
 //! - [`grammar`] — the PARG grammar source and its sealed artifact.
 //! - [`parser`] — reads a document through the sealed grammar artifact.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
+//! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
+//! - [`data`] — data blocks, their formats and their schemas.
+//! - [`inline`] — inline constructs read from content.
+//! - [`collection`] — collections and cross-document references.
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`projections`] — projects and flattens the graph.
 //!
@@ -26,14 +30,19 @@
 
 #![deny(unsafe_code)]
 
+pub mod collection;
 pub mod conformance;
 pub mod core;
+pub mod data;
 pub mod eval;
 pub mod grammar;
+pub mod inline;
 pub mod lml;
+pub mod modules;
 pub mod parser;
 pub mod projections;
 
-pub use core::{Diagnostic, Document, Node, TypeValue, Value};
+pub use core::{Diagnostic, Document, Node, Quantity, TypeValue, Value};
 pub use eval::templates::{Parameter, Template, Templates, View};
 pub use lml::Vocabulary;
+pub use parser::{ParseOptions, ParseOutput};

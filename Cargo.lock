@@ -875,6 +875,7 @@ version = "0.0.1"
 dependencies = [
  "lutaml-rs",
  "parsanol",
+ "regex",
  "serde_json",
  "serde_yaml_ng",
 ]

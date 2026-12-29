@@ -82,10 +82,12 @@ grammar Selagraph version "5.0.0" {
   group_block = (((spaces as indent) (group_head as head) spaces "{" spaces newline) (block_body as body) (close_brace)) as group_block
 
   # One-line forms: `{ type: note | … }`, `key: { x: 1, y: 2 }`,
-  # `verification { method: inspection }`.
+  # `verification { method: inspection }`. A one-line group is keyed by a
+  # name; prose that ends in a brace span is a paragraph with an inline
+  # construct.
   one_line_block = (((spaces as indent) "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_block)
   one_line_map = (((spaces as indent) (dotted_name as key) spaces ":" spaces "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_map)
-  one_line_group = (((spaces as indent) (group_head as head) spaces "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_group)
+  one_line_group = (((spaces as indent) (dotted_name as head) spaces "{" spaces (one_line_content as body) spaces "}" spaces newline) as one_line_group)
 
   # ---- statement lines ----
   # `use iso-standard`, `use rice from "models/rice.selm"`, `include "path"`

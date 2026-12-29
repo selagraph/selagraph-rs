@@ -8,13 +8,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::templates::{self, Templates};
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{Diagnostic, Document, Node, Quantity, Value};
 
 /// An expression of Core I.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A literal number.
     Number(f64),
+    /// A quantity literal: a number with a unit (Core I, *Quantities and
+    /// units*).
+    Quantity(Quantity),
     /// A literal string.
     Text(String),
     /// A literal boolean.
@@ -254,6 +257,7 @@ fn diagnostic(code: &str, message: impl Into<String>) -> Diagnostic {
 enum Token {
     Name(String),
     Number(f64),
+    Quantity(Quantity),
     Text(String),
     Reference(String),
     And,
@@ -357,8 +361,16 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
             let value: f64 = number
                 .parse()
                 .map_err(|_| diagnostic("SG-Lex-001", format!("invalid number `{number}`")))?;
-            tokens.push(Token::Number(value));
-            index = cursor;
+            match lex_quantity(&chars, cursor, value) {
+                Some((quantity, end)) => {
+                    tokens.push(Token::Quantity(quantity));
+                    index = end;
+                }
+                None => {
+                    tokens.push(Token::Number(value));
+                    index = cursor;
+                }
+            }
             continue;
         }
         if character.is_alphabetic() || character == '_' {
@@ -434,6 +446,88 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
         index += length;
     }
     Ok(tokens)
+}
+
+/// Read a quantity after a number: an optional uncertainty `± number` and a
+/// unit expression (`%`, `µg`, `m/s²`), written after a space. An expression
+/// keyword after the number (`in`, `mod`, `and`, …) is not a unit.
+fn lex_quantity(chars: &[char], start: usize, number: f64) -> Option<(Quantity, usize)> {
+    let mut cursor = start;
+    while cursor < chars.len() && (chars[cursor] == ' ' || chars[cursor] == '\t') {
+        cursor += 1;
+    }
+    if cursor >= chars.len() {
+        return None;
+    }
+    let mut uncertainty = None;
+    if chars[cursor] == '±' {
+        let mut position = cursor + 1;
+        while position < chars.len() && chars[position].is_whitespace() {
+            position += 1;
+        }
+        let digits_start = position;
+        while position < chars.len() && (chars[position].is_ascii_digit() || chars[position] == '.')
+        {
+            position += 1;
+        }
+        if position > digits_start {
+            let text: String = chars[digits_start..position].iter().collect();
+            if let Ok(value) = text.parse::<f64>() {
+                uncertainty = Some(value);
+                cursor = position;
+                while cursor < chars.len() && (chars[cursor] == ' ' || chars[cursor] == '\t') {
+                    cursor += 1;
+                }
+            }
+        }
+    }
+    if cursor >= chars.len() || !is_unit_start(chars[cursor]) {
+        return None;
+    }
+    let mut end = cursor;
+    while end < chars.len() && is_unit_continue(chars[end]) {
+        end += 1;
+    }
+    let unit: String = chars[cursor..end].iter().collect();
+    if is_expression_keyword(&unit) {
+        return None;
+    }
+    let mut quantity = Quantity::new(number, unit);
+    if let Some(uncertainty) = uncertainty {
+        quantity = quantity.with_uncertainty(uncertainty);
+    }
+    Some((quantity, end))
+}
+
+fn is_unit_start(character: char) -> bool {
+    character.is_alphabetic() || matches!(character, '%' | '°' | 'µ' | 'Ω' | 'Å')
+}
+
+fn is_unit_continue(character: char) -> bool {
+    character.is_alphanumeric()
+        || matches!(
+            character,
+            '%' | '°' | 'µ' | '²' | '³' | '·' | '/' | '^' | '_'
+        )
+}
+
+fn is_expression_keyword(unit: &str) -> bool {
+    matches!(
+        unit,
+        "and"
+            | "or"
+            | "not"
+            | "in"
+            | "if"
+            | "then"
+            | "else"
+            | "match"
+            | "where"
+            | "mod"
+            | "true"
+            | "false"
+            | "nil"
+    )
 }
 
 fn lex_text(chars: &[char], start: usize) -> Result<(String, usize), Diagnostic> {
@@ -773,6 +867,7 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, Diagnostic> {
         match self.bump() {
             Some(Token::Number(number)) => Ok(Expr::Number(number)),
+            Some(Token::Quantity(quantity)) => Ok(Expr::Quantity(quantity)),
             Some(Token::Text(text)) => Ok(Expr::Text(text)),
             Some(Token::True) => Ok(Expr::Boolean(true)),
             Some(Token::False) => Ok(Expr::Boolean(false)),
@@ -963,6 +1058,7 @@ impl Expr {
     pub fn evaluate(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
         match self {
             Expr::Number(number) => Ok(Value::Number(*number)),
+            Expr::Quantity(quantity) => Ok(Value::Quantity(quantity.clone())),
             Expr::Text(text) => Ok(Value::Text(text.clone())),
             Expr::Boolean(boolean) => Ok(Value::Boolean(*boolean)),
             Expr::Nil => Ok(Value::Nil),
@@ -1043,6 +1139,10 @@ impl Expr {
                 match operator {
                     UnaryOperator::Negate => match value {
                         Value::Number(number) => Ok(Value::Number(-number)),
+                        Value::Quantity(quantity) => Ok(Value::Quantity(Quantity {
+                            number: -quantity.number,
+                            ..quantity
+                        })),
                         other => Err(not_a_number(&other)),
                     },
                     UnaryOperator::Not => Ok(Value::Boolean(not(as_boolean(&value)?))),
@@ -1120,6 +1220,7 @@ fn describe(value: &Value) -> &'static str {
     match value {
         Value::Text(_) => "a text",
         Value::Number(_) => "a number",
+        Value::Quantity(_) => "a quantity",
         Value::Boolean(_) => "a boolean",
         Value::Nil => "nil",
         Value::Localized(_) => "a localized value",
@@ -1511,35 +1612,46 @@ fn evaluate_binary(
                 BinaryOperator::Add => match (left_value, right_value) {
                     (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a + b)),
                     (Value::Text(a), Value::Text(b)) => Ok(Value::Text(a + &b)),
-                    (a, b) => Err(diagnostic(
-                        "SG-Eval-005",
-                        format!("`+` cannot add {} and {}", describe(&a), describe(&b)),
-                    )),
+                    (Value::Quantity(a), Value::Quantity(b)) => {
+                        combine_quantities(&a, &b, |a, b| a + b, "+")
+                    }
+                    (a, b) => Err(arithmetic_error("+", &a, &b)),
                 },
-                BinaryOperator::Subtract
-                | BinaryOperator::Multiply
-                | BinaryOperator::Divide
-                | BinaryOperator::Modulo
-                | BinaryOperator::Power => {
-                    let (Value::Number(a), Value::Number(b)) = (&left_value, &right_value) else {
-                        return Err(diagnostic(
-                            "SG-Eval-005",
-                            format!(
-                                "an arithmetic operation needs numbers, got {} and {}",
-                                describe(&left_value),
-                                describe(&right_value)
-                            ),
-                        ));
-                    };
-                    let result = match operator {
-                        BinaryOperator::Subtract => a - b,
-                        BinaryOperator::Multiply => a * b,
-                        BinaryOperator::Divide => a / b,
-                        BinaryOperator::Modulo => a % b,
-                        _ => a.powf(*b),
-                    };
-                    Ok(Value::Number(result))
-                }
+                BinaryOperator::Subtract => match (left_value, right_value) {
+                    (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a - b)),
+                    (Value::Quantity(a), Value::Quantity(b)) => {
+                        combine_quantities(&a, &b, |a, b| a - b, "-")
+                    }
+                    (a, b) => Err(arithmetic_error("-", &a, &b)),
+                },
+                BinaryOperator::Multiply => match (left_value, right_value) {
+                    (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a * b)),
+                    (Value::Quantity(a), Value::Number(b)) => {
+                        Ok(Value::Quantity(scale_quantity(&a, b, |a, b| a * b)))
+                    }
+                    (Value::Number(a), Value::Quantity(b)) => {
+                        Ok(Value::Quantity(scale_quantity(&b, a, |a, b| a * b)))
+                    }
+                    (a, b) => Err(arithmetic_error("*", &a, &b)),
+                },
+                BinaryOperator::Divide => match (left_value, right_value) {
+                    (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a / b)),
+                    (Value::Quantity(a), Value::Number(b)) => {
+                        Ok(Value::Quantity(scale_quantity(&a, b, |a, b| a / b)))
+                    }
+                    (Value::Quantity(a), Value::Quantity(b)) if a.unit == b.unit => {
+                        Ok(Value::Number(a.number / b.number))
+                    }
+                    (a, b) => Err(arithmetic_error("/", &a, &b)),
+                },
+                BinaryOperator::Modulo => match (left_value, right_value) {
+                    (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a % b)),
+                    (a, b) => Err(arithmetic_error("mod", &a, &b)),
+                },
+                BinaryOperator::Power => match (left_value, right_value) {
+                    (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a.powf(b))),
+                    (a, b) => Err(arithmetic_error("^", &a, &b)),
+                },
                 BinaryOperator::Range | BinaryOperator::RangeExclusive => Err(diagnostic(
                     "SG-Eval-005",
                     "a range value is not supported yet",
@@ -1550,11 +1662,65 @@ fn evaluate_binary(
     }
 }
 
+fn arithmetic_error(symbol: &str, left: &Value, right: &Value) -> Diagnostic {
+    diagnostic(
+        "SG-Eval-005",
+        format!(
+            "`{symbol}` cannot apply to {} and {}",
+            describe(left),
+            describe(right)
+        ),
+    )
+}
+
+fn scale_quantity(quantity: &Quantity, by: f64, operation: impl Fn(f64, f64) -> f64) -> Quantity {
+    Quantity {
+        number: operation(quantity.number, by),
+        unit: quantity.unit.clone(),
+        uncertainty: quantity
+            .uncertainty
+            .map(|uncertainty| operation(uncertainty, by.abs())),
+        significant_figures: quantity.significant_figures,
+    }
+}
+
+fn combine_quantities(
+    left: &Quantity,
+    right: &Quantity,
+    operation: impl Fn(f64, f64) -> f64,
+    symbol: &str,
+) -> Result<Value, Diagnostic> {
+    if left.unit != right.unit {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "`{symbol}` cannot combine quantities of incompatible units `{}` and `{}`",
+                left.unit, right.unit
+            ),
+        ));
+    }
+    let uncertainty = match (left.uncertainty, right.uncertainty) {
+        (None, None) => None,
+        (value, None) | (None, value) => value,
+        (Some(a), Some(b)) => Some(operation(a, b)),
+    };
+    Ok(Value::Quantity(Quantity {
+        number: operation(left.number, right.number),
+        unit: left.unit.clone(),
+        uncertainty,
+        significant_figures: left.significant_figures.or(right.significant_figures),
+    }))
+}
+
 fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, Diagnostic> {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => {
             Ok(a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         }
+        (Value::Quantity(a), Value::Quantity(b)) if a.unit == b.unit => Ok(a
+            .number
+            .partial_cmp(&b.number)
+            .unwrap_or(std::cmp::Ordering::Equal)),
         (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
         _ => Err(diagnostic(
             "SG-Eval-005",

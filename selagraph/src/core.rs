@@ -15,6 +15,59 @@ use crate::lml::Vocabulary;
 /// remaining segments name a class of that model (Core I, *Type values*).
 pub type TypeValue = String;
 
+/// A quantity: a number with a unit, an optional uncertainty and the
+/// significant figures the literal carries (Core I, *Quantities and units*).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Quantity {
+    /// The numeric value.
+    pub number: f64,
+    /// The unit expression: `%`, `µg`, `m/s²`.
+    pub unit: String,
+    /// The uncertainty, in the same unit, where the literal states one.
+    pub uncertainty: Option<f64>,
+    /// The number of significant figures the literal carries, where known.
+    pub significant_figures: Option<usize>,
+}
+
+impl Quantity {
+    /// A quantity of `number` in `unit`.
+    pub fn new(number: f64, unit: impl Into<String>) -> Self {
+        Quantity {
+            number,
+            unit: unit.into(),
+            uncertainty: None,
+            significant_figures: None,
+        }
+    }
+
+    /// The same quantity with an uncertainty, in the same unit.
+    pub fn with_uncertainty(mut self, uncertainty: f64) -> Self {
+        self.uncertainty = Some(uncertainty);
+        self
+    }
+
+    /// The canonical text of the quantity: `30 %`, `2.5 ± 0.1 µg`.
+    pub fn render(&self) -> String {
+        match self.uncertainty {
+            Some(uncertainty) => format!(
+                "{} ± {} {}",
+                render_number(self.number),
+                render_number(uncertainty),
+                self.unit
+            ),
+            None => format!("{} {}", render_number(self.number), self.unit),
+        }
+    }
+}
+
+fn render_number(number: f64) -> String {
+    if number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
+        format!("{}", number as i64)
+    } else {
+        format!("{number}")
+    }
+}
+
 /// A value of a slot (Extension 6, *Types and values*).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -22,6 +75,8 @@ pub enum Value {
     Text(String),
     /// A locale-neutral number.
     Number(f64),
+    /// A quantity: a number with a unit (Core I, *Quantities and units*).
+    Quantity(Quantity),
     /// A boolean.
     Boolean(bool),
     /// The absence of a value.

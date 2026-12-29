@@ -285,6 +285,7 @@ fn value_json(value: &Value) -> Json {
         Value::Number(number) => serde_json::Number::from_f64(*number)
             .map(Json::Number)
             .unwrap_or(Json::Null),
+        Value::Quantity(quantity) => Json::String(quantity.render()),
         Value::Boolean(boolean) => Json::Bool(*boolean),
         Value::Nil => Json::Null,
         Value::Localized(map) => Json::Object(
@@ -317,6 +318,7 @@ fn value_inline(value: &Value) -> String {
     match value {
         Value::Text(text) => text.clone(),
         Value::Number(number) => number_text(*number),
+        Value::Quantity(quantity) => quantity.render(),
         Value::Boolean(boolean) => boolean.to_string(),
         Value::Nil => String::new(),
         Value::Localized(map) => map
@@ -381,6 +383,12 @@ fn write_xml_value(out: &mut String, value: &Value, indent: usize) {
         }
         Value::Number(number) => {
             out.push_str(&format!("{pad}<number>{}</number>\n", number_text(*number)));
+        }
+        Value::Quantity(quantity) => {
+            out.push_str(&format!(
+                "{pad}<quantity>{}</quantity>\n",
+                xml_text(&quantity.render())
+            ));
         }
         Value::Boolean(boolean) => {
             out.push_str(&format!("{pad}<boolean>{boolean}</boolean>\n"));
@@ -496,6 +504,7 @@ fn collect_value_nodes<'a>(value: &'a Value, out: &mut Vec<&'a Node>) {
         }
         Value::Text(_)
         | Value::Number(_)
+        | Value::Quantity(_)
         | Value::Boolean(_)
         | Value::Nil
         | Value::Localized(_)
@@ -608,6 +617,9 @@ fn write_text_value(out: &mut String, value: &Value, indent: usize) {
         Value::Text(text) => out.push_str(&format!("{pad}text: {text}\n")),
         Value::Number(number) => {
             out.push_str(&format!("{pad}number: {}\n", number_text(*number)));
+        }
+        Value::Quantity(quantity) => {
+            out.push_str(&format!("{pad}quantity: {}\n", quantity.render()));
         }
         Value::Boolean(boolean) => out.push_str(&format!("{pad}boolean: {boolean}\n")),
         Value::Nil => out.push_str(&format!("{pad}nil\n")),
