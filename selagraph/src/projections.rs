@@ -36,6 +36,29 @@
 //! the column order; a row of an unloaded type contributes its slots in slot
 //! order.
 //!
+//! # Views as the default projection of a type
+//!
+//! A view (`view <type> { show: <name> }`; Extension 4) binds a type to its
+//! default projection. [`project`] resolves the view of every type before a
+//! target projection runs:
+//!
+//! * the `show:` name is resolved against the document's templates first,
+//!   then against the projection targets of [`TARGETS`]; a name that resolves
+//!   to neither is the diagnostic `SG-Unresolved-011`;
+//! * an output directive for the target being produced
+//!   (`document { output { <target> { projection: { <type>: <name> } } } }`)
+//!   overrides the view for the types it names;
+//! * a view naming a target projects a node of its type through that target:
+//!   the node stands as the text of that target's projection (a node whose
+//!   view names the target being produced stays in the target's own shape);
+//! * a view naming a template applies the template to a node of its type
+//!   where the template is a transformation of the node — its result type is
+//!   the node's type and its first parameter accepts the node — and leaves
+//!   the node in the target's own shape otherwise.
+//!
+//! Views are applied by [`project`]; the `to_*` serializers write the graph
+//! as given.
+//!
 //! # Determinism, escaping and lossiness
 //!
 //! Every projection is a pure function of the graph, the target and the
@@ -54,6 +77,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{Diagnostic, Document, Node, Value};
+use crate::eval::expr::Context;
+use crate::eval::templates::{call_template, Parameter, Template, Templates};
 use crate::lml::{ClassSchema, FieldMapping, ModuleSchema, NamespaceSchema, Vocabulary};
 use serde_json::{Map as JsonMap, Value as Json};
 
@@ -76,27 +101,320 @@ const DEFAULT_NAMESPACE_BASE: &str = "https://www.selagraph.org/ns/";
 /// `text`, see the module documentation) the projection is lossy in the
 /// documented way.
 pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    if !TARGETS.contains(&target) {
+        return Err(vec![Diagnostic {
+            code: "SG-Unresolved-006".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(target.to_string()),
+            message: format!(
+                "the target `{target}` resolves to no projection of `{}`",
+                document.root.type_value
+            ),
+        }]);
+    }
+    let projected = apply_views(document, target)?;
     let output = match target {
-        "json" => to_json(document),
-        "yaml" => to_yaml(document),
-        "xml" => to_xml(document),
-        "csv" => to_csv(document),
-        "text" => to_text(document),
-        "jsonld" => to_jsonld(document),
-        other => {
-            return Err(vec![Diagnostic {
-                code: "SG-Unresolved-006".to_string(),
-                path: String::new(),
-                slot: None,
-                value: Some(other.to_string()),
-                message: format!(
-                    "the target `{other}` resolves to no projection of `{}`",
-                    document.root.type_value
-                ),
-            }])
-        }
+        "json" => to_json(&projected),
+        "yaml" => to_yaml(&projected),
+        "xml" => to_xml(&projected),
+        "csv" => to_csv(&projected),
+        "text" => to_text(&projected),
+        "jsonld" => to_jsonld(&projected),
+        _ => unreachable!("the target was checked against TARGETS"),
     };
     Ok(output.into_bytes())
+}
+
+/// A projection named by a view or an output directive: a template the
+/// document declares, or a projection target this engine serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedProjection {
+    /// The named template of the document.
+    Template(String),
+    /// The named projection target.
+    Target(String),
+}
+
+/// Resolve the views of a document for one target: every view resolves its
+/// `show:` against the document's templates first, then against the
+/// projection targets, with the target's output directive overrides applied.
+/// A name that resolves to neither is `SG-Unresolved-011`.
+fn resolve_views(
+    document: &Document,
+    target: &str,
+) -> Result<BTreeMap<String, ResolvedProjection>, Vec<Diagnostic>> {
+    let templates = Templates::from_document(document);
+    let mut overrides = output_projection_overrides(document, target);
+    let mut resolved = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for (type_value, view) in &templates.views {
+        let show = overrides
+            .remove(type_value)
+            .unwrap_or_else(|| view.show.clone());
+        match resolve_projection_name(&show, &templates) {
+            Some(projection) => {
+                resolved.insert(type_value.clone(), projection);
+            }
+            None => diagnostics.push(Diagnostic {
+                code: "SG-Unresolved-011".to_string(),
+                path: String::new(),
+                slot: None,
+                value: Some(show.clone()),
+                message: format!(
+                    "the view of `{type_value}` names `{show}`, which resolves to no template and no projection target"
+                ),
+            }),
+        }
+    }
+    for (type_value, show) in overrides {
+        match resolve_projection_name(&show, &templates) {
+            Some(projection) => {
+                resolved.insert(type_value, projection);
+            }
+            None => diagnostics.push(Diagnostic {
+                code: "SG-Unresolved-011".to_string(),
+                path: String::new(),
+                slot: None,
+                value: Some(show.clone()),
+                message: format!(
+                    "the output directive names `{show}` for `{type_value}`, which resolves to no template and no projection target"
+                ),
+            }),
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(resolved)
+    } else {
+        Err(diagnostics)
+    }
+}
+
+/// Resolve a `show:` name: a template of the document first, then a
+/// projection target of [`TARGETS`].
+fn resolve_projection_name(show: &str, templates: &Templates) -> Option<ResolvedProjection> {
+    let show = show.trim();
+    if show.is_empty() {
+        return None;
+    }
+    if templates.template(show).is_some() {
+        return Some(ResolvedProjection::Template(show.to_string()));
+    }
+    if TARGETS.contains(&show) {
+        return Some(ResolvedProjection::Target(show.to_string()));
+    }
+    None
+}
+
+/// The output directive's projection overrides for one target: the entries
+/// of `document { output { <target> { projection: { <type>: <name> } } } }`.
+fn output_projection_overrides(document: &Document, target: &str) -> BTreeMap<String, String> {
+    let mut overrides = BTreeMap::new();
+    let Some(Value::Node(output)) = document.root.slots.get("output") else {
+        return overrides;
+    };
+    let target_node = match output.slots.get(target) {
+        Some(Value::Node(node)) => Some(node.as_ref()),
+        _ => output.content.iter().find_map(|value| match value {
+            Value::Node(node) if node.type_value == target => Some(node.as_ref()),
+            _ => None,
+        }),
+    };
+    let Some(target_node) = target_node else {
+        return overrides;
+    };
+    let Some(Value::Map(projection)) = target_node.slots.get("projection") else {
+        return overrides;
+    };
+    for (type_value, name) in projection {
+        if let Value::Text(name) = name {
+            overrides.insert(type_value.clone(), name.clone());
+        }
+    }
+    overrides
+}
+
+/// Apply the resolved views to the graph: every node of a viewed type is
+/// projected by the view's default projection before the target serializes
+/// the graph.
+fn apply_views(document: &Document, target: &str) -> Result<Document, Vec<Diagnostic>> {
+    let resolved = resolve_views(document, target)?;
+    if resolved.is_empty() {
+        return Ok(document.clone());
+    }
+    let context = Context::new(document);
+    let mut rewritten = document.clone();
+    let root = rewritten.root.clone();
+    let mut errors = Vec::new();
+    let root = apply_views_to_value(
+        Value::Node(Box::new(root)),
+        document,
+        target,
+        &resolved,
+        &context,
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    rewritten.root = match root {
+        Value::Node(node) => *node,
+        _ => return Ok(document.clone()),
+    };
+    Ok(rewritten)
+}
+
+fn apply_views_to_value(
+    value: Value,
+    document: &Document,
+    target: &str,
+    resolved: &BTreeMap<String, ResolvedProjection>,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+) -> Value {
+    match value {
+        Value::Node(mut node) => {
+            let slots = std::mem::take(&mut node.slots);
+            for (key, value) in slots {
+                node.slots.insert(
+                    key,
+                    apply_views_to_value(value, document, target, resolved, context, errors),
+                );
+            }
+            let content = std::mem::take(&mut node.content);
+            node.content = content
+                .into_iter()
+                .map(|value| {
+                    apply_views_to_value(value, document, target, resolved, context, errors)
+                })
+                .collect();
+            let value = Value::Node(node);
+            let node = match &value {
+                Value::Node(node) => node,
+                _ => unreachable!("the value is a node"),
+            };
+            let Some(projection) =
+                view_projection_for(&node.type_value, resolved, &document.vocabulary)
+            else {
+                return value;
+            };
+            match projection {
+                ResolvedProjection::Target(name) => {
+                    if name == target {
+                        return value;
+                    }
+                    Value::Text(render_node_with_target(document, node, name))
+                }
+                ResolvedProjection::Template(name) => {
+                    let Some(template) = context.templates.template(name) else {
+                        return value;
+                    };
+                    if !template_applies(template, node, document) {
+                        return value;
+                    }
+                    let node_value = value.clone();
+                    match call_template(template, &[], &[node_value], context, None) {
+                        Ok(result) => result,
+                        Err(diagnostic) => {
+                            errors.push(diagnostic);
+                            value
+                        }
+                    }
+                }
+            }
+        }
+        Value::List(items) => Value::List(
+            items
+                .into_iter()
+                .map(|value| {
+                    apply_views_to_value(value, document, target, resolved, context, errors)
+                })
+                .collect(),
+        ),
+        Value::Map(map) => Value::Map(
+            map.into_iter()
+                .map(|(key, value)| {
+                    (
+                        key,
+                        apply_views_to_value(value, document, target, resolved, context, errors),
+                    )
+                })
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+/// The resolved view of a type: the view of the type itself, else the view
+/// of its nearest superclass.
+fn view_projection_for<'a>(
+    type_value: &str,
+    resolved: &'a BTreeMap<String, ResolvedProjection>,
+    vocabulary: &Vocabulary,
+) -> Option<&'a ResolvedProjection> {
+    if let Some(projection) = resolved.get(type_value) {
+        return Some(projection);
+    }
+    vocabulary
+        .superclasses(type_value)
+        .iter()
+        .find_map(|ancestor| resolved.get(ancestor))
+}
+
+/// Whether a view's template is a transformation of a node of the viewed
+/// type: the template's result type is the node's type, its first parameter
+/// accepts the node (by type value or the superclass chain), and every
+/// further parameter has a default.
+fn template_applies(template: &Template, node: &Node, document: &Document) -> bool {
+    if template.result_type != node.type_value {
+        return false;
+    }
+    let vocabulary = &document.vocabulary;
+    let positional: Vec<&Parameter> = template
+        .parameters
+        .iter()
+        .filter(|parameter| !parameter.is_content())
+        .collect();
+    let Some(first) = positional.first() else {
+        return false;
+    };
+    let accepts = match first.type_name.as_deref() {
+        None => true,
+        Some(name) if matches!(name.trim(), "content" | "any" | "value") => true,
+        Some(name) => {
+            let name = name.trim();
+            node.type_value == name
+                || node.type_value.starts_with(&format!("{name}."))
+                || vocabulary.is_subtype(&node.type_value, name)
+                || node.type_value.split_once('.').is_some_and(|(module, _)| {
+                    vocabulary
+                        .resolve_type_name(module, name)
+                        .is_some_and(|expected| vocabulary.is_subtype(&node.type_value, &expected))
+                })
+        }
+    };
+    accepts
+        && positional
+            .iter()
+            .skip(1)
+            .all(|parameter| parameter.default.is_some())
+}
+
+/// Render one node through a projection target.
+fn render_node_with_target(document: &Document, node: &Node, target: &str) -> String {
+    let single = Document {
+        root: node.clone(),
+        vocabulary: document.vocabulary.clone(),
+    };
+    match target {
+        "json" => to_json(&single),
+        "yaml" => to_yaml(&single),
+        "xml" => to_xml(&single),
+        "csv" => to_csv(&single),
+        "text" => to_text(&single),
+        "jsonld" => to_jsonld(&single),
+        _ => String::new(),
+    }
 }
 
 /// Serialize a document's graph to JSON: the typed graph — each node its
@@ -1036,5 +1354,74 @@ models rice {
             let second = project(&document, target).expect("the target is served");
             assert_eq!(first, second, "the `{target}` projection is deterministic");
         }
+    }
+
+    #[test]
+    fn a_view_naming_a_target_is_the_default_projection_of_a_type() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nview iso-standard.section.scope {\n  show: text\n}\n\nBody.\n",
+        )
+        .expect("the document parses");
+        let json = String::from_utf8(project(&document, "json").expect("json is served"))
+            .expect("the projection is UTF-8");
+        // The viewed node is projected through the `text` target: the text
+        // form of the node is carried as a string, not as a typed JSON node.
+        assert!(
+            json.contains("node iso-standard.section.scope\\n  id: scope"),
+            "the viewed node is projected through the text target: {json}"
+        );
+        assert!(
+            !json.contains("\"depth\":2.0"),
+            "the original node's slots are not in the output: {json}"
+        );
+    }
+
+    #[test]
+    fn a_view_naming_a_template_applies_the_template_to_the_node() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\ntemplate scope-summary(s: iso-standard.section.scope) -> iso-standard.section.scope {\n  title: \"Summary\"\n}\n\nview iso-standard.section.scope {\n  show: scope-summary\n}\n\nBody.\n",
+        )
+        .expect("the document parses");
+        let json = String::from_utf8(project(&document, "json").expect("json is served"))
+            .expect("the projection is UTF-8");
+        assert!(
+            json.contains("\"title\":\"Summary\""),
+            "the template replaces the node: {json}"
+        );
+        assert!(
+            !json.contains("\"depth\""),
+            "the original node's slots are gone: {json}"
+        );
+    }
+
+    #[test]
+    fn a_view_that_resolves_to_no_template_and_no_target_is_sg_unresolved_011() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nview iso-standard.section.scope {\n  show: nosuchprojection\n}\n",
+        )
+        .expect("the document parses");
+        let err = project(&document, "json").unwrap_err();
+        assert!(
+            err.iter()
+                .any(|diagnostic| diagnostic.code == "SG-Unresolved-011"),
+            "expected SG-Unresolved-011, got {err:?}"
+        );
+        assert!(err[0].message.contains("nosuchprojection"));
+    }
+
+    #[test]
+    fn an_output_directive_overrides_the_view_for_the_target_it_names() {
+        let document = crate::parser::parse(
+            "document {\n  output {\n    json {\n      projection: { iso-standard.section.scope: json }\n    }\n  }\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nview iso-standard.section.scope {\n  show: text\n}\n",
+        )
+        .expect("the document parses");
+        let json = String::from_utf8(project(&document, "json").expect("json is served"))
+            .expect("the projection is UTF-8");
+        // The override names the target being produced: the node keeps the
+        // target's own shape instead of the text projection of its view.
+        assert!(
+            json.contains("\"type\":\"iso-standard.section.scope\""),
+            "the directive override restores the node shape: {json}"
+        );
     }
 }
