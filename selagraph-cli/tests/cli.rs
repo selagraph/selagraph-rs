@@ -402,3 +402,353 @@ fn test_runs_the_conformance_suite() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).contains("0 failed"), "{}", stdout(&output));
 }
+
+#[test]
+fn lsp_serves_hover_definition_completion_symbols_rename_and_code_actions() {
+    use std::process::Stdio;
+    let document = TempDocument::new(
+        "lsp-features",
+        "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\n\nThe mass is #scope.\n",
+    );
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    fs::write(
+        document.directory.join("models/m.lml"),
+        "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n    attribute moisture, String\n  }\n}\n",
+    )
+    .expect("the model writes");
+    let uri = format!("file://{}", document.path.display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let capabilities = lsp_read(&mut reader);
+    for capability in [
+        "hoverProvider",
+        "definitionProvider",
+        "documentSymbolProvider",
+        "renameProvider",
+        "codeActionProvider",
+        "documentRangeFormattingProvider",
+    ] {
+        assert_eq!(
+            capabilities["result"]["capabilities"][capability],
+            serde_json::json!(true),
+            "{capabilities}"
+        );
+    }
+    assert!(
+        capabilities["result"]["capabilities"]["completionProvider"]["triggerCharacters"]
+            .is_array(),
+        "{capabilities}"
+    );
+
+    let source = fs::read_to_string(&document.path).expect("the document reads");
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "selagraph", "version": 1, "text": source}}
+        }),
+    );
+    let opened = lsp_read(&mut reader);
+    assert_eq!(opened["method"], "textDocument/publishDiagnostics");
+    assert!(
+        opened["params"]["diagnostics"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "{opened}"
+    );
+
+    let request = |id: u64, method: &str, params: serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+
+    // Hover: the type declaration names the class, the model and its slots.
+    lsp_send(
+        &mut stdin,
+        &request(
+            2,
+            "textDocument/hover",
+            serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 8}}),
+        ),
+    );
+    let hovered_type = lsp_read(&mut reader);
+    let text = hovered_type["result"]["contents"]["value"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("m.sample"), "{hovered_type}");
+    assert!(text.contains("Sample"), "{hovered_type}");
+    assert!(text.contains("mass"), "{hovered_type}");
+    assert!(text.contains("String"), "{hovered_type}");
+
+    // Hover: a slot line names the slot, its class and its type.
+    lsp_send(
+        &mut stdin,
+        &request(
+            3,
+            "textDocument/hover",
+            serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 6, "character": 1}}),
+        ),
+    );
+    let hovered_slot = lsp_read(&mut reader);
+    let text = hovered_slot["result"]["contents"]["value"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("mass"), "{hovered_slot}");
+    assert!(text.contains("m.sample"), "{hovered_slot}");
+    assert!(text.contains("String"), "{hovered_slot}");
+    assert!(text.contains("required"), "{hovered_slot}");
+
+    // Definition: a type value follows to the class in the model file.
+    lsp_send(
+        &mut stdin,
+        &request(
+            4,
+            "textDocument/definition",
+            serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 8}}),
+        ),
+    );
+    let defined_type = lsp_read(&mut reader);
+    assert!(
+        defined_type["result"]["uri"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("models/m.lml"),
+        "{defined_type}"
+    );
+    assert_eq!(
+        defined_type["result"]["range"]["start"]["line"], 3,
+        "{defined_type}"
+    );
+
+    // Definition: a `#id` reference follows to its `id:` declaration.
+    lsp_send(
+        &mut stdin,
+        &request(
+            5,
+            "textDocument/definition",
+            serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 8, "character": 15}}),
+        ),
+    );
+    let defined_id = lsp_read(&mut reader);
+    assert_eq!(
+        defined_id["result"]["uri"],
+        serde_json::json!(uri),
+        "{defined_id}"
+    );
+    assert_eq!(
+        defined_id["result"]["range"]["start"]["line"], 4,
+        "{defined_id}"
+    );
+
+    // Completion after `type:` offers the type values of the loaded model.
+    lsp_send(
+        &mut stdin,
+        &request(
+            6,
+            "textDocument/completion",
+            serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 3, "character": 8}}),
+        ),
+    );
+    let types = lsp_read(&mut reader);
+    let labels: Vec<&str> = types["result"]
+        .as_array()
+        .expect("completion is an array")
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    assert_eq!(labels, vec!["m.sample"], "{types}");
+
+    // Completion in a declaration position offers the slots of the type and
+    // the structural keys.
+    lsp_send(
+        &mut stdin,
+        &request(
+            7,
+            "textDocument/completion",
+            serde_json::json!({"textDocument": {"uri": uri}, "position": {"line": 6, "character": 0}}),
+        ),
+    );
+    let slots = lsp_read(&mut reader);
+    let labels: Vec<&str> = slots["result"]
+        .as_array()
+        .expect("completion is an array")
+        .iter()
+        .filter_map(|item| item["label"].as_str())
+        .collect();
+    for label in ["mass", "moisture", "type", "id"] {
+        assert!(labels.contains(&label), "{label} missing from {slots}");
+    }
+
+    // Document symbols: the sections of the document, with their type.
+    lsp_send(
+        &mut stdin,
+        &request(
+            8,
+            "textDocument/documentSymbol",
+            serde_json::json!({"textDocument": {"uri": uri}}),
+        ),
+    );
+    let symbols = lsp_read(&mut reader);
+    let symbols = symbols["result"].as_array().expect("symbols are an array");
+    assert_eq!(symbols.len(), 1, "{symbols:?}");
+    assert_eq!(symbols[0]["name"], "Scope");
+    assert_eq!(symbols[0]["detail"], "m.sample");
+    assert_eq!(symbols[0]["range"]["start"]["line"], 2);
+    assert_eq!(symbols[0]["selectionRange"]["start"]["line"], 2);
+
+    // Range formatting answers with the canonical form of the engine.
+    lsp_send(
+        &mut stdin,
+        &request(
+            9,
+            "textDocument/rangeFormatting",
+            serde_json::json!({
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 8, "character": 19}}
+            }),
+        ),
+    );
+    let range_formatting = lsp_read(&mut reader);
+    assert!(
+        range_formatting["result"]
+            .as_array()
+            .is_some_and(|edits| !edits.is_empty()),
+        "{range_formatting}"
+    );
+
+    // Rename: the identifier and every reference to it.
+    lsp_send(
+        &mut stdin,
+        &request(
+            10,
+            "textDocument/rename",
+            serde_json::json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": 4, "character": 5},
+                "newName": "clause-1"
+            }),
+        ),
+    );
+    let renamed = lsp_read(&mut reader);
+    let edits = renamed["result"]["changes"][&uri]
+        .as_array()
+        .unwrap_or_else(|| panic!("the edits of the document: {renamed}"));
+    assert_eq!(edits.len(), 2, "{renamed}");
+    assert_eq!(
+        edits[0]["range"]["start"],
+        serde_json::json!({"line": 4, "character": 4})
+    );
+    assert_eq!(
+        edits[0]["range"]["end"],
+        serde_json::json!({"line": 4, "character": 9})
+    );
+    assert_eq!(
+        edits[1]["range"]["start"],
+        serde_json::json!({"line": 8, "character": 13})
+    );
+    assert_eq!(
+        edits[1]["range"]["end"],
+        serde_json::json!({"line": 8, "character": 18})
+    );
+    assert!(
+        edits.iter().all(|edit| edit["newText"] == "clause-1"),
+        "{renamed}"
+    );
+
+    // Code actions: the canonical form is offered as a source action.
+    lsp_send(
+        &mut stdin,
+        &request(
+            11,
+            "textDocument/codeAction",
+            serde_json::json!({
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}},
+                "context": {"diagnostics": []}
+            }),
+        ),
+    );
+    let source_actions = lsp_read(&mut reader);
+    assert!(
+        source_actions["result"]
+            .as_array()
+            .is_some_and(|actions| actions
+                .iter()
+                .any(|action| action["kind"] == "source.fixAll")),
+        "{source_actions}"
+    );
+
+    // Code actions: the heading depth diagnostic gets a quick fix.
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": {"uri": uri, "version": 2},
+                "contentChanges": [{"text": "~~~~~~~ Bad\n\nBody.\n"}]
+            }
+        }),
+    );
+    let published = lsp_read(&mut reader);
+    let diagnostics = published["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics are an array");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "SG-Lex-008"),
+        "{published}"
+    );
+    lsp_send(
+        &mut stdin,
+        &request(
+            12,
+            "textDocument/codeAction",
+            serde_json::json!({
+                "textDocument": {"uri": uri},
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 7}},
+                "context": {"diagnostics": diagnostics}
+            }),
+        ),
+    );
+    let actions = lsp_read(&mut reader);
+    let actions = actions["result"].as_array().expect("actions are an array");
+    let quick_fix = actions
+        .iter()
+        .find(|action| action["kind"] == "quickfix")
+        .unwrap_or_else(|| panic!("a quick fix: {actions:?}"));
+    assert_eq!(quick_fix["edit"]["changes"][&uri][0]["newText"], "~~~~~~");
+    assert_eq!(
+        quick_fix["edit"]["changes"][&uri][0]["range"]["start"],
+        serde_json::json!({"line": 0, "character": 0})
+    );
+    assert_eq!(
+        quick_fix["edit"]["changes"][&uri][0]["range"]["end"],
+        serde_json::json!({"line": 0, "character": 7})
+    );
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "shutdown", "params": null}),
+    );
+    let shutdown = lsp_read(&mut reader);
+    assert_eq!(shutdown["id"], 13);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the server exits");
+    assert_eq!(status.code(), Some(0));
+}
