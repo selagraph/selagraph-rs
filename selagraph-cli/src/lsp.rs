@@ -27,19 +27,31 @@
 //! * `textDocument/codeAction` returns the suggestions of the diagnostics of
 //!   the context and a `source.fixAll` formatting action;
 //! * `shutdown` and `exit`.
+//!
+//! Every document text is parsed once per edit: the session holds a bounded
+//! least-recently-used cache keyed by the content hash of the text and its
+//! base directory, holding the parsed document, its vocabulary, its
+//! diagnostics and its canonical form. `didOpen` and `didChange` store the
+//! text and the version and invalidate only the changed document; hover,
+//! definition, completion, document symbols, code actions and formatting read
+//! the cached parse instead of parsing again.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use selagraph::core::{Document, Node, Value};
+use selagraph::core::{Diagnostic, Document, Node, Value};
 use selagraph::lml::Vocabulary;
-use selagraph::parser::ParseOptions;
+use selagraph::parser::{ParseOptions, ParseOutput};
+
+/// The number of parsed documents the cache keeps before evicting the least
+/// recently used.
+const CACHE_CAPACITY: usize = 32;
 
 /// Serve the language server over stdin and stdout until `exit` or EOF.
 pub fn run() -> ExitCode {
-    let mut documents: BTreeMap<String, String> = BTreeMap::new();
+    let mut workspace = Workspace::new();
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -76,43 +88,43 @@ pub fn run() -> ExitCode {
             "initialized" => {}
             "textDocument/didOpen" => {
                 if let (Some(uri), Some(text)) = (
-                    value
-                        .pointer("/params/textDocument/uri")
-                        .and_then(serde_json::Value::as_str),
+                    request_uri(&value),
                     value
                         .pointer("/params/textDocument/text")
                         .and_then(serde_json::Value::as_str),
                 ) {
-                    documents.insert(uri.to_string(), text.to_string());
-                    publish(&mut writer, uri, text);
+                    let version = text_document_version(&value);
+                    workspace.update(uri, text.to_string(), version);
+                    publish_current(&mut writer, &mut workspace, uri);
                 }
             }
             "textDocument/didChange" => {
-                if let Some(uri) = value
-                    .pointer("/params/textDocument/uri")
-                    .and_then(serde_json::Value::as_str)
-                {
+                if let Some(uri) = request_uri(&value) {
                     if let Some(text) = value
                         .pointer("/params/contentChanges/0/text")
                         .and_then(serde_json::Value::as_str)
                     {
-                        documents.insert(uri.to_string(), text.to_string());
-                        publish(&mut writer, uri, text);
+                        let version = text_document_version(&value);
+                        workspace.update(uri, text.to_string(), version);
+                        publish_current(&mut writer, &mut workspace, uri);
                     }
                 }
             }
             "textDocument/didClose" => {
-                if let Some(uri) = value
-                    .pointer("/params/textDocument/uri")
-                    .and_then(serde_json::Value::as_str)
-                {
-                    documents.remove(uri);
-                    publish(&mut writer, uri, "");
+                if let Some(uri) = request_uri(&value) {
+                    workspace.close(uri);
+                    // Clear the diagnostics with the engine's diagnostics of
+                    // the empty document.
+                    let cleared =
+                        CachedDocument::build(DocumentKey::of("", document_base(uri)), "");
+                    publish(&mut writer, uri, None, &cleared.diagnostics);
                 }
             }
             "textDocument/formatting" | "textDocument/rangeFormatting" => {
-                let edit =
-                    document_at(&documents, &value).and_then(|(uri, text)| format_edit(uri, text));
+                let edit = request_uri(&value).and_then(|uri| {
+                    let (text, entry) = workspace.cached(uri)?;
+                    format_edit(text, entry)
+                });
                 lsp_respond(
                     &mut writer,
                     id,
@@ -123,50 +135,70 @@ pub fn run() -> ExitCode {
                 );
             }
             "textDocument/hover" => {
-                let result = document_at(&documents, &value)
-                    .zip(request_position(&value))
-                    .map(|((uri, text), (line, character))| hover(uri, text, line, character))
-                    .unwrap_or(serde_json::Value::Null);
+                let result = match (request_uri(&value), request_position(&value)) {
+                    (Some(uri), Some((line, character))) => workspace
+                        .cached(uri)
+                        .map(|(text, entry)| hover(text, entry, line, character))
+                        .unwrap_or(serde_json::Value::Null),
+                    _ => serde_json::Value::Null,
+                };
                 lsp_respond(&mut writer, id, result);
             }
             "textDocument/definition" => {
-                let result = document_at(&documents, &value)
-                    .zip(request_position(&value))
-                    .map(|((uri, text), (line, character))| definition(uri, text, line, character))
-                    .unwrap_or(serde_json::Value::Null);
+                let result = match (request_uri(&value), request_position(&value)) {
+                    (Some(uri), Some((line, character))) => workspace
+                        .cached(uri)
+                        .map(|(text, entry)| definition(uri, text, entry, line, character))
+                        .unwrap_or(serde_json::Value::Null),
+                    _ => serde_json::Value::Null,
+                };
                 lsp_respond(&mut writer, id, result);
             }
             "textDocument/completion" => {
-                let result = document_at(&documents, &value)
-                    .zip(request_position(&value))
-                    .map(|((uri, text), (line, character))| completion(uri, text, line, character))
-                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                let result = match (request_uri(&value), request_position(&value)) {
+                    (Some(uri), Some((line, character))) => workspace
+                        .cached(uri)
+                        .map(|(text, entry)| completion(text, entry, line, character))
+                        .unwrap_or_else(|| serde_json::Value::Array(Vec::new())),
+                    _ => serde_json::Value::Array(Vec::new()),
+                };
                 lsp_respond(&mut writer, id, result);
             }
             "textDocument/documentSymbol" => {
-                let result = document_at(&documents, &value)
-                    .map(|(_, text)| document_symbols(text))
+                let result = request_uri(&value)
+                    .and_then(|uri| {
+                        workspace
+                            .cached(uri)
+                            .map(|(text, entry)| document_symbols(text, &entry.outline))
+                    })
                     .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
                 lsp_respond(&mut writer, id, result);
             }
             "textDocument/rename" => {
                 let result = match (
-                    document_at(&documents, &value),
+                    request_uri(&value),
                     request_position(&value),
                     value
                         .pointer("/params/newName")
                         .and_then(serde_json::Value::as_str),
                 ) {
-                    (Some((uri, text)), Some((line, character)), Some(new_name)) => {
-                        rename(uri, text, line, character, new_name)
-                    }
+                    (Some(uri), Some((line, character)), Some(new_name)) => workspace
+                        .open
+                        .get(uri)
+                        .map(|document| rename(uri, &document.text, line, character, new_name))
+                        .unwrap_or(serde_json::Value::Null),
                     _ => serde_json::Value::Null,
                 };
                 lsp_respond(&mut writer, id, result);
             }
             "textDocument/codeAction" => {
-                let result = document_at(&documents, &value)
-                    .map(|(uri, text)| code_actions(uri, text, &value))
+                let result = request_uri(&value)
+                    .map(|uri| {
+                        let Some((text, entry)) = workspace.cached(uri) else {
+                            return serde_json::Value::Array(Vec::new());
+                        };
+                        code_actions(uri, text, entry, &value)
+                    })
                     .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
                 lsp_respond(&mut writer, id, result);
             }
@@ -189,16 +221,18 @@ pub fn run() -> ExitCode {
     ExitCode::from(0)
 }
 
-/// The URI and text of the document a request names, where it is open.
-fn document_at<'a>(
-    documents: &'a BTreeMap<String, String>,
-    value: &serde_json::Value,
-) -> Option<(&'a str, &'a str)> {
-    let uri = value
+/// The URI of the document a request names.
+fn request_uri(value: &serde_json::Value) -> Option<&str> {
+    value
         .pointer("/params/textDocument/uri")
-        .and_then(serde_json::Value::as_str)?;
-    let (uri, text) = documents.get_key_value(uri)?;
-    Some((uri.as_str(), text.as_str()))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// The version of the document a notification names.
+fn text_document_version(value: &serde_json::Value) -> Option<i64> {
+    value
+        .pointer("/params/textDocument/version")
+        .and_then(serde_json::Value::as_i64)
 }
 
 /// The position of a request: the zero-based line and character.
@@ -246,43 +280,285 @@ fn lsp_respond(writer: &mut impl Write, id: Option<serde_json::Value>, result: s
     write_message(writer, &message);
 }
 
-/// Publish the engine's diagnostics of a document under `uri`.
-fn publish(writer: &mut impl Write, uri: &str, text: &str) {
+/// Publish the diagnostics of a document under `uri`, with the document
+/// version they describe where the client sent one.
+fn publish(
+    writer: &mut impl Write,
+    uri: &str,
+    version: Option<i64>,
+    diagnostics: &[serde_json::Value],
+) {
+    let mut params = serde_json::json!({"uri": uri, "diagnostics": diagnostics});
+    if let Some(version) = version {
+        params["version"] = serde_json::json!(version);
+    }
     let message = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "textDocument/publishDiagnostics",
-        "params": {"uri": uri, "diagnostics": diagnostics(uri, text)}
+        "params": params
     });
     write_message(writer, &message);
 }
 
-fn diagnostics(uri: &str, text: &str) -> Vec<serde_json::Value> {
-    let base = path_of(uri);
-    let base = base.as_deref().and_then(Path::parent);
-    let options = ParseOptions {
-        base,
-        ..ParseOptions::default()
-    };
-    let diagnostics = match selagraph::parser::parse_recovering(text, &options) {
-        Ok(output) => {
-            let mut diagnostics = output.diagnostics;
-            diagnostics.extend(selagraph::check::check(&output.document));
-            diagnostics
+/// Publish the cached diagnostics of an open document.
+fn publish_current(writer: &mut impl Write, workspace: &mut Workspace, uri: &str) {
+    if let Some((version, diagnostics)) = workspace.diagnostics(uri) {
+        publish(writer, uri, version, diagnostics);
+    }
+}
+
+// --- the document cache -----------------------------------------------------
+
+/// The cache key of a document: a hash of its text and the base directory of
+/// its model imports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DocumentKey {
+    hash: u64,
+    length: usize,
+    base: Option<PathBuf>,
+}
+
+impl DocumentKey {
+    fn of(text: &str, base: Option<PathBuf>) -> Self {
+        Self {
+            hash: content_hash(text),
+            length: text.len(),
+            base,
         }
-        Err(diagnostics) => diagnostics,
-    };
-    diagnostics
-        .iter()
-        .map(|diagnostic| {
-            serde_json::json!({
-                "range": diagnostic_range(text, &diagnostic.message),
-                "severity": 1,
-                "code": diagnostic.code,
-                "source": "selagraph",
-                "message": diagnostic.message
-            })
-        })
-        .collect()
+    }
+}
+
+/// The content hash of a document: FNV-1a over its bytes.
+fn content_hash(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// The base directory of the document a URI names: the directory of its
+/// model imports.
+fn document_base(uri: &str) -> Option<PathBuf> {
+    let path = path_of(uri)?;
+    path.parent().map(Path::to_path_buf)
+}
+
+/// The canonical text of a cached document, computed on first request.
+enum FormatCache {
+    Pending,
+    Failed,
+    Text(String),
+}
+
+/// One cache entry: the parse of a document text at a base directory, its
+/// diagnostics, its outline and its canonical text.
+struct CachedDocument {
+    key: DocumentKey,
+    parse: Result<ParseOutput, Vec<Diagnostic>>,
+    diagnostics: Vec<serde_json::Value>,
+    outline: Vec<Scope>,
+    formatted: FormatCache,
+}
+
+impl CachedDocument {
+    /// Parse a document once, computing its diagnostics and outline.
+    fn build(key: DocumentKey, text: &str) -> Self {
+        let options = ParseOptions {
+            base: key.base.as_deref(),
+            ..ParseOptions::default()
+        };
+        let parse = selagraph::parser::parse_recovering(text, &options);
+        let diagnostics: Vec<Diagnostic> = match &parse {
+            Ok(output) => {
+                let mut diagnostics = output.diagnostics.clone();
+                diagnostics.extend(selagraph::check::check(&output.document));
+                diagnostics
+            }
+            Err(diagnostics) => diagnostics.clone(),
+        };
+        let diagnostics = diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic_json(text, diagnostic))
+            .collect();
+        Self {
+            key,
+            parse,
+            diagnostics,
+            outline: outline(text),
+            formatted: FormatCache::Pending,
+        }
+    }
+
+    /// The parsed document where the parse reported no diagnostics — the
+    /// document `parse_with_base` returns; `None` otherwise.
+    fn parsed(&self) -> Option<&Document> {
+        self.parse
+            .as_ref()
+            .ok()
+            .filter(|output| output.diagnostics.is_empty())
+            .map(|output| &output.document)
+    }
+
+    /// The vocabulary of the parsed document, where it parsed.
+    fn vocabulary(&self) -> Option<&Vocabulary> {
+        self.parsed().map(|document| &document.vocabulary)
+    }
+
+    /// The canonical text of the document, formatted once and reused; `None`
+    /// where the document does not parse.
+    fn formatted(&mut self, text: &str) -> Option<&str> {
+        if matches!(self.formatted, FormatCache::Pending) {
+            self.formatted = if self.parsed().is_some() {
+                FormatCache::Text(selagraph::fmt::format_text(text))
+            } else {
+                FormatCache::Failed
+            };
+        }
+        match &self.formatted {
+            FormatCache::Text(formatted) => Some(formatted.as_str()),
+            FormatCache::Pending | FormatCache::Failed => None,
+        }
+    }
+}
+
+/// The LSP diagnostics entry of one engine diagnostic.
+fn diagnostic_json(text: &str, diagnostic: &Diagnostic) -> serde_json::Value {
+    serde_json::json!({
+        "range": diagnostic_range(text, &diagnostic.message),
+        "severity": 1,
+        "code": diagnostic.code,
+        "source": "selagraph",
+        "message": diagnostic.message
+    })
+}
+
+/// The counters of the document cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CacheStats {
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    invalidations: u64,
+}
+
+/// A least-recently-used cache of parsed documents keyed by content hash and
+/// base directory.
+struct DocumentCache {
+    capacity: usize,
+    /// The entries, least recently used first.
+    entries: Vec<CachedDocument>,
+    stats: CacheStats,
+}
+
+impl DocumentCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::new(),
+            stats: CacheStats::default(),
+        }
+    }
+
+    /// The entry of a document text, building it on a miss and touching it on
+    /// a hit.
+    fn get_or_insert(&mut self, key: DocumentKey, text: &str) -> &mut CachedDocument {
+        if let Some(index) = self.entries.iter().position(|entry| entry.key == key) {
+            self.stats.hits += 1;
+            let entry = self.entries.remove(index);
+            self.entries.push(entry);
+            return self.entries.last_mut().expect("the entry was just pushed");
+        }
+        self.stats.misses += 1;
+        if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+            self.stats.evictions += 1;
+        }
+        self.entries.push(CachedDocument::build(key, text));
+        self.entries.last_mut().expect("the entry was just pushed")
+    }
+
+    /// Drop the entry of `key`, where it is cached.
+    fn remove(&mut self, key: &DocumentKey) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.key != *key);
+        self.entries.len() != before
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// An open document: its text, its client version and the cache key of its
+/// text.
+struct OpenDocument {
+    text: String,
+    version: Option<i64>,
+    key: DocumentKey,
+}
+
+/// The open documents of a session and the cache of their parses.
+struct Workspace {
+    open: BTreeMap<String, OpenDocument>,
+    cache: DocumentCache,
+}
+
+impl Workspace {
+    fn new() -> Self {
+        Self {
+            open: BTreeMap::new(),
+            cache: DocumentCache::new(CACHE_CAPACITY),
+        }
+    }
+
+    /// Store the text and version of a document, invalidating only this
+    /// document's previous cache entry and building its new entry.
+    fn update(&mut self, uri: &str, text: String, version: Option<i64>) {
+        let key = DocumentKey::of(&text, document_base(uri));
+        if let Some(previous) = self.open.get(uri) {
+            let old_key = previous.key.clone();
+            let shared = self
+                .open
+                .iter()
+                .any(|(other, document)| other != uri && document.key == old_key);
+            if old_key != key && !shared && self.cache.remove(&old_key) {
+                self.cache.stats.invalidations += 1;
+            }
+        }
+        self.open
+            .insert(uri.to_string(), OpenDocument { text, version, key });
+        let _ = self.cached(uri);
+    }
+
+    /// Close a document, dropping its cache entry where no other open
+    /// document shares its text.
+    fn close(&mut self, uri: &str) {
+        if let Some(document) = self.open.remove(uri) {
+            let shared = self.open.values().any(|other| other.key == document.key);
+            if !shared {
+                self.cache.remove(&document.key);
+            }
+        }
+    }
+
+    /// The text and cache entry of an open document, touching its entry.
+    fn cached(&mut self, uri: &str) -> Option<(&str, &mut CachedDocument)> {
+        let document = self.open.get(uri)?;
+        let key = document.key.clone();
+        let text = document.text.as_str();
+        let entry = self.cache.get_or_insert(key, text);
+        Some((text, entry))
+    }
+
+    /// The diagnostics of an open document and the version they describe.
+    fn diagnostics(&mut self, uri: &str) -> Option<(Option<i64>, &[serde_json::Value])> {
+        let version = self.open.get(uri)?.version;
+        let (_, entry) = self.cached(uri)?;
+        Some((version, entry.diagnostics.as_slice()))
+    }
 }
 
 /// The range of a diagnostic: its line where the message names one
@@ -311,12 +587,9 @@ fn message_line(message: &str) -> Option<usize> {
 }
 
 /// The formatting edit of a document: the canonical form of the engine
-/// replaces the whole document (with the document's directory as the base of
-/// its model imports).
-fn format_edit(uri: &str, text: &str) -> Option<serde_json::Value> {
-    let base = path_of(uri);
-    let base = base.as_deref().and_then(Path::parent);
-    let formatted = selagraph::fmt::format_with_base(text, base).ok()?;
+/// replaces the whole document, formatted from the cached parse.
+fn format_edit(text: &str, entry: &mut CachedDocument) -> Option<serde_json::Value> {
+    let formatted = entry.formatted(text)?;
     Some(serde_json::json!({
         "range": document_range(text),
         "newText": formatted
@@ -371,12 +644,6 @@ fn path_of(uri: &str) -> Option<PathBuf> {
 
 fn file_uri(path: &Path) -> String {
     format!("file://{}", path.display())
-}
-
-fn parse_document(uri: &str, text: &str) -> Option<Document> {
-    let base = path_of(uri);
-    let base = base.as_deref().and_then(Path::parent);
-    selagraph::parser::parse_with_base(text, base).ok()
 }
 
 // --- the source outline -----------------------------------------------------
@@ -645,11 +912,11 @@ fn hover_markdown(value: &str) -> serde_json::Value {
     serde_json::json!({"contents": {"kind": "markdown", "value": value}})
 }
 
-fn hover(uri: &str, text: &str, line: usize, character: usize) -> serde_json::Value {
-    let scopes = outline(text);
-    let document = parse_document(uri, text);
-    let vocabulary = document.as_ref().map(|document| &document.vocabulary);
-    if let Some(scope) = active_scope(&scopes, line) {
+fn hover(text: &str, entry: &CachedDocument, line: usize, character: usize) -> serde_json::Value {
+    let scopes = &entry.outline;
+    let document = entry.parsed();
+    let vocabulary = entry.vocabulary();
+    if let Some(scope) = active_scope(scopes, line) {
         if let Some(declaration) = declaration_at(scope, line) {
             if declaration.key == "type" && !declaration.value.is_empty() {
                 return hover_type(&declaration.value, vocabulary);
@@ -661,9 +928,8 @@ fn hover(uri: &str, text: &str, line: usize, character: usize) -> serde_json::Va
                 if let Some(reference) = declaration.value.strip_prefix('#') {
                     let id = reference.split(['.', '#']).next().unwrap_or("");
                     if !id.is_empty() {
-                        if let Some(node) = document
-                            .as_ref()
-                            .and_then(|document| find_node(&document.root, id))
+                        if let Some(node) =
+                            document.and_then(|document| find_node(&document.root, id))
                         {
                             return hover_markdown(&format!("**`#{id}`** — `{}`", node.type_value));
                         }
@@ -680,10 +946,7 @@ fn hover(uri: &str, text: &str, line: usize, character: usize) -> serde_json::Va
         if let Some(reference) = token.strip_prefix('#') {
             let id = reference.split(['.', '#']).next().unwrap_or("");
             if !id.is_empty() {
-                if let Some(node) = document
-                    .as_ref()
-                    .and_then(|document| find_node(&document.root, id))
-                {
+                if let Some(node) = document.and_then(|document| find_node(&document.root, id)) {
                     return hover_markdown(&format!("**`#{id}`** — `{}`", node.type_value));
                 }
             }
@@ -798,13 +1061,19 @@ fn location(uri: &str, text: &str, line: usize) -> serde_json::Value {
     serde_json::json!({"uri": uri, "range": line_range(text, line)})
 }
 
-fn definition(uri: &str, text: &str, line: usize, character: usize) -> serde_json::Value {
+fn definition(
+    uri: &str,
+    text: &str,
+    entry: &CachedDocument,
+    line: usize,
+    character: usize,
+) -> serde_json::Value {
     let line_string = line_at(text, line);
-    let scopes = outline(text);
-    if let Some(scope) = active_scope(&scopes, line) {
+    let scopes = &entry.outline;
+    if let Some(scope) = active_scope(scopes, line) {
         if let Some(declaration) = declaration_at(scope, line) {
             if declaration.key == "type" && !declaration.value.is_empty() {
-                return type_definition(uri, text, &declaration.value)
+                return type_definition(uri, text, entry, &declaration.value)
                     .unwrap_or(serde_json::Value::Null);
             }
         }
@@ -832,13 +1101,17 @@ fn definition(uri: &str, text: &str, line: usize, character: usize) -> serde_jso
 
 /// Follow a type value to the class declaration in the model file its module
 /// is imported from (`use <module> from "<path>.lml"`).
-fn type_definition(uri: &str, text: &str, type_value: &str) -> Option<serde_json::Value> {
+fn type_definition(
+    uri: &str,
+    text: &str,
+    entry: &CachedDocument,
+    type_value: &str,
+) -> Option<serde_json::Value> {
     let (module, _) = type_value.split_once('.')?;
-    let document = parse_document(uri, text)?;
+    let document = entry.parsed()?;
     let class = document.vocabulary.class(type_value)?;
     let relative = use_from_path(text, module)?;
-    let base = path_of(uri).and_then(|path| path.parent().map(Path::to_path_buf));
-    let file = match base {
+    let file = match document_base(uri) {
         Some(base) => base.join(&relative),
         None => PathBuf::from(&relative),
     };
@@ -930,12 +1203,16 @@ fn template_definition(uri: &str, text: &str, name: &str) -> Option<serde_json::
 
 // --- completion -------------------------------------------------------------
 
-fn completion(uri: &str, text: &str, line: usize, character: usize) -> serde_json::Value {
+fn completion(
+    text: &str,
+    entry: &CachedDocument,
+    line: usize,
+    character: usize,
+) -> serde_json::Value {
     let line_string = line_at(text, line);
     let prefix: String = line_string.chars().take(character).collect();
     let trimmed = prefix.trim_start();
-    let document = parse_document(uri, text);
-    let vocabulary = document.as_ref().map(|document| &document.vocabulary);
+    let vocabulary = entry.vocabulary();
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     if let Some(rest) = trimmed.strip_prefix("type:") {
@@ -956,8 +1233,7 @@ fn completion(uri: &str, text: &str, line: usize, character: usize) -> serde_jso
             .chars()
             .all(|character| character.is_alphanumeric() || character == '_' || character == '-');
     if is_key_position {
-        let scopes = outline(text);
-        if let Some(scope) = active_scope(&scopes, line) {
+        if let Some(scope) = active_scope(&entry.outline, line) {
             if let (Some(type_value), Some(vocabulary)) = (scope.type_value.as_deref(), vocabulary)
             {
                 if let Some(class) = vocabulary.class(type_value) {
@@ -1005,8 +1281,7 @@ struct SymbolNode {
     children: Vec<usize>,
 }
 
-fn document_symbols(text: &str) -> serde_json::Value {
-    let scopes = outline(text);
+fn document_symbols(text: &str, scopes: &[Scope]) -> serde_json::Value {
     let mut nodes: Vec<SymbolNode> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -1208,7 +1483,12 @@ fn workspace_edit(uri: &str, edits: Vec<serde_json::Value>) -> serde_json::Value
 
 // --- code actions -----------------------------------------------------------
 
-fn code_actions(uri: &str, text: &str, value: &serde_json::Value) -> serde_json::Value {
+fn code_actions(
+    uri: &str,
+    text: &str,
+    entry: &mut CachedDocument,
+    value: &serde_json::Value,
+) -> serde_json::Value {
     let mut actions: Vec<serde_json::Value> = Vec::new();
     let incoming: Vec<&serde_json::Value> = value
         .pointer("/params/context/diagnostics")
@@ -1230,7 +1510,7 @@ fn code_actions(uri: &str, text: &str, value: &serde_json::Value) -> serde_json:
             }
         }
     }
-    if let Some(edit) = format_edit(uri, text) {
+    if let Some(edit) = format_edit(text, entry) {
         actions.push(serde_json::json!({
             "title": "Format document",
             "kind": "source.fixAll",
@@ -1339,7 +1619,12 @@ mod tests {
                 "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 5}}
             }]}}
         });
-        let actions = code_actions("file:///tmp/x.sel", "~~~~~~~ Bad\n\nBody.\n", &value);
+        let text = "~~~~~~~ Bad\n\nBody.\n";
+        let mut entry = CachedDocument::build(
+            DocumentKey::of(text, document_base("file:///tmp/x.sel")),
+            text,
+        );
+        let actions = code_actions("file:///tmp/x.sel", text, &mut entry, &value);
         assert!(
             actions
                 .as_array()
@@ -1357,5 +1642,212 @@ mod tests {
         assert_eq!((start, end), (6, 32));
         let (token, _, _) = token_at("see #scope.title now", 9).unwrap();
         assert_eq!(token, "#scope.title");
+    }
+
+    /// A fresh temporary directory with `models/m.lml` written under it.
+    fn temp_model_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "selagraph-lsp-{name}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("models")).expect("the temp directory is created");
+        std::fs::write(
+            dir.join("models/m.lml"),
+            "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n    attribute moisture, String\n  }\n}\n",
+        )
+        .expect("the model writes");
+        dir
+    }
+
+    #[test]
+    fn the_document_cache_reuses_the_parse_of_an_unchanged_document() {
+        let mut workspace = Workspace::new();
+        let uri = "file:///tmp/selagraph-cache-hit.sel";
+        let text = "~~ Scope\n\nBody.\n";
+        workspace.update(uri, text.to_string(), Some(1));
+        assert_eq!(workspace.cache.stats.misses, 1);
+        assert_eq!(workspace.cache.stats.hits, 0);
+        assert_eq!(workspace.cache.len(), 1);
+
+        // A request looks the same text up again: the cached parse is reused.
+        let (_, entry) = workspace.cached(uri).expect("the document is open");
+        assert!(entry.parsed().is_some());
+        assert_eq!(workspace.cache.stats.hits, 1);
+        assert_eq!(workspace.cache.stats.misses, 1);
+
+        // The published diagnostics are the cached ones, with the version.
+        let (version, diagnostics) = workspace.diagnostics(uri).expect("the document is open");
+        assert_eq!(version, Some(1));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(workspace.cache.stats.hits, 2);
+        assert_eq!(workspace.cache.stats.misses, 1);
+    }
+
+    #[test]
+    fn a_change_invalidates_only_the_changed_document() {
+        let mut workspace = Workspace::new();
+        let first = "file:///tmp/selagraph-cache-a.sel";
+        let second = "file:///tmp/selagraph-cache-b.sel";
+        workspace.update(first, "~~ A\n\ntext\n".to_string(), Some(1));
+        workspace.update(second, "~~ B\n\ntext\n".to_string(), Some(1));
+        assert_eq!(workspace.cache.stats.misses, 2);
+        assert_eq!(workspace.cache.len(), 2);
+
+        // Editing the first document drops only its previous entry.
+        workspace.update(first, "~~ A\n\nchanged\n".to_string(), Some(2));
+        assert_eq!(workspace.cache.stats.invalidations, 1);
+        assert_eq!(workspace.cache.stats.misses, 3);
+        assert_eq!(workspace.cache.len(), 2);
+        workspace
+            .cached(second)
+            .expect("the second document is open");
+        assert_eq!(workspace.cache.stats.hits, 1);
+        assert_eq!(workspace.cache.stats.misses, 3);
+
+        // The previous text of the first document is no longer cached, even
+        // under another document with the same base directory.
+        let third = "file:///tmp/selagraph-cache-c.sel";
+        workspace.update(third, "~~ A\n\ntext\n".to_string(), Some(1));
+        assert_eq!(workspace.cache.stats.misses, 4);
+
+        // Closing a document drops its entry.
+        workspace.close(second);
+        assert_eq!(workspace.cache.len(), 2);
+    }
+
+    #[test]
+    fn the_document_cache_evicts_the_least_recently_used_entry() {
+        let mut cache = DocumentCache::new(2);
+        let one = "~~ One\n\nBody.\n";
+        let two = "~~ Two\n\nBody.\n";
+        let three = "~~ Three\n\nBody.\n";
+        let key_one = DocumentKey::of(one, None);
+        let key_two = DocumentKey::of(two, None);
+        let key_three = DocumentKey::of(three, None);
+        let _ = cache.get_or_insert(key_one.clone(), one);
+        let _ = cache.get_or_insert(key_two.clone(), two);
+        // Touch `one` so `two` is the least recently used.
+        let _ = cache.get_or_insert(key_one.clone(), one);
+        assert_eq!(cache.stats.hits, 1);
+        let _ = cache.get_or_insert(key_three.clone(), three);
+        assert_eq!(cache.stats.evictions, 1);
+        assert_eq!(cache.len(), 2);
+        let _ = cache.get_or_insert(key_one, one);
+        assert_eq!(cache.stats.hits, 2, "`one` was touched before `three`");
+        let _ = cache.get_or_insert(key_two, two);
+        assert_eq!(cache.stats.misses, 4, "`two` was evicted");
+    }
+
+    #[test]
+    fn the_cache_reuses_diagnostics_and_the_formatted_text() {
+        let mut workspace = Workspace::new();
+        let uri = "file:///tmp/selagraph-cache-format.sel";
+        let text = "~~ Scope\ntype:   iso-standard.section.scope\n";
+        workspace.update(uri, text.to_string(), Some(1));
+        let (version, diagnostics) = workspace.diagnostics(uri).expect("the document is open");
+        assert_eq!(version, Some(1));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let (text, entry) = workspace.cached(uri).expect("the document is open");
+        let edit = format_edit(text, entry).expect("the document formats");
+        assert_eq!(
+            edit["newText"],
+            "~~ Scope\ntype: iso-standard.section.scope\n"
+        );
+        // Formatting again reuses the canonical text held by the entry.
+        let again = format_edit(text, entry).expect("the document formats");
+        assert_eq!(again, edit);
+        assert!(matches!(entry.formatted, FormatCache::Text(_)));
+
+        // A document with a diagnostic keeps its diagnostics cached and is
+        // not formatted.
+        let broken_uri = "file:///tmp/selagraph-cache-broken.sel";
+        let broken = "{\ntype: note\n";
+        workspace.update(broken_uri, broken.to_string(), Some(1));
+        let (_, diagnostics) = workspace
+            .diagnostics(broken_uri)
+            .expect("the document is open");
+        assert!(diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "SG-Lex-002"));
+        let (text, entry) = workspace.cached(broken_uri).expect("the document is open");
+        assert!(entry.parsed().is_none());
+        assert!(format_edit(text, entry).is_none());
+    }
+
+    #[test]
+    fn requests_reuse_the_cached_parse_and_vocabulary() {
+        let dir = temp_model_dir("requests");
+        let uri = format!("file://{}", dir.join("doc.sel").display());
+        let source =
+            "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\n";
+        let mut workspace = Workspace::new();
+        workspace.update(&uri, source.to_string(), Some(1));
+        assert_eq!(workspace.cache.stats.misses, 1);
+        let (text, entry) = workspace.cached(&uri).expect("the document is open");
+        let hovered = hover(text, entry, 3, 8);
+        assert!(
+            hovered["contents"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("m.sample"),
+            "{hovered}"
+        );
+        let completed = completion(text, entry, 3, 8);
+        let labels: Vec<&str> = completed
+            .as_array()
+            .expect("completion is an array")
+            .iter()
+            .filter_map(|item| item["label"].as_str())
+            .collect();
+        assert_eq!(labels, vec!["m.sample"], "{completed}");
+        let defined = definition(&uri, text, entry, 3, 8);
+        assert!(
+            defined["uri"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("models/m.lml"),
+            "{defined}"
+        );
+        assert_eq!(workspace.cache.stats.misses, 1, "requests do not reparse");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn recomputing_diagnostics_and_completion_of_a_large_document_is_fast() {
+        let dir = temp_model_dir("latency");
+        let uri = format!("file://{}", dir.join("large.sel").display());
+        let mut text = String::from(
+            "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\n\n",
+        );
+        let mut index = 0;
+        while text.len() < 100_000 {
+            text.push_str(&format!(
+                "~~ Section {index}\n\nParagraph {index} of the large document: the model graph records every section and every block of the document, and the parser reads them all.\n\n"
+            ));
+            index += 1;
+        }
+        let mut workspace = Workspace::new();
+        let started = std::time::Instant::now();
+        workspace.update(&uri, text.clone(), Some(1));
+        let (text_ref, entry) = workspace.cached(&uri).expect("the document is open");
+        let completed = completion(text_ref, entry, 3, 8);
+        let elapsed = started.elapsed();
+        assert!(!completed
+            .as_array()
+            .expect("completion is an array")
+            .is_empty());
+        assert_eq!(
+            workspace.cache.stats.misses, 1,
+            "completion reuses the cached parse of the document"
+        );
+        eprintln!("latency: {} bytes in {elapsed:?}", text.len());
+        assert!(
+            elapsed < std::time::Duration::from_secs(30),
+            "diagnostics and completion of a {} byte document took {elapsed:?}",
+            text.len()
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

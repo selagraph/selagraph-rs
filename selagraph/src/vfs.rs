@@ -14,9 +14,14 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 static FILES: OnceLock<RwLock<BTreeMap<PathBuf, String>>> = OnceLock::new();
+
+/// Bumped on every [`install`], so a cache keyed by document content and base
+/// can tell one in-memory suite tree from another at the same paths.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn store() -> &'static RwLock<BTreeMap<PathBuf, String>> {
     FILES.get_or_init(|| RwLock::new(BTreeMap::new()))
@@ -24,7 +29,14 @@ fn store() -> &'static RwLock<BTreeMap<PathBuf, String>> {
 
 /// Install the virtual files (path → text), replacing any previous map.
 pub fn install(files: BTreeMap<PathBuf, String>) {
+    GENERATION.fetch_add(1, Ordering::SeqCst);
     *store().write().expect("the virtual file map lock") = files;
+}
+
+/// The generation of the installed virtual files: it changes on every
+/// [`install`].
+pub(crate) fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
 }
 
 /// The text of `path` in the virtual map, where the map holds it.
