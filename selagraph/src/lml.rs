@@ -37,8 +37,24 @@ pub struct Vocabulary {
 pub struct ModuleSchema {
     /// The module name: the first segment of its type values.
     pub name: String,
+    /// The namespaces the model declares, by namespace name (Extension 1,
+    /// *Namespaces*): each carries the prefix and base IRI a JSON-LD
+    /// projection generates its `@context` from.
+    pub namespaces: BTreeMap<String, NamespaceSchema>,
     /// The classes by class path (kebab-case, dotted for a nested path).
     pub classes: BTreeMap<String, ClassSchema>,
+}
+
+/// A namespace a model declares: its name, its prefix and its base IRI
+/// (`namespace rice prefix rice iri "https://example.org/ns/rice#"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NamespaceSchema {
+    /// The name of the namespace as the model declares it.
+    pub name: String,
+    /// The prefix the namespace is written with, where declared.
+    pub prefix: Option<String>,
+    /// The base IRI of the namespace, where declared.
+    pub uri: Option<String>,
 }
 
 /// A class of an imported model: a type value and its slots.
@@ -54,6 +70,25 @@ pub struct ClassSchema {
     pub is_abstract: bool,
     /// The slots of the class, including inherited slots, by slot name.
     pub slots: BTreeMap<String, SlotSchema>,
+    /// The slots in the order the model declares them (the attribute
+    /// declaration order); a flattening uses it for its column order.
+    pub slot_order: Vec<String>,
+    /// The key-value field mappings the model declares for the class, in
+    /// declaration order: the slot and the name it takes on the wire.
+    pub field_mappings: Vec<FieldMapping>,
+}
+
+/// A declared key-value field mapping: the slot and the wire name it takes
+/// in a wire format (Core II, *Mappings and transforms*).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldMapping {
+    /// The wire format the mapping declares (`json`, `key_value`, …), where
+    /// the mapping names one.
+    pub format: Option<String>,
+    /// The slot the mapping names.
+    pub slot: String,
+    /// The name the slot takes on the wire (the column name).
+    pub wire_name: String,
 }
 
 /// A slot of a class: what the model declares of one attribute.
@@ -168,6 +203,28 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
                 },
             );
         }
+        let slot_order: Vec<String> = class
+            .attributes
+            .iter()
+            .map(|attribute| attribute.name.clone())
+            .collect();
+        let field_mappings: Vec<FieldMapping> = class
+            .key_value_mappings
+            .iter()
+            .filter_map(|mapping| {
+                let slot = mapping.to.clone()?;
+                let wire_name = mapping
+                    .wire
+                    .clone()
+                    .filter(|wire| !wire.is_empty())
+                    .unwrap_or_else(|| slot.clone());
+                Some(FieldMapping {
+                    format: mapping.format.clone(),
+                    slot,
+                    wire_name,
+                })
+            })
+            .collect();
         classes.insert(
             class_path,
             ClassSchema {
@@ -176,11 +233,28 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
                 parent: class.parent.clone(),
                 is_abstract: class.is_abstract,
                 slots,
+                slot_order,
+                field_mappings,
             },
         );
     }
+    let namespaces = model
+        .namespaces
+        .iter()
+        .map(|(name, namespace)| {
+            (
+                name.clone(),
+                NamespaceSchema {
+                    name: name.clone(),
+                    prefix: namespace.prefix.clone(),
+                    uri: namespace.uri.clone(),
+                },
+            )
+        })
+        .collect();
     ModuleSchema {
         name: module.to_string(),
+        namespaces,
         classes,
     }
 }
