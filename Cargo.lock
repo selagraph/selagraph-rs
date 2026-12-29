@@ -634,9 +634,9 @@ dependencies = [
 
 [[package]]
 name = "parsanol-derive"
-version = "1.8.32"
+version = "1.8.33"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d3339330b936dab4b45b6abf6bab2b580e4af9be2b46da7c4cdc24bfd41a306"
+checksum = "45759e70b9392beae599b86ac14e6e956e4bedbd6283aaa96736e929254e5859"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "lutaml-rs",
  "parsanol",
@@ -882,14 +882,14 @@ dependencies = [
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "selagraph",
 ]
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "selagraph",
 ]
