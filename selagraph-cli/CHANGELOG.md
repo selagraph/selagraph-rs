@@ -13,6 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.4
+
+### Added
+
+- Implement the render and lsp verbs
+
+### Other
+
 - Release v0.0.2
 
 ### Added

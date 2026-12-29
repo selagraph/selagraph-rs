@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Materialize the filled model instance through the schema's own mappings
 
+### Other
+
+- Release v0.0.4
+
+### Added
+
+- Materialize the filled model instance through the schema's own mappings
+
 ### Added
 
 - Run the suite from an in-memory file map
