@@ -2,25 +2,42 @@
 //!
 //! The verbs are the toolchain of Selagraph G5, *The toolchain*: `check`,
 //! `fmt`, `evaluate`, `materialize`, `render`, `matrix`, `round-trip`, `lock`,
-//! `test` and `lsp`. Each reads the
+//! `test` and `lsp`, and the authoring and integration verbs `new`, `repl`,
+//! `explain`, `mcp`, `completions` and `help`. Each reads the
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
 //! line is one more consumer of it. `test` runs the conformance suite of
 //! Selagraph R8; `check`, `fmt`, `evaluate`, `materialize` and `render` are
 //! the document verbs; `lock` resolves model imports and writes the lockfile;
-//! `lsp` is the language server over stdin and stdout.
+//! `lsp` is the language server over stdin and stdout; `mcp` is the Model
+//! Context Protocol server; `repl` evaluates expressions interactively;
+//! `explain` prints the steps of an evaluation; `new` scaffolds a project;
+//! `completions` prints a shell completion script; `help` prints a verb's
+//! usage.
+//!
+//! `check` also speaks `--format json` (one diagnostic JSON object per line)
+//! and `--format sarif` (a SARIF 2.1.0 document), watches with `--watch`, and
+//! `fmt` prints a unified diff with `--diff`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{Duration, SystemTime};
 
+mod completions;
+mod diff;
+mod explain;
 mod lsp;
+mod mcp;
+mod output;
+mod repl;
 
 use selagraph::core::{Diagnostic, Document};
 
 /// The verbs of the toolchain.
-const VERBS: &[&str] = &[
+pub(crate) const VERBS: &[&str] = &[
     "check",
     "fmt",
     "evaluate",
@@ -31,10 +48,25 @@ const VERBS: &[&str] = &[
     "lock",
     "test",
     "lsp",
+    "mcp",
+    "repl",
+    "explain",
+    "new",
+    "completions",
+    "help",
 ];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(verb) = args.first().map(String::as_str) {
+        if VERBS.contains(&verb)
+            && args
+                .get(1)
+                .is_some_and(|arg| arg == "--help" || arg == "-h")
+        {
+            return print_verb_help(verb);
+        }
+    }
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!("selagraph {}", env!("CARGO_PKG_VERSION"));
@@ -44,6 +76,7 @@ fn main() -> ExitCode {
             print_help();
             ExitCode::from(0)
         }
+        Some("help") => run_help(&args[1..]),
         Some("test") => run_test(&args[1..]),
         Some("check") => run_check(&args[1..]),
         Some("fmt") => run_fmt(&args[1..]),
@@ -54,9 +87,11 @@ fn main() -> ExitCode {
         Some("round-trip") => run_round_trip(&args[1..]),
         Some("lock") => run_lock(&args[1..]),
         Some("lsp") => lsp::run(),
-        Some(verb) if VERBS.contains(&verb) => {
-            not_implemented(verb, "tracked in selagraph/selagraph#15")
-        }
+        Some("mcp") => mcp::run(),
+        Some("repl") => repl::run(&args[1..]),
+        Some("explain") => explain::run(&args[1..]),
+        Some("new") => run_new(&args[1..]),
+        Some("completions") => completions::run(&args[1..]),
         _ => {
             print_help();
             ExitCode::from(0)
@@ -97,73 +132,279 @@ fn print_errors(file: &Path, diagnostics: &[Diagnostic]) {
     }
 }
 
-/// Check documents against their loaded models and assertions:
-/// `selagraph check <file...>`.
-///
-/// Every diagnostic is printed with its stable code; the exit status is 0 when
-/// every document is clean and 1 when any diagnostic is reported.
-fn run_check(args: &[String]) -> ExitCode {
-    if args.is_empty() {
-        return usage("selagraph check <file...>");
-    }
-    let mut failed = false;
-    for argument in args {
-        let path = Path::new(argument);
-        match load(path) {
-            Err(diagnostics) => {
-                for diagnostic in &diagnostics {
-                    println!("{}", format_diagnostic(path, diagnostic));
-                }
-                failed = true;
-            }
-            Ok((_, document)) => {
-                let static_diagnostics = selagraph::check::check(&document);
-                if !static_diagnostics.is_empty() {
-                    for diagnostic in &static_diagnostics {
-                        println!("{}", format_diagnostic(path, diagnostic));
-                    }
-                    failed = true;
-                    continue;
-                }
-                if let Err(diagnostics) = selagraph::eval::evaluate(&document) {
-                    for diagnostic in &diagnostics {
-                        println!("{}", format_diagnostic(path, diagnostic));
-                    }
-                    failed = true;
-                }
-            }
+/// The format of the diagnostics `selagraph check` prints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckFormat {
+    /// `file: code: message`, one per line.
+    Text,
+    /// One `{file, code, path, slot, value, message, span}` JSON object per
+    /// line.
+    Json,
+    /// A SARIF 2.1.0 document.
+    Sarif,
+}
+
+impl CheckFormat {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "text" => Some(CheckFormat::Text),
+            "json" => Some(CheckFormat::Json),
+            "sarif" => Some(CheckFormat::Sarif),
+            _ => None,
         }
     }
-    if failed {
+}
+
+/// Check documents against their loaded models and assertions:
+/// `selagraph check [--format text|json|sarif] [--watch] <file...>`.
+///
+/// Every diagnostic is printed with its stable code; the exit status is 0 when
+/// every document is clean and 1 when any diagnostic is reported. `--format
+/// json` prints one `{file, code, path, slot, value, message, span}` JSON
+/// object per diagnostic line; `--format sarif` prints a SARIF 2.1.0 document.
+/// `--watch` re-checks the files (and the `.sel` documents of a directory)
+/// whenever one changes, polling their modification times, until interrupted.
+fn run_check(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph check [--format text|json|sarif] [--watch] <file...>";
+    let mut format = CheckFormat::Text;
+    let mut watch = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--format" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            match CheckFormat::parse(value) {
+                Some(parsed) => format = parsed,
+                None => return usage(USAGE),
+            }
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--format=") {
+            match CheckFormat::parse(value) {
+                Some(parsed) => format = parsed,
+                None => return usage(USAGE),
+            }
+            index += 1;
+        } else if argument == "--watch" {
+            watch = true;
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else {
+            paths.push(PathBuf::from(argument));
+            index += 1;
+        }
+    }
+    if paths.is_empty() {
+        return usage(USAGE);
+    }
+    if watch {
+        return watch_files(&paths, || {
+            check_once(&paths, format);
+        });
+    }
+    if check_once(&paths, format) {
         ExitCode::from(1)
     } else {
         ExitCode::from(0)
     }
 }
 
+/// Check every document of `paths` and print its diagnostics in `format`;
+/// returns whether any diagnostic was reported.
+fn check_once(paths: &[PathBuf], format: CheckFormat) -> bool {
+    let mut failed = false;
+    let documents = collect_documents(paths, &mut failed);
+    let mut sarif_results: Vec<serde_json::Value> = Vec::new();
+    for path in &documents {
+        let diagnostics = diagnostics_for(path);
+        if diagnostics.is_empty() {
+            continue;
+        }
+        failed = true;
+        match format {
+            CheckFormat::Text => {
+                for diagnostic in &diagnostics {
+                    println!("{}", format_diagnostic(path, diagnostic));
+                }
+            }
+            CheckFormat::Json => {
+                let file = path.display().to_string();
+                for diagnostic in &diagnostics {
+                    let object = output::diagnostic_json(&file, diagnostic);
+                    if let Ok(text) = serde_json::to_string(&object) {
+                        println!("{text}");
+                    }
+                }
+            }
+            CheckFormat::Sarif => {
+                for diagnostic in &diagnostics {
+                    sarif_results.push(sarif_result(path, diagnostic));
+                }
+            }
+        }
+    }
+    if format == CheckFormat::Sarif {
+        println!("{}", sarif_document(&sarif_results));
+    }
+    let _ = std::io::stdout().flush();
+    failed
+}
+
+/// The diagnostics of one document: the diagnostics that stop it from loading,
+/// else its static check diagnostics, else the diagnostics of evaluating it.
+fn diagnostics_for(path: &Path) -> Vec<Diagnostic> {
+    match load(path) {
+        Err(diagnostics) => diagnostics,
+        Ok((_, document)) => {
+            let static_diagnostics = selagraph::check::check(&document);
+            if !static_diagnostics.is_empty() {
+                return static_diagnostics;
+            }
+            match selagraph::eval::evaluate(&document) {
+                Ok(_) => Vec::new(),
+                Err(diagnostics) => diagnostics,
+            }
+        }
+    }
+}
+
+/// One diagnostic as a SARIF 2.1.0 result: the code is the rule, the message
+/// the text, the file the artifact and the line and column of the message its
+/// region.
+fn sarif_result(path: &Path, diagnostic: &Diagnostic) -> serde_json::Value {
+    let mut physical = serde_json::Map::new();
+    physical.insert(
+        "artifactLocation".to_string(),
+        serde_json::json!({"uri": path.display().to_string()}),
+    );
+    if let Some(span) = output::diagnostic_span(&diagnostic.message) {
+        let mut region = serde_json::Map::new();
+        if let Some(line) = span.get("line") {
+            region.insert("startLine".to_string(), line.clone());
+        }
+        if let Some(column) = span.get("column") {
+            region.insert("startColumn".to_string(), column.clone());
+        }
+        if !region.is_empty() {
+            physical.insert("region".to_string(), serde_json::Value::Object(region));
+        }
+    }
+    serde_json::json!({
+        "ruleId": diagnostic.code,
+        "level": "error",
+        "message": {"text": diagnostic.message},
+        "locations": [{"physicalLocation": serde_json::Value::Object(physical)}]
+    })
+}
+
+fn sarif_document(results: &[serde_json::Value]) -> String {
+    let document = serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "selagraph",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            },
+            "results": results
+        }]
+    });
+    serde_json::to_string(&document).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// The polling interval of `--watch`: 200 milliseconds, or the value of
+/// `SELAGRAPH_WATCH_INTERVAL_MS` where set.
+fn watch_interval() -> Duration {
+    let millis = std::env::var("SELAGRAPH_WATCH_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(200);
+    Duration::from_millis(millis)
+}
+
+/// Run `cycle` now and again whenever the files under `paths` change,
+/// polling their modification times until the process is interrupted.
+fn watch_files<F: FnMut()>(paths: &[PathBuf], mut cycle: F) -> ExitCode {
+    let mut previous = snapshot(paths);
+    cycle();
+    loop {
+        std::thread::sleep(watch_interval());
+        let current = snapshot(paths);
+        if current != previous {
+            previous = current;
+            cycle();
+        }
+    }
+}
+
+/// The modification time of every file under `paths`, with the files of a
+/// directory expanded recursively; a missing path maps to `None`.
+fn snapshot(paths: &[PathBuf]) -> BTreeMap<PathBuf, Option<SystemTime>> {
+    let mut snapshot = BTreeMap::new();
+    for path in paths {
+        snapshot_path(path, &mut snapshot);
+    }
+    snapshot
+}
+
+fn snapshot_path(path: &Path, out: &mut BTreeMap<PathBuf, Option<SystemTime>>) {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => {
+            out.insert(path.to_path_buf(), None);
+            return;
+        }
+    };
+    if metadata.is_dir() {
+        if let Ok(entries) = fs::read_dir(path) {
+            let mut children: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .collect();
+            children.sort();
+            for child in children {
+                snapshot_path(&child, out);
+            }
+        }
+    } else {
+        out.insert(path.to_path_buf(), metadata.modified().ok());
+    }
+}
+
 /// Format documents in their canonical form: `selagraph fmt <file>` prints
 /// the canonical text; `selagraph fmt --check <file...>` verifies it and exits
-/// 1 when the formatted text differs.
+/// 1 when the formatted text differs; `selagraph fmt --diff <file...>` prints
+/// a unified diff between the source and the canonical form instead of the
+/// whole text, and with `--check` exits 1 when it differs.
 fn run_fmt(args: &[String]) -> ExitCode {
     let mut check = false;
+    let mut print_diff = false;
     let mut paths: Vec<PathBuf> = Vec::new();
     for argument in args {
         if argument == "--check" {
             check = true;
+        } else if argument == "--diff" {
+            print_diff = true;
         } else if argument.starts_with("--") {
-            return usage("selagraph fmt [--check] <file...>");
+            return usage("selagraph fmt [--check] [--diff] <file...>");
         } else {
             paths.push(PathBuf::from(argument));
         }
     }
     if paths.is_empty() {
-        return usage("selagraph fmt [--check] <file...>");
+        return usage("selagraph fmt [--check] [--diff] <file...>");
     }
-    if !check && paths.len() != 1 {
+    if !check && !print_diff && paths.len() != 1 {
         return usage("selagraph fmt <file> (use --check to verify several)");
     }
     let mut failed = false;
-    let files = if check {
+    let files = if check || print_diff {
         collect_documents(&paths, &mut failed)
     } else {
         paths
@@ -184,7 +425,25 @@ fn run_fmt(args: &[String]) -> ExitCode {
                 failed = true;
             }
             Ok(formatted) => {
-                if check {
+                if print_diff {
+                    let label = path.display().to_string();
+                    let difference = diff::unified_diff(
+                        &source,
+                        &formatted,
+                        &label,
+                        &format!("{label} (canonical)"),
+                        diff::CONTEXT,
+                    );
+                    if !difference.is_empty() {
+                        if let Err(error) = stdout.write_all(difference.as_bytes()) {
+                            eprintln!("selagraph fmt: {error}");
+                            return ExitCode::from(1);
+                        }
+                        if check {
+                            failed = true;
+                        }
+                    }
+                } else if check {
                     if formatted != source {
                         println!("{}: not formatted", path.display());
                         failed = true;
@@ -196,6 +455,7 @@ fn run_fmt(args: &[String]) -> ExitCode {
             }
         }
     }
+    let _ = stdout.flush();
     if failed {
         ExitCode::from(1)
     } else {
@@ -334,17 +594,20 @@ fn run_materialize(args: &[String]) -> ExitCode {
 }
 
 /// Render a document to a target: `selagraph render <file> --target <target>
-/// [--out <dir>]`.
+/// [--out <dir>] [--watch]`.
 ///
 /// The target names a projection of the engine (Extension 3). The rendered
 /// bytes go to stdout, or into `<dir>/<file stem>.<target extension>` where
 /// `--out` names a directory. Where the target is lossy, every loss is
-/// reported on standard error as `loss: <path>: <reason>`.
+/// reported on standard error as `loss: <path>: <reason>`. With `--watch`, the
+/// document is rendered again whenever it changes, polling its modification
+/// time, until interrupted.
 fn run_render(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph render <file> --target <target> [--out <dir>]";
+    const USAGE: &str = "selagraph render <file> --target <target> [--out <dir>] [--watch]";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut out: Option<String> = None;
+    let mut watch = false;
     let mut index = 0usize;
     while index < args.len() {
         let argument = args[index].as_str();
@@ -366,6 +629,9 @@ fn run_render(args: &[String]) -> ExitCode {
         } else if let Some(value) = argument.strip_prefix("--out=") {
             out = Some(value.to_string());
             index += 1;
+        } else if argument == "--watch" {
+            watch = true;
+            index += 1;
         } else if argument.starts_with("--") {
             return usage(USAGE);
         } else if file.is_none() {
@@ -378,7 +644,18 @@ fn run_render(args: &[String]) -> ExitCode {
     let (Some(file), Some(target)) = (file, target) else {
         return usage(USAGE);
     };
-    let path = Path::new(&file);
+    let path = PathBuf::from(&file);
+    let directory = out.as_deref().map(Path::new);
+    if watch {
+        return watch_files(std::slice::from_ref(&path), || {
+            render_one(&path, &target, directory);
+        });
+    }
+    render_one(&path, &target, directory)
+}
+
+/// Render one document to `target`, to stdout or into `out`.
+fn render_one(path: &Path, target: &str, out: Option<&Path>) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
@@ -393,14 +670,14 @@ fn run_render(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let bytes = match selagraph::projections::project(&evaluated, &target) {
+    let bytes = match selagraph::projections::project(&evaluated, target) {
         Ok(bytes) => bytes,
         Err(diagnostics) => {
             print_errors(path, &diagnostics);
             return ExitCode::from(1);
         }
     };
-    if let Ok(losses) = selagraph::projections::loss_report(&evaluated, &target) {
+    if let Ok(losses) = selagraph::projections::loss_report(&evaluated, target) {
         for loss in &losses {
             eprintln!("loss: {}: {}", loss.path, loss.reason);
         }
@@ -414,9 +691,9 @@ fn run_render(args: &[String]) -> ExitCode {
         if !bytes.ends_with(b"\n") {
             let _ = stdout.write_all(b"\n");
         }
+        let _ = stdout.flush();
         return ExitCode::from(0);
     };
-    let directory = Path::new(&directory);
     if let Err(error) = fs::create_dir_all(directory) {
         eprintln!("{}: {error}", directory.display());
         return ExitCode::from(1);
@@ -425,10 +702,11 @@ fn run_render(args: &[String]) -> ExitCode {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("document");
-    let output = directory.join(format!("{stem}.{}", target_extension(&target)));
+    let output = directory.join(format!("{stem}.{}", target_extension(target)));
     match fs::write(&output, &bytes) {
         Ok(()) => {
             println!("{}", output.display());
+            let _ = std::io::stdout().flush();
             ExitCode::from(0)
         }
         Err(error) => {
@@ -613,13 +891,321 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 }
 
-fn usage(message: &str) -> ExitCode {
-    eprintln!("usage: {message}");
-    ExitCode::from(2)
+/// Scaffold a project: `selagraph new <dir> [--model]`.
+///
+/// Creates `<dir>/document.sel` — a syntax-v2 starter — and writes the
+/// lockfile `<dir>/selagraph.lock`; with `--model`, also creates a small LML
+/// model at `<dir>/models/sample.lml` and makes the starter import it. An
+/// existing file is never overwritten: the verb refuses and exits 1 before
+/// writing anything.
+fn run_new(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph new <dir> [--model]";
+    let mut directory: Option<String> = None;
+    let mut with_model = false;
+    for argument in args {
+        match argument.as_str() {
+            "--model" => with_model = true,
+            other if other.starts_with("--") => return usage(USAGE),
+            other if directory.is_none() => directory = Some(other.to_string()),
+            _ => return usage(USAGE),
+        }
+    }
+    let Some(directory) = directory else {
+        return usage(USAGE);
+    };
+    let root = Path::new(&directory);
+    if root.exists() && !root.is_dir() {
+        eprintln!("{}: exists and is not a directory", root.display());
+        return ExitCode::from(1);
+    }
+    let document_path = root.join("document.sel");
+    let lock_path = selagraph::registry::lockfile_path(root);
+    let model_path = root.join("models").join("sample.lml");
+    let mut targets = vec![document_path.clone(), lock_path.clone()];
+    if with_model {
+        targets.push(model_path.clone());
+    }
+    for target in &targets {
+        if target.exists() {
+            eprintln!(
+                "{}: already exists; refusing to overwrite",
+                target.display()
+            );
+            return ExitCode::from(1);
+        }
+    }
+    if let Err(error) = fs::create_dir_all(root) {
+        eprintln!("{}: {error}", root.display());
+        return ExitCode::from(1);
+    }
+    if with_model {
+        if let Err(error) = fs::create_dir_all(root.join("models")) {
+            eprintln!("{}: {error}", root.join("models").display());
+            return ExitCode::from(1);
+        }
+        if let Err(error) = fs::write(&model_path, SAMPLE_MODEL) {
+            eprintln!("{}: {error}", model_path.display());
+            return ExitCode::from(1);
+        }
+    }
+    let document_source = if with_model {
+        SAMPLE_MODEL_DOCUMENT
+    } else {
+        SAMPLE_DOCUMENT
+    };
+    if let Err(error) = fs::write(&document_path, document_source) {
+        eprintln!("{}: {error}", document_path.display());
+        return ExitCode::from(1);
+    }
+    let (_, document) = match load(&document_path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors(&document_path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    let mut diagnostics = Vec::new();
+    selagraph::registry::lock(root, &document, &mut diagnostics);
+    if !diagnostics.is_empty() {
+        print_errors(&document_path, &diagnostics);
+        return ExitCode::from(1);
+    }
+    println!("{}", document_path.display());
+    ExitCode::from(0)
 }
 
-fn not_implemented(verb: &str, reason: &str) -> ExitCode {
-    eprintln!("selagraph {verb}: not implemented yet — {reason}");
+/// The starter document of `selagraph new`.
+const SAMPLE_DOCUMENT: &str = "\
+use iso-standard
+
+~~ Scope
+type: iso-standard.section.scope
+
+This is a Selagraph document.
+";
+
+/// The starter document of `selagraph new --model`: it imports the sample
+/// model.
+const SAMPLE_MODEL_DOCUMENT: &str = "\
+use sample from \"models/sample.lml\"
+
+~~ Scope
+type: sample.section
+
+This is a Selagraph document.
+";
+
+/// The small LML model `selagraph new --model` scaffolds.
+const SAMPLE_MODEL: &str = "\
+lml \"1.0\"
+
+models Sample {
+  class Section {
+    attribute title, String
+  }
+}
+";
+
+/// Print the help of a verb: `selagraph help <verb>`.
+fn run_help(args: &[String]) -> ExitCode {
+    match args {
+        [] => {
+            print_help();
+            ExitCode::from(0)
+        }
+        [verb] if verb == "--help" || verb == "-h" => {
+            print_help();
+            ExitCode::from(0)
+        }
+        [verb] => print_verb_help(verb),
+        _ => usage("selagraph help [verb]"),
+    }
+}
+
+fn print_verb_help(verb: &str) -> ExitCode {
+    match verb_help(verb) {
+        Some(page) => {
+            print!("{page}");
+            ExitCode::from(0)
+        }
+        None => {
+            eprintln!("selagraph: unknown verb `{verb}`");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The usage page of a verb.
+fn verb_help(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "check" => {
+            "\
+selagraph check [--format text|json|sarif] [--watch] <file...>
+
+Validate documents against their loaded models: parse, statically check and
+evaluate. Every diagnostic is printed with its stable code; the exit status
+is 1 when any diagnostic is reported.
+
+  --format text    file: code: message (the default)
+  --format json    one {file, code, path, slot, value, message, span} JSON
+                   object per diagnostic line
+  --format sarif   a SARIF 2.1.0 document
+  --watch          re-check when the files change, polling modification times
+"
+        }
+        "fmt" => {
+            "\
+selagraph fmt [--check] [--diff] <file...>
+
+Write a document in its canonical form. Without --check or --diff exactly one
+file is printed in its canonical form.
+
+  --check          verify the canonical form; exit 1 when the text differs
+  --diff           print a unified diff with context lines between the source
+                   and the canonical form instead of the whole text
+"
+        }
+        "evaluate" => {
+            "\
+selagraph evaluate <file>
+
+Evaluate a document and print the evaluated model graph as JSON.
+"
+        }
+        "materialize" => {
+            "\
+selagraph materialize <file> --to <target>
+
+Evaluate a document and project it through a model's mappings to the target.
+"
+        }
+        "render" => {
+            "\
+selagraph render <file> --target <target> [--out <dir>] [--watch]
+
+Evaluate a document and render it to a projection target. The output goes to
+stdout, or to <dir>/<stem>.<extension> where --out names a directory. Losses
+of a lossy target are reported on standard error.
+
+  --target, -t <target>  the projection target (json, yaml, xml, csv, text,
+                         jsonld, html, pdf, svg)
+  --out, -o <dir>        write the output into a directory
+  --watch                render again when the document changes
+"
+        }
+        "matrix" => {
+            "\
+selagraph matrix <file>
+
+Print the projection matrix declared by the models the document loads, as a
+JSON array of {type, model, projection, target} objects.
+"
+        }
+        "round-trip" => {
+            "\
+selagraph round-trip <file>
+
+Format the document, parse its canonical form and compare the two graphs.
+Prints `lossless` and exits 0 when the graphs are equal; prints each
+difference and exits 1 otherwise.
+"
+        }
+        "lock" => {
+            "\
+selagraph lock <file>
+
+Resolve the model imports of the document, verify them against an existing
+lockfile and write selagraph.lock beside the document.
+"
+        }
+        "test" => {
+            "\
+selagraph test --conformance <dir>
+
+Run the conformance suite (Selagraph R8) in <dir> and print the failures and
+the summary `N failed, M passed`.
+"
+        }
+        "lsp" => {
+            "\
+selagraph lsp
+
+Run the Selagraph language server over stdin and stdout (the Language Server
+Protocol, Content-Length framed).
+"
+        }
+        "mcp" => {
+            "\
+selagraph mcp
+
+Run the Model Context Protocol server over stdin and stdout (JSON-RPC 2.0,
+one JSON message per line). It implements `initialize`, `ping`,
+`tools/list`, `tools/call`, `shutdown` and `exit`, exposing the engine tools
+selagraph_parse, selagraph_check, selagraph_evaluate, selagraph_project,
+selagraph_describe, selagraph_matrix, selagraph_round_trip and selagraph_test.
+"
+        }
+        "repl" => {
+            "\
+selagraph repl [file]
+
+Evaluate expressions interactively against a document (loaded from [file]
+where given). Expressions are read from stdin one per line; a line whose
+brackets are open, or that ends with a backslash, a binary operator or a
+comma, continues on the next line. Results print on stdout, diagnostics on
+stderr, and a failing expression keeps the loop alive.
+
+  .type <name>   describe a type value (model.describe)
+  .load <file>   load a document
+  .doc           print the evaluated document
+  .help          print the command list
+  .quit          exit the repl (end of input also exits with status 0)
+"
+        }
+        "explain" => {
+            "\
+selagraph explain <file> [--expr <expression> | --slot <path>]
+
+Evaluate an expression, a slot of the document, or the whole document with the
+evaluator's trace and print every step — let bindings, rule and template
+applications and expression evaluations — with the value after it, then the
+final value or the failing step.
+
+  --expr <expression>  evaluate the expression and trace it
+  --slot <path>        trace the node or slot at a diagnostic path, such as
+                       document.#scope.title
+"
+        }
+        "new" => {
+            "\
+selagraph new <dir> [--model]
+
+Scaffold a Selagraph project in <dir>: a syntax-v2 `document.sel` starter and
+a `selagraph.lock`. With --model, also a small LML model under
+`models/sample.lml` that the starter imports. Existing files are never
+overwritten.
+"
+        }
+        "completions" => {
+            "\
+selagraph completions <bash|zsh|fish>
+
+Print a shell completion script for the verbs and their flags.
+"
+        }
+        "help" => {
+            "\
+selagraph help [verb]
+
+Print the general help, or the usage page of a verb.
+"
+        }
+        _ => return None,
+    })
+}
+
+fn usage(message: &str) -> ExitCode {
+    eprintln!("usage: {message}");
     ExitCode::from(2)
 }
 
@@ -631,28 +1217,39 @@ fn print_help() {
     println!();
     println!("Usage: selagraph <verb> [args]");
     println!();
-    println!("Verbs:");
-    println!("  check <file...>              validate documents against their loaded models");
-    println!(
-        "  fmt [--check] <file...>      write a document in its canonical form (--check to verify)"
-    );
+    println!("Document verbs:");
+    println!("  check [--format text|json|sarif] [--watch] <file...>");
+    println!("                               validate documents against their loaded models");
+    println!("  fmt [--check] [--diff] <file...>");
+    println!("                               write a document in its canonical form");
     println!("  evaluate <file>              evaluate a document and print its graph");
     println!("  materialize <file> --to <target>  project a document through a model's mappings");
-    println!("  render <file> --target <t> [--out <dir>]  render a document to a target");
+    println!("  render <file> --target <t> [--out <dir>] [--watch]  render a document to a target");
     println!("  matrix <file>                print the projection matrix from the loaded models");
     println!(
         "  round-trip <file>            format, reparse and report every difference of the graphs"
     );
     println!("  lock <file>                  resolve model imports and write selagraph.lock");
+    println!();
+    println!("Authoring:");
+    println!("  new <dir> [--model]          scaffold a new Selagraph project");
+    println!("  repl [file]                  evaluate expressions interactively");
+    println!("  explain <file> [--expr <expr> | --slot <path>]");
+    println!("                               print the evaluation steps and the final value");
+    println!();
+    println!("Suite and interop:");
     println!("  test --conformance <dir>     run the conformance suite");
     println!("  lsp                          run the language server over stdin and stdout");
+    println!("  mcp                          run the Model Context Protocol server over stdio");
+    println!("  completions <bash|zsh|fish>  print a shell completion script");
+    println!("  help [verb]                  print the help of a verb");
     println!();
     println!("Specification: https://www.selagraph.org/docs/");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::VERBS;
+    use super::{verb_help, VERBS};
 
     #[test]
     fn every_verb_is_named_once() {
@@ -660,5 +1257,14 @@ mod tests {
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), VERBS.len());
+    }
+
+    #[test]
+    fn every_verb_has_a_help_page() {
+        for verb in VERBS {
+            let page = verb_help(verb).unwrap_or_else(|| panic!("the help page of {verb}"));
+            assert!(page.contains(verb), "{verb}: {page}");
+        }
+        assert!(verb_help("nope").is_none());
     }
 }

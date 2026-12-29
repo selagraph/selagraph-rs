@@ -87,6 +87,74 @@ cargo run -p selagraph-cli -- --help
 cargo run -p selagraph-cli -- --version
 ```
 
+### The command line
+
+`selagraph <verb> [args]`; `selagraph help <verb>` (or `<verb> --help`) prints
+the usage page of a verb.
+
+| Verb | What it does |
+|---|---|
+| `check [--format text\|json\|sarif] [--watch] <file...>` | validate documents against their loaded models; `json` prints one `{file, code, path, slot, value, message, span}` object per line, `sarif` a SARIF 2.1.0 document, `--watch` re-checks on change |
+| `fmt [--check] [--diff] <file...>` | write the canonical form; `--check` verifies it (exit 1 when it differs), `--diff` prints a unified diff |
+| `evaluate <file>` | evaluate a document and print its graph JSON |
+| `materialize <file> --to <target>` | project a document through a model's mappings |
+| `render <file> --target <t> [--out <dir>] [--watch]` | render a document to a target |
+| `matrix <file>` | print the projection matrix of the loaded models |
+| `round-trip <file>` | report the differences of the canonical round trip |
+| `lock <file>` | resolve model imports and write `selagraph.lock` |
+| `test --conformance <dir>` | run the conformance suite (R8) |
+| `lsp` | the language server over stdin and stdout |
+| `mcp` | the Model Context Protocol server over stdio |
+| `repl [file]` | evaluate expressions interactively (`.type <name>`, `.load <file>`, `.doc`, `.help`, `.quit`) |
+| `explain <file> [--expr <e> \| --slot <p>]` | print the evaluation trace: every step, rule/template application and value |
+| `new <dir> [--model]` | scaffold a project: `document.sel`, `selagraph.lock`, and with `--model` a sample LML model |
+| `completions <bash\|zsh\|fish>` | print a shell completion script |
+| `help [verb]` | print the general help or a verb's usage page |
+
+Examples:
+
+```sh
+selagraph new project && selagraph check project/document.sel
+selagraph fmt --diff --check project/document.sel
+selagraph repl project/document.sel
+printf 'count(sections)\n.type rice.sample\n.quit\n' | selagraph repl project/document.sel
+selagraph explain project/document.sel --expr 'count(sections)'
+selagraph completions zsh > _selagraph
+```
+
+### The MCP server
+
+`selagraph mcp` speaks JSON-RPC 2.0 over stdin and stdout (one JSON message
+per line, the MCP stdio transport): `initialize`,
+`notifications/initialized`, `ping`, `tools/list`, `tools/call`, `shutdown`
+and `exit`. The tools expose the engine to an agent:
+
+| Tool | Result |
+|---|---|
+| `selagraph_parse` | the model graph JSON and the parse diagnostics |
+| `selagraph_check` | the diagnostics of parsing, static checking and evaluation |
+| `selagraph_evaluate` | the evaluated graph JSON |
+| `selagraph_project` | the projected output of a target (`json` by default) |
+| `selagraph_describe` | `model.describe(<type>)` and the class's JSON Schema |
+| `selagraph_matrix` | the projection matrix rows |
+| `selagraph_round_trip` | the loss report of the canonical round trip |
+| `selagraph_test` | the conformance suite report (`dir` or in-memory `files`) |
+
+Every document tool takes `file` or `text` (and an optional `base` directory
+for model imports); a tool result is a structured JSON object in the text
+content block, and diagnostics carry the same `{file, code, path, slot, value,
+message, span}` shape as `check --format json`.
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"selagraph_describe","arguments":{"type":"rice.sample"}}}' \
+  '{"jsonrpc":"2.0","id":4,"method":"shutdown"}' \
+  '{"jsonrpc":"2.0","method":"exit"}' | selagraph mcp
+```
+
 The C ABI (`selagraph-ffi`, header `selagraph-ffi/include/selagraph.h`):
 
 ```c
