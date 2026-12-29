@@ -420,6 +420,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -430,9 +439,9 @@ dependencies = [
 
 [[package]]
 name = "leptris"
-version = "1.10.27"
+version = "1.10.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fde6de048676100e377cd4b46b8244da86f456e25671c8934b8743ed8dcb8b7"
+checksum = "41cc766e02572d98891b8ee691caee98381115d76f0bdde83d828d4204e1db90"
 dependencies = [
  "cc",
  "js-sys",
@@ -878,18 +887,19 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "lutaml-rs",
  "parsanol",
  "regex",
  "serde_json",
  "serde_yaml_ng",
+ "sha3",
 ]
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "selagraph",
  "serde_json",
@@ -897,7 +907,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "selagraph",
  "serde_json",
@@ -1005,6 +1015,16 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
  "digest 0.11.3",
+]
+
+[[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak",
 ]
 
 [[package]]

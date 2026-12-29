@@ -17,6 +17,8 @@
 //! - [`parser`] — reads a document through the sealed grammar artifact.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
 //! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
+//! - [`registry`] — the model registry and the lockfile (Extension 1, *The
+//!   model registry and the lockfile*).
 //! - [`data`] — data blocks, their formats and their schemas.
 //! - [`inline`] — inline constructs read from content.
 //! - [`collection`] — collections and cross-document references.
@@ -25,6 +27,8 @@
 //! - [`check`] — static checking of expressions and template calls against the
 //!   resolved vocabulary (Core II, *Static checking*).
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
+//! - [`message`] — message formatting: `plural` and `select` variants
+//!   resolved by the locale of the node (Extension 6, *Message formatting*).
 //! - [`projections`] — projects and flattens the graph (including the `pdf`
 //!   and `svg` presentation targets).
 //! - [`mod@canonical`] — the deterministic canonical serialization of the graph
@@ -57,9 +61,11 @@ pub mod grammar;
 pub mod inline;
 pub mod lml;
 pub mod materialize;
+pub mod message;
 pub mod modules;
 pub mod parser;
 pub mod projections;
+pub mod registry;
 pub mod schema;
 pub mod vfs;
 

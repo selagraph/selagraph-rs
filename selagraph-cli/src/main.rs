@@ -1,13 +1,14 @@
 //! The `selagraph` command line.
 //!
 //! The verbs are the toolchain of Selagraph G5, *The toolchain*: `check`,
-//! `fmt`, `evaluate`, `materialize`, `render`, `matrix`, `round-trip`, `test`
-//! and `lsp`. Each reads the
+//! `fmt`, `evaluate`, `materialize`, `render`, `matrix`, `round-trip`, `lock`,
+//! `test` and `lsp`. Each reads the
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
 //! line is one more consumer of it. `test` runs the conformance suite of
 //! Selagraph R8; `check`, `fmt`, `evaluate`, `materialize` and `render` are
-//! the document verbs; `lsp` is the language server over stdin and stdout.
+//! the document verbs; `lock` resolves model imports and writes the lockfile;
+//! `lsp` is the language server over stdin and stdout.
 
 use std::fs;
 use std::io::Write;
@@ -27,6 +28,7 @@ const VERBS: &[&str] = &[
     "render",
     "matrix",
     "round-trip",
+    "lock",
     "test",
     "lsp",
 ];
@@ -50,6 +52,7 @@ fn main() -> ExitCode {
         Some("render") => run_render(&args[1..]),
         Some("matrix") => run_matrix(&args[1..]),
         Some("round-trip") => run_round_trip(&args[1..]),
+        Some("lock") => run_lock(&args[1..]),
         Some("lsp") => lsp::run(),
         Some(verb) if VERBS.contains(&verb) => {
             not_implemented(verb, "tracked in selagraph/selagraph#15")
@@ -515,6 +518,41 @@ fn run_round_trip(args: &[String]) -> ExitCode {
     }
 }
 
+/// Resolve the model imports of a document and write its lockfile:
+/// `selagraph lock <file>`.
+///
+/// Every model the document declares is resolved (a `from` location relative
+/// to the document's directory, a named module through the registry or an
+/// existing lock entry), verified against the existing lockfile entries and
+/// recorded in `selagraph.lock` beside the document. The path of the written
+/// lockfile is printed; a resolution or verification diagnostic prints on
+/// standard error and exits 1.
+fn run_lock(args: &[String]) -> ExitCode {
+    if args.len() != 1 || args[0].starts_with("--") {
+        return usage("selagraph lock <file>");
+    }
+    let path = Path::new(&args[0]);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    let base = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut diagnostics = Vec::new();
+    selagraph::registry::lock(base, &document, &mut diagnostics);
+    if !diagnostics.is_empty() {
+        print_errors(path, &diagnostics);
+        return ExitCode::from(1);
+    }
+    println!("{}", selagraph::registry::lockfile_path(base).display());
+    ExitCode::from(0)
+}
+
 /// The file extension of a rendered target.
 fn target_extension(target: &str) -> &str {
     match target {
@@ -605,6 +643,7 @@ fn print_help() {
     println!(
         "  round-trip <file>            format, reparse and report every difference of the graphs"
     );
+    println!("  lock <file>                  resolve model imports and write selagraph.lock");
     println!("  test --conformance <dir>     run the conformance suite");
     println!("  lsp                          run the language server over stdin and stdout");
     println!();

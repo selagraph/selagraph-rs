@@ -56,7 +56,7 @@ fn version_and_help_answer() {
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
-    for verb in ["check", "fmt", "evaluate", "materialize", "test"] {
+    for verb in ["check", "fmt", "evaluate", "materialize", "lock", "test"] {
         assert!(text.contains(verb), "help misses {verb}: {text}");
     }
 }
@@ -882,4 +882,62 @@ fn lsp_publishes_static_check_diagnostics() {
     drop(stdin);
     let status = child.wait().expect("the server exits");
     assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn lock_writes_a_deterministic_lockfile_and_verifies_the_model() {
+    let document = TempDocument::new(
+        "lock",
+        "use m@1.2.0 from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nmass: 2.5 µg\n",
+    );
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    let model_path = document.directory.join("models/m.lml");
+    let model = "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n  }\n}\n";
+    fs::write(&model_path, model).expect("the model writes");
+
+    let output = run(&["lock", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let lock_path = document.directory.join("selagraph.lock");
+    assert_eq!(stdout(&output).trim(), lock_path.display().to_string());
+    let lock_text = fs::read_to_string(&lock_path).expect("the lockfile is written");
+    assert!(lock_text.contains("version: 1.2.0"), "{lock_text}");
+    assert!(lock_text.contains("location: models/m.lml"), "{lock_text}");
+    let checksum = selagraph::registry::checksum_of(model.as_bytes());
+    assert!(
+        lock_text.contains(&format!("checksum: {checksum}")),
+        "{lock_text}"
+    );
+
+    let first = fs::read(&lock_path).expect("the lockfile reads");
+    let again = run(&["lock", document.path.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
+    assert_eq!(
+        fs::read(&lock_path).unwrap(),
+        first,
+        "the same inputs produce the same lockfile bytes"
+    );
+
+    let checked = run(&["check", document.path.to_str().unwrap()]);
+    assert_eq!(checked.status.code(), Some(0), "{}", stderr(&checked));
+
+    fs::write(&model_path, format!("{model}// tampered\n")).expect("the model is tampered");
+    let broken = run(&["check", document.path.to_str().unwrap()]);
+    assert_eq!(broken.status.code(), Some(1));
+    assert!(
+        stdout(&broken).contains("SG-Model-002"),
+        "{}",
+        stdout(&broken)
+    );
+    let broken_lock = run(&["lock", document.path.to_str().unwrap()]);
+    assert_eq!(broken_lock.status.code(), Some(1));
+    assert!(
+        stderr(&broken_lock).contains("SG-Model-002"),
+        "{}",
+        stderr(&broken_lock)
+    );
+    assert_eq!(
+        fs::read(&lock_path).unwrap(),
+        first,
+        "a failed lock leaves the lockfile unchanged"
+    );
 }

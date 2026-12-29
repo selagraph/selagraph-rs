@@ -12,15 +12,24 @@
 //! value. The vocabulary is attached to the parsed [`Document`], so the
 //! evaluator answers `types.available` and `model.describe(<type>)` from the
 //! same table and the parser validates the typed nodes of the document
-//! against it (R3: `SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`).
+//! against it (R3: `SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`), and
+//! reports a media node without alternative text (`SG-IO-005`, Extension 3,
+//! *Accessible projections*).
 //!
 //! A model import is a `use <module> from "<path>"` whose path carries the
 //! `.lml` suffix (an imported LML schema) or the `.selm` suffix (a Selagraph
-//! model file, G3): both are LML and load the same way. A `use` with no
-//! `from` is resolved by the model registry and is outside this slice.
+//! model file, G3): both are LML and load the same way. A version may be given
+//! as `use <module>@<version> from "..."` or `use <module> from "..." version:
+//! "<version>"`; the constraint matches versions by component prefix (Extension
+//! 1, *The model registry and the lockfile*). A `use` with no `from` resolves
+//! through the model registry ([`crate::registry`]).
+//!
+//! When a `selagraph.lock` exists in the document's directory (`base`), the
+//! model bytes of an imported module are hashed and compared with the lock
+//! entry: a mismatch is `SG-Model-002` and the model is not loaded.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
@@ -583,31 +592,40 @@ pub fn kebab_case(name: &str) -> String {
 }
 
 /// One `use` line: the module name, the path given with `from`, where one is
-/// given, and the version constraint given with `version:`.
+/// given, and the version constraint given after `@` or with `version:`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseStatement {
-    /// The module name: the first token of the line.
+    /// The module name: the first token of the line, before any `@version`.
     pub module: String,
     /// The path after `from "…"`, where the import names one.
     pub from: Option<String>,
-    /// The version constraint after `version: "…"`, where one is stated.
+    /// The version constraint: after `@` on the module name (`rice@1.2.0`) or
+    /// with `version: "…"`. The `version:` form wins where both appear.
     pub version: Option<String>,
 }
 
 /// Parse the rest-of-line text of a `use` statement: `rice from
-/// "models/rice.lml"`, `rice from "models/rice.lml" version: "1.0"`, or
-/// `iso-standard`.
+/// "models/rice.lml"`, `rice@1.2.0 from "models/rice.lml"`, `rice from
+/// "models/rice.lml" version: "1.0"`, `rice@1.2.0`, or `iso-standard`.
 pub fn parse_use_statement(text: &str) -> Option<UseStatement> {
     let trimmed = text.trim();
-    let (module, mut rest) = match trimmed.split_once(char::is_whitespace) {
-        Some((module, rest)) => (module, rest.trim()),
+    let (token, mut rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((token, rest)) => (token, rest.trim()),
         None => (trimmed, ""),
     };
-    if module.is_empty() {
+    if token.is_empty() {
         return None;
     }
+    let (module, mut version) = match token.split_once('@') {
+        Some((module, version)) => {
+            if module.is_empty() {
+                return None;
+            }
+            (module, (!version.is_empty()).then(|| version.to_string()))
+        }
+        None => (token, None),
+    };
     let mut from = None;
-    let mut version = None;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix("from") {
             if after.starts_with(char::is_whitespace) {
@@ -659,67 +677,68 @@ fn take_quoted(text: &str) -> Option<(String, &str)> {
     None
 }
 
-/// Load the LML model schemas the document imports (`use <module> from
-/// "<path>.lml"`), resolving paths relative to `base` — the directory of the
-/// document.
+/// Load the model schemas the document imports: a `use <module> from
+/// "<path>"` resolves relative to `base` — the directory of the document —
+/// and a `use <module>` without `from` resolves through the model registry
+/// ([`crate::registry`]).
 ///
 /// Every path that cannot be resolved or loaded is a diagnostic: a relative
 /// path with no base is `SG-Unresolved-003`, a path that does not exist is
 /// `SG-IO-001`, a file that cannot be read is `SG-IO-002`, and a file that
-/// does not load as LML is `SG-Lex-001`. The path of a `use` without `from`,
-/// or with a suffix other than `.lml` or `.selm`, is left to the model layer.
+/// does not load as LML is `SG-Lex-001`. When a `selagraph.lock` exists in
+/// `base` and carries an entry for the module, the model bytes are hashed and
+/// a mismatch with the lock entry's checksum is `SG-Model-002` and the model
+/// is not loaded. The path of a `use` with a suffix other than `.lml` or
+/// `.selm` is left to the model layer.
 pub fn load_imports(
     root: &Node,
     base: Option<&Path>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vocabulary {
     let mut vocabulary = Vocabulary::default();
-    let mut uses = Vec::new();
-    collect_uses(root, &mut uses);
-    for node in uses {
-        let Some(Value::Text(text)) = node.content.first() else {
-            continue;
-        };
-        let Some(statement) = parse_use_statement(text) else {
-            continue;
-        };
-        let Some(from) = statement.from.as_deref() else {
-            continue;
-        };
-        if !is_model_path(from) {
-            continue;
-        }
-        let path = match resolve_import_path(&statement.module, from, base) {
-            Ok(path) => path,
-            Err(diagnostic) => {
-                diagnostics.push(diagnostic);
-                continue;
+    let lock = crate::registry::read_lockfile_for(base, diagnostics);
+    for statement in collect_use_statements(root) {
+        match crate::registry::resolve_import(&statement, base, &lock) {
+            Ok(crate::registry::ImportResolution::Resolved(resolved)) => {
+                match load_module(&statement.module, &resolved.location, &resolved.bytes) {
+                    Ok(module) => {
+                        vocabulary.modules.insert(statement.module.clone(), module);
+                    }
+                    Err(diagnostic) => diagnostics.push(diagnostic),
+                }
             }
-        };
-        match load_module(&statement.module, from, &path) {
-            Ok(module) => {
-                vocabulary.modules.insert(statement.module.clone(), module);
-            }
+            Ok(crate::registry::ImportResolution::Skipped) => {}
             Err(diagnostic) => diagnostics.push(diagnostic),
         }
     }
     vocabulary
 }
 
-fn collect_uses<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+/// The `use` statements a document declares, in document order.
+pub(crate) fn collect_use_statements(node: &Node) -> Vec<UseStatement> {
+    let mut out = Vec::new();
+    collect_use_statements_into(node, &mut out);
+    out
+}
+
+fn collect_use_statements_into(node: &Node, out: &mut Vec<UseStatement>) {
     for value in &node.content {
         if let Value::Node(child) = value {
             if child.type_value == "use" {
-                out.push(child);
+                if let Some(Value::Text(text)) = child.content.first() {
+                    if let Some(statement) = parse_use_statement(text) {
+                        out.push(statement);
+                    }
+                }
             }
-            collect_uses(child, out);
+            collect_use_statements_into(child, out);
         }
     }
 }
 
 /// Whether an import path names a model file: `.lml` (an imported LML
 /// schema) or `.selm` (a Selagraph model file, G3).
-fn is_model_path(path: &str) -> bool {
+pub(crate) fn is_model_path(path: &str) -> bool {
     Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str())
@@ -728,73 +747,17 @@ fn is_model_path(path: &str) -> bool {
         })
 }
 
-fn resolve_import_path(
-    module: &str,
-    from: &str,
-    base: Option<&Path>,
-) -> Result<PathBuf, Diagnostic> {
-    let path = Path::new(from);
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        match base {
-            Some(base) => base.join(path),
-            None => {
-                return Err(import_diagnostic(
-                    "SG-Unresolved-003",
-                    from,
-                    format!(
-                        "`use {module} from \"{from}\"` cannot be resolved: \
-                         the path is relative and no base directory is given"
-                    ),
-                ))
-            }
-        }
-    };
-    if crate::vfs::is_file(&resolved).unwrap_or(false) {
-        return Ok(resolved);
-    }
-    match std::fs::metadata(&resolved) {
-        Ok(metadata) if metadata.is_file() => Ok(resolved),
-        Ok(_) => Err(import_diagnostic(
-            "SG-IO-001",
-            from,
-            format!(
-                "`use {module} from \"{from}\"`: {} is not a file",
-                resolved.display()
-            ),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(import_diagnostic(
-            "SG-IO-001",
-            from,
-            format!(
-                "`use {module} from \"{from}\"`: the file {} does not exist",
-                resolved.display()
-            ),
-        )),
-        Err(error) => Err(import_diagnostic(
+fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchema, Diagnostic> {
+    let text = std::str::from_utf8(bytes).map_err(|_| {
+        import_diagnostic(
             "SG-IO-002",
-            from,
-            format!(
-                "`use {module} from \"{from}\"`: {} cannot be read: {error}",
-                resolved.display()
-            ),
-        )),
-    }
-}
-
-fn load_module(module: &str, from: &str, path: &Path) -> Result<ModuleSchema, Diagnostic> {
-    let text = crate::vfs::read_to_string(path).or_else(|| std::fs::read_to_string(path).ok());
-    let (profiles, stripped) = match &text {
-        Some(text) => extract_profiles(text),
-        None => (Vec::new(), None),
-    };
-    let loaded = match (stripped, text) {
-        (Some(stripped), _) => LmlRuntime::from_lml(&stripped),
-        (None, Some(text)) => LmlRuntime::from_lml(&text),
-        (None, None) => LmlRuntime::from_file(path),
-    };
-    let runtime = loaded.map_err(|error| {
+            location,
+            format!("`use {module} from \"{location}\"`: the model file is not UTF-8 text"),
+        )
+    })?;
+    let (profiles, stripped) = extract_profiles(text);
+    let source = stripped.as_deref().unwrap_or(text);
+    let runtime = LmlRuntime::from_lml(source).map_err(|error| {
         let code = if error.kind == lutaml_rs::lml::LmlErrorKind::Io {
             "SG-IO-002"
         } else {
@@ -802,8 +765,8 @@ fn load_module(module: &str, from: &str, path: &Path) -> Result<ModuleSchema, Di
         };
         import_diagnostic(
             code,
-            from,
-            format!("`use {module} from \"{from}\"`: the model file does not load: {error}"),
+            location,
+            format!("`use {module} from \"{location}\"`: the model file does not load: {error}"),
         )
     })?;
     let mut schema = module_from_runtime(module, &runtime);
@@ -1083,7 +1046,7 @@ fn find_target_value(bytes: &[u8]) -> Option<String> {
     None
 }
 
-fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
+pub(crate) fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
     Diagnostic {
         code: code.to_string(),
         path: String::new(),
@@ -1179,6 +1142,11 @@ fn resolve_component_value(value: &mut Value, slot_name: &str, expected: &str) {
 /// model, `SG-Type-002` for a required slot that is not filled, and
 /// `SG-Type-004` for a value outside the permitted values of its slot.
 ///
+/// A media node (`figure`, `image` or `media`) without non-empty alternative
+/// text is reported as `SG-IO-005` (Extension 3, *Accessible projections*:
+/// a conforming processor SHALL report a media node without its required
+/// alternative text as a diagnostic), naming the slot `alt`.
+///
 /// Only what the loaded LML declares is checked: a type value naming no
 /// loaded model, an unknown slot name, cardinality and patterns are left to
 /// the full validator.
@@ -1191,12 +1159,47 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     );
 }
 
+/// Whether a node is a media node: a `figure`, `image` or `media` class,
+/// either as the whole type value or as its last segment.
+fn is_media_node(node: &Node) -> bool {
+    let type_value = node.type_value.as_str();
+    let leaf = type_value.rsplit('.').next().unwrap_or(type_value);
+    matches!(leaf, "figure" | "image" | "media")
+}
+
+/// Whether a media node carries alternative text: a non-empty `alt` slot
+/// (a non-empty text, or a localized value with a non-empty entry).
+fn has_alternative_text(node: &Node) -> bool {
+    match node.slots.get("alt") {
+        Some(Value::Text(text)) => !text.trim().is_empty(),
+        Some(Value::Localized(map)) => map.values().any(|text| !text.trim().is_empty()),
+        _ => false,
+    }
+}
+
+fn validate_media_alt(node: &Node, path: &str, diagnostics: &mut Vec<Diagnostic>) {
+    if !is_media_node(node) || has_alternative_text(node) {
+        return;
+    }
+    diagnostics.push(Diagnostic {
+        code: "SG-IO-005".to_string(),
+        path: path.to_string(),
+        slot: Some("alt".to_string()),
+        value: Some(node.type_value.clone()),
+        message: format!(
+            "the media node `{}` declares no alternative text",
+            node.type_value
+        ),
+    });
+}
+
 fn validate_node(
     node: &Node,
     path: &str,
     vocabulary: &Vocabulary,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    validate_media_alt(node, path, diagnostics);
     if let Some((module_name, class_path)) = node.type_value.split_once('.') {
         if let Some(module) = vocabulary.module(module_name) {
             match module.class(class_path) {
@@ -1531,6 +1534,21 @@ models M {
         let statement = parse_use_statement("iso-standard").unwrap();
         assert_eq!(statement.module, "iso-standard");
         assert_eq!(statement.from, None);
+
+        let statement = parse_use_statement("rice@1.2.0 from \"models/rice.lml\"").unwrap();
+        assert_eq!(statement.module, "rice");
+        assert_eq!(statement.from.as_deref(), Some("models/rice.lml"));
+        assert_eq!(statement.version.as_deref(), Some("1.2.0"));
+
+        let statement = parse_use_statement("rice@1.2.0").unwrap();
+        assert_eq!(statement.module, "rice");
+        assert_eq!(statement.from, None);
+        assert_eq!(statement.version.as_deref(), Some("1.2.0"));
+
+        let statement =
+            parse_use_statement("rice@1 from \"models/rice.lml\" version: \"1.0\"").unwrap();
+        assert_eq!(statement.module, "rice");
+        assert_eq!(statement.version.as_deref(), Some("1.0"));
     }
 
     #[test]
@@ -2009,5 +2027,67 @@ models M {
         assert!(class.slots.contains_key("b"));
         assert!(!document.vocabulary.is_subtype("m.loop-a", "m.nosuch"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_figure_with_alt_text_parses_without_diagnostics() {
+        let source = "~~ Scope\ntype: iso-standard.section.scope\n\n{\ntype: figure\nid: fig-1\nalt: \"Moisture loss in hulling\"\n\n! grain.png\n}\n";
+        let document =
+            crate::parser::parse(source).expect("a figure carrying alt parses without diagnostics");
+        let figure = match &document.root.content[0] {
+            Value::Node(scope) => match &scope.content[0] {
+                Value::Node(node) => node,
+                other => panic!("expected a node, got {other:?}"),
+            },
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(figure.type_value, "figure");
+        assert_eq!(
+            figure.slots.get("alt"),
+            Some(&Value::Text("Moisture loss in hulling".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_figure_without_alt_text_is_sg_io_005() {
+        let source = "~~ Scope\ntype: iso-standard.section.scope\n\n{\ntype: figure\nid: fig-1\n\n! grain.png\n}\n";
+        let error = crate::parser::parse(source).expect_err("the figure declares no alt");
+        let diagnostic = error
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-IO-005")
+            .unwrap_or_else(|| panic!("expected SG-IO-005, got {error:?}"));
+        assert_eq!(diagnostic.slot.as_deref(), Some("alt"));
+        assert_eq!(
+            diagnostic.path,
+            "document.iso-standard.section.scope.#fig-1"
+        );
+        assert_eq!(diagnostic.value.as_deref(), Some("figure"));
+
+        let recovered =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document still parses");
+        assert!(recovered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-IO-005"));
+        assert!(recovered.document.root.content.len() == 1);
+    }
+
+    #[test]
+    fn a_media_node_with_empty_alt_text_is_sg_io_005() {
+        for source in [
+            "{\ntype: figure\nid: fig-1\nalt: \"\"\n\n! grain.png\n}\n",
+            "{\ntype: figure\nid: fig-1\nalt: \"   \"\n\n! grain.png\n}\n",
+            "{\ntype: image\nid: img-1\n\n! grain.png\n}\n",
+            "{\ntype: iso-standard.media\nid: media-1\n\n! grain.mp4\n}\n",
+        ] {
+            let error = crate::parser::parse(source)
+                .expect_err("the media node carries no alternative text");
+            let diagnostic = error
+                .iter()
+                .find(|diagnostic| diagnostic.code == "SG-IO-005")
+                .unwrap_or_else(|| panic!("expected SG-IO-005, got {error:?}"));
+            assert_eq!(diagnostic.slot.as_deref(), Some("alt"));
+        }
     }
 }
