@@ -1583,6 +1583,209 @@ models M {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    const PROJECT_MODEL: &str = r#"lml "1.0"
+
+models M {
+  class Requirement {
+    attribute statement, String { cardinality 1 }
+    attribute kind, String { values { general, special } }
+    attribute tags, String { cardinality 0..n }
+    attribute code, String { pattern /^REQ-[0-9]+$/ }
+    attribute note {
+      type String
+      default = "none"
+    }
+
+    mapping key_value {
+      map statementText to: statement
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn model_describe_reports_slot_details_and_mappings() {
+        let (dir, _) = temp_model(PROJECT_MODEL);
+        let source = "use m from \"models/m.lml\"\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let description =
+            crate::eval::evaluate_expression(&document, "model.describe(\"m.requirement\")")
+                .expect("model.describe evaluates");
+        let Value::Map(description) = description else {
+            panic!("model.describe returns a map");
+        };
+        assert_eq!(
+            description.get("type"),
+            Some(&Value::Text("m.requirement".to_string()))
+        );
+        assert_eq!(
+            description.get("class"),
+            Some(&Value::Text("Requirement".to_string()))
+        );
+        assert_eq!(
+            description.get("model"),
+            Some(&Value::Text("m".to_string()))
+        );
+        assert_eq!(description.get("abstract"), Some(&Value::Boolean(false)));
+        let Some(Value::Map(details)) = description.get("slot-details") else {
+            panic!("the description carries slot-details");
+        };
+        let Some(Value::Map(statement)) = details.get("statement") else {
+            panic!("statement has a slot detail");
+        };
+        assert_eq!(
+            statement.get("type"),
+            Some(&Value::Text("String".to_string()))
+        );
+        assert_eq!(statement.get("required"), Some(&Value::Boolean(true)));
+        assert_eq!(statement.get("collection"), Some(&Value::Boolean(false)));
+        let Some(Value::Map(kind)) = details.get("kind") else {
+            panic!("kind has a slot detail");
+        };
+        assert_eq!(kind.get("required"), Some(&Value::Boolean(false)));
+        assert_eq!(
+            kind.get("values"),
+            Some(&Value::List(vec![
+                Value::Text("general".to_string()),
+                Value::Text("special".to_string()),
+            ]))
+        );
+        let Some(Value::Map(tags)) = details.get("tags") else {
+            panic!("tags has a slot detail");
+        };
+        assert_eq!(tags.get("collection"), Some(&Value::Boolean(true)));
+        let Some(Value::Map(code)) = details.get("code") else {
+            panic!("code has a slot detail");
+        };
+        assert_eq!(
+            code.get("pattern"),
+            Some(&Value::Text("^REQ-[0-9]+$".to_string()))
+        );
+        let Some(Value::Map(note)) = details.get("note") else {
+            panic!("note has a slot detail");
+        };
+        assert_eq!(note.get("default"), Some(&Value::Text("none".to_string())));
+        let Some(Value::List(mappings)) = description.get("mappings") else {
+            panic!("the description carries mappings");
+        };
+        assert_eq!(mappings.len(), 1);
+        let Value::Map(mapping) = &mappings[0] else {
+            panic!("a mapping is a map");
+        };
+        assert_eq!(
+            mapping.get("slot"),
+            Some(&Value::Text("statement".to_string()))
+        );
+        assert_eq!(
+            mapping.get("wire"),
+            Some(&Value::Text("statementText".to_string()))
+        );
+        assert!(mapping.contains_key("format"), "{mapping:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn project_model_describe_to_json_schema() {
+        let (dir, _) = temp_model(PROJECT_MODEL);
+        let source = "use m from \"models/m.lml\"\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let value = crate::eval::evaluate_expression(
+            &document,
+            "project(model.describe(\"m.requirement\"), target: json-schema)",
+        )
+        .expect("the schema projection evaluates");
+        let Value::Map(schema) = &value else {
+            panic!("the schema projection is a map");
+        };
+        assert_eq!(
+            schema.get("$schema"),
+            Some(&Value::Text(
+                "https://json-schema.org/draft/2020-12/schema".to_string()
+            ))
+        );
+        assert_eq!(schema.get("type"), Some(&Value::Text("object".to_string())));
+        assert_eq!(
+            schema.get("title"),
+            Some(&Value::Text("m.requirement".to_string()))
+        );
+        let Some(Value::Map(properties)) = schema.get("properties") else {
+            panic!("the schema carries properties");
+        };
+        let Some(Value::Map(statement)) = properties.get("statement") else {
+            panic!("statement is a property");
+        };
+        assert_eq!(
+            statement.get("type"),
+            Some(&Value::Text("string".to_string()))
+        );
+        let Some(Value::Map(kind)) = properties.get("kind") else {
+            panic!("kind is a property");
+        };
+        assert_eq!(
+            kind.get("enum"),
+            Some(&Value::List(vec![
+                Value::Text("general".to_string()),
+                Value::Text("special".to_string()),
+            ]))
+        );
+        let Some(Value::Map(code)) = properties.get("code") else {
+            panic!("code is a property");
+        };
+        assert_eq!(
+            code.get("pattern"),
+            Some(&Value::Text("^REQ-[0-9]+$".to_string()))
+        );
+        let Some(Value::Map(tags)) = properties.get("tags") else {
+            panic!("tags is a property");
+        };
+        assert_eq!(tags.get("type"), Some(&Value::Text("array".to_string())));
+        let Some(Value::Map(items)) = tags.get("items") else {
+            panic!("the collection schema has items");
+        };
+        assert_eq!(items.get("type"), Some(&Value::Text("string".to_string())));
+        let Some(Value::Map(note)) = properties.get("note") else {
+            panic!("note is a property");
+        };
+        assert_eq!(note.get("default"), Some(&Value::Text("none".to_string())));
+        assert_eq!(
+            schema.get("required"),
+            Some(&Value::List(vec![Value::Text("statement".to_string())]))
+        );
+        let quoted = crate::eval::evaluate_expression(
+            &document,
+            "project(model.describe(\"m.requirement\"), target: \"json-schema\")",
+        )
+        .expect("the quoted target evaluates");
+        assert_eq!(value, quoted);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn project_an_unknown_target_is_sg_unresolved_006() {
+        let (dir, _) = temp_model(PROJECT_MODEL);
+        let source = "use m from \"models/m.lml\"\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let error = crate::eval::evaluate_expression(
+            &document,
+            "project(model.describe(\"m.requirement\"), target: rxl)",
+        )
+        .unwrap_err();
+        assert_eq!(error.len(), 1);
+        assert_eq!(error[0].code, "SG-Unresolved-006");
+        assert_eq!(error[0].value.as_deref(), Some("rxl"));
+        assert!(error[0].message.contains("rxl"), "{error:?}");
+        let error = crate::eval::evaluate_expression(
+            &document,
+            "project(\"not a description\", target: json-schema)",
+        )
+        .unwrap_err();
+        assert_eq!(error[0].code, "SG-Eval-005");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn a_type_value_that_resolves_to_no_class_is_sg_unresolved_001() {
         let (dir, _) = temp_model(MODEL);
