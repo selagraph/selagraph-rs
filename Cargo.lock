@@ -430,9 +430,9 @@ dependencies = [
 
 [[package]]
 name = "leptris"
-version = "1.10.25"
+version = "1.10.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2765dc1accb52c167a61aeb471b9e80aa59322a9f2d904eeb4ebc0b7a9777d50"
+checksum = "9fde6de048676100e377cd4b46b8244da86f456e25671c8934b8743ed8dcb8b7"
 dependencies = [
  "cc",
  "js-sys",
@@ -641,9 +641,9 @@ dependencies = [
 
 [[package]]
 name = "parsanol-derive"
-version = "1.8.33"
+version = "1.8.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "45759e70b9392beae599b86ac14e6e956e4bedbd6283aaa96736e929254e5859"
+checksum = "8d4fc1f16f639f0009959262c47d14ee3205e65d066714ac2b1d3a9172d6b30b"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "lutaml-rs",
  "parsanol",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "selagraph",
  "serde_json",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "selagraph",
  "serde_json",
