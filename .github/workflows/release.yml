@@ -2,14 +2,14 @@
 # crates.io, create the GitHub release and tag. The version number is the
 # owner's decision; this workflow is the release path.
 #
-# Until the repository secrets exist (SELAGRAPH_CI_PAT_TOKEN,
-# CARGO_REGISTRY_TOKEN — selagraph/selagraph-rs#7) the jobs skip cleanly and
-# main stays green.
+# Publishing uses crates.io TRUSTED PUBLISHING: the workflow's OIDC token
+# is exchanged for a registry token by rust-lang/crates-io-auth-action.
 name: Release
 
 permissions:
   pull-requests: write
   contents: write
+  id-token: write
 
 on:
   push:
@@ -23,8 +23,6 @@ jobs:
   release-plz:
     name: Release-plz
     runs-on: ubuntu-latest
-    env:
-      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,23 +30,18 @@ jobs:
           fetch-depth: 0
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-      - name: Check the registry token
-        id: token
-        run: |
-          if [ -n "$CARGO_REGISTRY_TOKEN" ]; then
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "CARGO_REGISTRY_TOKEN is not set (selagraph/selagraph-rs#7): skipping release-plz"
-          fi
+      - name: Exchange OIDC token for crates.io token
+        if: github.ref == 'refs/heads/main'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
       - name: Run release-plz
-        if: steps.token.outputs.ready == 'true'
+        if: steps.auth.outputs.token != ''
         uses: MarcoIeni/release-plz-action@v0.5
         env:
           # A PAT, as in parsanol-rs, so a release can trigger the docs
           # rebuild; GITHUB_TOKEN is the fallback when the PAT is absent.
           GITHUB_TOKEN: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN || secrets.GITHUB_TOKEN }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
   trigger-docs:
     name: Trigger Docs Rebuild
