@@ -832,6 +832,12 @@ mod tests {
 
     #[test]
     fn every_sample_round_trips_to_the_same_graph() {
+        // Samples declare bare `use relaton` imports; hold the registry env
+        // lock so a registry test's temporary `SELAGRAPH_REGISTRY` is not
+        // observed while this test parses them.
+        let _env = crate::registry::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite/samples");
         let entries = std::fs::read_dir(&directory).expect("the samples directory reads");
         let parse = |source: &str| {
