@@ -808,3 +808,78 @@ fn round_trip_reports_the_diagnostics_of_a_broken_document() {
         stderr(&output)
     );
 }
+
+#[test]
+fn check_reports_a_static_type_error_without_evaluating() {
+    let document = TempDocument::new(
+        "static",
+        "~~ Scope\ntype: iso-standard.section.scope\n\nValue: = \"a\" + 1\n",
+    );
+    let output = run(&["check", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = stdout(&output);
+    assert!(text.contains("SG-Type-001"), "{text}");
+    assert!(
+        !text.contains("SG-Eval-005"),
+        "the static check reports without evaluating: {text}"
+    );
+}
+
+#[test]
+fn lsp_publishes_static_check_diagnostics() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///tmp/selagraph-lsp-static.sel",
+                    "languageId": "selagraph",
+                    "version": 1,
+                    "text": "~~ Scope\ntype: iso-standard.section.scope\n\nValue: = \"a\" + 1\n"
+                }
+            }
+        }),
+    );
+    let published = lsp_read(&mut reader);
+    assert_eq!(published["method"], "textDocument/publishDiagnostics");
+    let diagnostics = published["params"]["diagnostics"]
+        .as_array()
+        .expect("diagnostics are an array");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic["code"] == "SG-Type-001"
+                && diagnostic["source"] == "selagraph"),
+        "{published}"
+    );
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the server exits");
+    assert_eq!(status.code(), Some(0));
+}

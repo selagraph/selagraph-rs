@@ -22,6 +22,8 @@
 //! - [`collection`] — collections and cross-document references.
 //! - [`change`] — semantic diff, canonical diff, three-way merge, change sets
 //!   and review annotations (Extension 10).
+//! - [`check`] — static checking of expressions and template calls against the
+//!   resolved vocabulary (Core II, *Static checking*).
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`projections`] — projects and flattens the graph (including the `pdf`
 //!   and `svg` presentation targets).
@@ -44,6 +46,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod canonical;
 pub mod change;
+pub mod check;
 pub mod collection;
 pub mod conformance;
 pub mod core;

@@ -264,7 +264,11 @@ fn diagnostics(uri: &str, text: &str) -> Vec<serde_json::Value> {
         ..ParseOptions::default()
     };
     let diagnostics = match selagraph::parser::parse_recovering(text, &options) {
-        Ok(output) => output.diagnostics,
+        Ok(output) => {
+            let mut diagnostics = output.diagnostics;
+            diagnostics.extend(selagraph::check::check(&output.document));
+            diagnostics
+        }
         Err(diagnostics) => diagnostics,
     };
     diagnostics

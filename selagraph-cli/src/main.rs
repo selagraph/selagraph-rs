@@ -114,6 +114,14 @@ fn run_check(args: &[String]) -> ExitCode {
                 failed = true;
             }
             Ok((_, document)) => {
+                let static_diagnostics = selagraph::check::check(&document);
+                if !static_diagnostics.is_empty() {
+                    for diagnostic in &static_diagnostics {
+                        println!("{}", format_diagnostic(path, diagnostic));
+                    }
+                    failed = true;
+                    continue;
+                }
                 if let Err(diagnostics) = selagraph::eval::evaluate(&document) {
                     for diagnostic in &diagnostics {
                         println!("{}", format_diagnostic(path, diagnostic));
