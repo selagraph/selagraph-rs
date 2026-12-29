@@ -20,6 +20,8 @@
 //! - [`data`] — data blocks, their formats and their schemas.
 //! - [`inline`] — inline constructs read from content.
 //! - [`collection`] — collections and cross-document references.
+//! - [`change`] — semantic diff, canonical diff, three-way merge, change sets
+//!   and review annotations (Extension 10).
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`projections`] — projects and flattens the graph.
 //! - [`vfs`] — the in-memory file map the conformance suite runs from on
@@ -32,6 +34,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod change;
 pub mod collection;
 pub mod conformance;
 pub mod core;
