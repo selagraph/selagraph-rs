@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add the round-trip verb printing the loss report
 
+### Other
+
+- Release v0.0.7
+
+### Added
+
+- Add the round-trip verb printing the loss report
+
 ### Added
 
 - Print the projection matrix generated from the loaded models
