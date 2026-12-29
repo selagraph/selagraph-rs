@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Release v0.0.2
+
 ### Added
 
 - Selagraph_fmt and selagraph_test; CLI check, evaluate, materialize, fmt ([#34](https://github.com/selagraph/selagraph-rs/pull/34))
