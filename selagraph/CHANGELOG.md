@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Resolve models through a registry and verify them against selagraph.lock
+- Semantic diff, canonical diff, three-way merge, change sets and review annotations ([#64](https://github.com/selagraph/selagraph-rs/pull/64))
+- Serve pdf and svg targets, project model descriptions to json-schema and serialize the graph canonically ([#63](https://github.com/selagraph/selagraph-rs/pull/63))
+
+### Added
+
 - Expose the engine VERSION constant
 
 ### Added
