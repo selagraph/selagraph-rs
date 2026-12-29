@@ -979,7 +979,16 @@ fn interpolate_values(text: &str, context: &Context<'_>) -> Result<Vec<Value>, D
         if trimmed.is_empty() || trimmed.starts_with("type:") || is_annotation_entry(trimmed) {
             literal.extend(&chars[index..=end]);
         } else {
-            let value = expr::parse(trimmed)?.evaluate(context)?;
+            let expression = expr::parse(trimmed)?;
+            let value = match &expression {
+                // A bare reference in text stands as a cross-reference to
+                // its target, not as a splice of the whole target node.
+                expr::Expr::Reference(reference) => {
+                    expression.evaluate(context)?;
+                    crate::projections::xref_value(reference, None, None, None)
+                }
+                _ => expression.evaluate(context)?,
+            };
             match value {
                 Value::Node(node) => {
                     if !literal.is_empty() {
@@ -1567,6 +1576,42 @@ mod tests {
         assert_eq!(
             target.content.last(),
             Some(&Value::Text("Referenced by 1 nodes.".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_interpolated_reference_is_a_cross_reference_not_a_spliced_node() {
+        let document = document_from(
+            "~~ Target\ntype: iso-standard.section.clause\nid: target\n\nBody.\n\n~~ Source\ntype: iso-standard.section.clause\nid: source\n\nSee { #target }.\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        let source = evaluated
+            .root
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.id.as_deref() == Some("source") => Some(node.as_ref()),
+                _ => None,
+            })
+            .expect("the source section is in the graph");
+        let xref = source
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.type_value == "xref" => Some(node.as_ref()),
+                _ => None,
+            })
+            .expect("the bare reference evaluates to an xref placeholder");
+        assert_eq!(
+            xref.slots.get("target"),
+            Some(&Value::Reference("target".to_string()))
+        );
+        assert!(
+            !source.content.iter().any(|value| match value {
+                Value::Node(node) => node.id.as_deref() == Some("target"),
+                _ => false,
+            }),
+            "the target node is not spliced into the source's content"
         );
     }
 
