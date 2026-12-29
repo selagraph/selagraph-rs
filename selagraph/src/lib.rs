@@ -34,6 +34,9 @@
 
 #![deny(unsafe_code)]
 
+/// The version of the engine: the release the crate publishes under.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod change;
 pub mod collection;
 pub mod conformance;
@@ -54,3 +57,14 @@ pub use core::{Diagnostic, Document, Node, Quantity, TypeValue, Value};
 pub use eval::templates::{Parameter, Template, Templates, View};
 pub use lml::Vocabulary;
 pub use parser::{ParseOptions, ParseOutput};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_is_the_crate_version() {
+        assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
+        assert_eq!(VERSION.split('.').count(), 3);
+    }
+}
