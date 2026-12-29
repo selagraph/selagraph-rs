@@ -34,6 +34,7 @@ use std::path::{Path, PathBuf};
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
 use crate::core::{child_path, Diagnostic, Document, Node, Value};
+use crate::modules::Region;
 
 /// A vocabulary: the model schemas loaded for a document, by module name.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -61,6 +62,12 @@ pub struct ModuleSchema {
     /// document profile carries (Extension 3, *Declaring a projection*). The
     /// projection matrix is generated from them (R4).
     pub profiles: Vec<ProfileDecl>,
+    /// The regions the model declares: a localized title a heading or class
+    /// delegates to (Extension 1, *Region*), by region name.
+    pub regions: BTreeMap<String, Region>,
+    /// The region each document-profile class binds its title to, by class
+    /// path (`limit` → `rice.limit.title`).
+    pub class_title_regions: BTreeMap<String, String>,
 }
 
 /// A profile declaration of a model: `profile <name> { … }`.
@@ -187,6 +194,24 @@ impl Vocabulary {
         self.modules.contains_key(name)
     }
 
+    /// The title of the region `name` (`iso-standard.foreword`) in `locale`,
+    /// resolved in the loaded model that declares the region.
+    pub fn region_title(&self, name: &str, locale: &str) -> Option<String> {
+        let name = name.trim();
+        let (module_name, rest) = name.split_once('.')?;
+        let module = self.modules.get(module_name)?;
+        let region = module.region(rest).or_else(|| module.region(name))?;
+        region.title(locale).map(str::to_string)
+    }
+
+    /// The region the class of `type_value` binds its title to, where its
+    /// model's document profile declares one.
+    pub fn class_title_region(&self, type_value: &str) -> Option<String> {
+        let (module_name, class_path) = type_value.split_once('.')?;
+        let module = self.modules.get(module_name)?;
+        module.class_title_regions.get(class_path).cloned()
+    }
+
     /// Every type value the vocabulary declares, in module and class order.
     pub fn type_values(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -290,7 +315,7 @@ impl ModuleSchema {
         if self.classes.contains_key(name) {
             return Some(name.to_string());
         }
-        let kebab = kebab_case(name);
+        let kebab = class_path(name);
         if self.classes.contains_key(&kebab) {
             return Some(kebab);
         }
@@ -298,6 +323,23 @@ impl ModuleSchema {
             .iter()
             .find(|(_, class)| class.name == name)
             .map(|(path, _)| path.clone())
+    }
+
+    /// The region `name` of this module: the name as declared, a name
+    /// qualified with the module name, or a declared name qualified with the
+    /// module name looked up by its suffix.
+    pub fn region(&self, name: &str) -> Option<&Region> {
+        let name = name.trim();
+        if let Some(region) = self.regions.get(name) {
+            return Some(region);
+        }
+        let full = format!("{}.{name}", self.name);
+        if let Some(region) = self.regions.get(&full) {
+            return Some(region);
+        }
+        let prefix = format!("{}.", self.name);
+        name.strip_prefix(&prefix)
+            .and_then(|rest| self.regions.get(rest))
     }
 
     /// The type value of the superclass of `class`: a qualified parent is a
@@ -313,7 +355,7 @@ impl ModuleSchema {
         }
         let path = self
             .class_path_for(parent)
-            .unwrap_or_else(|| kebab_case(parent));
+            .unwrap_or_else(|| class_path(parent));
         Some(format!("{}.{path}", self.name))
     }
 }
@@ -431,7 +473,7 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
     let model = runtime.model();
     let mut classes = BTreeMap::new();
     for (name, class) in &model.classes {
-        let class_path = kebab_case(name);
+        let class_path = class_path(name);
         let type_value = format!("{module}.{class_path}");
         let mut slots = BTreeMap::new();
         for attribute in &class.attributes {
@@ -517,6 +559,8 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
         classes,
         source: runtime.to_json().ok(),
         profiles: Vec::new(),
+        regions: BTreeMap::new(),
+        class_title_regions: BTreeMap::new(),
     }
 }
 
@@ -589,6 +633,21 @@ pub fn kebab_case(name: &str) -> String {
         }
     }
     out.trim_matches('-').to_string()
+}
+
+/// The class path of a class name: each dot-separated segment is spelled in
+/// kebab case and the segments are kept (`Section.Scope` → `section.scope`,
+/// `IsoIdentifier` → `iso-identifier`).
+pub fn class_path(name: &str) -> String {
+    let name = name.trim();
+    if !name.contains('.') {
+        return kebab_case(name);
+    }
+    name.split('.')
+        .map(kebab_case)
+        .filter(|segment| !segment.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// One `use` line: the module name, the path given with `from`, where one is
@@ -799,7 +858,12 @@ fn watch_import(
         return;
     }
     if builtin.has_module(&statement.module) {
-        return;
+        let registry_has_module = registry
+            .map(|directory| directory.join(&statement.module).is_dir())
+            .unwrap_or(false);
+        if !registry_has_module && !lock.contains_key(&statement.module) {
+            return;
+        }
     }
     if registry.is_some() {
         *cacheable = false;
@@ -854,7 +918,7 @@ fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchem
             format!("`use {module} from \"{location}\"`: the model file is not UTF-8 text"),
         )
     })?;
-    let (profiles, stripped) = extract_profiles(text);
+    let (profile, stripped) = extract_document_profile(text);
     let source = stripped.as_deref().unwrap_or(text);
     let runtime = LmlRuntime::from_lml(source).map_err(|error| {
         let code = if error.kind == lutaml_rs::lml::LmlErrorKind::Io {
@@ -869,8 +933,29 @@ fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchem
         )
     })?;
     let mut schema = module_from_runtime(module, &runtime);
-    schema.profiles = profiles;
+    schema.profiles = profile.profiles;
+    schema.regions = profile.regions;
+    schema.class_title_regions = profile.class_title_regions;
+    for (name, namespace) in profile.namespaces {
+        schema.namespaces.insert(name, namespace);
+    }
     Ok(schema)
+}
+
+/// The document profile a model declares: its `profile <name> { … }` blocks
+/// (with their projection declarations), its `region <name> { title: { … } }`
+/// blocks and the region each document-profile class binds its title to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentProfile {
+    /// The profiles the model declares, in declaration order.
+    pub profiles: Vec<ProfileDecl>,
+    /// The regions the model declares, by region name.
+    pub regions: BTreeMap<String, Region>,
+    /// The region a class of the profile binds its title to, by class path.
+    pub class_title_regions: BTreeMap<String, String>,
+    /// The namespaces the model declares, by namespace name (Extension 1,
+    /// *Namespaces*).
+    pub namespaces: BTreeMap<String, NamespaceSchema>,
 }
 
 /// Read the `profile` declarations of a model's LML source (Extension 3,
@@ -882,8 +967,23 @@ fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchem
 /// the newlines it spans), which is what the runtime loads. Returns `None` as
 /// the source when the model declares no profile.
 pub fn extract_profiles(source: &str) -> (Vec<ProfileDecl>, Option<String>) {
+    let (profile, stripped) = extract_document_profile(source);
+    (profile.profiles, stripped)
+}
+
+/// Read the document profile of a model's LML source (Extension 1, *The
+/// document profile*): the `profile` blocks and their projection
+/// declarations, the `region` blocks with their localized titles, and the
+/// region each class of a profile binds its title to (`title:
+/// region(<name>)`).
+///
+/// The LML runtime reads neither `profile` nor `region` blocks, so the
+/// function also returns the source without them (its line count kept, a
+/// block replaced by the newlines it spans), which is what the runtime loads.
+/// Returns `None` as the source when the model declares no profile or region.
+pub fn extract_document_profile(source: &str) -> (DocumentProfile, Option<String>) {
     let bytes = source.as_bytes();
-    let mut profiles = Vec::new();
+    let mut profile = DocumentProfile::default();
     let mut removed: Vec<(usize, usize)> = Vec::new();
     let mut depth = 0usize;
     let mut index = 0usize;
@@ -905,9 +1005,29 @@ pub fn extract_profiles(source: &str) -> (Vec<ProfileDecl>, Option<String>) {
                 index += 1;
             }
             _ => {
+                if depth == 0 && keyword_at(bytes, index, "namespace") {
+                    if let Some((name, namespace, end)) = parse_namespace(bytes, index) {
+                        profile.namespaces.insert(name, namespace);
+                        removed.push((index, end));
+                        index = end;
+                        continue;
+                    }
+                }
                 if depth == 0 && keyword_at(bytes, index, "profile") {
-                    if let Some((profile, end)) = parse_profile_block(bytes, index) {
-                        profiles.push(profile);
+                    if let Some((parsed, end)) = parse_profile_block(bytes, index) {
+                        profile.profiles.extend(parsed.profiles);
+                        profile.regions.extend(parsed.regions);
+                        profile
+                            .class_title_regions
+                            .extend(parsed.class_title_regions);
+                        removed.push((index, end));
+                        index = end;
+                        continue;
+                    }
+                }
+                if depth == 0 && keyword_at(bytes, index, "region") {
+                    if let Some((name, region, end)) = parse_region_block(bytes, index) {
+                        profile.regions.insert(name, region);
                         removed.push((index, end));
                         index = end;
                         continue;
@@ -918,7 +1038,7 @@ pub fn extract_profiles(source: &str) -> (Vec<ProfileDecl>, Option<String>) {
         }
     }
     if removed.is_empty() {
-        return (profiles, None);
+        return (profile, None);
     }
     let mut cleaned = String::with_capacity(source.len());
     let mut cursor = 0usize;
@@ -933,7 +1053,7 @@ pub fn extract_profiles(source: &str) -> (Vec<ProfileDecl>, Option<String>) {
         cursor = end;
     }
     cleaned.push_str(&source[cursor..]);
-    (profiles, Some(cleaned))
+    (profile, Some(cleaned))
 }
 
 fn skip_lml_string(bytes: &[u8], start: usize) -> usize {
@@ -1037,7 +1157,113 @@ fn matching_lml_brace(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-fn parse_profile_block(bytes: &[u8], start: usize) -> Option<(ProfileDecl, usize)> {
+/// A namespace declaration of a model in either the block form
+/// (`namespace rice { prefix rice; uri "…" }`) or the one-line form
+/// (`namespace rice prefix rice iri "…"`). The name and the prefix may carry
+/// a hyphen (`legal-annotation`).
+fn parse_namespace(bytes: &[u8], start: usize) -> Option<(String, NamespaceSchema, usize)> {
+    let index = skip_lml_trivia(bytes, start + "namespace".len());
+    let (name, next) = read_lml_identifier(bytes, index);
+    if name.is_empty() {
+        return None;
+    }
+    let after_name = skip_lml_line_space(bytes, next);
+    if bytes.get(after_name) == Some(&b'{') {
+        let end = matching_lml_brace(bytes, after_name)?;
+        let body = &bytes[after_name + 1..end - 1];
+        let (prefix, uri) = parse_namespace_body(body);
+        return Some((name.clone(), NamespaceSchema { name, prefix, uri }, end));
+    }
+    let mut prefix = None;
+    let mut uri = None;
+    let mut cursor = after_name;
+    while cursor < bytes.len() {
+        cursor = skip_lml_line_space(bytes, cursor);
+        if cursor >= bytes.len() || matches!(bytes[cursor], b'\n' | b'\r' | b';' | b'{' | b'}') {
+            break;
+        }
+        let (key, after_key) = read_lml_identifier(bytes, cursor);
+        if key.is_empty() {
+            break;
+        }
+        let value_start = skip_lml_line_space(bytes, after_key);
+        let value_start = if bytes.get(value_start) == Some(&b':') {
+            skip_lml_line_space(bytes, value_start + 1)
+        } else {
+            value_start
+        };
+        let (value, after_value) = read_lml_namespace_value(bytes, value_start)?;
+        match key.as_str() {
+            "prefix" => prefix = Some(value),
+            "uri" | "iri" => uri = Some(value),
+            _ => {}
+        }
+        cursor = after_value;
+    }
+    Some((name.clone(), NamespaceSchema { name, prefix, uri }, cursor))
+}
+
+fn read_lml_namespace_value(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    if matches!(bytes.get(start), Some(b'"') | Some(b'\'')) {
+        return read_lml_quoted(bytes, start);
+    }
+    let mut index = start;
+    while index < bytes.len()
+        && !bytes[index].is_ascii_whitespace()
+        && !matches!(bytes[index], b';' | b'{' | b'}' | b',')
+    {
+        index += 1;
+    }
+    if index == start {
+        return None;
+    }
+    Some((
+        String::from_utf8_lossy(&bytes[start..index]).into_owned(),
+        index,
+    ))
+}
+
+fn parse_namespace_body(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    let mut prefix = None;
+    let mut uri = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        index = skip_lml_trivia(bytes, index);
+        if index >= bytes.len() || bytes[index] == b'}' {
+            break;
+        }
+        let (key, next) = read_lml_identifier(bytes, index);
+        if key.is_empty() {
+            index += 1;
+            continue;
+        }
+        let mut cursor = skip_lml_line_space(bytes, next);
+        if bytes.get(cursor) == Some(&b':') {
+            cursor = skip_lml_line_space(bytes, cursor + 1);
+        }
+        match read_lml_namespace_value(bytes, cursor) {
+            Some((value, after)) => {
+                match key.as_str() {
+                    "prefix" => prefix = Some(value),
+                    "uri" | "iri" => uri = Some(value),
+                    _ => {}
+                }
+                index = after;
+            }
+            None => index = next,
+        }
+    }
+    (prefix, uri)
+}
+
+fn skip_lml_line_space(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
+        index += 1;
+    }
+    index
+}
+
+fn parse_profile_block(bytes: &[u8], start: usize) -> Option<(DocumentProfile, usize)> {
     let mut index = skip_lml_trivia(bytes, start + "profile".len());
     let (name, next) = read_lml_identifier(bytes, index);
     if name.is_empty() {
@@ -1050,7 +1276,359 @@ fn parse_profile_block(bytes: &[u8], start: usize) -> Option<(ProfileDecl, usize
     let end = matching_lml_brace(bytes, index)?;
     let body = &bytes[index + 1..end - 1];
     let projections = parse_projection_blocks(body);
-    Some((ProfileDecl { name, projections }, end))
+    let regions = parse_region_blocks(body);
+    let class_title_regions = parse_class_title_regions(body);
+    Some((
+        DocumentProfile {
+            profiles: vec![ProfileDecl { name, projections }],
+            regions,
+            class_title_regions,
+            namespaces: BTreeMap::new(),
+        },
+        end,
+    ))
+}
+
+/// The `region <name> { title: { … } }` blocks of a profile body.
+fn parse_region_blocks(bytes: &[u8]) -> BTreeMap<String, Region> {
+    let mut regions = BTreeMap::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_lml_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if depth == 0 && keyword_at(bytes, index, "region") {
+                    if let Some((name, region, end)) = parse_region_block(bytes, index) {
+                        regions.insert(name, region);
+                        index = end;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    regions
+}
+
+/// A `region <name> { title: { <locale>: "<title>", … } }` block: its name,
+/// its region and the index just past its closing brace.
+fn parse_region_block(bytes: &[u8], start: usize) -> Option<(String, Region, usize)> {
+    let mut index = skip_lml_trivia(bytes, start + "region".len());
+    let (name, next) = read_lml_identifier(bytes, index);
+    if name.is_empty() {
+        return None;
+    }
+    index = skip_lml_trivia(bytes, next);
+    if bytes.get(index) != Some(&b'{') {
+        return None;
+    }
+    let end = matching_lml_brace(bytes, index)?;
+    let body = &bytes[index + 1..end - 1];
+    let titles = parse_region_titles(body);
+    Some((name, Region { titles }, end))
+}
+
+/// The localized titles of a region body: the `title: { <locale>: "…" }`
+/// entries.
+fn parse_region_titles(bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' | b'\'' => index = skip_lml_quoted_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if depth == 0 && keyword_at(bytes, index, "title") {
+                    let mut cursor = skip_lml_trivia(bytes, index + "title".len());
+                    if bytes.get(cursor) == Some(&b':') {
+                        cursor = skip_lml_trivia(bytes, cursor + 1);
+                    }
+                    if bytes.get(cursor) == Some(&b'{') {
+                        if let Some(end) = matching_lml_brace(bytes, cursor) {
+                            titles.extend(parse_locale_titles(&bytes[cursor + 1..end - 1]));
+                            index = end;
+                            continue;
+                        }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    titles
+}
+
+/// The `<locale>: "<title>"` entries of a localized value body.
+fn parse_locale_titles(bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut titles = BTreeMap::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        index = skip_lml_trivia(bytes, index);
+        if index >= bytes.len() {
+            break;
+        }
+        match bytes[index] {
+            b',' => {
+                index += 1;
+                continue;
+            }
+            b'"' | b'\'' => {
+                let Some((key, next)) = read_lml_quoted(bytes, index) else {
+                    break;
+                };
+                index = next;
+                if let Some(next) = parse_locale_value(bytes, &key, &mut titles, index) {
+                    index = next;
+                } else {
+                    break;
+                }
+            }
+            _ => {
+                let start = index;
+                while index < bytes.len()
+                    && !bytes[index].is_ascii_whitespace()
+                    && !matches!(bytes[index], b':' | b',' | b'{' | b'}' | b'"' | b'\'')
+                {
+                    index += 1;
+                }
+                if index == start {
+                    index += 1;
+                    continue;
+                }
+                let key = String::from_utf8_lossy(&bytes[start..index]).into_owned();
+                if let Some(next) = parse_locale_value(bytes, &key, &mut titles, index) {
+                    index = next;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    titles
+}
+
+/// Read the `: "<title>"` value of one locale entry and insert it.
+fn parse_locale_value(
+    bytes: &[u8],
+    key: &str,
+    titles: &mut BTreeMap<String, String>,
+    mut index: usize,
+) -> Option<usize> {
+    index = skip_lml_trivia(bytes, index);
+    if bytes.get(index) == Some(&b':') {
+        index = skip_lml_trivia(bytes, index + 1);
+    }
+    if matches!(bytes.get(index), Some(b'"') | Some(b'\'')) {
+        let (value, next) = read_lml_quoted(bytes, index)?;
+        titles.insert(key.to_string(), value);
+        Some(next)
+    } else {
+        let start = index;
+        while index < bytes.len()
+            && !bytes[index].is_ascii_whitespace()
+            && !matches!(bytes[index], b',' | b'}' | b'{')
+        {
+            index += 1;
+        }
+        if index == start {
+            return None;
+        }
+        let value = String::from_utf8_lossy(&bytes[start..index]).into_owned();
+        titles.insert(key.to_string(), value);
+        Some(index)
+    }
+}
+
+/// The class declarations of a profile body that bind their title to a
+/// region (`content: { title: region(<name>) }`), by class path.
+fn parse_class_title_regions(bytes: &[u8]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_lml_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if depth == 0 && keyword_at(bytes, index, "class") {
+                    let start = skip_lml_trivia(bytes, index + "class".len());
+                    let (name, next) = read_lml_identifier(bytes, start);
+                    if !name.is_empty() {
+                        if let Some(brace) = find_class_body_brace(bytes, next) {
+                            if let Some(end) = matching_lml_brace(bytes, brace) {
+                                let body = &bytes[brace + 1..end - 1];
+                                if let Some(region) = find_title_region(body) {
+                                    out.insert(class_path(&name), region);
+                                }
+                                index = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The index of the `{` that opens the body of a class header starting at
+/// `start`.
+fn find_class_body_brace(bytes: &[u8], mut index: usize) -> Option<usize> {
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'{' => return Some(index),
+            b'}' | b';' => return None,
+            b'"' => index = skip_lml_string(bytes, index),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// The region name of the first `title: region(<name>)` declaration in a
+/// class body.
+fn find_title_region(bytes: &[u8]) -> Option<String> {
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' | b'\'' => index = skip_lml_quoted_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if keyword_at(bytes, index, "title") {
+                    let mut cursor = skip_lml_trivia(bytes, index + "title".len());
+                    if bytes.get(cursor) == Some(&b':') {
+                        cursor = skip_lml_trivia(bytes, cursor + 1);
+                    }
+                    if keyword_at(bytes, cursor, "region") {
+                        cursor = skip_lml_trivia(bytes, cursor + "region".len());
+                        if bytes.get(cursor) == Some(&b'(') {
+                            let (name, next) = read_lml_identifier(bytes, cursor + 1);
+                            let close = skip_lml_trivia(bytes, next);
+                            if !name.is_empty() && bytes.get(close) == Some(&b')') {
+                                return Some(name);
+                            }
+                        }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    None
+}
+
+/// The index just past a quoted string at `start` (single or double quotes).
+fn skip_lml_quoted_string(bytes: &[u8], start: usize) -> usize {
+    let Some(quote) = bytes.get(start) else {
+        return bytes.len();
+    };
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            ch if ch == *quote => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// A quoted string at `start` (single or double quotes): its unescaped text
+/// and the index just past the closing quote.
+fn read_lml_quoted(bytes: &[u8], start: usize) -> Option<(String, usize)> {
+    let quote = *bytes.get(start)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            ch if ch == quote => {
+                let text = unescape_lml_quoted(&bytes[start + 1..index]);
+                return Some((text, index + 1));
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn unescape_lml_quoted(raw: &[u8]) -> String {
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < raw.len() {
+        if raw[index] == b'\\' && index + 1 < raw.len() {
+            match raw[index + 1] {
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                other => out.push_str(&String::from_utf8_lossy(&[other])),
+            }
+            index += 2;
+            continue;
+        }
+        let start = index;
+        while index < raw.len() && raw[index] != b'\\' {
+            index += 1;
+        }
+        out.push_str(&String::from_utf8_lossy(&raw[start..index]));
+    }
+    out
 }
 
 fn parse_projection_blocks(bytes: &[u8]) -> Vec<ProjectionDecl> {
@@ -2188,5 +2766,141 @@ models M {
                 .unwrap_or_else(|| panic!("expected SG-IO-005, got {error:?}"));
             assert_eq!(diagnostic.slot.as_deref(), Some("alt"));
         }
+    }
+
+    #[test]
+    fn a_dotted_class_name_is_a_dotted_class_path() {
+        assert_eq!(class_path("Section.Scope"), "section.scope");
+        assert_eq!(class_path("Section.Clause"), "section.clause");
+        assert_eq!(class_path("IsoIdentifier"), "iso-identifier");
+        assert_eq!(class_path("Section"), "section");
+    }
+
+    const NESTED_MODEL: &str = r#"lml "1.0"
+
+namespace iso-standard prefix iso iri "https://www.selagraph.org/ns/iso-standard#"
+
+models IsoStandard {
+  class Section {
+    attribute title, String
+  }
+
+  class Section.Scope < Section {
+    attribute id, String
+  }
+}
+
+region iso-standard.scope.title {
+  title: {
+    en: "Scope"
+    fr: "Domaine d'application"
+  }
+}
+
+profile iso-standard {
+  class Section.Scope {
+    role: section
+    content: {
+      requires: title
+      title: region(iso-standard.scope.title)
+    }
+  }
+
+  projection html { target: "html" }
+}
+"#;
+
+    #[test]
+    fn a_nested_class_path_and_the_one_line_namespace_load() {
+        let (dir, _) = temp_model(NESTED_MODEL);
+        let source =
+            "use iso-standard from \"models/m.lml\"\n\n~~\ntype: iso-standard.section.scope\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let class = document
+            .vocabulary
+            .class("iso-standard.section.scope")
+            .expect("the dotted class path resolves");
+        assert_eq!(class.name, "Section.Scope");
+        assert!(class.slots.contains_key("title"));
+        let module = document
+            .vocabulary
+            .module("iso-standard")
+            .expect("the module is loaded");
+        assert_eq!(
+            module.namespaces["iso-standard"].uri.as_deref(),
+            Some("https://www.selagraph.org/ns/iso-standard#")
+        );
+        assert_eq!(
+            module.namespaces["iso-standard"].prefix.as_deref(),
+            Some("iso")
+        );
+        assert_eq!(module.profiles[0].projections[0].target, "html");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_model_region_resolves_the_title_and_the_profile_class_binds_it() {
+        let (dir, _) = temp_model(NESTED_MODEL);
+        let source = "locale: \"fr\"\n\nuse iso-standard from \"models/m.lml\"\n\n~~\ntype: iso-standard.section.scope\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let scope = document
+            .root
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.type_value == "iso-standard.section.scope" => Some(node),
+                _ => None,
+            })
+            .expect("the scope node is in the graph");
+        assert_eq!(scope.type_value, "iso-standard.section.scope");
+        assert_eq!(
+            scope.slots.get("title"),
+            Some(&Value::Text("Domaine d'application".to_string()))
+        );
+        let literal = crate::parser::parse_with_base(
+            "use iso-standard from \"models/m.lml\"\n\n~~ Scope of test\ntype: iso-standard.section.scope\ntitle-from: iso-standard.scope.title\n",
+            Some(&dir),
+        )
+        .expect("the document parses");
+        let scope = literal
+            .root
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.type_value == "iso-standard.section.scope" => Some(node),
+                _ => None,
+            })
+            .expect("the scope node is in the graph");
+        assert_eq!(
+            scope.slots.get("title"),
+            Some(&Value::Text("Scope of test".to_string())),
+            "a literal title overrides the region"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_hyphenated_namespace_declaration_loads() {
+        let (dir, _) = temp_model(
+            "lml \"1.0\"\n\nnamespace legal-annotation prefix legal-annotation iri \"https://example.org/ns/legal#\"\n\nmodels Legal {\n  class Entry {\n    attribute kind, String\n  }\n}\n",
+        );
+        let source = "use legal from \"models/m.lml\"\n\n{\ntype: legal.entry\nkind: holding\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("a hyphenated namespace loads");
+        let module = document
+            .vocabulary
+            .module("legal")
+            .expect("the module loads");
+        assert_eq!(
+            module.namespaces["legal-annotation"].uri.as_deref(),
+            Some("https://example.org/ns/legal#")
+        );
+        assert_eq!(
+            module.namespaces["legal-annotation"].prefix.as_deref(),
+            Some("legal-annotation")
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

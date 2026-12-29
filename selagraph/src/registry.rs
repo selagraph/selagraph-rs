@@ -265,7 +265,12 @@ pub(crate) fn resolve_import_with_registry(
         return resolve_from_location(statement, from, base, lock).map(ImportResolution::Resolved);
     }
     if crate::modules::ModuleLibrary::builtin().has_module(&statement.module) {
-        return Ok(ImportResolution::Skipped);
+        let registry_has_module = registry
+            .map(|directory| directory.join(&statement.module).is_dir())
+            .unwrap_or(false);
+        if !registry_has_module && !lock.contains_key(&statement.module) {
+            return Ok(ImportResolution::Skipped);
+        }
     }
     match resolve_named(statement, base, lock, registry)? {
         Some(model) => Ok(ImportResolution::Resolved(model)),
@@ -1247,6 +1252,44 @@ mod tests {
         let document = crate::parser::parse_with_base(source, Some(&doc_dir))
             .expect("without the registry the lock location loads the model");
         assert!(document.vocabulary.has_module("m"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_registry_model_shadows_a_builtin_module() {
+        let root = temp_dir("registry-builtin");
+        let registry = root.join("registry");
+        let doc_dir = root.join("doc");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let model = write_model(&registry.join("iso-standard"), "1.0.0", MODEL, "1.0.0");
+        let lock = BTreeMap::new();
+        let statement = lml::parse_use_statement("iso-standard@1").unwrap();
+        let resolved =
+            resolve_import_with_registry(&statement, Some(&doc_dir), &lock, Some(&registry))
+                .expect("the registry resolves a builtin module name");
+        let ImportResolution::Resolved(resolved) = resolved else {
+            panic!("the registry resolves the import");
+        };
+        assert_eq!(resolved.version, "1.0.0");
+        assert_eq!(resolved.path, model);
+        assert_eq!(
+            resolved.checksum,
+            checksum_of(&std::fs::read(&model).unwrap())
+        );
+
+        let statement = lml::parse_use_statement("iso-standard").unwrap();
+        assert_eq!(
+            resolve_import_with_registry(&statement, Some(&doc_dir), &lock, None)
+                .expect("a builtin without a registry is left to the builtin library"),
+            ImportResolution::Skipped
+        );
+        let empty = root.join("empty-registry");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(
+            resolve_import_with_registry(&statement, Some(&doc_dir), &lock, Some(&empty))
+                .expect("a registry without the module leaves the builtin library"),
+            ImportResolution::Skipped
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
