@@ -752,3 +752,36 @@ fn lsp_serves_hover_definition_completion_symbols_rename_and_code_actions() {
     let status = child.wait().expect("the server exits");
     assert_eq!(status.code(), Some(0));
 }
+
+#[test]
+fn matrix_prints_the_projection_matrix_of_the_loaded_models() {
+    let document = TempDocument::new(
+        "matrix",
+        "use m from \"models/m.lml\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n",
+    );
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    fs::write(
+        document.directory.join("models/m.lml"),
+        "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n  projection data { target: \"json\" }\n}\n\nmodels M {\n  class Sample {\n    attribute mass, String\n  }\n}\n",
+    )
+    .expect("the model writes");
+    let output = run(&["matrix", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout(&output)).expect("the matrix is JSON");
+    assert_eq!(
+        value,
+        serde_json::json!([
+            {"type": "m.sample", "model": "m", "projection": "card", "target": "html"},
+            {"type": "m.sample", "model": "m", "projection": "data", "target": "json"}
+        ])
+    );
+}
+
+#[test]
+fn matrix_of_a_document_without_model_declarations_is_empty() {
+    let document = TempDocument::new("matrix-empty", "~~ Scope\n\nBody.\n");
+    let output = run(&["matrix", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "[]");
+}
