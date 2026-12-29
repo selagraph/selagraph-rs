@@ -47,6 +47,28 @@ pub struct ModuleSchema {
     /// module was loaded from a model file: materialization recompiles the
     /// executable codec from it. `None` for a built-in module.
     pub source: Option<String>,
+    /// The profiles the model declares: the projection declarations its
+    /// document profile carries (Extension 3, *Declaring a projection*). The
+    /// projection matrix is generated from them (R4).
+    pub profiles: Vec<ProfileDecl>,
+}
+
+/// A profile declaration of a model: `profile <name> { … }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProfileDecl {
+    /// The name of the profile.
+    pub name: String,
+    /// The projections the profile declares.
+    pub projections: Vec<ProjectionDecl>,
+}
+
+/// A projection declaration of a model: `projection <name> { target: "…" }`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectionDecl {
+    /// The name of the projection.
+    pub name: String,
+    /// The target the projection serves.
+    pub target: String,
 }
 
 /// A namespace a model declares: its name, its prefix and its base IRI
@@ -484,6 +506,7 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
         namespaces,
         classes,
         source: runtime.to_json().ok(),
+        profiles: Vec::new(),
     }
 }
 
@@ -756,9 +779,15 @@ fn resolve_import_path(
 }
 
 fn load_module(module: &str, from: &str, path: &Path) -> Result<ModuleSchema, Diagnostic> {
-    let loaded = match crate::vfs::read_to_string(path) {
-        Some(text) => LmlRuntime::from_lml(&text),
-        None => LmlRuntime::from_file(path),
+    let text = crate::vfs::read_to_string(path).or_else(|| std::fs::read_to_string(path).ok());
+    let (profiles, stripped) = match &text {
+        Some(text) => extract_profiles(text),
+        None => (Vec::new(), None),
+    };
+    let loaded = match (stripped, text) {
+        (Some(stripped), _) => LmlRuntime::from_lml(&stripped),
+        (None, Some(text)) => LmlRuntime::from_lml(&text),
+        (None, None) => LmlRuntime::from_file(path),
     };
     let runtime = loaded.map_err(|error| {
         let code = if error.kind == lutaml_rs::lml::LmlErrorKind::Io {
@@ -772,7 +801,281 @@ fn load_module(module: &str, from: &str, path: &Path) -> Result<ModuleSchema, Di
             format!("`use {module} from \"{from}\"`: the model file does not load: {error}"),
         )
     })?;
-    Ok(module_from_runtime(module, &runtime))
+    let mut schema = module_from_runtime(module, &runtime);
+    schema.profiles = profiles;
+    Ok(schema)
+}
+
+/// Read the `profile` declarations of a model's LML source (Extension 3,
+/// *Declaring a projection*): each `profile <name> { … }` block, with the
+/// `projection <name> { target: "…" }` blocks it declares.
+///
+/// The LML runtime does not read `profile` blocks yet, so the function also
+/// returns the source without them (its line count kept, a block replaced by
+/// the newlines it spans), which is what the runtime loads. Returns `None` as
+/// the source when the model declares no profile.
+pub fn extract_profiles(source: &str) -> (Vec<ProfileDecl>, Option<String>) {
+    let bytes = source.as_bytes();
+    let mut profiles = Vec::new();
+    let mut removed: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => {
+                index = skip_lml_string(bytes, index);
+            }
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if depth == 0 && keyword_at(bytes, index, "profile") {
+                    if let Some((profile, end)) = parse_profile_block(bytes, index) {
+                        profiles.push(profile);
+                        removed.push((index, end));
+                        index = end;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    if removed.is_empty() {
+        return (profiles, None);
+    }
+    let mut cleaned = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for (start, end) in removed {
+        cleaned.push_str(&source[cursor..start]);
+        cleaned.extend(
+            source[start..end]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .map(|_| '\n'),
+        );
+        cursor = end;
+    }
+    cleaned.push_str(&source[cursor..]);
+    (profiles, Some(cleaned))
+}
+
+fn skip_lml_string(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => index += 2,
+            b'"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    bytes.len()
+}
+
+fn skip_lml_comment(bytes: &[u8], index: usize) -> Option<usize> {
+    if bytes[index..].starts_with(b"//") {
+        let mut end = index + 2;
+        while end < bytes.len() && bytes[end] != b'\n' {
+            end += 1;
+        }
+        Some(end)
+    } else if bytes[index..].starts_with(b"/*") {
+        let mut end = index + 2;
+        while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
+            end += 1;
+        }
+        Some((end + 2).min(bytes.len()))
+    } else {
+        None
+    }
+}
+
+fn skip_lml_trivia(bytes: &[u8], mut index: usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() || bytes[index] == b';' {
+            index += 1;
+        } else if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+        } else {
+            break;
+        }
+    }
+    index
+}
+
+fn keyword_at(bytes: &[u8], index: usize, keyword: &str) -> bool {
+    if !bytes[index..].starts_with(keyword.as_bytes()) {
+        return false;
+    }
+    let before = index == 0
+        || !(bytes[index - 1].is_ascii_alphanumeric()
+            || bytes[index - 1] == b'_'
+            || bytes[index - 1] == b'-');
+    let after_index = index + keyword.len();
+    let after = after_index >= bytes.len()
+        || !(bytes[after_index].is_ascii_alphanumeric() || bytes[after_index] == b'_');
+    before && after
+}
+
+fn read_lml_identifier(bytes: &[u8], mut index: usize) -> (String, usize) {
+    let start = index;
+    while index < bytes.len()
+        && (bytes[index].is_ascii_alphanumeric()
+            || bytes[index] == b'_'
+            || bytes[index] == b'-'
+            || bytes[index] == b'.')
+    {
+        index += 1;
+    }
+    (
+        String::from_utf8_lossy(&bytes[start..index]).into_owned(),
+        index,
+    )
+}
+
+/// The index just past the `}` matching the `{` at `open`.
+fn matching_lml_brace(bytes: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_lml_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                index += 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn parse_profile_block(bytes: &[u8], start: usize) -> Option<(ProfileDecl, usize)> {
+    let mut index = skip_lml_trivia(bytes, start + "profile".len());
+    let (name, next) = read_lml_identifier(bytes, index);
+    if name.is_empty() {
+        return None;
+    }
+    index = skip_lml_trivia(bytes, next);
+    if bytes.get(index) != Some(&b'{') {
+        return None;
+    }
+    let end = matching_lml_brace(bytes, index)?;
+    let body = &bytes[index + 1..end - 1];
+    let projections = parse_projection_blocks(body);
+    Some((ProfileDecl { name, projections }, end))
+}
+
+fn parse_projection_blocks(bytes: &[u8]) -> Vec<ProjectionDecl> {
+    let mut projections = Vec::new();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_lml_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if depth == 0 && keyword_at(bytes, index, "projection") {
+                    if let Some((projection, end)) = parse_projection_block(bytes, index) {
+                        projections.push(projection);
+                        index = end;
+                        continue;
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    projections
+}
+
+fn parse_projection_block(bytes: &[u8], start: usize) -> Option<(ProjectionDecl, usize)> {
+    let mut index = skip_lml_trivia(bytes, start + "projection".len());
+    let (name, next) = read_lml_identifier(bytes, index);
+    if name.is_empty() {
+        return None;
+    }
+    index = skip_lml_trivia(bytes, next);
+    if bytes.get(index) != Some(&b'{') {
+        return None;
+    }
+    let end = matching_lml_brace(bytes, index)?;
+    let body = &bytes[index + 1..end - 1];
+    let target = find_target_value(body)?;
+    Some((ProjectionDecl { name, target }, end))
+}
+
+/// The value of the `target` key of a projection block body.
+fn find_target_value(bytes: &[u8]) -> Option<String> {
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if let Some(next) = skip_lml_comment(bytes, index) {
+            index = next;
+            continue;
+        }
+        match bytes[index] {
+            b'"' => index = skip_lml_string(bytes, index),
+            b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => {
+                if depth == 0 && keyword_at(bytes, index, "target") {
+                    let mut cursor = skip_lml_trivia(bytes, index + "target".len());
+                    if bytes.get(cursor) == Some(&b':') {
+                        cursor = skip_lml_trivia(bytes, cursor + 1);
+                        if bytes.get(cursor) == Some(&b'"') {
+                            let end = skip_lml_string(bytes, cursor);
+                            let raw = std::str::from_utf8(&bytes[cursor + 1..end - 1]).ok()?;
+                            return Some(raw.to_string());
+                        }
+                        let (value, _) = read_lml_identifier(bytes, cursor);
+                        if !value.is_empty() {
+                            return Some(value);
+                        }
+                    }
+                }
+                index += 1;
+            }
+        }
+    }
+    None
 }
 
 fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
@@ -1127,6 +1430,64 @@ models M {
         assert_eq!(kebab_case("XMLParser"), "xml-parser");
         assert_eq!(kebab_case("GlazeTechnique"), "glaze-technique");
         assert_eq!(kebab_case("ISOStandardDocument"), "iso-standard-document");
+    }
+
+    #[test]
+    fn a_profile_declaration_names_its_projections_and_targets() {
+        let source = "lml \"1.0\"\n\n// a model profile\nprofile math {\n  projection mathml { target: \"mathml\" }\n  projection svg {\n    target: \"svg\"\n  }\n}\n\nmodels Math {\n  class Formula { attribute body, String }\n}\n";
+        let (profiles, stripped) = extract_profiles(source);
+        assert_eq!(
+            profiles,
+            vec![ProfileDecl {
+                name: "math".to_string(),
+                projections: vec![
+                    ProjectionDecl {
+                        name: "mathml".to_string(),
+                        target: "mathml".to_string(),
+                    },
+                    ProjectionDecl {
+                        name: "svg".to_string(),
+                        target: "svg".to_string(),
+                    },
+                ],
+            }]
+        );
+        let stripped = stripped.expect("the profile block is removed from the source");
+        assert!(!stripped.contains("projection"), "{stripped}");
+        assert!(!stripped.contains("profile math"), "{stripped}");
+        assert!(stripped.contains("class Formula"), "{stripped}");
+        assert_eq!(stripped.lines().count(), source.lines().count());
+    }
+
+    #[test]
+    fn a_model_with_a_profile_loads_and_carries_its_projections() {
+        let lml = "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n}\n\nmodels M {\n  class Sample {\n    attribute mass, String\n  }\n}\n";
+        let (dir, _) = temp_model(lml);
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let module = document
+            .vocabulary
+            .module("m")
+            .expect("the module is loaded");
+        assert_eq!(module.profiles.len(), 1);
+        assert_eq!(module.profiles[0].name, "m");
+        assert_eq!(module.profiles[0].projections[0].name, "card");
+        assert_eq!(module.profiles[0].projections[0].target, "html");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_model_without_a_profile_has_no_profiles() {
+        let (dir, _) = temp_model(MODEL);
+        let source = "use m from \"models/m.lml\"\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        assert!(document.vocabulary.module("m").unwrap().profiles.is_empty());
+        let (profiles, stripped) = extract_profiles("models M {\n  class Sample {}\n}\n");
+        assert!(profiles.is_empty());
+        assert!(stripped.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

@@ -225,6 +225,54 @@ fn render_reports_an_unknown_target() {
     );
 }
 
+#[test]
+fn render_writes_the_html_target_into_the_out_directory() {
+    let document = TempDocument::new(
+        "render",
+        "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nRice is a grain.\n\n{\ntype: raw\ntarget: html\n\n<span>ready</span>\n}\n",
+    );
+    let out = document.directory.join("out");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--out",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stderr(&output).is_empty(),
+        "html carries the whole graph: {}",
+        stderr(&output)
+    );
+    let rendered =
+        fs::read_to_string(out.join("render.html")).expect("the rendered file is written");
+    assert!(rendered.starts_with("<!DOCTYPE html>\n"), "{rendered}");
+    assert!(rendered.contains("<h1>Scope</h1>"), "{rendered}");
+    assert!(rendered.contains("<p>Rice is a grain.</p>"), "{rendered}");
+    assert!(rendered.contains("<span>ready</span>"), "{rendered}");
+}
+
+#[test]
+fn render_reports_the_loss_of_a_lossy_target() {
+    let document = TempDocument::new(
+        "render",
+        "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nRice is a grain.\n",
+    );
+    let output = run(&["render", document.path.to_str().unwrap(), "--target", "csv"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(
+        errors.contains("loss: document: content has no csv column"),
+        "{errors}"
+    );
+    assert!(
+        errors.contains("loss: document.#scope: content has no csv column"),
+        "{errors}"
+    );
+}
+
 fn lsp_frame(value: &serde_json::Value) -> String {
     let text = value.to_string();
     format!("Content-Length: {}\r\n\r\n{}", text.len(), text)

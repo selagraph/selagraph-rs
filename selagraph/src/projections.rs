@@ -7,11 +7,11 @@
 //! *Projections and output*).
 //!
 //! This slice of the projector (selagraph/selagraph#20) serves the flattening
-//! targets a pure library produces: [`project`] resolves `json`, `yaml`,
-//! `xml`, `csv`, `text` and `jsonld`. The presentation targets (`html`, `pdf`,
-//! `svg`, `rxl`) are projections of the hub and are not served here: an
-//! unknown target is the diagnostic `SG-Unresolved-006` naming the target
-//! (R3, *Unresolved names*).
+//! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text` and
+//! `jsonld` — and the `html` presentation target: [`project`] resolves them
+//! all. The remaining presentation targets (`pdf`, `svg`, `rxl`) are
+//! projections of the hub and are not served here: an unknown target is the
+//! diagnostic `SG-Unresolved-006` naming the target (R3, *Unresolved names*).
 //!
 //! # Output shapes
 //!
@@ -67,23 +67,28 @@
 //! their serializers, XML text and attribute escaping, CSV quoting per RFC
 //! 4180) and never relies on the document to escape for it.
 //!
-//! `json`, `yaml` and `xml` carry the whole graph; `jsonld` carries the
-//! graph as a typed semantic resource and is lossy only in that it does not
-//! repeat the `@context` on nested nodes. `csv` and `text` are lossy
+//! `json`, `yaml` and `xml` carry the whole graph; `html` carries the graph
+//! as the structure of an HTML document (see [`to_html`]); `jsonld` carries
+//! the graph as a typed semantic resource and is lossy only in that it does
+//! not repeat the `@context` on nested nodes. `csv` and `text` are lossy
 //! flattenings: a compound slot value (a localized value, list, map or node)
 //! is rendered as its compact JSON form in a cell, and the nesting of the
-//! graph is flattened to rows or indented lines.
+//! graph is flattened to rows or indented lines. [`loss_report`] names every
+//! difference of the lossy targets, and [`matrix`] generates the projection
+//! matrix from the projection declarations of the loaded models (R4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{Diagnostic, Document, Node, Value};
 use crate::eval::expr::Context;
 use crate::eval::templates::{call_template, Parameter, Template, Templates};
-use crate::lml::{ClassSchema, FieldMapping, ModuleSchema, NamespaceSchema, Vocabulary};
+use crate::lml::{
+    ClassSchema, FieldMapping, ModuleSchema, NamespaceSchema, ProjectionDecl, Vocabulary,
+};
 use serde_json::{Map as JsonMap, Value as Json};
 
 /// The target names this slice of the projector serves.
-pub const TARGETS: &[&str] = &["json", "yaml", "xml", "csv", "text", "jsonld"];
+pub const TARGETS: &[&str] = &["json", "yaml", "xml", "csv", "text", "jsonld", "html"];
 
 /// The base IRI a model's namespace takes in the JSON-LD `@context` when the
 /// model declares no namespace of its own.
@@ -92,26 +97,17 @@ const DEFAULT_NAMESPACE_BASE: &str = "https://www.selagraph.org/ns/";
 /// Project a document to a target, as the bytes of the output.
 ///
 /// The targets of [`TARGETS`] produce the shapes documented on [`to_json`],
-/// [`to_yaml`], [`to_xml`], [`to_csv`], [`to_text`] and [`to_jsonld`]. An
-/// unknown target returns `SG-Unresolved-006` naming the target and the
-/// projected node (Extension 3, *Unknown targets*; R3).
+/// [`to_yaml`], [`to_xml`], [`to_csv`], [`to_text`], [`to_jsonld`] and
+/// [`to_html`]. An unknown target returns `SG-Unresolved-006` naming the
+/// target and the projected node (Extension 3, *Unknown targets*; R3).
 ///
 /// The projection is deterministic: the same graph and target produce the
 /// same bytes. Where a target flattens the graph beyond recovery (`csv` and
 /// `text`, see the module documentation) the projection is lossy in the
-/// documented way.
+/// documented way; [`loss_report`] names the loss.
 pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnostic>> {
     if !TARGETS.contains(&target) {
-        return Err(vec![Diagnostic {
-            code: "SG-Unresolved-006".to_string(),
-            path: String::new(),
-            slot: None,
-            value: Some(target.to_string()),
-            message: format!(
-                "the target `{target}` resolves to no projection of `{}`",
-                document.root.type_value
-            ),
-        }]);
+        return Err(unknown_target(document, target));
     }
     let projected = apply_views(document, target)?;
     let output = match target {
@@ -121,6 +117,7 @@ pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnos
         "csv" => to_csv(&projected),
         "text" => to_text(&projected),
         "jsonld" => to_jsonld(&projected),
+        "html" => to_html(&projected),
         _ => unreachable!("the target was checked against TARGETS"),
     };
     Ok(output.into_bytes())
@@ -413,8 +410,23 @@ fn render_node_with_target(document: &Document, node: &Node, target: &str) -> St
         "csv" => to_csv(&single),
         "text" => to_text(&single),
         "jsonld" => to_jsonld(&single),
+        "html" => to_html(&single),
         _ => String::new(),
     }
+}
+
+/// The diagnostic of a target no projection serves: `SG-Unresolved-006`.
+fn unknown_target(document: &Document, target: &str) -> Vec<Diagnostic> {
+    vec![Diagnostic {
+        code: "SG-Unresolved-006".to_string(),
+        path: String::new(),
+        slot: None,
+        value: Some(target.to_string()),
+        message: format!(
+            "the target `{target}` resolves to no projection of `{}`",
+            document.root.type_value
+        ),
+    }]
 }
 
 /// Serialize a document's graph to JSON: the typed graph — each node its
@@ -1093,6 +1105,654 @@ fn jsonld_type(type_value: &str, prefixes: &BTreeMap<String, String>) -> String 
     }
 }
 
+// --- HTML -------------------------------------------------------------------
+
+/// Project a document's graph to HTML (Extension 3, *Accessible
+/// projections*; *A worked example*).
+///
+/// The output is a complete HTML document: `<!DOCTYPE html>`, a `<html>`
+/// element carrying the document's locale as `lang` where it declares one, a
+/// `<head>` with the UTF-8 charset and the document title (the root title, or
+/// the title of the first section that has one), and a `<body>` holding the
+/// rendered graph. The structure of the graph is the structure of the HTML:
+///
+/// * the root `document` node is an `<article data-type="document">`;
+/// * a section node (a node carrying a `depth` slot) is a `<section>` with
+///   its `title` slot as a heading `h1`–`h6` (the heading level is the
+///   section depth less one) and its content inside;
+/// * a `table` node, or a node whose `format` slot is `table`, is a
+///   `<table>` with the `title` slot as its `<caption>` and its content rows
+///   (text rows of `|`-separated cells) as `<tr>` rows: the first
+///   `header-rows` rows (one by default) are `<th scope="col">` within
+///   `<thead>`, the rest `<td>` within `<tbody>`;
+/// * a `list` node is a `<ul>`, or an `<ol>` where its `ordered` slot is
+///   true, with one `<li>` per content item;
+/// * `code`, `verbatim`, `pseudocode`, `diagram` and `output` nodes are
+///   `<pre><code>` blocks, their slots as `data-*` attributes;
+/// * `note`, `warning`, `tip`, `important`, `caution` and `example` nodes are
+///   `<aside class="admonition …">` elements;
+/// * a `figure` node is a `<figure>` with an `<img src="…" alt="…">` and a
+///   `<figcaption>` from its `title` slot;
+/// * a `raw` node whose `target` slot is `html` is passed through verbatim; a
+///   raw node of any other target is not rendered (Extension 3, *Raw blocks*);
+/// * any other node is a `<div>` carrying its type value and its slots in a
+///   `<dl class="slots">` definition list;
+/// * a text content value is a `<p>`, a list a `<ul>`, a map a `<dl>`, and a
+///   localized value one `<span lang="…">` per locale.
+///
+/// Every text and attribute value is escaped (`&`, `<`, `>`, `"`), so the
+/// projection does not depend on the document to escape for it. The output is
+/// deterministic.
+pub fn to_html(document: &Document) -> String {
+    let mut out = String::from("<!DOCTYPE html>\n");
+    out.push_str("<html");
+    if let Some(locale) = &document.root.locale {
+        out.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
+    }
+    out.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<title>");
+    out.push_str(&html_escape(&document_title(&document.root)));
+    out.push_str("</title>\n</head>\n<body>\n");
+    write_html_node(&mut out, &document.root, 0);
+    out.push_str("</body>\n</html>\n");
+    out
+}
+
+fn document_title(root: &Node) -> String {
+    if let Some(Value::Text(title)) = root.slots.get("title") {
+        if !title.trim().is_empty() {
+            return title.trim().to_string();
+        }
+    }
+    fn first_title(node: &Node) -> Option<String> {
+        for value in &node.content {
+            if let Value::Node(child) = value {
+                if let Some(Value::Text(title)) = child.slots.get("title") {
+                    if !title.trim().is_empty() {
+                        return Some(title.trim().to_string());
+                    }
+                }
+                if let Some(found) = first_title(child) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    first_title(root).unwrap_or_else(|| "Selagraph document".to_string())
+}
+
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The last segment of a type value: the class name (`iso-standard.section.
+/// scope` → `scope`), the name a projection reads a node kind from.
+fn type_segment(type_value: &str) -> &str {
+    type_value.rsplit('.').next().unwrap_or(type_value)
+}
+
+fn html_attrs(node: &Node) -> String {
+    let mut attrs = format!(" data-type=\"{}\"", html_escape(&node.type_value));
+    if let Some(id) = &node.id {
+        attrs.push_str(&format!(" id=\"{}\"", html_escape(id)));
+    }
+    if let Some(locale) = &node.locale {
+        attrs.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
+    }
+    attrs
+}
+
+fn write_html_node(out: &mut String, node: &Node, indent: usize) {
+    let kind = type_segment(&node.type_value);
+    if kind == "raw" {
+        write_html_raw(out, node);
+    } else if node.slots.contains_key("depth") {
+        write_html_section(out, node, indent);
+    } else if kind == "table"
+        || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
+    {
+        write_html_table(out, node, indent);
+    } else if kind == "list" {
+        write_html_list(out, node, indent);
+    } else if is_code_kind(kind) {
+        write_html_code(out, node, indent);
+    } else if is_admonition_kind(kind) {
+        write_html_admonition(out, node, indent);
+    } else if kind == "figure" {
+        write_html_figure(out, node, indent);
+    } else {
+        let tag = if kind == "document" { "article" } else { "div" };
+        write_html_generic(out, node, indent, tag);
+    }
+}
+
+/// A `raw` node: its content is passed through verbatim when its `target` is
+/// `html`, and not rendered otherwise.
+fn write_html_raw(out: &mut String, node: &Node) {
+    let target = match node.slots.get("target") {
+        Some(Value::Text(target)) => target.trim(),
+        _ => "",
+    };
+    if target != "html" {
+        return;
+    }
+    let text = node
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            Value::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push_str(&text);
+    if !text.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn section_heading_level(node: &Node) -> usize {
+    match node.slots.get("depth") {
+        Some(Value::Number(depth)) => ((*depth as i64) - 1).clamp(1, 6) as usize,
+        _ => 1,
+    }
+}
+
+fn write_html_section(out: &mut String, node: &Node, indent: usize) {
+    let pad = "  ".repeat(indent);
+    out.push_str(&format!("{pad}<section{}>\n", html_attrs(node)));
+    if let Some(Value::Text(title)) = node.slots.get("title") {
+        if !title.is_empty() {
+            let level = section_heading_level(node);
+            out.push_str(&format!(
+                "{pad}  <h{level}>{}</h{level}>\n",
+                html_escape(title)
+            ));
+        }
+    }
+    write_html_slots(out, node, &["title", "depth"], indent + 1);
+    write_html_content(out, &node.content, indent + 1);
+    out.push_str(&format!("{pad}</section>\n"));
+}
+
+fn write_html_table(out: &mut String, node: &Node, indent: usize) {
+    let pad = "  ".repeat(indent);
+    let inner = "  ".repeat(indent + 1);
+    let cell = "  ".repeat(indent + 3);
+    out.push_str(&format!("{pad}<table{}>\n", html_attrs(node)));
+    if let Some(Value::Text(title)) = node.slots.get("title") {
+        if !title.is_empty() {
+            out.push_str(&format!(
+                "{inner}<caption>{}</caption>\n",
+                html_escape(title)
+            ));
+        }
+    }
+    let header_rows = match node.slots.get("header-rows") {
+        Some(Value::Number(number)) => number.max(0.0) as usize,
+        _ => 1,
+    };
+    let rows: Vec<Vec<String>> = node
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            Value::Text(text) => Some(table_cells(text)),
+            _ => None,
+        })
+        .filter(|cells| !cells.is_empty())
+        .collect();
+    let header_count = header_rows.min(rows.len());
+    if header_count > 0 {
+        out.push_str(&format!("{inner}<thead>\n"));
+        for row in &rows[..header_count] {
+            out.push_str(&format!("{inner}  <tr>\n"));
+            for text in row {
+                out.push_str(&format!(
+                    "{cell}<th scope=\"col\">{}</th>\n",
+                    html_escape(text)
+                ));
+            }
+            out.push_str(&format!("{inner}  </tr>\n"));
+        }
+        out.push_str(&format!("{inner}</thead>\n"));
+    }
+    if rows.len() > header_count {
+        out.push_str(&format!("{inner}<tbody>\n"));
+        for row in &rows[header_count..] {
+            out.push_str(&format!("{inner}  <tr>\n"));
+            for text in row {
+                out.push_str(&format!("{cell}<td>{}</td>\n", html_escape(text)));
+            }
+            out.push_str(&format!("{inner}  </tr>\n"));
+        }
+        out.push_str(&format!("{inner}</tbody>\n"));
+    }
+    out.push_str(&format!("{pad}</table>\n"));
+    write_html_slots(out, node, &["title", "header-rows", "format"], indent);
+}
+
+/// The cells of a table row text: `|`-separated, trimmed, with the trailing
+/// separator dropped (`Sample | Moisture |` → `["Sample", "Moisture"]`).
+fn table_cells(text: &str) -> Vec<String> {
+    let mut cells: Vec<String> = text
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect();
+    while cells.last().is_some_and(|cell| cell.is_empty()) {
+        cells.pop();
+    }
+    cells
+}
+
+fn write_html_list(out: &mut String, node: &Node, indent: usize) {
+    let pad = "  ".repeat(indent);
+    let ordered = matches!(node.slots.get("ordered"), Some(Value::Boolean(true)));
+    let tag = if ordered { "ol" } else { "ul" };
+    out.push_str(&format!("{pad}<{tag}{}>\n", html_attrs(node)));
+    for value in &node.content {
+        match value {
+            Value::Node(child) => {
+                out.push_str(&format!("{pad}  <li>\n"));
+                write_html_node(out, child, indent + 2);
+                out.push_str(&format!("{pad}  </li>\n"));
+            }
+            other => {
+                out.push_str(&format!("{pad}  <li>{}</li>\n", html_value(other)));
+            }
+        }
+    }
+    out.push_str(&format!("{pad}</{tag}>\n"));
+    write_html_slots(out, node, &["ordered"], indent);
+}
+
+fn is_code_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "code" | "verbatim" | "pseudocode" | "diagram" | "output"
+    )
+}
+
+fn write_html_code(out: &mut String, node: &Node, indent: usize) {
+    let pad = "  ".repeat(indent);
+    let mut attrs = html_attrs(node);
+    for (key, value) in &node.slots {
+        attrs.push_str(&format!(
+            " data-{key}=\"{}\"",
+            html_escape(&value_inline(value))
+        ));
+    }
+    let text = node
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            Value::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    out.push_str(&format!(
+        "{pad}<pre{attrs}><code>{}</code></pre>\n",
+        html_escape(&text)
+    ));
+}
+
+fn is_admonition_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "note" | "warning" | "tip" | "important" | "caution" | "example"
+    )
+}
+
+fn write_html_admonition(out: &mut String, node: &Node, indent: usize) {
+    let pad = "  ".repeat(indent);
+    let kind = type_segment(&node.type_value);
+    out.push_str(&format!(
+        "{pad}<aside class=\"admonition {kind}\"{}>\n",
+        html_attrs(node)
+    ));
+    if let Some(Value::Text(title)) = node.slots.get("title") {
+        if !title.is_empty() {
+            out.push_str(&format!(
+                "{pad}  <p class=\"title\">{}</p>\n",
+                html_escape(title)
+            ));
+        }
+    }
+    write_html_slots(out, node, &["title"], indent + 1);
+    write_html_content(out, &node.content, indent + 1);
+    out.push_str(&format!("{pad}</aside>\n"));
+}
+
+fn write_html_figure(out: &mut String, node: &Node, indent: usize) {
+    let pad = "  ".repeat(indent);
+    let alt = match node.slots.get("alt") {
+        Some(Value::Text(text)) => text.clone(),
+        _ => String::new(),
+    };
+    let src = match node.slots.get("path") {
+        Some(Value::Text(path)) => path.clone(),
+        _ => node
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Text(text) => {
+                    let text = text.trim();
+                    let text = text.strip_prefix('!').map(str::trim).unwrap_or(text);
+                    (!text.is_empty()).then(|| text.to_string())
+                }
+                _ => None,
+            })
+            .unwrap_or_default(),
+    };
+    out.push_str(&format!("{pad}<figure{}>\n", html_attrs(node)));
+    out.push_str(&format!(
+        "{pad}  <img src=\"{}\" alt=\"{}\">\n",
+        html_escape(&src),
+        html_escape(&alt)
+    ));
+    if let Some(Value::Text(title)) = node.slots.get("title") {
+        if !title.is_empty() {
+            out.push_str(&format!(
+                "{pad}  <figcaption>{}</figcaption>\n",
+                html_escape(title)
+            ));
+        }
+    }
+    write_html_slots(out, node, &["alt", "path", "title"], indent + 1);
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            write_html_node(out, child, indent + 1);
+        }
+    }
+    out.push_str(&format!("{pad}</figure>\n"));
+}
+
+fn write_html_generic(out: &mut String, node: &Node, indent: usize, tag: &str) {
+    let pad = "  ".repeat(indent);
+    out.push_str(&format!("{pad}<{tag}{}>\n", html_attrs(node)));
+    write_html_slots(out, node, &[], indent + 1);
+    write_html_content(out, &node.content, indent + 1);
+    out.push_str(&format!("{pad}</{tag}>\n"));
+}
+
+/// The slots of a node the surrounding element did not consume, as a
+/// definition list.
+fn write_html_slots(out: &mut String, node: &Node, consumed: &[&str], indent: usize) {
+    let remaining: Vec<(&String, &Value)> = node
+        .slots
+        .iter()
+        .filter(|(key, _)| !consumed.contains(&key.as_str()))
+        .collect();
+    if remaining.is_empty() {
+        return;
+    }
+    let pad = "  ".repeat(indent);
+    out.push_str(&format!("{pad}<dl class=\"slots\">\n"));
+    for (key, value) in remaining {
+        out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
+        out.push_str(&format!("{pad}  <dd>{}</dd>\n", html_value(value)));
+    }
+    out.push_str(&format!("{pad}</dl>\n"));
+}
+
+fn write_html_content(out: &mut String, content: &[Value], indent: usize) {
+    let pad = "  ".repeat(indent);
+    for value in content {
+        match value {
+            Value::Node(node) => write_html_node(out, node, indent),
+            Value::Text(text) => {
+                out.push_str(&format!("{pad}<p>{}</p>\n", html_escape(text)));
+            }
+            Value::List(items) => {
+                out.push_str(&format!("{pad}<ul>\n"));
+                for item in items {
+                    out.push_str(&format!("{pad}  <li>{}</li>\n", html_value(item)));
+                }
+                out.push_str(&format!("{pad}</ul>\n"));
+            }
+            Value::Map(map) => {
+                out.push_str(&format!("{pad}<dl>\n"));
+                for (key, value) in map {
+                    out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
+                    out.push_str(&format!("{pad}  <dd>{}</dd>\n", html_value(value)));
+                }
+                out.push_str(&format!("{pad}</dl>\n"));
+            }
+            Value::Nil => {}
+            other => out.push_str(&format!("{pad}<p>{}</p>\n", html_value(other))),
+        }
+    }
+}
+
+/// A slot or content value as HTML text: escaped scalars, a list as `<ul>`, a
+/// map as `<dl>`, a localized value as one `<span lang="…">` per locale, a
+/// reference as a link to its anchor and a nested node as its own element.
+fn html_value(value: &Value) -> String {
+    match value {
+        Value::Text(text) => html_escape(text),
+        Value::Number(number) => html_escape(&number_text(*number)),
+        Value::Quantity(quantity) => html_escape(&quantity.render()),
+        Value::Boolean(boolean) => boolean.to_string(),
+        Value::Nil => String::new(),
+        Value::Localized(map) => map
+            .iter()
+            .map(|(locale, text)| {
+                format!(
+                    "<span lang=\"{}\">{}</span>",
+                    html_escape(locale),
+                    html_escape(text)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+        Value::List(items) => format!(
+            "<ul>{}</ul>",
+            items
+                .iter()
+                .map(|item| format!("<li>{}</li>", html_value(item)))
+                .collect::<String>()
+        ),
+        Value::Map(map) => format!(
+            "<dl>{}</dl>",
+            map.iter()
+                .map(|(key, value)| format!(
+                    "<dt>{}</dt><dd>{}</dd>",
+                    html_escape(key),
+                    html_value(value)
+                ))
+                .collect::<String>()
+        ),
+        Value::Reference(id) => {
+            let id = html_escape(id);
+            format!("<a href=\"#{id}\">#{id}</a>")
+        }
+        Value::Expression(text) => format!("<code>= {}</code>", html_escape(text)),
+        Value::Node(node) => {
+            let mut buffer = String::new();
+            write_html_node(&mut buffer, node, 0);
+            buffer.trim().to_string()
+        }
+    }
+}
+
+// --- loss report ------------------------------------------------------------
+
+/// A difference a projection cannot carry: the path of the node (or node
+/// slot) and what the output does not represent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loss {
+    /// The path of the node or node slot the loss is at.
+    pub path: String,
+    /// What the projection cannot carry.
+    pub reason: String,
+}
+
+/// The loss report of projecting `document` to `target` (Core II, *A loss
+/// report*; Extension 3, *Determinism, escaping and lossiness*): one [`Loss`]
+/// per difference the projection cannot carry.
+///
+/// `json`, `yaml`, `xml` and `html` carry the whole graph and report nothing.
+/// `jsonld` reports the `@context` it writes once, on the root. `csv` reports
+/// the content it has no column for and every compound slot value it writes
+/// as compact JSON in one cell; `text` reports every compound slot value it
+/// writes inline. An unknown target is the diagnostic `SG-Unresolved-006`, as
+/// for [`project`].
+pub fn loss_report(document: &Document, target: &str) -> Result<Vec<Loss>, Vec<Diagnostic>> {
+    if !TARGETS.contains(&target) {
+        return Err(unknown_target(document, target));
+    }
+    let mut losses = Vec::new();
+    match target {
+        "jsonld" => losses.push(Loss {
+            path: "@context".to_string(),
+            reason: "the @context is written once, on the root, and not repeated on nested nodes"
+                .to_string(),
+        }),
+        "csv" => walk_nodes(&document.root, "document", &mut |node, path| {
+            if !node.content.is_empty() {
+                losses.push(Loss {
+                    path: path.to_string(),
+                    reason: "content has no csv column".to_string(),
+                });
+            }
+            compound_slot_losses(
+                node,
+                path,
+                "the compound value is written as its compact JSON form in one cell",
+                &mut losses,
+            );
+        }),
+        "text" => walk_nodes(&document.root, "document", &mut |node, path| {
+            compound_slot_losses(
+                node,
+                path,
+                "the compound value is written inline as its compact JSON form",
+                &mut losses,
+            );
+        }),
+        _ => {}
+    }
+    Ok(losses)
+}
+
+fn compound_slot_losses(node: &Node, path: &str, reason: &str, losses: &mut Vec<Loss>) {
+    for (slot, value) in &node.slots {
+        if is_compound(value) {
+            losses.push(Loss {
+                path: format!("{path}.{slot}"),
+                reason: reason.to_string(),
+            });
+        }
+    }
+}
+
+/// Whether a slot value is compound: a localized value, list, map or node the
+/// flattening targets write inline as one cell.
+fn is_compound(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Localized(_) | Value::List(_) | Value::Map(_) | Value::Node(_)
+    )
+}
+
+/// Visit every node of a graph with its path (`document`, `document.#id`,
+/// `document.type-value`), in graph order.
+fn walk_nodes<'a>(node: &'a Node, path: &str, visit: &mut impl FnMut(&'a Node, &str)) {
+    visit(node, path);
+    for (slot, value) in &node.slots {
+        let slot_path = format!("{path}.{slot}");
+        walk_value_nodes(value, &slot_path, visit);
+    }
+    for value in &node.content {
+        walk_value_nodes(value, path, visit);
+    }
+}
+
+fn walk_value_nodes<'a>(value: &'a Value, base: &str, visit: &mut impl FnMut(&'a Node, &str)) {
+    match value {
+        Value::Node(child) => {
+            let path = crate::core::child_path(base, child);
+            walk_nodes(child, &path, visit);
+        }
+        Value::List(items) => {
+            for item in items {
+                walk_value_nodes(item, base, &mut *visit);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                walk_value_nodes(item, base, &mut *visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+// --- projection matrix ------------------------------------------------------
+
+/// A row of the projection matrix (R4, *Projection matrix*): a type of a
+/// loaded model, the model, a projection the model declares in a profile and
+/// the target the projection serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatrixRow {
+    /// The type value of the class: `<module>.<class-path>`.
+    pub type_value: String,
+    /// The module of the model that declares the type.
+    pub model: String,
+    /// The name of the projection.
+    pub projection: String,
+    /// The target the projection serves.
+    pub target: String,
+}
+
+/// Generate the projection matrix of a document from the projection
+/// declarations of its loaded models (R4, *The matrix and the vocabulary*):
+/// one row per class of a model that declares projections in a profile, per
+/// projection its profile declares. A model the document does not import
+/// contributes no row; a document whose models declare no projection has an
+/// empty matrix. Rows are in module, class and declaration order, so the
+/// matrix is deterministic.
+pub fn matrix(document: &Document) -> Vec<MatrixRow> {
+    let mut rows = Vec::new();
+    for module in document.vocabulary.modules.values() {
+        let projections: Vec<&ProjectionDecl> = module
+            .profiles
+            .iter()
+            .flat_map(|profile| profile.projections.iter())
+            .collect();
+        if projections.is_empty() {
+            continue;
+        }
+        let mut class_types: Vec<&str> = module
+            .classes
+            .values()
+            .map(|class| class.type_value.as_str())
+            .collect();
+        class_types.sort_unstable();
+        for type_value in class_types {
+            for projection in &projections {
+                rows.push(MatrixRow {
+                    type_value: type_value.to_string(),
+                    model: module.name.clone(),
+                    projection: projection.name.clone(),
+                    target: projection.target.clone(),
+                });
+            }
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,11 +1774,11 @@ mod tests {
             root: Node::new("iso-standard.document"),
             vocabulary: Vocabulary::default(),
         };
-        let err = project(&doc, "html").unwrap_err();
+        let err = project(&doc, "pdf").unwrap_err();
         assert_eq!(err.len(), 1);
         assert_eq!(err[0].code, "SG-Unresolved-006");
-        assert_eq!(err[0].value.as_deref(), Some("html"));
-        assert!(err[0].message.contains("html"));
+        assert_eq!(err[0].value.as_deref(), Some("pdf"));
+        assert!(err[0].message.contains("pdf"));
         assert!(err[0].message.contains("iso-standard.document"));
     }
 
@@ -1423,5 +2083,171 @@ models rice {
             json.contains("\"type\":\"iso-standard.section.scope\""),
             "the directive override restores the node shape: {json}"
         );
+    }
+
+    #[test]
+    fn a_document_projects_to_html() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\nlocale: en\n\nRice is < a > grain & more.\n\n{\ntype: table\nheader-rows: 1\ntitle: Measured values\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: raw\ntarget: html\n\n<span>ready-made markup</span>\n}\n\n{\ntype: raw\ntarget: pdf\n\n<pdf-only/>\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&document);
+        assert!(html.starts_with("<!DOCTYPE html>\n<html>"), "{html}");
+        assert!(html.contains("<meta charset=\"utf-8\">"), "{html}");
+        assert!(html.contains("<title>Scope</title>"), "{html}");
+        assert!(
+            html.contains(
+                "<section data-type=\"iso-standard.section.scope\" id=\"scope\" lang=\"en\">"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("<h1>Scope</h1>"), "{html}");
+        assert!(
+            html.contains("<p>Rice is &lt; a &gt; grain &amp; more.</p>"),
+            "{html}"
+        );
+        assert!(html.contains("<table data-type=\"table\">"), "{html}");
+        assert!(
+            html.contains("<caption>Measured values</caption>"),
+            "{html}"
+        );
+        assert!(html.contains("<th scope=\"col\">Sample</th>"), "{html}");
+        assert!(html.contains("<th scope=\"col\">Moisture</th>"), "{html}");
+        assert!(html.contains("<td>A</td>"), "{html}");
+        assert!(html.contains("<td>14.2 %</td>"), "{html}");
+        assert!(
+            html.contains("<span>ready-made markup</span>"),
+            "the raw html block is passed through verbatim: {html}"
+        );
+        assert!(
+            !html.contains("pdf-only"),
+            "the raw block of another target is not rendered: {html}"
+        );
+        assert!(
+            !html.contains("&lt;span&gt;"),
+            "the raw block is not escaped: {html}"
+        );
+        assert_eq!(
+            project(&document, "html").unwrap(),
+            html.clone().into_bytes(),
+            "the html target is served by `project`"
+        );
+    }
+
+    #[test]
+    fn the_html_projection_escapes_code_and_gives_a_figure_its_alt_text() {
+        let document = crate::parser::parse(
+            "~~ Scope\n\n{\ntype: code\nsurface: ruby\n\nputs \"<hi>\"\n}\n\n{\ntype: figure\nid: fig-1\nalt: \"Moisture loss in hulling\"\n\n! grain.png\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&document);
+        assert!(
+            html.contains(
+                "<pre data-type=\"code\" data-surface=\"ruby\"><code>puts &quot;&lt;hi&gt;&quot;</code></pre>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("<figure data-type=\"figure\" id=\"fig-1\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<img src=\"grain.png\" alt=\"Moisture loss in hulling\">"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_heading_level_is_the_section_depth_less_one() {
+        let document = crate::parser::parse("~~ Scope\n\n~~~ Clause\n\n~~~~ Subclause\n\nBody.\n")
+            .expect("the document parses");
+        let html = to_html(&document);
+        assert!(html.contains("<h1>Scope</h1>"), "{html}");
+        assert!(html.contains("<h2>Clause</h2>"), "{html}");
+        assert!(html.contains("<h3>Subclause</h3>"), "{html}");
+    }
+
+    #[test]
+    fn a_lossy_projection_reports_its_losses() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nBody.\n\n{\ntype: rice.sample\nmass: 2.5 µg\ntags: [a, b]\n}\n",
+        )
+        .expect("the document parses");
+        assert!(loss_report(&document, "json").unwrap().is_empty());
+        assert!(loss_report(&document, "yaml").unwrap().is_empty());
+        assert!(loss_report(&document, "xml").unwrap().is_empty());
+        assert!(loss_report(&document, "html").unwrap().is_empty());
+        let csv = loss_report(&document, "csv").unwrap();
+        assert!(
+            csv.iter()
+                .any(|loss| loss.path == "document.#scope" && loss.reason.contains("content")),
+            "{csv:?}"
+        );
+        assert!(
+            csv.iter()
+                .any(|loss| loss.path == "document.#scope.rice.sample.tags"
+                    && loss.reason.contains("compact JSON")),
+            "{csv:?}"
+        );
+        let text = loss_report(&document, "text").unwrap();
+        assert!(
+            text.iter()
+                .any(|loss| loss.path == "document.#scope.rice.sample.tags"),
+            "{text:?}"
+        );
+        assert!(
+            !text.iter().any(|loss| loss.path == "document.#scope"),
+            "text carries content: {text:?}"
+        );
+        let jsonld = loss_report(&document, "jsonld").unwrap();
+        assert_eq!(jsonld.len(), 1);
+        assert_eq!(jsonld[0].path, "@context");
+        let err = loss_report(&document, "pdf").unwrap_err();
+        assert_eq!(err[0].code, "SG-Unresolved-006");
+    }
+
+    #[test]
+    fn the_projection_matrix_is_generated_from_the_model_declarations() {
+        let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("selagraph-matrix-{}-{unique}", std::process::id()));
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).expect("the temp directory is created");
+        std::fs::write(
+            models.join("demo.lml"),
+            "lml \"1.0\"\n\nprofile demo {\n  projection demo-card { target: \"html\" }\n  projection demo-json { target: \"json\" }\n}\n\nmodels Demo {\n  class Sample {\n    attribute mass, String\n  }\n}\n",
+        )
+        .expect("the model file is written");
+        let document = crate::parser::parse_with_base(
+            "use demo from \"models/demo.lml\"\n\n~~ Scope\n\ntype: demo.sample\nmass: 2.5 µg\n",
+            Some(&dir),
+        )
+        .expect("the document and its model import parse");
+        let rows = matrix(&document);
+        let projected: Vec<(&str, &str, &str, &str)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.type_value.as_str(),
+                    row.model.as_str(),
+                    row.projection.as_str(),
+                    row.target.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            projected,
+            vec![
+                ("demo.sample", "demo", "demo-card", "html"),
+                ("demo.sample", "demo", "demo-json", "json"),
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_document_without_model_declarations_has_an_empty_projection_matrix() {
+        let document = scope_document();
+        assert!(matrix(&document).is_empty());
     }
 }

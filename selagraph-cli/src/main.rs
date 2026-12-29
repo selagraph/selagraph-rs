@@ -321,7 +321,8 @@ fn run_materialize(args: &[String]) -> ExitCode {
 ///
 /// The target names a projection of the engine (Extension 3). The rendered
 /// bytes go to stdout, or into `<dir>/<file stem>.<target extension>` where
-/// `--out` names a directory.
+/// `--out` names a directory. Where the target is lossy, every loss is
+/// reported on standard error as `loss: <path>: <reason>`.
 fn run_render(args: &[String]) -> ExitCode {
     const USAGE: &str = "selagraph render <file> --target <target> [--out <dir>]";
     let mut file: Option<String> = None;
@@ -382,6 +383,11 @@ fn run_render(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Ok(losses) = selagraph::projections::loss_report(&evaluated, &target) {
+        for loss in &losses {
+            eprintln!("loss: {}: {}", loss.path, loss.reason);
+        }
+    }
     let Some(directory) = out else {
         let mut stdout = std::io::stdout();
         if let Err(error) = stdout.write_all(&bytes) {
