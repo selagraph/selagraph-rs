@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Selagraph_fmt and selagraph_test; CLI check, evaluate, materialize, fmt ([#34](https://github.com/selagraph/selagraph-rs/pull/34))
+
 ### Other
 
 - Adopt the parsanol-rs structure: one engine crate, the FFI, the gate stack, the processes and the single testsuite ([#1](https://github.com/selagraph/selagraph-rs/pull/1))

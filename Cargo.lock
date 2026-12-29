@@ -871,7 +871,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "lutaml-rs",
  "parsanol",
@@ -882,14 +882,14 @@ dependencies = [
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "selagraph",
 ]
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "selagraph",
 ]
