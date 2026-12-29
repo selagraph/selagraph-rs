@@ -207,6 +207,144 @@ pub struct Diagnostic {
     pub message: String,
 }
 
+/// Compare two graphs by graph equality and name every difference (Core II,
+/// *Round trip*, *A loss report*).
+///
+/// The report names each difference by the path of the node, slot or content
+/// value where the graphs differ: `document.#scope.title` for a slot,
+/// `document.#scope.content[2]` for a content value, and the path of the node
+/// itself (`document.#scope`) when a node is present on one side only. A node
+/// carrying an identifier is named `.#id`, a node without one `.type-value`
+/// (the paths of [`child_path`]); a repeated sibling of the same name is
+/// indexed (`document.type-value[1]`). An equal graph has an empty report;
+/// two graphs that are semantically equal but not equal (a normalized graph
+/// against its authored graph) report their differences.
+pub fn graph_differences(left: &Node, right: &Node) -> Vec<String> {
+    let mut differences = Vec::new();
+    diff_node(left, right, "document", &mut differences);
+    differences
+}
+
+fn diff_node(left: &Node, right: &Node, path: &str, out: &mut Vec<String>) {
+    if left.type_value != right.type_value {
+        out.push(format!("{path}.type"));
+    }
+    if left.id != right.id {
+        out.push(format!("{path}.id"));
+    }
+    if left.locale != right.locale {
+        out.push(format!("{path}.locale"));
+    }
+    for (slot, left_value) in &left.slots {
+        match right.slots.get(slot) {
+            Some(right_value) => {
+                diff_value(left_value, right_value, &format!("{path}.{slot}"), out)
+            }
+            None => out.push(format!("{path}.{slot}")),
+        }
+    }
+    for slot in right.slots.keys() {
+        if !left.slots.contains_key(slot) {
+            out.push(format!("{path}.{slot}"));
+        }
+    }
+    let length = left.content.len().max(right.content.len());
+    for index in 0..length {
+        match (left.content.get(index), right.content.get(index)) {
+            (Some(Value::Node(left_node)), Some(Value::Node(right_node)))
+                if left_node.type_value == right_node.type_value
+                    && left_node.id == right_node.id =>
+            {
+                let child = indexed_child_path(path, &left.content, index, left_node);
+                diff_node(left_node, right_node, &child, out);
+            }
+            (Some(left_value), Some(right_value)) => diff_value(
+                left_value,
+                right_value,
+                &format!("{path}.content[{index}]"),
+                out,
+            ),
+            _ => out.push(format!("{path}.content[{index}]")),
+        }
+    }
+}
+
+/// The path of a content node: the path of [`child_path`], plus `[n]` where
+/// the node is the `n`th (zero-based) same-named sibling before it in the
+/// content and `n` is greater than zero.
+fn indexed_child_path(path: &str, content: &[Value], index: usize, node: &Node) -> String {
+    let mut occurrence = 0usize;
+    for value in content.iter().take(index) {
+        if let Value::Node(sibling) = value {
+            if sibling.type_value == node.type_value && sibling.id == node.id {
+                occurrence += 1;
+            }
+        }
+    }
+    let base = child_path(path, node);
+    if occurrence == 0 {
+        base
+    } else {
+        format!("{base}[{occurrence}]")
+    }
+}
+
+fn diff_value(left: &Value, right: &Value, path: &str, out: &mut Vec<String>) {
+    if left == right {
+        return;
+    }
+    match (left, right) {
+        (Value::Node(left_node), Value::Node(right_node)) => {
+            diff_node(left_node, right_node, path, out)
+        }
+        (Value::List(left_items), Value::List(right_items)) => {
+            let length = left_items.len().max(right_items.len());
+            for index in 0..length {
+                match (left_items.get(index), right_items.get(index)) {
+                    (Some(left_item), Some(right_item)) => {
+                        diff_value(left_item, right_item, &format!("{path}[{index}]"), out)
+                    }
+                    _ => out.push(format!("{path}[{index}]")),
+                }
+            }
+        }
+        (Value::Map(left_map), Value::Map(right_map)) => diff_map(left_map, right_map, path, out),
+        (Value::Localized(left_map), Value::Localized(right_map)) => {
+            for (locale, value) in left_map {
+                match right_map.get(locale) {
+                    Some(right_value) if right_value == value => {}
+                    _ => out.push(format!("{path}.{locale}")),
+                }
+            }
+            for locale in right_map.keys() {
+                if !left_map.contains_key(locale) {
+                    out.push(format!("{path}.{locale}"));
+                }
+            }
+        }
+        _ => out.push(path.to_string()),
+    }
+}
+
+fn diff_map(
+    left: &BTreeMap<String, Value>,
+    right: &BTreeMap<String, Value>,
+    path: &str,
+    out: &mut Vec<String>,
+) {
+    for (key, left_value) in left {
+        match right.get(key) {
+            Some(right_value) => diff_value(left_value, right_value, &format!("{path}.{key}"), out),
+            None => out.push(format!("{path}.{key}")),
+        }
+    }
+    for key in right.keys() {
+        if !left.contains_key(key) {
+            out.push(format!("{path}.{key}"));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +395,55 @@ mod tests {
         );
         assert_eq!(child_path("document", &clause), "document.#clause-1");
         assert_eq!(node_path(&root, &Node::new("elsewhere")), None);
+    }
+
+    #[test]
+    fn equal_graphs_have_no_differences() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nBody.\n",
+        )
+        .expect("the document parses");
+        assert!(graph_differences(&document.root, &document.root).is_empty());
+        let again = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nBody.\n",
+        )
+        .expect("the document parses");
+        assert!(graph_differences(&document.root, &again.root).is_empty());
+    }
+
+    #[test]
+    fn a_loss_report_names_every_difference_by_path() {
+        let left = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nBody.\n\n{\ntype: note\n\nA.\n}\n",
+        )
+        .expect("the document parses");
+        let right = crate::parser::parse(
+            "~~ Scope 2\ntype: iso-standard.section.scope\nid: scope\n\nBody.\n\n{\ntype: note\n\nA.\n}\n\n{\ntype: note\n\nB.\n}\n",
+        )
+        .expect("the document parses");
+        let differences = graph_differences(&left.root, &right.root);
+        assert!(
+            differences.contains(&"document.#scope.title".to_string()),
+            "{differences:?}"
+        );
+        assert!(
+            differences.contains(&"document.#scope.content[2]".to_string()),
+            "the added content node is named by its index: {differences:?}"
+        );
+        assert_eq!(differences.len(), 2, "{differences:?}");
+    }
+
+    #[test]
+    fn a_repeated_sibling_is_indexed_in_the_report() {
+        let left = crate::parser::parse("{\ntype: note\n\nA.\n}\n\n{\ntype: note\n\nA.\n}\n")
+            .expect("the document parses");
+        let right = crate::parser::parse("{\ntype: note\n\nA.\n}\n\n{\ntype: note\n\nB.\n}\n")
+            .expect("the document parses");
+        let differences = graph_differences(&left.root, &right.root);
+        assert_eq!(
+            differences,
+            vec!["document.note[1].content[0]".to_string()],
+            "{differences:?}"
+        );
     }
 }
