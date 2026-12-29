@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Report the differences of a round trip by path
+- Load .selm model files and parse the samples with their directory as base
+
+### Added
+
 - Serve the html target, report projection loss and generate the R4 matrix
 
 ### Added
