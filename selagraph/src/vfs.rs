@@ -15,13 +15,17 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 static FILES: OnceLock<RwLock<BTreeMap<PathBuf, String>>> = OnceLock::new();
 
 /// Bumped on every [`install`], so a cache keyed by document content and base
 /// can tell one in-memory suite tree from another at the same paths.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Serializes in-memory suite runs and tests that read the generation, so an
+/// install cannot move the generation under a cache lookup in another test.
+pub(crate) static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
 fn store() -> &'static RwLock<BTreeMap<PathBuf, String>> {
     FILES.get_or_init(|| RwLock::new(BTreeMap::new()))
