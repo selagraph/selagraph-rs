@@ -14,9 +14,10 @@
 //! same table and the parser validates the typed nodes of the document
 //! against it (R3: `SG-Unresolved-001`, `SG-Type-002`, `SG-Type-004`).
 //!
-//! Only paths with the `.lml` suffix are LML schema imports; a `use` with no
-//! `from` is resolved by the model registry, and a Selagraph model file
-//! (`.selm`) is imported by the model layer — both are outside this slice.
+//! A model import is a `use <module> from "<path>"` whose path carries the
+//! `.lml` suffix (an imported LML schema) or the `.selm` suffix (a Selagraph
+//! model file, G3): both are LML and load the same way. A `use` with no
+//! `from` is resolved by the model registry and is outside this slice.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -666,7 +667,7 @@ fn take_quoted(text: &str) -> Option<(String, &str)> {
 /// path with no base is `SG-Unresolved-003`, a path that does not exist is
 /// `SG-IO-001`, a file that cannot be read is `SG-IO-002`, and a file that
 /// does not load as LML is `SG-Lex-001`. The path of a `use` without `from`,
-/// or with a suffix other than `.lml`, is left to the model layer.
+/// or with a suffix other than `.lml` or `.selm`, is left to the model layer.
 pub fn load_imports(
     root: &Node,
     base: Option<&Path>,
@@ -685,7 +686,7 @@ pub fn load_imports(
         let Some(from) = statement.from.as_deref() else {
             continue;
         };
-        if !is_lml_schema_path(from) {
+        if !is_model_path(from) {
             continue;
         }
         let path = match resolve_import_path(&statement.module, from, base) {
@@ -716,11 +717,15 @@ fn collect_uses<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
     }
 }
 
-fn is_lml_schema_path(path: &str) -> bool {
+/// Whether an import path names a model file: `.lml` (an imported LML
+/// schema) or `.selm` (a Selagraph model file, G3).
+fn is_model_path(path: &str) -> bool {
     Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("lml"))
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("lml") || extension.eq_ignore_ascii_case("selm")
+        })
 }
 
 fn resolve_import_path(
@@ -1422,6 +1427,26 @@ models M {
   }
 }
 "#;
+
+    #[test]
+    fn a_selm_model_file_loads_like_an_lml_schema() {
+        let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir =
+            std::env::temp_dir().join(format!("selagraph-selm-{}-{unique}", std::process::id()));
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).expect("the temp directory is created");
+        std::fs::write(models.join("rice.selm"), MODEL).expect("the model file is written");
+        let document = crate::parser::parse_with_base(
+            "use rice from \"models/rice.selm\"\n\n{\ntype: rice.iso-identifier\ndocnumber: 712\n}\n",
+            Some(&dir),
+        )
+        .expect("the document and its model import parse");
+        assert!(
+            document.vocabulary.class("rice.iso-identifier").is_some(),
+            "the .selm model loads the vocabulary"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn class_names_become_kebab_case_type_values() {
