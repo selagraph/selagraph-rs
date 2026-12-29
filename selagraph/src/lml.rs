@@ -43,6 +43,10 @@ pub struct ModuleSchema {
     pub namespaces: BTreeMap<String, NamespaceSchema>,
     /// The classes by class path (kebab-case, dotted for a nested path).
     pub classes: BTreeMap<String, ClassSchema>,
+    /// The LML transfer text of the model (lutaml-rs `to_json`), where the
+    /// module was loaded from a model file: materialization recompiles the
+    /// executable codec from it. `None` for a built-in module.
+    pub source: Option<String>,
 }
 
 /// A namespace a model declares: its name, its prefix and its base IRI
@@ -479,6 +483,7 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
         name: module.to_string(),
         namespaces,
         classes,
+        source: runtime.to_json().ok(),
     }
 }
 
@@ -777,6 +782,86 @@ fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
         slot: None,
         value: Some(from.to_string()),
         message,
+    }
+}
+
+/// Resolve the slot-first components of the document (Core I, *Slot-first
+/// components*): a group keyed by a class-valued slot name
+/// (`verification { … }`) fills that slot, and its class is the class the
+/// slot's type names — the component node takes that class's type value.
+///
+/// A component whose `type:` already names a class is left as authored, and a
+/// group whose key names no slot of the parent class is left for
+/// [`validate`] to report.
+pub fn resolve_slot_components(document: &mut Document) {
+    let vocabulary = document.vocabulary.clone();
+    resolve_components_node(&mut document.root, &vocabulary);
+}
+
+fn resolve_components_node(node: &mut Node, vocabulary: &Vocabulary) {
+    if vocabulary.class(&node.type_value).is_some() {
+        let slots: Vec<(String, String)> = {
+            let class = vocabulary
+                .class(&node.type_value)
+                .expect("the class is in the vocabulary");
+            class
+                .slots
+                .iter()
+                .filter_map(|(name, slot)| {
+                    slot_class_type(vocabulary, &class.type_value, slot.type_name.as_deref())
+                        .map(|expected| (name.clone(), expected))
+                })
+                .collect()
+        };
+        for (name, expected) in slots {
+            if let Some(value) = node.slots.get_mut(&name) {
+                resolve_component_value(value, &name, &expected);
+            }
+        }
+    }
+    for value in node.slots.values_mut() {
+        resolve_components_value(value, vocabulary);
+    }
+    for value in &mut node.content {
+        resolve_components_value(value, vocabulary);
+    }
+}
+
+fn resolve_components_value(value: &mut Value, vocabulary: &Vocabulary) {
+    match value {
+        Value::Node(child) => resolve_components_node(child, vocabulary),
+        Value::List(items) => {
+            for item in items {
+                resolve_components_value(item, vocabulary);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values_mut() {
+                resolve_components_value(item, vocabulary);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_component_value(value: &mut Value, slot_name: &str, expected: &str) {
+    match value {
+        Value::Node(child) => {
+            if child.type_value == slot_name {
+                child.type_value = expected.to_string();
+            }
+        }
+        Value::List(items) => {
+            for item in items {
+                resolve_component_value(item, slot_name, expected);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values_mut() {
+                resolve_component_value(item, slot_name, expected);
+            }
+        }
+        _ => {}
     }
 }
 
