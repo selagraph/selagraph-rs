@@ -127,6 +127,60 @@ impl Node {
     }
 }
 
+/// The path of a child node from the path of its parent: `.#id` where the
+/// child carries an identifier, `.type_value` otherwise.
+///
+/// This is the path form diagnostics name (`document.#clause-1`,
+/// `document.iso-standard.section.scope`) and [`node_path`] reports for
+/// `this.path` (Core II, *Introspection*): one path language for a node, its
+/// diagnostics and its reports.
+pub fn child_path(path: &str, child: &Node) -> String {
+    match &child.id {
+        Some(id) => format!("{path}.#{id}"),
+        None => format!("{path}.{}", child.type_value),
+    }
+}
+
+/// The path of a node from the document root: `document`, then `.#id` for a
+/// node carrying an identifier and `.type_value` otherwise, and `.slot` for a
+/// nested node held in a slot — the form [`crate::lml::validate`] reports.
+///
+/// Returns `None` when the node is not in the graph.
+pub fn node_path(root: &Node, target: &Node) -> Option<String> {
+    find_path_in_node(root, target, "document")
+}
+
+fn find_path_in_node(node: &Node, target: &Node, path: &str) -> Option<String> {
+    if node == target {
+        return Some(path.to_string());
+    }
+    for (slot, value) in &node.slots {
+        let base = format!("{path}.{slot}");
+        if let Some(found) = find_path_in_value(value, target, &base) {
+            return Some(found);
+        }
+    }
+    for value in &node.content {
+        if let Some(found) = find_path_in_value(value, target, path) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_path_in_value(value: &Value, target: &Node, base: &str) -> Option<String> {
+    match value {
+        Value::Node(node) => find_path_in_node(node, target, &child_path(base, node)),
+        Value::List(items) => items
+            .iter()
+            .find_map(|item| find_path_in_value(item, target, base)),
+        Value::Map(map) => map
+            .values()
+            .find_map(|item| find_path_in_value(item, target, base)),
+        _ => None,
+    }
+}
+
 /// The graph of a document: its root node and its vocabulary.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Document {
@@ -175,5 +229,33 @@ mod tests {
             value,
             Value::Localized(BTreeMap::from([("en".to_string(), "Scope".to_string())]))
         );
+    }
+
+    #[test]
+    fn a_node_path_names_its_type_or_identifier_from_the_root() {
+        let mut root = Node::new("document");
+        let mut scope = Node::new("iso-standard.section.scope");
+        scope
+            .slots
+            .insert("title".to_string(), Value::Text("Scope".to_string()));
+        let mut clause = Node::new("iso-standard.section.clause");
+        clause.id = Some("clause-1".to_string());
+        scope.content.push(Value::Node(Box::new(clause.clone())));
+        root.content.push(Value::Node(Box::new(scope.clone())));
+        assert_eq!(node_path(&root, &root).as_deref(), Some("document"));
+        assert_eq!(
+            node_path(&root, &scope).as_deref(),
+            Some("document.iso-standard.section.scope")
+        );
+        assert_eq!(
+            node_path(&root, &clause).as_deref(),
+            Some("document.iso-standard.section.scope.#clause-1")
+        );
+        assert_eq!(
+            child_path("document", &scope),
+            "document.iso-standard.section.scope"
+        );
+        assert_eq!(child_path("document", &clause), "document.#clause-1");
+        assert_eq!(node_path(&root, &Node::new("elsewhere")), None);
     }
 }

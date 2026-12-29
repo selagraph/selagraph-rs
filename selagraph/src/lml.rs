@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{child_path, Diagnostic, Document, Node, Value};
 
 /// A vocabulary: the model schemas loaded for a document, by module name.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -634,13 +634,6 @@ fn validate_value(
         | Value::Localized(_)
         | Value::Reference(_)
         | Value::Expression(_) => {}
-    }
-}
-
-fn child_path(path: &str, child: &Node) -> String {
-    match &child.id {
-        Some(id) => format!("{path}.#{id}"),
-        None => format!("{path}.{}", child.type_value),
     }
 }
 

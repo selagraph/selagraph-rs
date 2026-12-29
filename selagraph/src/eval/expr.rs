@@ -5,10 +5,12 @@
 //! expression into its tree; [`Expr::evaluate`] evaluates the tree over a
 //! [`Context`] — the document, the node in scope and the bindings.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use super::templates::{self, Templates};
-use crate::core::{Diagnostic, Document, Node, Quantity, Value};
+use crate::core::{child_path, node_path, Diagnostic, Document, Node, Quantity, Value};
 
 /// An expression of Core I.
 #[derive(Debug, Clone, PartialEq)]
@@ -196,6 +198,118 @@ pub enum BinaryOperator {
     Power,
 }
 
+/// The evaluation limits (Core II, *Purity, determinism and budgets*).
+///
+/// A document declares the budgets the evaluator enforces in a `limits { … }`
+/// node: `steps`, `iterations`, `depth` and `output`. A field the document
+/// does not declare takes the default: 100 000 steps, 10 000 iterations, a
+/// depth of 64 and 100 000 produced values. An evaluation over a budget is
+/// `SG-Eval-001`; a rule or template recursing past the depth bound is
+/// `SG-Eval-003`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The evaluation steps allowed.
+    pub steps: usize,
+    /// The loop iterations allowed.
+    pub iterations: usize,
+    /// The recursion depth of rules and templates allowed.
+    pub depth: usize,
+    /// The content values the evaluation may produce.
+    pub output: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            steps: 100_000,
+            iterations: 10_000,
+            depth: 64,
+            output: 100_000,
+        }
+    }
+}
+
+impl Limits {
+    /// The limits a document declares over the defaults of [`Limits::default`].
+    pub fn for_document(document: &Document) -> Self {
+        Limits::for_document_over(document, Limits::default())
+    }
+
+    /// The limits a document declares over `base`: every field its
+    /// `limits { … }` node names overrides the field of `base`.
+    pub fn for_document_over(document: &Document, base: Limits) -> Self {
+        let mut limits = base;
+        let mut nodes = Vec::new();
+        collect_nodes_of_type(&document.root, "limits", &mut nodes);
+        for node in nodes {
+            if let Some(value) = limit_field(node, "steps") {
+                limits.steps = value;
+            }
+            if let Some(value) = limit_field(node, "iterations") {
+                limits.iterations = value;
+            }
+            if let Some(value) = limit_field(node, "depth") {
+                limits.depth = value;
+            }
+            if let Some(value) = limit_field(node, "output") {
+                limits.output = value;
+            }
+        }
+        limits
+    }
+}
+
+/// The budget counters of one evaluation, shared by every frame of its
+/// context stack.
+#[derive(Debug, Clone, Default)]
+pub struct Usage {
+    /// The steps accounted.
+    pub steps: usize,
+    /// The loop iterations accounted.
+    pub iterations: usize,
+    /// The content values produced.
+    pub output: usize,
+}
+
+fn collect_nodes_of_type<'a>(node: &'a Node, type_value: &str, out: &mut Vec<&'a Node>) {
+    for value in node.slots.values() {
+        collect_nodes_in_value(value, type_value, out);
+    }
+    for value in &node.content {
+        collect_nodes_in_value(value, type_value, out);
+    }
+}
+
+fn collect_nodes_in_value<'a>(value: &'a Value, type_value: &str, out: &mut Vec<&'a Node>) {
+    match value {
+        Value::Node(node) => {
+            if node.type_value == type_value {
+                out.push(node);
+            }
+            collect_nodes_of_type(node, type_value, out);
+        }
+        Value::List(items) => {
+            for item in items {
+                collect_nodes_in_value(item, type_value, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_nodes_in_value(item, type_value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn limit_field(node: &Node, name: &str) -> Option<usize> {
+    match node.slots.get(name) {
+        Some(Value::Number(number)) if *number >= 0.0 => Some(*number as usize),
+        Some(Value::Text(text)) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 /// The context an expression is evaluated in: the document, the node in scope
 /// and the visible bindings.
 #[derive(Debug, Clone)]
@@ -206,12 +320,22 @@ pub struct Context<'a> {
     pub this: Option<Value>,
     /// The parent of the node in scope (`parent`), where there is one.
     pub parent: Option<Value>,
+    /// The path of `this` from the document root: `document`, then `.#id` for
+    /// a node carrying an identifier and `.type_value` otherwise, the form
+    /// diagnostics name.
+    pub path: String,
     /// The visible bindings, by name.
     pub bindings: BTreeMap<String, Value>,
     /// The templates and views the document declares.
     pub templates: Templates,
-    /// The template recursion depth.
+    /// The rule declarations of the document, by name.
+    pub rules: BTreeMap<String, Node>,
+    /// The template and rule recursion depth.
     pub depth: usize,
+    /// The limits the evaluator enforces.
+    pub limits: Limits,
+    /// The budget counters, shared by every frame of one evaluation.
+    pub usage: Rc<RefCell<Usage>>,
 }
 
 impl<'a> Context<'a> {
@@ -222,21 +346,97 @@ impl<'a> Context<'a> {
             document,
             this: Some(Value::Node(Box::new(document.root.clone()))),
             parent: None,
+            path: "document".to_string(),
             bindings: BTreeMap::new(),
             templates: Templates::from_document(document),
+            rules: super::collect_rule_declarations(document),
             depth: 0,
+            limits: Limits::for_document(document),
+            usage: Rc::new(RefCell::new(Usage::default())),
         }
     }
 
     /// The same context with another node in scope.
     pub fn with_this(&self, this: Value) -> Self {
+        let path = match &this {
+            Value::Node(node) => {
+                node_path(&self.document.root, node).unwrap_or_else(|| self.path.clone())
+            }
+            _ => self.path.clone(),
+        };
         Context {
             document: self.document,
             this: Some(this),
             parent: self.parent.clone(),
+            path,
             bindings: self.bindings.clone(),
             templates: self.templates.clone(),
+            rules: self.rules.clone(),
             depth: self.depth,
+            limits: self.limits,
+            usage: Rc::clone(&self.usage),
+        }
+    }
+
+    /// Account one evaluation step; `SG-Eval-001` when the step budget is
+    /// exceeded.
+    pub fn tick(&self) -> Result<(), Diagnostic> {
+        let mut usage = self.usage.borrow_mut();
+        usage.steps += 1;
+        if usage.steps > self.limits.steps {
+            Err(self.budget_error("steps", usage.steps, self.limits.steps))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Account one loop iteration; `SG-Eval-001` when the iteration budget is
+    /// exceeded.
+    pub fn iteration(&self) -> Result<(), Diagnostic> {
+        let mut usage = self.usage.borrow_mut();
+        usage.iterations += 1;
+        if usage.iterations > self.limits.iterations {
+            Err(self.budget_error("iterations", usage.iterations, self.limits.iterations))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Account `count` produced content values; `SG-Eval-001` when the output
+    /// budget is exceeded.
+    pub fn produce(&self, count: usize) -> Result<(), Diagnostic> {
+        let mut usage = self.usage.borrow_mut();
+        usage.output += count;
+        if usage.output > self.limits.output {
+            Err(self.budget_error("output", usage.output, self.limits.output))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// `SG-Eval-003` for a rule or a template recursing past the depth bound.
+    pub fn depth_exceeded(&self, kind: &str, name: &str) -> Diagnostic {
+        Diagnostic {
+            code: "SG-Eval-003".to_string(),
+            path: self.path.clone(),
+            slot: None,
+            value: Some(name.to_string()),
+            message: format!(
+                "the {kind} `{name}` recurses past the depth bound ({})",
+                self.limits.depth
+            ),
+        }
+    }
+
+    fn budget_error(&self, budget: &str, reached: usize, limit: usize) -> Diagnostic {
+        Diagnostic {
+            code: "SG-Eval-001".to_string(),
+            path: self.path.clone(),
+            slot: None,
+            value: Some(reached.to_string()),
+            message: format!(
+                "the evaluation budget `{budget}` is exceeded: reached {reached} of {limit}"
+            ),
         }
     }
 }
@@ -1056,6 +1256,7 @@ fn binary(operator: BinaryOperator, left: Expr, right: Expr) -> Expr {
 impl Expr {
     /// Evaluate the expression in a context.
     pub fn evaluate(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
+        context.tick()?;
         match self {
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::Quantity(quantity) => Ok(Value::Quantity(quantity.clone())),
@@ -1073,7 +1274,7 @@ impl Expr {
             Expr::Name(name) => resolve_name(name, context),
             Expr::Step { target, name } => {
                 let value = target.evaluate(context)?;
-                step(&value, name)
+                step(&value, name, context)
             }
             Expr::Index { target, index } => {
                 let value = target.evaluate(context)?;
@@ -1114,7 +1315,7 @@ impl Expr {
                         if let Some(template) = context.templates.template(name) {
                             templates::call_template(template, args, &values, context)
                         } else {
-                            apply_function(name, &values)
+                            apply_function(name, &values, context)
                         }
                     }
                     Expr::Step { target, name } => {
@@ -1126,7 +1327,7 @@ impl Expr {
                         let receiver = target.evaluate(context)?;
                         let mut receiver_args = vec![receiver];
                         receiver_args.extend(values);
-                        apply_function(name, &receiver_args)
+                        apply_function(name, &receiver_args, context)
                     }
                     _ => Err(diagnostic(
                         "SG-Eval-005",
@@ -1336,6 +1537,14 @@ pub fn sections_of(document: &Document) -> Value {
     Value::List(out)
 }
 
+/// The sections of a node: its descendant section nodes, in document order
+/// (Core I, *Paths and axes*: `this.sections`, `s.sections`).
+pub fn sections_of_node(node: &Node) -> Value {
+    let mut out = Vec::new();
+    collect_sections(node, &mut out);
+    Value::List(out)
+}
+
 fn modules_value(document: &Document) -> Value {
     let mut loaded: Vec<Value> = Vec::new();
     collect_use_modules(&document.root, &mut loaded);
@@ -1439,7 +1648,7 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
     Ok(Value::Map(map))
 }
 
-fn step(value: &Value, name: &str) -> Result<Value, Diagnostic> {
+fn step(value: &Value, name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
     match value {
         Value::Node(node) => {
             if name == "*" {
@@ -1449,6 +1658,20 @@ fn step(value: &Value, name: &str) -> Result<Value, Diagnostic> {
                 "type" => Ok(Value::Text(node.type_value.clone())),
                 "id" => Ok(node.id.clone().map(Value::Text).unwrap_or(Value::Nil)),
                 "locale" => Ok(node.locale.clone().map(Value::Text).unwrap_or(Value::Nil)),
+                "path" => {
+                    if matches!(&context.this, Some(Value::Node(current)) if current.as_ref() == node.as_ref())
+                    {
+                        return Ok(Value::Text(context.path.clone()));
+                    }
+                    Ok(node_path(&context.document.root, node)
+                        .map(Value::Text)
+                        .unwrap_or(Value::Nil))
+                }
+                "sections" => Ok(node
+                    .slots
+                    .get("sections")
+                    .cloned()
+                    .unwrap_or_else(|| sections_of_node(node))),
                 _ => node.slots.get(name).cloned().ok_or_else(|| {
                     diagnostic(
                         "SG-Unresolved-002",
@@ -1464,7 +1687,7 @@ fn step(value: &Value, name: &str) -> Result<Value, Diagnostic> {
         Value::List(items) => {
             let mut out = Vec::new();
             for item in items {
-                out.push(step(item, name)?);
+                out.push(step(item, name, context)?);
             }
             Ok(Value::List(out))
         }
@@ -1760,7 +1983,7 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 
 fn pipeline(value: &Value, operation: &Expr, context: &Context<'_>) -> Result<Value, Diagnostic> {
     match operation {
-        Expr::Name(name) => apply_function(name, std::slice::from_ref(value)),
+        Expr::Name(name) => apply_function(name, std::slice::from_ref(value), context),
         Expr::Call { callee, args } => {
             let Expr::Name(name) = callee.as_ref() else {
                 return Err(diagnostic(
@@ -1780,7 +2003,7 @@ fn pipeline(value: &Value, operation: &Expr, context: &Context<'_>) -> Result<Va
             for argument in args {
                 values.push(argument.value.evaluate(context)?);
             }
-            apply_function(name, &values)
+            apply_function(name, &values, context)
         }
         _ => Err(diagnostic("SG-Eval-005", "a pipeline step is a function")),
     }
@@ -1846,7 +2069,7 @@ fn apply_list_function(
             };
             let mut keyed: Vec<(String, Value)> = Vec::new();
             for item in items {
-                let key = step(item, &field)?;
+                let key = step(item, &field, context)?;
                 let text = match key {
                     Value::Text(text) => text,
                     other => format!("{other:?}"),
@@ -1862,7 +2085,7 @@ fn apply_list_function(
     }
 }
 
-fn apply_function(name: &str, args: &[Value]) -> Result<Value, Diagnostic> {
+fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<Value, Diagnostic> {
     match (name, args) {
         ("count", [Value::List(items)]) => Ok(Value::Number(items.len() as f64)),
         ("count", [Value::Text(text)]) => Ok(Value::Number(text.chars().count() as f64)),
@@ -1890,11 +2113,117 @@ fn apply_function(name: &str, args: &[Value]) -> Result<Value, Diagnostic> {
         }
         ("exists", [Value::List(items)]) => Ok(Value::Boolean(!items.is_empty())),
         ("empty", [Value::List(items)]) => Ok(Value::Boolean(items.is_empty())),
+        ("backrefs", [Value::Node(node)]) => Ok(backrefs(node, context)),
+        ("backrefs", _) => Err(set_error("backrefs", "a node")),
         (other, _) => Err(diagnostic(
             "SG-Unresolved-010",
             format!("`{other}` resolves to no function"),
         )),
     }
+}
+
+/// The nodes that reference the given node: a reference `#id`, an
+/// `xref(#id)`, or an inline construct whose `target` is a reference (Core II,
+/// *Introspection*).
+fn backrefs(target: &Node, context: &Context<'_>) -> Value {
+    let Some(id) = target.id.as_deref() else {
+        return Value::List(Vec::new());
+    };
+    let mut out = Vec::new();
+    collect_backrefs(&context.document.root, "document", id, &mut out);
+    Value::List(out)
+}
+
+fn collect_backrefs(node: &Node, path: &str, target_id: &str, out: &mut Vec<Value>) {
+    if node.id.as_deref() != Some(target_id) && node_references(node, target_id) {
+        out.push(Value::Node(Box::new(node.clone())));
+    }
+    for value in &node.content {
+        collect_backrefs_in_value(value, path, target_id, out);
+    }
+    for (slot, value) in &node.slots {
+        collect_backrefs_in_value(value, &format!("{path}.{slot}"), target_id, out);
+    }
+}
+
+fn collect_backrefs_in_value(value: &Value, base: &str, target_id: &str, out: &mut Vec<Value>) {
+    match value {
+        Value::Node(child) => {
+            let child_path = child_path(base, child);
+            collect_backrefs(child, &child_path, target_id, out);
+        }
+        Value::List(items) => {
+            for item in items {
+                collect_backrefs_in_value(item, base, target_id, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_backrefs_in_value(item, base, target_id, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn node_references(node: &Node, id: &str) -> bool {
+    node.content
+        .iter()
+        .any(|value| value_references_id(value, id))
+        || node
+            .slots
+            .values()
+            .any(|value| value_references_id(value, id))
+}
+
+fn value_references_id(value: &Value, id: &str) -> bool {
+    match value {
+        Value::Reference(reference) => reference_matches_id(reference, id),
+        Value::Text(text) | Value::Expression(text) => text_references_id(text, id),
+        Value::List(items) => items.iter().any(|item| value_references_id(item, id)),
+        Value::Map(map) => map.values().any(|item| value_references_id(item, id)),
+        _ => false,
+    }
+}
+
+fn reference_matches_id(reference: &str, id: &str) -> bool {
+    reference == id
+        || reference.starts_with(&format!("{id}."))
+        || reference.starts_with(&format!("{id}#"))
+}
+
+/// Whether a text writes a reference to `id`: a `#id` token (a reference
+/// value, an `xref(#id)` or an inline construct's `target: #id`).
+fn text_references_id(text: &str, id: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '\\' {
+            index += 2;
+            continue;
+        }
+        if character != '#' {
+            index += 1;
+            continue;
+        }
+        let mut end = index + 1;
+        let mut name = String::new();
+        while end < chars.len() && (chars[end].is_alphanumeric() || matches!(chars[end], '_' | '-'))
+        {
+            name.push(chars[end]);
+            end += 1;
+        }
+        if name.is_empty() {
+            index += 1;
+        } else {
+            if name == id {
+                return true;
+            }
+            index = end;
+        }
+    }
+    false
 }
 
 fn set_error(name: &str, expectation: &str) -> Diagnostic {

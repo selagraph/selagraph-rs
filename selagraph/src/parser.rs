@@ -837,6 +837,15 @@ fn fill(node: &mut Node, items: &[Item], style: Nesting, diagnostics: &mut Vec<D
                 index += 1;
             }
             Item::Paragraph { text, .. } => {
+                if !paragraph_open {
+                    if let Some(name) = rule_name(text.trim()) {
+                        node.content
+                            .push(Value::Node(Box::new(rule_invocation(&name))));
+                        paragraph_open = false;
+                        index += 1;
+                        continue;
+                    }
+                }
                 if paragraph_open {
                     if let Some(Value::Text(previous)) = node.content.last_mut() {
                         previous.push('\n');
@@ -1324,6 +1333,39 @@ fn split_inline_bar(body: &str) -> (&str, Option<&str>) {
         index += 1;
     }
     (body, None)
+}
+
+/// The name of a `rule <name>` head or invocation line (Core II, *Rules and
+/// derivation*).
+///
+/// A line that is exactly `rule <name>` — a rule declaration head or a rule
+/// invocation — names the rule; any other prose stays prose.
+pub(crate) fn rule_name(head: &str) -> Option<String> {
+    let rest = head.trim().strip_prefix("rule")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let name = rest.trim();
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// A rule invocation node: `rule <name>` writes the derivation of the named
+/// rule at this position. The `invoke` slot distinguishes it from the rule
+/// declaration, whose head is the same text and whose content is the body.
+fn rule_invocation(name: &str) -> Node {
+    let mut node = Node::new("rule");
+    node.slots
+        .insert("head".to_string(), Value::Text(format!("rule {name}")));
+    node.slots
+        .insert("invoke".to_string(), Value::Boolean(true));
+    node
 }
 
 /// A statement line (`use`, `include`, `data`, `let`, `assert`) as a node of

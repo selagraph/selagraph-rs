@@ -25,9 +25,6 @@ use super::evaluate_content;
 use super::expr::{self, Argument, Context};
 use crate::core::{Diagnostic, Document, Node, Value};
 
-/// The depth bound of template recursion (R3, `SG-Eval-003`).
-pub const MAX_TEMPLATE_DEPTH: usize = 64;
-
 /// A template declaration: `template name(parameters) -> type { body }`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Template {
@@ -307,18 +304,10 @@ pub fn call_template(
     values: &[Value],
     context: &Context<'_>,
 ) -> Result<Value, Diagnostic> {
-    if context.depth >= MAX_TEMPLATE_DEPTH {
-        return Err(Diagnostic {
-            code: "SG-Eval-003".to_string(),
-            path: String::new(),
-            slot: None,
-            value: Some(template.name.clone()),
-            message: format!(
-                "the template `{}` recurses past the depth bound ({MAX_TEMPLATE_DEPTH})",
-                template.name
-            ),
-        });
+    if context.depth >= context.limits.depth {
+        return Err(context.depth_exceeded("template", &template.name));
     }
+    context.tick()?;
     let bindings = bind_parameters(template, arguments, values, context)?;
     for parameter in &template.parameters {
         if let Some(value) = bindings.get(&parameter.name) {
