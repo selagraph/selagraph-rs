@@ -30,7 +30,7 @@ fn every_syntax_v2_sample_parses() {
         })
         .map(|path| {
             let source = fs::read_to_string(&path).expect("the sample reads");
-            selagraph::parser::parse(&source)
+            selagraph::parser::parse_with_base(&source, Some(&dir))
                 .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
             path.file_name().unwrap().to_string_lossy().to_string()
         })
@@ -41,6 +41,29 @@ fn every_syntax_v2_sample_parses() {
         21,
         "the syntax-v2 sample corpus has 21 documents: {names:?}"
     );
+}
+
+#[test]
+fn the_fill_in_and_nesting_samples_load_the_rice_model() {
+    let dir = samples_dir();
+    for name in ["fill-in.sel", "nesting.sel"] {
+        let source = fs::read_to_string(dir.join(name)).expect("the sample reads");
+        let document = selagraph::parser::parse_with_base(&source, Some(&dir))
+            .unwrap_or_else(|diagnostics| panic!("{name}: {diagnostics:?}"));
+        let rice = document.vocabulary.module("rice").unwrap_or_else(|| {
+            panic!("{name}: `use rice from \"models/rice.selm\"` loads the rice model")
+        });
+        for class in ["limit", "sample", "grain", "requirement"] {
+            assert!(
+                rice.class(class).is_some(),
+                "{name}: rice.{class} is a class"
+            );
+        }
+        assert!(
+            rice.class("sample").unwrap().slots["mass"].required,
+            "{name}: rice.sample requires mass"
+        );
+    }
 }
 
 #[test]

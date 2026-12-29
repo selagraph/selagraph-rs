@@ -818,6 +818,10 @@ mod tests {
     fn every_sample_round_trips_to_the_same_graph() {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite/samples");
         let entries = std::fs::read_dir(&directory).expect("the samples directory reads");
+        let parse = |source: &str| {
+            crate::parser::parse_with_base(source, Some(&directory))
+                .unwrap_or_else(|diagnostics| panic!("{diagnostics:?} for {source:?}"))
+        };
         let mut count = 0;
         for entry in entries {
             let path = entry.expect("the entry reads").path();
@@ -825,16 +829,16 @@ mod tests {
                 continue;
             }
             let source = std::fs::read_to_string(&path).expect("the sample reads");
-            let formatted = format(&source)
+            let formatted = format_with_base(&source, Some(&directory))
                 .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
             assert_eq!(
-                parse_ok(&source),
-                parse_ok(&formatted),
+                parse(&source),
+                parse(&formatted),
                 "{} changes the graph",
                 path.display()
             );
             assert_eq!(
-                format(&formatted).unwrap(),
+                format_with_base(&formatted, Some(&directory)).unwrap(),
                 formatted,
                 "{} is not idempotent",
                 path.display()
