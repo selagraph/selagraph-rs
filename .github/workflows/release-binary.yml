@@ -5,6 +5,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the binaries to (e.g. selagraph-cli-v0.0.2)
+        required: true
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,7 +17,7 @@ env:
 jobs:
   upload:
     name: Upload CLI binaries
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     if: startsWith(github.event.release.tag_name, 'selagraph-cli-v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
@@ -26,16 +31,21 @@ jobs:
             os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             os: macos-15-intel
+          # Cross-compiled from the Intel runner: an Apple-to-Apple build
+          # needs no cross, and macOS arm64 hosted runners queue for hours.
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
       - name: Build and upload
         uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: selagraph
           package: selagraph-cli
           target: ${{ matrix.target }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
           token: ${{ secrets.GITHUB_TOKEN }}
