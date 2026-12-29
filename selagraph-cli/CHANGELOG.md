@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Static checking of expressions and template calls against the resolved vocabulary ([#78](https://github.com/selagraph/selagraph-rs/pull/78))
+
+### Added
+
 - Resolve models through a registry and verify them against selagraph.lock
 
 ### Added
