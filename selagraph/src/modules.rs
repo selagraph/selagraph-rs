@@ -143,6 +143,8 @@ fn class(name: &str, type_value: &str, slots: &[SlotSchema]) -> ClassSchema {
             .iter()
             .map(|slot| (slot.name.clone(), slot.clone()))
             .collect(),
+        slot_order: slots.iter().map(|slot| slot.name.clone()).collect(),
+        field_mappings: Vec::new(),
     }
 }
 
@@ -254,6 +256,7 @@ fn rice_module() -> BuiltinModule {
         name: "rice".to_string(),
         schema: Some(ModuleSchema {
             name: "rice".to_string(),
+            namespaces: BTreeMap::new(),
             classes,
         }),
         regions: BTreeMap::new(),
