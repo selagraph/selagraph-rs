@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Print the projection matrix generated from the loaded models
+- Serve hover, definition, completion, symbols, rename and code actions in the lsp
+
+### Added
+
 - Serve the html target, report projection loss and generate the R4 matrix
 
 ### Added
