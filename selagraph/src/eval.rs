@@ -9,7 +9,21 @@
 //! The expression language is in [`expr`]: `parse` reads an expression into
 //! its tree and the tree evaluates over a [`expr::Context`].
 //!
+//! Introspection reports the path of the node in scope (`this.path`) in the
+//! form diagnostics name — `document`, then `.#id` for a node carrying an
+//! identifier and `.type_value` otherwise, and `.slot` for a nested node held
+//! in a slot (see [`crate::core::node_path`]) — alongside `this.type`,
+//! `types.available`, `modules.loaded`, `model.describe` and `backrefs`.
+//!
+//! Evaluation is bounded by the budgets a document declares in `limits { … }`
+//! over [`Limits::default`] (Core II, *Purity, determinism and budgets*): an
+//! exceeded budget is `SG-Eval-001`, and a rule or a template recursing past
+//! the depth bound is `SG-Eval-003`.
+//!
 //! The evaluator is tracked in selagraph/selagraph#18.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::core::{Diagnostic, Document, Node, Value};
 use expr::Context;
@@ -17,14 +31,32 @@ use expr::Context;
 pub mod expr;
 pub mod templates;
 
+pub use expr::Limits;
+
 /// Evaluate a document over its own graph.
 ///
 /// `let` bindings are evaluated in document order into the context; the
 /// expression values (`key: = expr`) and the interpolations of text
 /// (`{ expr }`) are evaluated in that context; every `assert` must be the
 /// boolean `true` (Core II, *Assertions*).
+///
+/// The evaluation is bounded by the budgets the document declares in
+/// `limits { … }` over [`Limits::default`] (Core II, *Purity, determinism and
+/// budgets*).
 pub fn evaluate(document: &Document) -> Result<Document, Vec<Diagnostic>> {
-    let context = match context_for(document) {
+    evaluate_with_limits(document, &Limits::default())
+}
+
+/// Evaluate a document over its own graph with explicit budgets.
+///
+/// `limits` is the baseline; a `limits { … }` node of the document overrides
+/// the fields it names (Core II, *Purity, determinism and budgets*).
+pub fn evaluate_with_limits(
+    document: &Document,
+    limits: &Limits,
+) -> Result<Document, Vec<Diagnostic>> {
+    let limits = Limits::for_document_over(document, *limits);
+    let context = match context_for(document, limits) {
         Ok(context) => context,
         Err(diagnostic) => return Err(vec![diagnostic]),
     };
@@ -52,7 +84,8 @@ pub fn evaluate_expression(
     document: &Document,
     expression: &str,
 ) -> Result<Value, Vec<Diagnostic>> {
-    let context = context_for(document).map_err(|diagnostic| vec![diagnostic])?;
+    let context = context_for(document, Limits::for_document(document))
+        .map_err(|diagnostic| vec![diagnostic])?;
     let expression = expr::parse(expression).map_err(|diagnostic| vec![diagnostic])?;
     expression
         .evaluate(&context)
@@ -67,7 +100,8 @@ pub fn evaluate_expression(
 /// values are returned as evaluated, before rendering into the surrounding
 /// text.
 pub fn interpolation_values(document: &Document) -> Result<Vec<Value>, Vec<Diagnostic>> {
-    let context = context_for(document).map_err(|diagnostic| vec![diagnostic])?;
+    let context = context_for(document, Limits::for_document(document))
+        .map_err(|diagnostic| vec![diagnostic])?;
     let context = Context {
         this: None,
         ..context
@@ -88,6 +122,21 @@ fn collect_interpolations_in_node(
     values: &mut Vec<Value>,
     errors: &mut Vec<Diagnostic>,
 ) {
+    let path = if context.this.is_none() {
+        "document".to_string()
+    } else {
+        crate::core::child_path(&context.path, node)
+    };
+    collect_interpolations_in_node_at(node, context, path, values, errors);
+}
+
+fn collect_interpolations_in_node_at(
+    node: &Node,
+    context: &Context<'_>,
+    path: String,
+    values: &mut Vec<Value>,
+    errors: &mut Vec<Diagnostic>,
+) {
     if matches!(node.type_value.as_str(), "template" | "view") {
         return;
     }
@@ -95,35 +144,44 @@ fn collect_interpolations_in_node(
         document: context.document,
         this: Some(Value::Node(Box::new(node.clone()))),
         parent: context.this.clone(),
+        path,
         bindings: context.bindings.clone(),
         templates: context.templates.clone(),
+        rules: context.rules.clone(),
         depth: context.depth,
+        limits: context.limits,
+        usage: Rc::clone(&context.usage),
     };
-    for value in node.slots.values() {
-        collect_interpolations_in_value(value, &node_context, values, errors);
+    for (slot, value) in &node.slots {
+        let base = format!("{}.{}", node_context.path, slot);
+        collect_interpolations_in_value(value, &node_context, &base, values, errors);
     }
     for value in &node.content {
-        collect_interpolations_in_value(value, &node_context, values, errors);
+        collect_interpolations_in_value(value, &node_context, &node_context.path, values, errors);
     }
 }
 
 fn collect_interpolations_in_value(
     value: &Value,
     context: &Context<'_>,
+    base: &str,
     values: &mut Vec<Value>,
     errors: &mut Vec<Diagnostic>,
 ) {
     match value {
         Value::Text(text) => collect_text_interpolations(text, context, values, errors),
-        Value::Node(child) => collect_interpolations_in_node(child, context, values, errors),
+        Value::Node(child) => {
+            let path = crate::core::child_path(base, child);
+            collect_interpolations_in_node_at(child, context, path, values, errors);
+        }
         Value::List(items) => {
             for item in items {
-                collect_interpolations_in_value(item, context, values, errors);
+                collect_interpolations_in_value(item, context, base, values, errors);
             }
         }
         Value::Map(map) => {
             for item in map.values() {
-                collect_interpolations_in_value(item, context, values, errors);
+                collect_interpolations_in_value(item, context, base, values, errors);
             }
         }
         _ => {}
@@ -175,8 +233,9 @@ fn collect_text_interpolations(
 
 /// The evaluation context of a document: the document root in scope and its
 /// `let` bindings, evaluated in document order.
-fn context_for(document: &Document) -> Result<Context<'_>, Diagnostic> {
+fn context_for(document: &Document, limits: Limits) -> Result<Context<'_>, Diagnostic> {
     let mut context = Context::new(document);
+    context.limits = limits;
     let mut let_nodes = Vec::new();
     collect_typed(&document.root, "let", &mut let_nodes);
     for binding in let_nodes {
@@ -201,26 +260,47 @@ fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagno
     if matches!(node.type_value.as_str(), "template" | "view") {
         return;
     }
+    let path = if context.this.is_none() {
+        "document".to_string()
+    } else {
+        crate::core::child_path(&context.path, node)
+    };
+    evaluate_node_at(node, context, path, errors);
+}
+
+fn evaluate_node_at(
+    node: &mut Node,
+    context: &Context<'_>,
+    path: String,
+    errors: &mut Vec<Diagnostic>,
+) {
+    if matches!(node.type_value.as_str(), "template" | "view") {
+        return;
+    }
     // This node is in scope: `this` is the node and `parent` is the node the
-    // context named before it.
+    // context named before it; `path` is the node's path from the root.
     let node_context = Context {
         document: context.document,
         this: Some(Value::Node(Box::new(node.clone()))),
         parent: context.this.clone(),
+        path,
         bindings: context.bindings.clone(),
         templates: context.templates.clone(),
+        rules: context.rules.clone(),
         depth: context.depth,
+        limits: context.limits,
+        usage: Rc::clone(&context.usage),
     };
-    let context = &node_context;
     let keys: Vec<String> = node.slots.keys().cloned().collect();
     for key in keys {
+        let slot_base = format!("{}.{}", node_context.path, key);
         if let Some(value) = node.slots.get_mut(&key) {
-            evaluate_value(value, context, errors);
+            evaluate_value(value, &node_context, &slot_base, errors);
         }
     }
     let type_value = node.type_value.clone();
     let content = std::mem::take(&mut node.content);
-    node.content = evaluate_content(&type_value, content, context, errors);
+    node.content = evaluate_content(&type_value, content, &node_context, errors);
 }
 
 /// Evaluate the content of a node of `type_value`: code, pseudocode,
@@ -263,17 +343,32 @@ fn evaluate_content_value(
             expand_rule(child, context, errors, out)
         }
         Value::Text(text) => match interpolate_values(text, context) {
-            Ok(values) => out.extend(values),
+            Ok(values) => {
+                if let Err(diagnostic) = context.produce(values.len()) {
+                    errors.push(diagnostic);
+                    return;
+                }
+                out.extend(values);
+            }
             Err(diagnostic) => errors.push(diagnostic),
         },
         _ => {
-            evaluate_value(&mut value, context, errors);
+            evaluate_value(&mut value, context, &context.path, errors);
+            if let Err(diagnostic) = context.produce(1) {
+                errors.push(diagnostic);
+                return;
+            }
             out.push(value);
         }
     }
 }
 
-fn evaluate_value(value: &mut Value, context: &Context<'_>, errors: &mut Vec<Diagnostic>) {
+fn evaluate_value(
+    value: &mut Value,
+    context: &Context<'_>,
+    base_path: &str,
+    errors: &mut Vec<Diagnostic>,
+) {
     match value {
         Value::Expression(text) => match expr::parse(text).and_then(|e| e.evaluate(context)) {
             Ok(result) => *value = result,
@@ -285,15 +380,18 @@ fn evaluate_value(value: &mut Value, context: &Context<'_>, errors: &mut Vec<Dia
         },
         Value::List(items) => {
             for item in items {
-                evaluate_value(item, context, errors);
+                evaluate_value(item, context, base_path, errors);
             }
         }
         Value::Map(map) => {
             for item in map.values_mut() {
-                evaluate_value(item, context, errors);
+                evaluate_value(item, context, base_path, errors);
             }
         }
-        Value::Node(child) => evaluate_node(child, context, errors),
+        Value::Node(child) => {
+            let path = crate::core::child_path(base_path, child);
+            evaluate_node_at(child, context, path, errors);
+        }
         _ => {}
     }
 }
@@ -377,6 +475,10 @@ fn expand_for(
     }
     let length = items.len();
     for (index, item) in items.into_iter().enumerate() {
+        if let Err(diagnostic) = context.iteration() {
+            errors.push(diagnostic);
+            return;
+        }
         let mut inner = context.clone();
         inner.bindings.insert(variable.clone(), item);
         inner
@@ -415,6 +517,10 @@ fn expand_repeat(
         }
     };
     for index in 0..count {
+        if let Err(diagnostic) = context.iteration() {
+            errors.push(diagnostic);
+            return;
+        }
         let mut inner = context.clone();
         let object = loop_object(index, count);
         if !name.is_empty() {
@@ -427,13 +533,83 @@ fn expand_repeat(
 
 /// `rule name { body }`: the rule's body is the derivation, spliced at the
 /// position of the rule (Core II, *Rules and derivation*).
+///
+/// A `rule name` line inside a body — or at any position — invokes the
+/// declared rule: its body is spliced again, at one more depth. A recursion
+/// past the depth budget is `SG-Eval-003`; a `rule name` line that names no
+/// declared rule stays the text it was written as.
 fn expand_rule(
     child: &Node,
     context: &Context<'_>,
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
 ) {
-    push_body(child, context, errors, out);
+    let name = crate::parser::rule_name(head_of(child)).unwrap_or_default();
+    if is_rule_invocation(child) {
+        match context.rules.get(&name) {
+            Some(declaration) => {
+                expand_rule_body(&name, &declaration.content, context, errors, out)
+            }
+            None => {
+                if let Some(Value::Text(head)) = child.slots.get("head") {
+                    out.push(Value::Text(head.clone()));
+                }
+            }
+        }
+        return;
+    }
+    expand_rule_body(&name, &child.content, context, errors, out);
+}
+
+fn is_rule_invocation(node: &Node) -> bool {
+    matches!(node.slots.get("invoke"), Some(Value::Boolean(true)))
+}
+
+/// Splice a rule body at one more depth; the depth budget bounds the recursion
+/// (R3, `SG-Eval-003`).
+fn expand_rule_body(
+    name: &str,
+    body: &[Value],
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    if context.depth >= context.limits.depth {
+        errors.push(context.depth_exceeded("rule", name));
+        return;
+    }
+    if let Err(diagnostic) = context.tick() {
+        errors.push(diagnostic);
+        return;
+    }
+    let mut inner = context.clone();
+    inner.depth = context.depth + 1;
+    for value in body {
+        evaluate_content_value(value.clone(), &inner, errors, out);
+    }
+}
+
+/// The rule declarations of a document, by name: `rule <name> { body }` nodes,
+/// not the `rule <name>` invocations that call them.
+pub(crate) fn collect_rule_declarations(document: &Document) -> BTreeMap<String, Node> {
+    let mut rules = BTreeMap::new();
+    collect_rules_in_node(&document.root, &mut rules);
+    rules
+}
+
+fn collect_rules_in_node(node: &Node, rules: &mut BTreeMap<String, Node>) {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            if child.type_value == "rule" && !is_rule_invocation(child) {
+                if let Some(Value::Text(head)) = child.slots.get("head") {
+                    if let Some(name) = crate::parser::rule_name(head) {
+                        rules.entry(name).or_insert_with(|| (**child).clone());
+                    }
+                }
+            }
+            collect_rules_in_node(child, rules);
+        }
+    }
 }
 
 /// `if condition { body }`: keep the body when the condition is true.
@@ -488,7 +664,10 @@ fn parse_for_head(head: &str) -> Option<(String, String, LoopModifiers)> {
 
 fn parse_repeat_head(head: &str) -> Option<(String, String)> {
     let rest = head.trim().strip_prefix("repeat ")?;
-    let (count, name) = rest.split_once(" as ")?;
+    let (count, name) = match rest.split_once(" as ") {
+        Some((count, name)) => (count, name),
+        None => (rest, ""),
+    };
     Some((count.trim().to_string(), name.trim().to_string()))
 }
 
@@ -1055,5 +1234,219 @@ mod tests {
         let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
         let value = evaluate_expression(&document, "sections.count()").unwrap();
         assert_eq!(value, Value::Number(1.0));
+    }
+
+    #[test]
+    fn this_path_is_the_path_of_the_node_from_the_document_root() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nAt { this.path }.\n\n~~~ Clause\ntype: iso-standard.section.clause\n\nHere { this.path }.\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        assert_eq!(
+            evaluate_expression(&document, "this.path").unwrap(),
+            Value::Text("document".to_string()),
+            "the document root is `document`"
+        );
+        let scope = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(
+            scope.content[0],
+            Value::Text("At document.iso-standard.section.scope.".to_string())
+        );
+        let clause = match &scope.content[1] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(
+            clause.content[0],
+            Value::Text(
+                "Here document.iso-standard.section.scope.iso-standard.section.clause.".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn this_path_is_reported_by_the_interpolation_values() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nAt { this.path }.\n\n~~~ Clause\ntype: iso-standard.section.clause\n\nHere { this.path }.\n",
+        );
+        let values = interpolation_values(&document).unwrap();
+        assert_eq!(
+            values,
+            vec![
+                Value::Text("document.iso-standard.section.scope".to_string()),
+                Value::Text(
+                    "document.iso-standard.section.scope.iso-standard.section.clause".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_node_with_an_identifier_is_named_by_it_in_its_path() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope-1\n\nAt { this.path }.\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        let scope = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(
+            scope.content[0],
+            Value::Text("At document.#scope-1.".to_string())
+        );
+        assert_eq!(
+            evaluate_expression(&document, "sections[0].path").unwrap(),
+            Value::Text("document.#scope-1".to_string())
+        );
+    }
+
+    #[test]
+    fn self_root_and_doc_are_the_current_node_the_root_and_the_document() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nSelf is { self.type }, root is { root.type }, doc is { doc.type }, parent is { parent.type }.\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        let scope = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(
+            scope.content[0],
+            Value::Text(
+                "Self is iso-standard.section.scope, root is document, doc is document, parent is document."
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_nodes_sections_are_its_descendant_sections() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\n~~~ Clause\ntype: iso-standard.section.clause\n\nBody.\n",
+        );
+        assert_eq!(
+            evaluate_expression(&document, "sections[0].sections |> count").unwrap(),
+            Value::Number(1.0)
+        );
+        assert_eq!(
+            evaluate_expression(&document, "this.sections |> count").unwrap(),
+            Value::Number(2.0)
+        );
+    }
+
+    #[test]
+    fn backrefs_are_the_nodes_that_reference_a_node() {
+        let document = document_from(
+            "~~ Target\ntype: iso-standard.section.clause\nid: target\n\nReferenced by { backrefs(this) |> count } nodes.\n\n~~ Source\ntype: iso-standard.section.clause\nid: source\nrelated: #target\n\nSee { type: citation, target: #target | ISO }.\n",
+        );
+        let evaluated = evaluate(&document).unwrap();
+        let target = match &evaluated.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        assert_eq!(target.id.as_deref(), Some("target"));
+        assert_eq!(
+            target.content.last(),
+            Some(&Value::Text("Referenced by 1 nodes.".to_string()))
+        );
+    }
+
+    #[test]
+    fn backrefs_count_xref_references_in_text() {
+        let document = document_from(
+            "~~ Target\ntype: iso-standard.section.clause\nid: target\n\n~~ Source\ntype: iso-standard.section.clause\n\nSee { xref(#target) }.\n",
+        );
+        assert_eq!(
+            evaluate_expression(&document, "backrefs(#target) |> count").unwrap(),
+            Value::Number(1.0)
+        );
+        let unreferenced =
+            document_from("~~ Alone\ntype: iso-standard.section.clause\nid: alone\n");
+        assert_eq!(
+            evaluate_expression(&unreferenced, "backrefs(#alone) |> count").unwrap(),
+            Value::Number(0.0)
+        );
+    }
+
+    #[test]
+    fn a_declared_limits_node_sets_the_budgets() {
+        let document = document_from("limits {\n  steps: 3\n}\n");
+        let error = evaluate_expression(&document, "1 + 2 + 3").unwrap_err();
+        assert_eq!(error[0].code, "SG-Eval-001");
+        assert!(error[0].message.contains("steps"));
+        assert!(
+            evaluate_expression(&document, "1 + 2").is_ok(),
+            "the budget is what the document declares"
+        );
+    }
+
+    #[test]
+    fn evaluate_with_limits_sets_the_budget_the_document_does_not_declare() {
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\n\n{ count(sections) }\n");
+        let limits = Limits {
+            steps: 1,
+            ..Limits::default()
+        };
+        let error = evaluate_with_limits(&document, &limits).unwrap_err();
+        assert_eq!(error[0].code, "SG-Eval-001");
+    }
+
+    #[test]
+    fn an_iteration_budget_exceeded_is_sg_eval_001() {
+        let document = document_from(
+            "limits {\n  iterations: 2\n}\n\nrepeat 5 {\n  {\n  type: note\n  }\n}\n",
+        );
+        let error = evaluate(&document).unwrap_err();
+        assert_eq!(error[0].code, "SG-Eval-001");
+        assert!(error[0].message.contains("iterations"));
+    }
+
+    #[test]
+    fn a_recursive_rule_is_bound_by_the_depth_budget() {
+        let document = document_from(
+            "limits {\n  depth: 3\n}\n\n~~ Scope\ntype: iso-standard.section.scope\n\nrule outline {\n  for s in sections {\n    {\n    type: outline.entry\n    title: { s.title }\n    }\n\n    rule outline\n  }\n}\n",
+        );
+        let error = evaluate(&document).unwrap_err();
+        assert_eq!(error[0].code, "SG-Eval-003");
+        assert!(error[0].message.contains("outline"));
+    }
+
+    #[test]
+    fn a_terminating_recursive_rule_splices_its_derivation_at_each_depth() {
+        let document = document_from(
+            "let current: nil\n\n~~ Scope\ntype: iso-standard.section.scope\n\n~~~ Clause\ntype: iso-standard.section.clause\n\nrule walk {\n  for current in (if current == nil then sections else current.sections) {\n    {\n    type: outline.entry\n    title: { current.title }\n    }\n\n    rule walk\n  }\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the recursion terminates");
+        let scope = match &evaluated.root.content[1] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        let clause = match &scope.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        let titles: Vec<Value> = clause
+            .content
+            .iter()
+            .filter_map(|value| match value {
+                Value::Node(node) if node.type_value == "outline.entry" => {
+                    Some(node.slots.get("title").cloned().unwrap_or(Value::Nil))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            titles,
+            vec![
+                Value::Text("Scope".to_string()),
+                Value::Text("Clause".to_string()),
+                Value::Text("Clause".to_string())
+            ]
+        );
     }
 }
