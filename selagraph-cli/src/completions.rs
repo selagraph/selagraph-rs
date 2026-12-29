@@ -21,6 +21,11 @@ struct Flag {
 
 const VERBS: &[Verb] = &[
     Verb {
+        name: "parse",
+        description: "print the parsed model graph as JSON",
+        flags: &[],
+    },
+    Verb {
         name: "check",
         description: "validate documents against their loaded models",
         flags: &[
@@ -58,6 +63,14 @@ const VERBS: &[Verb] = &[
         description: "project a document through a model's mappings",
         flags: &[Flag {
             name: "--to",
+            description: "projection target",
+        }],
+    },
+    Verb {
+        name: "project",
+        description: "project a document to a target on standard output",
+        flags: &[Flag {
+            name: "--target",
             description: "projection target",
         }],
     },

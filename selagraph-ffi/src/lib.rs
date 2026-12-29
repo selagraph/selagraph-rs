@@ -10,9 +10,17 @@
 //! version, the parse, check, evaluate, project and format entry points, and
 //! the conformance runner (the verbs of Selagraph G5, *The toolchain*).
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr, CString};
+use std::path::{Path, PathBuf};
 
 use selagraph::core::Diagnostic;
+
+/// The base directory the C ABI resolves relative model imports against: the
+/// working directory. On targets without a filesystem (the wasm build) the
+/// files installed with [`selagraph_install_files`] are what the working
+/// directory holds.
+const WORKING_BASE: &str = "";
 
 /// The version of the engine, as the workspace declares it.
 ///
@@ -43,7 +51,7 @@ pub unsafe extern "C" fn selagraph_parse(source: *const c_char) -> *mut c_char {
         Ok(text) => text,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::parser::parse(text) {
+    let result = match parse_document(text) {
         Ok(_) => "{\"ok\":true}".to_string(),
         Err(diagnostics) => diagnostics_result(&diagnostics),
     };
@@ -72,7 +80,7 @@ pub unsafe extern "C" fn selagraph_parse_json(source: *const c_char) -> *mut c_c
         Ok(text) => text,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::parser::parse(text) {
+    let result = match parse_document(text) {
         Ok(document) => format!(
             "{{\"ok\":true,\"graph\":{}}}",
             selagraph::projections::to_json(&document)
@@ -104,7 +112,7 @@ pub unsafe extern "C" fn selagraph_check(source: *const c_char) -> *mut c_char {
         Ok(text) => text,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::parser::parse(text) {
+    let result = match parse_document(text) {
         Err(diagnostics) => diagnostics_result(&diagnostics),
         Ok(document) => match selagraph::eval::evaluate(&document) {
             Err(diagnostics) => diagnostics_result(&diagnostics),
@@ -138,7 +146,7 @@ pub unsafe extern "C" fn selagraph_evaluate(
         Ok(text) => text,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::parser::parse(text) {
+    let result = match parse_document(text) {
         Err(diagnostics) => diagnostics_result(&diagnostics),
         Ok(document) => match selagraph::eval::evaluate(&document) {
             Ok(evaluated) => format!(
@@ -179,7 +187,7 @@ pub unsafe extern "C" fn selagraph_project(
         Ok(target) => target,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::parser::parse(text) {
+    let result = match parse_document(text) {
         Err(diagnostics) => diagnostics_result(&diagnostics),
         Ok(document) => match selagraph::eval::evaluate(&document) {
             Err(diagnostics) => diagnostics_result(&diagnostics),
@@ -217,7 +225,7 @@ pub unsafe extern "C" fn selagraph_fmt(source: *const c_char) -> *mut c_char {
         Ok(text) => text,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::fmt::format(text) {
+    let result = match selagraph::fmt::format_with_base(text, Some(Path::new(WORKING_BASE))) {
         Ok(formatted) => format!("{{\"ok\":true,\"text\":{}}}", json_string(&formatted)),
         Err(diagnostics) => diagnostics_result(&diagnostics),
     };
@@ -288,6 +296,310 @@ pub unsafe extern "C" fn selagraph_test_files(files_json: *const c_char) -> *mut
         Ok(text) => text.into_raw(),
         Err(_) => std::ptr::null_mut(),
     }
+}
+
+/// Install a virtual file map for targets without a filesystem (the wasm
+/// build): `files_json` is a JSON object mapping each path relative to the
+/// working root to the text of the file (`{"models/m.lml":"lml \"1.0\"…"}`).
+/// The files are what relative model imports, schemas and collection members
+/// resolve to; an empty object clears the map.
+///
+/// Returns `{"ok":true,"files":N}` (the number of files installed) or
+/// `{"ok":false,"error":"…"}` when `files_json` is not a JSON object of path
+/// to text, and null when `files_json` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `files_json` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_install_files(files_json: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(files_json) else {
+        return std::ptr::null_mut();
+    };
+    let result = match serde_json::from_str::<BTreeMap<String, String>>(text) {
+        Ok(files) => {
+            let count = files.len();
+            let map: BTreeMap<PathBuf, String> = files
+                .into_iter()
+                .map(|(path, text)| (PathBuf::from(path), text))
+                .collect();
+            selagraph::vfs::install(map);
+            format!("{{\"ok\":true,\"files\":{count}}}")
+        }
+        Err(error) => format!(
+            "{{\"ok\":false,\"error\":{}}}",
+            json_string(&format!(
+                "the installed files are not a JSON object of path to text: {error}"
+            ))
+        ),
+    };
+    result_string(result)
+}
+
+/// Report the live diagnostics of a Selagraph document: parse it with
+/// recovery, run the static check and evaluate it, collecting every
+/// diagnostic in document order.
+///
+/// Returns `{"ok":true,"diagnostics":[]}` when the document is clean,
+/// `{"ok":false,"diagnostics":[…]}` otherwise, and null when `source` is null
+/// or not valid UTF-8. The static check and evaluation run only when parsing
+/// reports no diagnostic, so a document being edited reports the parse
+/// diagnostic without cascading.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_diagnostics(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match selagraph::parser::parse_recovering(
+        text,
+        &selagraph::parser::ParseOptions {
+            base: Some(Path::new(WORKING_BASE)),
+            ..Default::default()
+        },
+    ) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(output) => {
+            let mut diagnostics = output.diagnostics;
+            if diagnostics.is_empty() {
+                let static_diagnostics = selagraph::check::check(&output.document);
+                if static_diagnostics.is_empty() {
+                    if let Err(evaluation_diagnostics) = selagraph::eval::evaluate(&output.document)
+                    {
+                        diagnostics.extend(evaluation_diagnostics);
+                    }
+                } else {
+                    diagnostics.extend(static_diagnostics);
+                }
+            }
+            if diagnostics.is_empty() {
+                "{\"ok\":true,\"diagnostics\":[]}".to_string()
+            } else {
+                diagnostics_result(&diagnostics)
+            }
+        }
+    };
+    result_string(result)
+}
+
+/// Generate the projection matrix of a Selagraph document (Selagraph R4, *The
+/// projection matrix*) from the projection declarations of its loaded models.
+///
+/// Returns `{"ok":true,"matrix":[{"type","model","projection","target"},…]}`
+/// (an empty array when the document's models declare no projection),
+/// `{"ok":false,"diagnostics":[…]}`, and null when `source` is null or not
+/// valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_matrix(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match parse_document(text) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(document) => {
+            let rows: Vec<serde_json::Value> = selagraph::projections::matrix(&document)
+                .into_iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "type": row.type_value,
+                        "model": row.model,
+                        "projection": row.projection,
+                        "target": row.target,
+                    })
+                })
+                .collect();
+            format!(
+                "{{\"ok\":true,\"matrix\":{}}}",
+                serde_json::Value::Array(rows)
+            )
+        }
+    };
+    result_string(result)
+}
+
+/// Round-trip a Selagraph document through its canonical form (Core II,
+/// *Round trip*).
+///
+/// Returns `{"ok":true,"lossless":true,"differences":[]}` when the canonical
+/// form preserves the model graph, `{"ok":true,"lossless":false,
+/// "differences":[…paths]}` naming every difference of a lossy round trip,
+/// `{"ok":false,"diagnostics":[…]}` when the document does not parse, and
+/// null when `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_round_trip(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match selagraph::fmt::round_trip(text, Some(Path::new(WORKING_BASE))) {
+        Ok(differences) => format!(
+            "{{\"ok\":true,\"lossless\":{},\"differences\":{}}}",
+            differences.is_empty(),
+            json_string_list(&differences)
+        ),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    result_string(result)
+}
+
+/// Describe a type value in a machine-readable form (Core II,
+/// *Machine-readable model descriptions*).
+///
+/// `source` is the document whose resolved vocabulary answers the query; pass
+/// null to query the vocabulary of the built-in modules. The result is
+/// `{"ok":true,"description":{…}}` carrying the same shape the evaluator's
+/// `model.describe(<type>)` computes: `type`, `slots`, `subtypes`,
+/// `slot-details`, `mappings`, and `class`, `model`, `abstract` when the type
+/// resolves to a class; `{"ok":false,"diagnostics":[…]}` when `source` does
+/// not parse; and null when `type_value` is null or not valid UTF-8 or
+/// `source` is not null and not valid UTF-8.
+///
+/// # Safety
+///
+/// `type_value` must be a valid, null-terminated UTF-8 string; `source` must
+/// be null or a valid, null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_describe(
+    type_value: *const c_char,
+    source: *const c_char,
+) -> *mut c_char {
+    let Some(type_value) = text_arg(type_value) else {
+        return std::ptr::null_mut();
+    };
+    let result = if source.is_null() {
+        let description =
+            selagraph::schema::describe(&selagraph::lml::Vocabulary::builtin(), type_value);
+        format!("{{\"ok\":true,\"description\":{description}}}")
+    } else {
+        let Some(text) = text_arg(source) else {
+            return std::ptr::null_mut();
+        };
+        match parse_document(text) {
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+            Ok(document) => {
+                let value = selagraph::eval::describe(&document, type_value);
+                let description = selagraph::schema::value_to_json(&value);
+                format!("{{\"ok\":true,\"description\":{description}}}")
+            }
+        }
+    };
+    result_string(result)
+}
+
+/// List the type values a document has available (`types.available`): the
+/// type values its nodes carry, then those of its resolved vocabulary.
+///
+/// `source` is the document; pass null to list the type values of the
+/// built-in modules. Returns `{"ok":true,"types":[…]}`, or
+/// `{"ok":false,"diagnostics":[…]}` when `source` does not parse, and null
+/// when `source` is not null and not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be null or a valid, null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_types(source: *const c_char) -> *mut c_char {
+    let result = if source.is_null() {
+        let types = selagraph::lml::Vocabulary::builtin().type_values();
+        format!("{{\"ok\":true,\"types\":{}}}", json_string_list(&types))
+    } else {
+        let Some(text) = text_arg(source) else {
+            return std::ptr::null_mut();
+        };
+        match parse_document(text) {
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+            Ok(document) => {
+                let types = selagraph::eval::available_types(&document);
+                format!("{{\"ok\":true,\"types\":{}}}", json_string_list(&types))
+            }
+        }
+    };
+    result_string(result)
+}
+
+/// Materialize the typed nodes of a Selagraph document into the classes of
+/// its imported models and write each through the model's own wire mapping
+/// (Extension 3, *Materialization*).
+///
+/// `format` names a wire format a model's mappings declare (`json`, `yaml`,
+/// `xml`, `toml`). Returns `{"ok":true,"instances":[{"path","type","text"}]}`,
+/// `{"ok":false,"diagnostics":[…]}`, and null when `source` or `format` is
+/// null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` and `format` must be valid, null-terminated UTF-8 strings or
+/// null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_materialize(
+    source: *const c_char,
+    format: *const c_char,
+) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let Some(format) = text_arg(format) else {
+        return std::ptr::null_mut();
+    };
+    let result = match parse_document(text) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(document) => match selagraph::eval::evaluate(&document) {
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+            Ok(evaluated) => match selagraph::materialize::materialize(&evaluated, format) {
+                Err(diagnostics) => diagnostics_result(&diagnostics),
+                Ok(instances) => {
+                    let items: Vec<serde_json::Value> = instances
+                        .into_iter()
+                        .map(|item| {
+                            serde_json::json!({
+                                "path": item.path,
+                                "type": item.type_value,
+                                "text": item.text,
+                            })
+                        })
+                        .collect();
+                    format!(
+                        "{{\"ok\":true,\"instances\":{}}}",
+                        serde_json::Value::Array(items)
+                    )
+                }
+            },
+        },
+    };
+    result_string(result)
+}
+
+fn parse_document(text: &str) -> Result<selagraph::core::Document, Vec<Diagnostic>> {
+    selagraph::parser::parse_with_base(text, Some(Path::new(WORKING_BASE)))
+}
+
+unsafe fn text_arg<'a>(pointer: *const c_char) -> Option<&'a str> {
+    if pointer.is_null() {
+        return None;
+    }
+    CStr::from_ptr(pointer).to_str().ok()
+}
+
+fn result_string(result: String) -> *mut c_char {
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn json_string_list(values: &[String]) -> String {
+    let items: Vec<String> = values.iter().map(|value| json_string(value)).collect();
+    format!("[{}]", items.join(","))
 }
 
 fn suite_result(result: Result<selagraph::conformance::Report, String>) -> String {
@@ -412,6 +724,19 @@ fn json_string(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The virtual file map is process-wide: tests that install files or run
+    /// an in-memory suite take this lock so they never clear each other's map.
+    static VFS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn take(raw: *mut c_char) -> String {
+        assert!(!raw.is_null());
+        // SAFETY: the pointer is a string the engine returned; it is freed once.
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        // SAFETY: the pointer is a string this library returned and not yet freed.
+        unsafe { selagraph_string_free(raw) };
+        text
+    }
 
     #[test]
     fn the_version_is_the_workspace_version() {
@@ -615,6 +940,9 @@ mod tests {
 
     #[test]
     fn test_files_runs_a_suite_given_in_memory() {
+        let _guard = VFS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut files = std::collections::BTreeMap::new();
         files.insert(
             "cases/core-1/probe.yaml".to_string(),
@@ -650,5 +978,198 @@ mod tests {
     #[test]
     fn json_strings_are_escaped() {
         assert_eq!(json_string("a \"b\"\n"), "\"a \\\"b\\\"\\n\"");
+    }
+
+    const MODEL: &str = "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n  projection data { target: \"json\" }\n}\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n    attribute note, String { default: \"none\" }\n  }\n}\n";
+    const MODEL_SOURCE: &str =
+        "use m from \"models/m.lml\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n";
+
+    #[test]
+    fn the_installed_files_resolve_model_imports_matrix_describe_and_materialize() {
+        let _guard = VFS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let files_json =
+            CString::new(serde_json::json!({ "models/m.lml": MODEL }).to_string()).unwrap();
+        // SAFETY: both are valid null-terminated strings; the results are freed.
+        let installed = take(unsafe { selagraph_install_files(files_json.as_ptr()) });
+        assert_eq!(installed, "{\"ok\":true,\"files\":1}");
+
+        let source = CString::new(MODEL_SOURCE).unwrap();
+        let matrix: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_matrix(source.as_ptr()) })).unwrap();
+        assert_eq!(
+            matrix,
+            serde_json::json!({
+                "ok": true,
+                "matrix": [
+                    {"type": "m.sample", "model": "m", "projection": "card", "target": "html"},
+                    {"type": "m.sample", "model": "m", "projection": "data", "target": "json"}
+                ]
+            })
+        );
+
+        let type_value = CString::new("m.sample").unwrap();
+        let description: serde_json::Value = serde_json::from_str(&take(unsafe {
+            selagraph_describe(type_value.as_ptr(), source.as_ptr())
+        }))
+        .unwrap();
+        assert_eq!(description["ok"], true);
+        assert_eq!(description["description"]["class"], "Sample");
+        assert_eq!(
+            description["description"]["slots"],
+            serde_json::json!(["mass", "note"])
+        );
+        assert_eq!(
+            description["description"]["slot-details"]["mass"]["required"],
+            true
+        );
+
+        let format = CString::new("json").unwrap();
+        let materialized: serde_json::Value = serde_json::from_str(&take(unsafe {
+            selagraph_materialize(source.as_ptr(), format.as_ptr())
+        }))
+        .unwrap();
+        assert_eq!(materialized["ok"], true);
+        let text = materialized["instances"][0]["text"].as_str().unwrap();
+        assert!(text.contains("\"note\":\"none\""), "{text}");
+
+        let empty = CString::new("{}").unwrap();
+        let cleared = take(unsafe { selagraph_install_files(empty.as_ptr()) });
+        assert_eq!(cleared, "{\"ok\":true,\"files\":0}");
+        // With the map cleared the import no longer resolves.
+        let missing: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_matrix(source.as_ptr()) })).unwrap();
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["diagnostics"][0]["code"], "SG-IO-001");
+    }
+
+    #[test]
+    fn install_files_rejects_text_that_is_not_a_json_object() {
+        let source = CString::new("not json").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let text = take(unsafe { selagraph_install_files(source.as_ptr()) });
+        assert!(text.starts_with("{\"ok\":false,\"error\":"), "got {text}");
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_install_files(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn describe_and_types_answer_from_the_builtin_vocabulary() {
+        let type_value = CString::new("rice.sample").unwrap();
+        // SAFETY: the type is null-terminated; null selects the built-in vocabulary.
+        let description: serde_json::Value = serde_json::from_str(&take(unsafe {
+            selagraph_describe(type_value.as_ptr(), std::ptr::null())
+        }))
+        .unwrap();
+        assert_eq!(description["ok"], true);
+        assert_eq!(description["description"]["class"], "Sample");
+        assert_eq!(
+            description["description"]["slots"],
+            serde_json::json!(["mass", "moisture", "origin", "tags"])
+        );
+
+        // SAFETY: null selects the built-in vocabulary.
+        let types: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_types(std::ptr::null()) })).unwrap();
+        assert_eq!(
+            types,
+            serde_json::json!({
+                "ok": true,
+                "types": ["rice.definition", "rice.note", "rice.sample"]
+            })
+        );
+
+        let document = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: the document is null-terminated.
+        let document_types: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_types(document.as_ptr()) })).unwrap();
+        assert_eq!(
+            document_types,
+            serde_json::json!({
+                "ok": true,
+                "types": ["iso-standard.section.scope"]
+            })
+        );
+        // SAFETY: null arguments are admitted and return null.
+        assert!(unsafe { selagraph_describe(std::ptr::null(), std::ptr::null()) }.is_null());
+        // SAFETY: the type is null-terminated; null selects the built-in vocabulary.
+        let builtin = take(unsafe { selagraph_describe(type_value.as_ptr(), std::ptr::null()) });
+        assert!(
+            builtin.starts_with("{\"ok\":true,\"description\":"),
+            "{builtin}"
+        );
+    }
+
+    #[test]
+    fn a_round_trip_reports_lossless_and_the_diagnostics_of_a_broken_document() {
+        let source =
+            CString::new("~~   Scope\ntype:iso-standard.section.scope\n\nBody.\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let lossless: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_round_trip(source.as_ptr()) })).unwrap();
+        assert_eq!(
+            lossless,
+            serde_json::json!({"ok": true, "lossless": true, "differences": []})
+        );
+
+        let broken = CString::new("{\ntype: note\n").unwrap();
+        // SAFETY: `broken` is a valid null-terminated string; the result is freed.
+        let failed: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_round_trip(broken.as_ptr()) })).unwrap();
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["diagnostics"][0]["code"], "SG-Lex-002");
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_round_trip(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn diagnostics_reports_parse_static_and_evaluation_diagnostics() {
+        let clean = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: `clean` is a valid null-terminated string; the result is freed.
+        assert_eq!(
+            take(unsafe { selagraph_diagnostics(clean.as_ptr()) }),
+            "{\"ok\":true,\"diagnostics\":[]}"
+        );
+
+        let broken = CString::new("{\ntype: note\n").unwrap();
+        // SAFETY: `broken` is a valid null-terminated string; the result is freed.
+        let value: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_diagnostics(broken.as_ptr()) })).unwrap();
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["diagnostics"][0]["code"], "SG-Lex-002");
+
+        let static_error =
+            CString::new("~~ Scope\ntype: iso-standard.section.scope\n\nValue: = \"a\" + 1\n")
+                .unwrap();
+        // SAFETY: `static_error` is a valid null-terminated string; the result is freed.
+        let value: serde_json::Value = serde_json::from_str(&take(unsafe {
+            selagraph_diagnostics(static_error.as_ptr())
+        }))
+        .unwrap();
+        assert_eq!(value["diagnostics"][0]["code"], "SG-Type-001");
+
+        let assertion = CString::new(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nassert count(sections) == 0\n",
+        )
+        .unwrap();
+        // SAFETY: `assertion` is a valid null-terminated string; the result is freed.
+        let value: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_diagnostics(assertion.as_ptr()) }))
+                .unwrap();
+        assert_eq!(value["diagnostics"][0]["code"], "SG-Eval-002");
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_diagnostics(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn a_matrix_of_a_document_without_model_declarations_is_empty() {
+        let source = CString::new("~~ Scope\n\nBody.\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let matrix: serde_json::Value =
+            serde_json::from_str(&take(unsafe { selagraph_matrix(source.as_ptr()) })).unwrap();
+        assert_eq!(matrix, serde_json::json!({"ok": true, "matrix": []}));
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_matrix(std::ptr::null()) }.is_null());
     }
 }

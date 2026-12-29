@@ -1,0 +1,27 @@
+{
+  "name": "selagraph",
+  "private": true,
+  "description": "The browser entry of the selagraph npm package (selagraph/browser): the ESM module and TypeScript declarations over the WebAssembly build of selagraph-ffi",
+  "type": "module",
+  "exports": {
+    "./browser": {
+      "types": "./browser.d.ts",
+      "default": "./browser.mjs"
+    }
+  },
+  "files": [
+    "browser.mjs",
+    "browser.d.ts",
+    "selagraph.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "test:browser": "node test/browser-smoke.mjs"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  }
+}

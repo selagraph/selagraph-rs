@@ -6,7 +6,7 @@
 //! [`Context`] — the document, the node in scope and the bindings.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use super::templates::{self, Templates};
@@ -2035,24 +2035,20 @@ fn collect_use_modules(node: &Node, out: &mut Vec<Value>) {
 }
 
 fn types_value(document: &Document) -> Value {
-    let mut out: Vec<Value> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    collect_type_values(&document.root, &mut |type_value| {
-        if seen.insert(type_value.to_string()) {
-            out.push(Value::Text(type_value.to_string()));
-        }
-    });
-    for type_value in document.vocabulary.type_values() {
-        if seen.insert(type_value.clone()) {
-            out.push(Value::Text(type_value));
-        }
-    }
     let mut map = BTreeMap::new();
-    map.insert("available".to_string(), Value::List(out));
+    map.insert(
+        "available".to_string(),
+        Value::List(
+            crate::eval::available_types(document)
+                .into_iter()
+                .map(Value::Text)
+                .collect(),
+        ),
+    );
     Value::Map(map)
 }
 
-fn collect_type_values(node: &Node, visit: &mut impl FnMut(&str)) {
+pub(crate) fn collect_type_values(node: &Node, visit: &mut impl FnMut(&str)) {
     for value in &node.content {
         if let Value::Node(child) = value {
             visit(&child.type_value);
@@ -2079,82 +2075,7 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
             "model.describe takes a type value",
         ));
     };
-    let class = context.document.vocabulary.class(type_value);
-    let mut slots: Vec<Value> = Vec::new();
-    if let Some(class) = class {
-        for name in class.slots.keys() {
-            slots.push(Value::Text(name.clone()));
-        }
-    }
-    let prefix = format!("{type_value}.");
-    let mut subtypes: Vec<Value> = Vec::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    collect_type_values(&context.document.root, &mut |found| {
-        if found.starts_with(&prefix) && seen.insert(found.to_string()) {
-            subtypes.push(Value::Text(found.to_string()));
-        }
-    });
-    for found in context.document.vocabulary.type_values() {
-        if (found.starts_with(&prefix)
-            || (found != *type_value && context.document.vocabulary.is_subtype(&found, type_value)))
-            && seen.insert(found.clone())
-        {
-            subtypes.push(Value::Text(found));
-        }
-    }
-    let mut slot_details = BTreeMap::new();
-    let mut mappings: Vec<Value> = Vec::new();
-    if let Some(class) = class {
-        for (name, slot) in &class.slots {
-            let mut detail = BTreeMap::new();
-            if let Some(type_name) = &slot.type_name {
-                detail.insert("type".to_string(), Value::Text(type_name.clone()));
-            }
-            detail.insert("required".to_string(), Value::Boolean(slot.required));
-            detail.insert("collection".to_string(), Value::Boolean(slot.collection));
-            if !slot.values.is_empty() {
-                detail.insert(
-                    "values".to_string(),
-                    Value::List(slot.values.iter().cloned().map(Value::Text).collect()),
-                );
-            }
-            if let Some(pattern) = &slot.pattern {
-                detail.insert("pattern".to_string(), Value::Text(pattern.clone()));
-            }
-            if let Some(default) = &slot.default {
-                detail.insert("default".to_string(), default.clone());
-            }
-            slot_details.insert(name.clone(), Value::Map(detail));
-        }
-        for mapping in &class.field_mappings {
-            let mut entry = BTreeMap::new();
-            entry.insert(
-                "format".to_string(),
-                mapping
-                    .format
-                    .as_ref()
-                    .map(|format| Value::Text(format.clone()))
-                    .unwrap_or(Value::Nil),
-            );
-            entry.insert("slot".to_string(), Value::Text(mapping.slot.clone()));
-            entry.insert("wire".to_string(), Value::Text(mapping.wire_name.clone()));
-            mappings.push(Value::Map(entry));
-        }
-    }
-    let mut map = BTreeMap::new();
-    map.insert("type".to_string(), Value::Text(type_value.clone()));
-    map.insert("slots".to_string(), Value::List(slots));
-    map.insert("subtypes".to_string(), Value::List(subtypes));
-    map.insert("slot-details".to_string(), Value::Map(slot_details));
-    map.insert("mappings".to_string(), Value::List(mappings));
-    if let Some(class) = class {
-        map.insert("class".to_string(), Value::Text(class.name.clone()));
-        if let Some((module, _)) = class.type_value.split_once('.') {
-            map.insert("model".to_string(), Value::Text(module.to_string()));
-        }
-        map.insert("abstract".to_string(), Value::Boolean(class.is_abstract));
-    }
-    Ok(Value::Map(map))
+    Ok(crate::eval::describe(context.document, type_value))
 }
 
 /// Evaluate the builtin `xref(#id[, locality: …, style: …])`: the
@@ -2302,7 +2223,7 @@ fn project_json_schema(value: &Value, context: &Context<'_>) -> Result<Value, Di
     Ok(value_from_json(&schema))
 }
 
-fn value_from_json(json: &serde_json::Value) -> Value {
+pub(crate) fn value_from_json(json: &serde_json::Value) -> Value {
     match json {
         serde_json::Value::Null => Value::Nil,
         serde_json::Value::Bool(flag) => Value::Boolean(*flag),

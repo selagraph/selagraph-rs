@@ -10,7 +10,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::lml::{ClassSchema, ModuleSchema, SlotSchema};
+use crate::lml::{ClassSchema, ModuleSchema, SlotSchema, Vocabulary};
 
 /// A region of a module: a localized title a class or heading delegates to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -91,6 +91,20 @@ impl ModuleLibrary {
     /// Every registered module, in name order.
     pub fn modules(&self) -> impl Iterator<Item = &BuiltinModule> {
         self.modules.values()
+    }
+
+    /// The vocabulary the built-in modules declare: one module schema per
+    /// module that declares classes (a module that only declares title
+    /// regions contributes none), with its inheritance resolved.
+    pub fn vocabulary(&self) -> Vocabulary {
+        let mut vocabulary = Vocabulary::default();
+        for (name, module) in &self.modules {
+            if let Some(schema) = &module.schema {
+                vocabulary.modules.insert(name.clone(), schema.clone());
+            }
+        }
+        vocabulary.resolve_inheritance();
+        vocabulary
     }
 
     /// The title of the region `name` (`iso-standard.foreword`,
@@ -314,5 +328,16 @@ mod tests {
         let selected = library.select(&["ric".to_string(), "rice".to_string()]);
         assert!(selected.has_module("rice"));
         assert!(!selected.has_module("iso-standard"));
+    }
+
+    #[test]
+    fn the_builtin_vocabulary_holds_the_modules_with_classes() {
+        let vocabulary = ModuleLibrary::builtin().vocabulary();
+        assert!(vocabulary.class("rice.sample").is_some());
+        assert!(vocabulary.class("iso-standard.foreword").is_none());
+        assert_eq!(
+            vocabulary.type_values(),
+            vec!["rice.definition", "rice.note", "rice.sample"]
+        );
     }
 }

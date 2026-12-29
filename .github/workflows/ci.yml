@@ -9,6 +9,10 @@
 # - test matrix: platforms, MSRV, beta
 # - the conformance suite gate (testsuite/ submodule)
 # - the C ABI smoke (selagraph-ffi)
+# - the browser bundle: build wasm32-unknown-unknown, test the ESM module in Node
+#   and in headless Chrome, and run the conformance suite in memory
+# - the WASI CLI: build selagraph-cli for wasm32-wasip1 and run the conformance
+#   suite in wasmtime
 # - the benchmark compile and one-pass smoke (criterion)
 # - the deterministic fuzz smoke (fixed iteration count)
 # - coverage (cargo-llvm-cov)
@@ -166,16 +170,67 @@ jobs:
           LD_LIBRARY_PATH=target/release /tmp/selagraph_parse_c --version | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'
 
   wasm:
-    name: Build wasm
+    name: Build wasm and test the browser bundle
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - name: Install Rust with the wasm target
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Build the wasm cdylib
         run: cargo build -p selagraph-ffi --target wasm32-unknown-unknown --release
+      - name: Test the browser bundle in Node
+        env:
+          SELAGRAPH_WASM: target/wasm32-unknown-unknown/release/selagraph.wasm
+        run: node --test selagraph-wasm/test/*.test.mjs
+      - name: Test the browser bundle in a browser
+        env:
+          SELAGRAPH_WASM: target/wasm32-unknown-unknown/release/selagraph.wasm
+        run: node selagraph-wasm/test/browser-smoke.mjs
+
+  wasi:
+    name: Build and test the WASI CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust with the wasm32-wasip1 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Build the CLI for wasm32-wasip1
+        run: cargo build -p selagraph-cli --target wasm32-wasip1 --release
+      - name: Set up wasmtime
+        uses: bytecodealliance/actions/wasmtime/setup@v1
+        with:
+          version: "52.0.1"
+      - name: Run the conformance suite in wasmtime
+        run: |
+          wasmtime run --dir .::/suite \
+            target/wasm32-wasip1/release/selagraph.wasm \
+            test --conformance /suite/testsuite | tee /tmp/wasi.out
+          grep -q '^0 failed, ' /tmp/wasi.out
+      - name: Run the document verbs in wasmtime
+        run: |
+          mkdir -p /tmp/wasi-docs
+          printf '~~ Scope\ntype: iso-standard.section.scope\n\nThere are { count(sections) } sections.\n' > /tmp/wasi-docs/doc.sel
+          run_wasi() {
+            wasmtime run --dir /tmp/wasi-docs::/docs \
+              target/wasm32-wasip1/release/selagraph.wasm "$@"
+          }
+          run_wasi parse /docs/doc.sel | grep -q 'iso-standard.section.scope'
+          run_wasi check /docs/doc.sel
+          run_wasi fmt /docs/doc.sel | grep -q '^~~ Scope$'
+          run_wasi project /docs/doc.sel --target json | grep -q 'iso-standard.section.scope'
+          run_wasi evaluate /docs/doc.sel | grep -q 'There are 1 sections'
 
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.rust }})

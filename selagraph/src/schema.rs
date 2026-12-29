@@ -23,6 +23,97 @@ use crate::lml::{SlotSchema, Vocabulary};
 /// The JSON Schema dialect of the projected schema (draft 2020-12).
 pub const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
 
+/// The machine-readable description of a type value in the vocabulary
+/// (Core II, *Machine-readable model descriptions*): the JSON value the
+/// evaluator's `model.describe(<type>)` computes.
+///
+/// The description carries `type` (the type value as given), `slots` (the slot
+/// names, in class order), `subtypes` (the vocabulary's type values that
+/// specialize the type: those under its dotted prefix or inheriting from it,
+/// in vocabulary order), `slot-details` (per slot its `type`, `required`,
+/// `collection`, `values`, `pattern` and `default` where declared) and
+/// `mappings` (per declared field mapping its `format`, `slot` and wire name
+/// `wire`). A type that resolves to a class of the vocabulary also carries
+/// `class` (the declared class name), `model` (the module that declares it)
+/// and `abstract`; a type that resolves to no class carries those fields
+/// absent and an empty `slots` list.
+pub fn describe(vocabulary: &Vocabulary, type_value: &str) -> Json {
+    let class = vocabulary.class(type_value);
+    let mut slots = Vec::new();
+    let mut slot_details = JsonMap::new();
+    let mut mappings = Vec::new();
+    if let Some(class) = class {
+        for (name, slot) in &class.slots {
+            slots.push(Json::String(name.clone()));
+            slot_details.insert(name.clone(), slot_detail(slot));
+        }
+        for mapping in &class.field_mappings {
+            let mut entry = JsonMap::new();
+            entry.insert(
+                "format".to_string(),
+                mapping
+                    .format
+                    .clone()
+                    .map(Json::String)
+                    .unwrap_or(Json::Null),
+            );
+            entry.insert("slot".to_string(), Json::String(mapping.slot.clone()));
+            entry.insert("wire".to_string(), Json::String(mapping.wire_name.clone()));
+            mappings.push(Json::Object(entry));
+        }
+    }
+    let prefix = format!("{type_value}.");
+    let mut subtypes = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for found in vocabulary.type_values() {
+        if (found.starts_with(&prefix)
+            || (found != type_value && vocabulary.is_subtype(&found, type_value)))
+            && seen.insert(found.clone())
+        {
+            subtypes.push(Json::String(found));
+        }
+    }
+    let mut description = JsonMap::new();
+    description.insert("type".to_string(), Json::String(type_value.to_string()));
+    description.insert("slots".to_string(), Json::Array(slots));
+    description.insert("subtypes".to_string(), Json::Array(subtypes));
+    description.insert("slot-details".to_string(), Json::Object(slot_details));
+    description.insert("mappings".to_string(), Json::Array(mappings));
+    if let Some(class) = class {
+        description.insert("class".to_string(), Json::String(class.name.clone()));
+        if let Some((module, _)) = class.type_value.split_once('.') {
+            description.insert("model".to_string(), Json::String(module.to_string()));
+        }
+        description.insert("abstract".to_string(), Json::Bool(class.is_abstract));
+    }
+    Json::Object(description)
+}
+
+/// The detail entry of one slot in a model description: its declared type,
+/// whether it is required and a collection, its permitted values, pattern and
+/// default where the model declares them.
+fn slot_detail(slot: &SlotSchema) -> Json {
+    let mut detail = JsonMap::new();
+    if let Some(type_name) = &slot.type_name {
+        detail.insert("type".to_string(), Json::String(type_name.clone()));
+    }
+    detail.insert("required".to_string(), Json::Bool(slot.required));
+    detail.insert("collection".to_string(), Json::Bool(slot.collection));
+    if !slot.values.is_empty() {
+        detail.insert(
+            "values".to_string(),
+            Json::Array(slot.values.iter().cloned().map(Json::String).collect()),
+        );
+    }
+    if let Some(pattern) = &slot.pattern {
+        detail.insert("pattern".to_string(), Json::String(pattern.clone()));
+    }
+    if let Some(default) = &slot.default {
+        detail.insert("default".to_string(), value_to_json(default));
+    }
+    Json::Object(detail)
+}
+
 /// The JSON Schema (draft 2020-12) of the class a type value resolves to in
 /// the vocabulary, or `None` where the vocabulary declares no such class.
 ///
@@ -102,7 +193,13 @@ fn json_type_name(type_name: Option<&str>) -> &'static str {
     }
 }
 
-fn value_to_json(value: &Value) -> Json {
+/// A model value as a JSON value: the projection the model descriptions and
+/// their JSON Schema use for declared defaults and other literal values.
+///
+/// Text, number, boolean, nil, localized values, lists, maps, references and
+/// expressions keep the shapes the rest of the engine writes; a quantity is
+/// its rendered text and a node its slots object.
+pub fn value_to_json(value: &Value) -> Json {
     match value {
         Value::Text(text) => Json::String(text.clone()),
         Value::Number(number) => serde_json::Number::from_f64(*number)
@@ -245,6 +342,66 @@ models M {
             Some(&serde_json::json!({"type": "string"}))
         );
         assert!(json_schema(&document.vocabulary, "m.nosuch").is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_class_description_carries_slots_details_mappings_and_class() {
+        let (dir, document) = temp_document("use m from \"models/m.lml\"\n");
+        let description = describe(&document.vocabulary, "m.requirement");
+        assert_eq!(
+            description.get("type").and_then(Json::as_str),
+            Some("m.requirement")
+        );
+        assert_eq!(
+            description.get("class").and_then(Json::as_str),
+            Some("Requirement")
+        );
+        assert_eq!(description.get("model").and_then(Json::as_str), Some("m"));
+        assert_eq!(description.get("abstract"), Some(&Json::Bool(false)));
+        let slots = description
+            .get("slots")
+            .and_then(Json::as_array)
+            .expect("the description lists the slots");
+        assert!(slots.contains(&Json::String("statement".to_string())));
+        let details = description
+            .get("slot-details")
+            .and_then(Json::as_object)
+            .expect("the description carries slot details");
+        assert_eq!(
+            details.get("statement"),
+            Some(&serde_json::json!({
+                "type": "String",
+                "required": true,
+                "collection": false
+            }))
+        );
+        assert_eq!(
+            details.get("kind"),
+            Some(&serde_json::json!({
+                "type": "String",
+                "required": false,
+                "collection": false,
+                "values": ["general", "special"]
+            }))
+        );
+        let mappings = description
+            .get("mappings")
+            .and_then(Json::as_array)
+            .expect("the description carries mappings");
+        assert_eq!(mappings.len(), 1);
+        assert_eq!(
+            mappings[0].get("slot").and_then(Json::as_str),
+            Some("statement")
+        );
+        assert_eq!(
+            mappings[0].get("wire").and_then(Json::as_str),
+            Some("statement")
+        );
+        let unknown = describe(&document.vocabulary, "m.nosuch");
+        assert!(unknown.get("class").is_none());
+        assert_eq!(unknown.get("slots"), Some(&serde_json::json!([])));
+        assert_eq!(unknown.get("subtypes"), Some(&serde_json::json!([])));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

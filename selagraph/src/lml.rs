@@ -164,6 +164,13 @@ pub struct Cardinality {
 }
 
 impl Vocabulary {
+    /// The vocabulary of the built-in modules the engine ships with a model
+    /// schema (the `rice` module): the classes available to a document that
+    /// imports no model file.
+    pub fn builtin() -> Self {
+        crate::modules::ModuleLibrary::builtin().vocabulary()
+    }
+
     /// Whether the vocabulary holds no module.
     pub fn is_empty(&self) -> bool {
         self.modules.is_empty()
