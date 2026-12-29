@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Run the suite from an in-memory file map
+- Superclass chains, views as default projection, block parameters
+
+### Added
+
 - This.path, backrefs, budgets and recursive rules ([#35](https://github.com/selagraph/selagraph-rs/pull/35))
 - Selagraph_fmt and selagraph_test; CLI check, evaluate, materialize, fmt ([#34](https://github.com/selagraph/selagraph-rs/pull/34))
 - Make the conformance suite pass (23/23) ([#32](https://github.com/selagraph/selagraph-rs/pull/32))
