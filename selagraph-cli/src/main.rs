@@ -5,11 +5,16 @@
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
 //! line is one more consumer of it. `test` runs the conformance suite of
-//! Selagraph R8; the other verbs are tracked in selagraph/selagraph#15, and
-//! until a verb lands, the verb says so and exits with status 2.
+//! Selagraph R8; `check`, `fmt`, `evaluate` and `materialize` are the document
+//! verbs; `render` and `lsp` are tracked in selagraph/selagraph#15 and say so
+//! and exit with status 2.
 
-use std::path::Path;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use selagraph::core::{Diagnostic, Document};
 
 /// The verbs of the toolchain.
 const VERBS: &[&str] = &[
@@ -29,14 +34,287 @@ fn main() -> ExitCode {
             println!("selagraph {}", env!("CARGO_PKG_VERSION"));
             ExitCode::from(0)
         }
+        Some("--help") | Some("-h") | None => {
+            print_help();
+            ExitCode::from(0)
+        }
         Some("test") => run_test(&args[1..]),
+        Some("check") => run_check(&args[1..]),
+        Some("fmt") => run_fmt(&args[1..]),
+        Some("evaluate") => run_evaluate(&args[1..]),
+        Some("materialize") => run_materialize(&args[1..]),
+        Some("render") => not_implemented(
+            "render",
+            "the presentation targets are delegated to the hub (Extension 3)",
+        ),
+        Some("lsp") => not_implemented("lsp", "tracked in selagraph/selagraph#15"),
         Some(verb) if VERBS.contains(&verb) => {
-            eprintln!("selagraph {verb}: not implemented yet — tracked in selagraph/selagraph#15");
-            ExitCode::from(2)
+            not_implemented(verb, "tracked in selagraph/selagraph#15")
         }
         _ => {
             print_help();
             ExitCode::from(0)
+        }
+    }
+}
+
+/// Read and parse a document, resolving its model imports relative to its
+/// directory.
+fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
+    match fs::read_to_string(path) {
+        Err(error) => Err(vec![Diagnostic {
+            code: "SG-IO-001".to_string(),
+            path: path.display().to_string(),
+            slot: None,
+            value: None,
+            message: error.to_string(),
+        }]),
+        Ok(source) => match selagraph::parser::parse_with_base(&source, path.parent()) {
+            Ok(document) => Ok((source, document)),
+            Err(diagnostics) => Err(diagnostics),
+        },
+    }
+}
+
+fn format_diagnostic(file: &Path, diagnostic: &Diagnostic) -> String {
+    format!(
+        "{}: {}: {}",
+        file.display(),
+        diagnostic.code,
+        diagnostic.message
+    )
+}
+
+fn print_errors(file: &Path, diagnostics: &[Diagnostic]) {
+    for diagnostic in diagnostics {
+        eprintln!("{}", format_diagnostic(file, diagnostic));
+    }
+}
+
+/// Check documents against their loaded models and assertions:
+/// `selagraph check <file...>`.
+///
+/// Every diagnostic is printed with its stable code; the exit status is 0 when
+/// every document is clean and 1 when any diagnostic is reported.
+fn run_check(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        return usage("selagraph check <file...>");
+    }
+    let mut failed = false;
+    for argument in args {
+        let path = Path::new(argument);
+        match load(path) {
+            Err(diagnostics) => {
+                for diagnostic in &diagnostics {
+                    println!("{}", format_diagnostic(path, diagnostic));
+                }
+                failed = true;
+            }
+            Ok((_, document)) => {
+                if let Err(diagnostics) = selagraph::eval::evaluate(&document) {
+                    for diagnostic in &diagnostics {
+                        println!("{}", format_diagnostic(path, diagnostic));
+                    }
+                    failed = true;
+                }
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
+}
+
+/// Format documents in their canonical form: `selagraph fmt <file>` prints
+/// the canonical text; `selagraph fmt --check <file...>` verifies it and exits
+/// 1 when the formatted text differs.
+fn run_fmt(args: &[String]) -> ExitCode {
+    let mut check = false;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for argument in args {
+        if argument == "--check" {
+            check = true;
+        } else if argument.starts_with("--") {
+            return usage("selagraph fmt [--check] <file...>");
+        } else {
+            paths.push(PathBuf::from(argument));
+        }
+    }
+    if paths.is_empty() {
+        return usage("selagraph fmt [--check] <file...>");
+    }
+    if !check && paths.len() != 1 {
+        return usage("selagraph fmt <file> (use --check to verify several)");
+    }
+    let mut failed = false;
+    let files = if check {
+        collect_documents(&paths, &mut failed)
+    } else {
+        paths
+    };
+    let mut stdout = std::io::stdout();
+    for path in files {
+        let source = match fs::read_to_string(&path) {
+            Ok(source) => source,
+            Err(error) => {
+                eprintln!("{}: {error}", path.display());
+                failed = true;
+                continue;
+            }
+        };
+        match selagraph::fmt::format_with_base(&source, path.parent()) {
+            Err(diagnostics) => {
+                print_errors(&path, &diagnostics);
+                failed = true;
+            }
+            Ok(formatted) => {
+                if check {
+                    if formatted != source {
+                        println!("{}: not formatted", path.display());
+                        failed = true;
+                    }
+                } else if let Err(error) = stdout.write_all(formatted.as_bytes()) {
+                    eprintln!("selagraph fmt: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::from(0)
+    }
+}
+
+/// Collect the `.sel` documents of the paths, descending into directories.
+fn collect_documents(paths: &[PathBuf], failed: &mut bool) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_documents_in(path, &mut files, failed);
+        } else {
+            files.push(path.clone());
+        }
+    }
+    files.sort();
+    files
+}
+
+fn collect_documents_in(directory: &Path, out: &mut Vec<PathBuf>, failed: &mut bool) {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            eprintln!("{}: {error}", directory.display());
+            *failed = true;
+            return;
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            collect_documents_in(&path, out, failed);
+        } else if path.extension().is_some_and(|extension| extension == "sel") {
+            out.push(path);
+        }
+    }
+}
+
+/// Evaluate a document and print its evaluated graph JSON:
+/// `selagraph evaluate <file>`.
+fn run_evaluate(args: &[String]) -> ExitCode {
+    if args.len() != 1 {
+        return usage("selagraph evaluate <file>");
+    }
+    let path = Path::new(&args[0]);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => {
+            println!("{}", selagraph::projections::to_json(&evaluated));
+            ExitCode::from(0)
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Materialize a document through a projection target:
+/// `selagraph materialize <file> --to <target>` (or `<file> <target>`).
+fn run_materialize(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph materialize <file> --to <target>";
+    let mut file: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--to" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            target = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--to=") {
+            target = Some(value.to_string());
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else if file.is_none() {
+            file = Some(argument.to_string());
+            index += 1;
+        } else if target.is_none() {
+            target = Some(argument.to_string());
+            index += 1;
+        } else {
+            return usage(USAGE);
+        }
+    }
+    let (Some(file), Some(target)) = (file, target) else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    match selagraph::projections::project(&evaluated, &target) {
+        Ok(bytes) => {
+            let mut stdout = std::io::stdout();
+            if let Err(error) = stdout.write_all(&bytes) {
+                eprintln!("selagraph materialize: {error}");
+                return ExitCode::from(1);
+            }
+            if !bytes.ends_with(b"\n") {
+                let _ = stdout.write_all(b"\n");
+            }
+            ExitCode::from(0)
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
         }
     }
 }
@@ -53,7 +331,7 @@ fn run_test(args: &[String]) -> ExitCode {
         let argument = args[index].as_str();
         if argument == "--conformance" {
             let Some(value) = args.get(index + 1) else {
-                return usage_error();
+                return usage("selagraph test --conformance <dir>");
             };
             directory = Some(value.clone());
             index += 2;
@@ -61,16 +339,16 @@ fn run_test(args: &[String]) -> ExitCode {
             directory = Some(value.to_string());
             index += 1;
         } else {
-            return usage_error();
+            return usage("selagraph test --conformance <dir>");
         }
     }
     let Some(directory) = directory else {
-        return usage_error();
+        return usage("selagraph test --conformance <dir>");
     };
     let path = Path::new(&directory);
     if !path.is_dir() {
         eprintln!("selagraph test: no conformance directory at `{directory}`");
-        return usage_error();
+        return usage("selagraph test --conformance <dir>");
     }
     match selagraph::conformance::run_suite(path) {
         Ok(report) => {
@@ -92,8 +370,13 @@ fn run_test(args: &[String]) -> ExitCode {
     }
 }
 
-fn usage_error() -> ExitCode {
-    eprintln!("usage: selagraph test --conformance <dir>");
+fn usage(message: &str) -> ExitCode {
+    eprintln!("usage: {message}");
+    ExitCode::from(2)
+}
+
+fn not_implemented(verb: &str, reason: &str) -> ExitCode {
+    eprintln!("selagraph {verb}: not implemented yet — {reason}");
     ExitCode::from(2)
 }
 
@@ -106,13 +389,15 @@ fn print_help() {
     println!("Usage: selagraph <verb> [args]");
     println!();
     println!("Verbs:");
-    println!("  check        validate documents against their loaded models");
-    println!("  fmt          write a document in its canonical form (--check to verify)");
-    println!("  evaluate     evaluate a document and print its graph");
-    println!("  materialize  project a document through a model's mappings (--to json|yaml|xml)");
-    println!("  render       render a document to a target (--target html|pdf)");
-    println!("  test         run the conformance suite (--conformance <dir>)");
-    println!("  lsp          run the language server over stdin and stdout");
+    println!("  check <file...>              validate documents against their loaded models");
+    println!(
+        "  fmt [--check] <file...>      write a document in its canonical form (--check to verify)"
+    );
+    println!("  evaluate <file>              evaluate a document and print its graph");
+    println!("  materialize <file> --to <target>  project a document through a model's mappings");
+    println!("  render <file...>             render a document to a target (not implemented yet)");
+    println!("  test --conformance <dir>     run the conformance suite");
+    println!("  lsp                          run the language server over stdin and stdout");
     println!();
     println!("Specification: https://www.selagraph.org/docs/");
 }
