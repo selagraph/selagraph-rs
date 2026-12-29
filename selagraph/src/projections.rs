@@ -66,6 +66,57 @@
 //! Views are applied by [`project`]; the `to_*` serializers write the graph
 //! as given.
 //!
+//! # Numbering, cross-references and the table of contents
+//!
+//! The presentation targets — `html`, `pdf`, `svg` and `text` — honour the
+//! document's `output` directive (selagraph/selagraph#70):
+//!
+//! ```text
+//! document {
+//!   output {
+//!     numbering { sections: true, figures: true, tables: true, formulas: true }
+//!   }
+//!   toc: true
+//! }
+//! ```
+//!
+//! One numbering pass runs over the graph in document order before rendering,
+//! so a cross-reference and its target always agree and the numbers are the
+//! same whichever target is produced. Sections number by depth (`1`, `1.2`,
+//! `1.2.3`), and figures, tables and formulas number in graph order. A
+//! `numbering` declaration enables numbering; every field it omits defaults to
+//! `true`. A document without a `numbering` directive is not numbered and
+//! keeps its structural output.
+//!
+//! A cross-reference — `{ xref(#id) }`, a reference `{ #id }` in content, or
+//! a `Value::Reference` slot — resolves to the target's label (`Clause 5.2`,
+//! `Table 2`, `Figure 3`, `Formula 1`), or to the target's title when the
+//! reference names a slot (`#id.title`). The `xref` builtin also takes
+//! `locality:` and `style: short` options. HTML writes a cross-reference as a
+//! link to the target's anchor; `text`, `pdf` and `svg` write the label.
+//!
+//! `toc: true` — on the `document` group, on the `output` directive or on a
+//! target's own directive (`output { html { toc: false } }`) — emits a table
+//! of contents at the start of the `html` projection (a `<nav class="toc">`
+//! nested list linking the sections), the `text` projection and the paged
+//! `pdf`/`svg` projections (the numbered section titles).
+//!
+//! # HTML themes and syntax highlighting
+//!
+//! [`to_html_with_options`] takes [`HtmlOptions`]: a [`Theme`] (`default`,
+//! `light`, `dark`, `print`) whose built-in stylesheet is embedded in a
+//! `<style>` element, and whether `code`/`pseudocode` blocks are syntax
+//! highlighted into escaped `<span class="tok-…">` tokens by their `surface`
+//! (`ruby`, `python`, `javascript`, `rust`, `json`, `yaml`, `sh`, `sel`). The
+//! default theme embeds no stylesheet and code renders plain escaped, keeping
+//! the structural output; the styled themes carry typography, bordered
+//! tables, code blocks, admonitions, figures, formula markers, cross-references
+//! and the table of contents, are responsive and print-friendly, and bind
+//! their dark palette to `prefers-color-scheme: dark`. A surface with no
+//! highlighter renders plain escaped code. The document's
+//! `output { html { theme: dark, highlight: true } }` directive sets the
+//! baseline; an explicit non-default option overrides it.
+//!
 //! # Determinism, escaping and lossiness
 //!
 //! Every projection is a pure function of the graph, the target and the
@@ -96,6 +147,40 @@ use crate::lml::{
 use serde_json::{Map as JsonMap, Value as Json};
 
 pub use crate::canonical::canonical;
+pub use theme::Theme;
+
+mod highlight;
+mod numbering;
+mod theme;
+
+/// Options of the HTML projection (selagraph/selagraph#72).
+///
+/// The default options keep the structural output: no stylesheet and plain
+/// escaped code. A document's `output { html { theme: … highlight: … } }`
+/// directive supplies the baseline; an explicit non-default option overrides
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HtmlOptions {
+    /// The stylesheet embedded in `<head>`. [`Theme::Default`] embeds none.
+    pub theme: Theme,
+    /// Whether `code` and `pseudocode` nodes are syntax highlighted into
+    /// `tok-*` spans by their `surface`.
+    pub highlight: bool,
+}
+
+impl From<&HtmlOptions> for HtmlOptions {
+    fn from(options: &HtmlOptions) -> Self {
+        *options
+    }
+}
+
+/// The options of [`project_with_options`]: the per-target options of the
+/// projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProjectOptions {
+    /// The options of the `html` target.
+    pub html: HtmlOptions,
+}
 
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
@@ -119,6 +204,22 @@ const DEFAULT_NAMESPACE_BASE: &str = "https://www.selagraph.org/ns/";
 /// `text`, see the module documentation) the projection is lossy in the
 /// documented way; [`loss_report`] names the loss.
 pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    project_with_options(document, target, &ProjectOptions::default())
+}
+
+/// Project a document to a target with explicit projection options.
+///
+/// As [`project`], with the options of each target: the HTML theme and syntax
+/// highlighting ([`HtmlOptions`]). A document's `output` directives provide
+/// the baseline options; an explicit non-default option overrides them.
+/// Numbering, cross-references and the table of contents are read from the
+/// document's `output` directive for every presentation target, so they are
+/// the same whichever target is produced.
+pub fn project_with_options(
+    document: &Document,
+    target: &str,
+    options: &ProjectOptions,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
     if !TARGETS.contains(&target) {
         return Err(unknown_target(document, target));
     }
@@ -130,12 +231,24 @@ pub fn project(document: &Document, target: &str) -> Result<Vec<u8>, Vec<Diagnos
         "csv" => to_csv(&projected).into_bytes(),
         "text" => to_text(&projected).into_bytes(),
         "jsonld" => to_jsonld(&projected).into_bytes(),
-        "html" => to_html(&projected).into_bytes(),
+        "html" => to_html_with_options(&projected, options.html).into_bytes(),
         "pdf" => to_pdf(&projected),
         "svg" => to_svg(&projected).into_bytes(),
         _ => unreachable!("the target was checked against TARGETS"),
     };
     Ok(output)
+}
+
+/// The placeholder value a cross-reference (`{ xref(#id) }` or a reference
+/// `#id` in content) evaluates to; the presentation projections resolve it
+/// with the numbering pass (selagraph/selagraph#70).
+pub(crate) fn xref_value(
+    target: &str,
+    slot: Option<&str>,
+    locality: Option<&str>,
+    style: Option<&str>,
+) -> Value {
+    numbering::xref_value(target, slot, locality, style)
 }
 
 /// A projection named by a view or an output directive: a template the
@@ -563,17 +676,32 @@ pub fn to_csv(document: &Document) -> String {
 
 /// Flatten a document's graph to a text report.
 ///
-/// Every node is an indented block: `node <type>`, then `id` and `locale`
-/// where present, `slots:` with one `name: value` line per slot, and
-/// `content:` with one indented value per content item (`text: …`,
-/// `number: …`, `boolean: …`, `nil`, `localized:` with `locale: text` lines,
-/// `list:`, `map:`, `reference: #…`, `expression: = …`, or a nested node
-/// block). Text values are written as-is; the text target has no syntax to
-/// escape. Flattening is lossy: a compound slot value is written inline as
+/// Every node is an indented block: `node <type>`, then `id`, `locale` and
+/// `number` (where the node is numbered) present, `slots:` with one
+/// `name: value` line per slot, and `content:` with one indented value per
+/// content item (`text: …`, `number: …`, `boolean: …`, `nil`, `localized:`
+/// with `locale: text` lines, `list:`, `map:`, `reference: …` — the reference
+/// label when it resolves, `#id` otherwise — `expression: = …`, or a nested
+/// node block). Text values are written as-is; the text target has no syntax
+/// to escape. Where the document's `output` directive sets `toc: true`, a
+/// `table of contents:` block listing the (numbered) section titles starts
+/// the output. Flattening is lossy: a compound slot value is written inline as
 /// its compact JSON form.
 pub fn to_text(document: &Document) -> String {
+    let presentation = numbering::presentation(document, "text");
+    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let mut out = String::new();
-    write_text_node(&mut out, &document.root, 0);
+    if presentation.toc && !numbering.toc().is_empty() {
+        out.push_str("table of contents:\n");
+        for entry in numbering.toc() {
+            out.push_str(&format!(
+                "{}{}\n",
+                "  ".repeat(entry.level + 1),
+                entry.label
+            ));
+        }
+    }
+    write_text_node(&mut out, &document.root, 0, &numbering);
     out
 }
 
@@ -941,7 +1069,7 @@ fn csv_field(text: &str) -> String {
 
 // --- text -------------------------------------------------------------------
 
-fn write_text_node(out: &mut String, node: &Node, indent: usize) {
+fn write_text_node(out: &mut String, node: &Node, indent: usize, numbering: &numbering::Numbering) {
     let pad = "  ".repeat(indent);
     out.push_str(&format!("{pad}node {}\n", node.type_value));
     if let Some(id) = &node.id {
@@ -949,6 +1077,9 @@ fn write_text_node(out: &mut String, node: &Node, indent: usize) {
     }
     if let Some(locale) = &node.locale {
         out.push_str(&format!("{pad}  locale: {locale}\n"));
+    }
+    if let Some(number) = numbering.number(node) {
+        out.push_str(&format!("{pad}  number: {number}\n"));
     }
     if !node.slots.is_empty() {
         out.push_str(&format!("{pad}  slots:\n"));
@@ -959,15 +1090,23 @@ fn write_text_node(out: &mut String, node: &Node, indent: usize) {
     if !node.content.is_empty() {
         out.push_str(&format!("{pad}  content:\n"));
         for value in &node.content {
-            write_text_value(out, value, indent + 2);
+            write_text_value(out, value, indent + 2, numbering);
         }
     }
 }
 
-fn write_text_value(out: &mut String, value: &Value, indent: usize) {
+fn write_text_value(
+    out: &mut String,
+    value: &Value,
+    indent: usize,
+    numbering: &numbering::Numbering,
+) {
     let pad = "  ".repeat(indent);
     match value {
-        Value::Text(text) => out.push_str(&format!("{pad}text: {text}\n")),
+        Value::Text(text) => {
+            let resolved = numbering::resolve_inline_text(text, numbering);
+            out.push_str(&format!("{pad}text: {resolved}\n"));
+        }
         Value::Number(number) => {
             out.push_str(&format!("{pad}number: {}\n", number_text(*number)));
         }
@@ -985,7 +1124,7 @@ fn write_text_value(out: &mut String, value: &Value, indent: usize) {
         Value::List(items) => {
             out.push_str(&format!("{pad}list:\n"));
             for item in items {
-                write_text_value(out, item, indent + 1);
+                write_text_value(out, item, indent + 1, numbering);
             }
         }
         Value::Map(map) => {
@@ -994,9 +1133,20 @@ fn write_text_value(out: &mut String, value: &Value, indent: usize) {
                 out.push_str(&format!("{pad}  {key}: {}\n", value_inline(value)));
             }
         }
-        Value::Reference(id) => out.push_str(&format!("{pad}reference: #{id}\n")),
+        Value::Reference(reference) => {
+            let label = numbering.reference_label(reference, None, None, None);
+            out.push_str(&format!("{pad}reference: {label}\n"));
+        }
         Value::Expression(text) => out.push_str(&format!("{pad}expression: = {text}\n")),
-        Value::Node(node) => write_text_node(out, node, indent),
+        Value::Node(node) => {
+            if let Some(xref) = numbering::xref_parts(node) {
+                let label =
+                    numbering.reference_label(xref.target, xref.slot, xref.locality, xref.style);
+                out.push_str(&format!("{pad}reference: {label}\n"));
+            } else {
+                write_text_node(out, node, indent, numbering);
+            }
+        }
     }
 }
 
@@ -1163,21 +1313,120 @@ fn jsonld_type(type_value: &str, prefixes: &BTreeMap<String, String>) -> String 
 /// * a text content value is a `<p>`, a list a `<ul>`, a map a `<dl>`, and a
 ///   localized value one `<span lang="…">` per locale.
 ///
+/// * the document's `output` directive enables numbering
+///   (`numbering { sections: true, … }`), resolved cross-references and a
+///   table of contents (`toc: true`): numbered sections, tables, figures and
+///   formulas carry a `data-number` attribute and a number in their heading,
+///   caption or formula marker, a cross-reference is a link labelled with
+///   the target's number (`Clause 5.2`, `Table 2`, `Figure 3`), and a
+///   `<nav class="toc">` nested list links the sections at the start of the
+///   body (selagraph/selagraph#70);
+/// * a theme other than [`Theme::Default`] embeds its stylesheet in a
+///   `<style>` element in `<head>`; `highlight: true` tokenizes `code` and
+///   `pseudocode` blocks into escaped `<span class="tok-…">` spans by their
+///   `surface` (selagraph/selagraph#72).
+///
 /// Every text and attribute value is escaped (`&`, `<`, `>`, `"`), so the
 /// projection does not depend on the document to escape for it. The output is
 /// deterministic.
 pub fn to_html(document: &Document) -> String {
+    to_html_with_options(document, HtmlOptions::default())
+}
+
+/// Project a document's graph to HTML with explicit options: the embedded
+/// stylesheet [`Theme`] and syntax highlighting of code blocks.
+///
+/// The document's `output { html { theme: … highlight: … } }` directive
+/// supplies the baseline; an explicit non-default option overrides it. The
+/// rest of the projection is [`to_html`]: numbering, cross-references and the
+/// table of contents come from the document's `output` directive.
+pub fn to_html_with_options(document: &Document, options: impl Into<HtmlOptions>) -> String {
+    let options = options.into();
+    let presentation = numbering::presentation(document, "html");
+    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
+    let effective = effective_html_options(document, &options);
+    let render = HtmlRender {
+        numbering: &numbering,
+        highlight: effective.highlight,
+    };
     let mut out = String::from("<!DOCTYPE html>\n");
     out.push_str("<html");
     if let Some(locale) = &document.root.locale {
         out.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
     }
-    out.push_str(">\n<head>\n<meta charset=\"utf-8\">\n<title>");
+    out.push_str(">\n<head>\n<meta charset=\"utf-8\">\n");
+    if let Some(css) = effective.theme.css() {
+        out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+        out.push_str("<style>\n");
+        out.push_str(&css);
+        if !css.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str("</style>\n");
+    }
+    out.push_str("<title>");
     out.push_str(&html_escape(&document_title(&document.root)));
     out.push_str("</title>\n</head>\n<body>\n");
-    write_html_node(&mut out, &document.root, 0);
+    if presentation.toc && !numbering.toc().is_empty() {
+        render.write_html_toc(&mut out);
+    }
+    render.write_html_node(&mut out, &document.root, 0);
     out.push_str("</body>\n</html>\n");
     out
+}
+
+/// The options HTML is rendered with: the document's `output { html { … } }`
+/// directive, overridden by the explicit non-default options.
+fn effective_html_options(document: &Document, options: &HtmlOptions) -> HtmlOptions {
+    let (directive_theme, directive_highlight) = numbering::html_directive(document);
+    HtmlOptions {
+        theme: if options.theme != Theme::Default {
+            options.theme
+        } else {
+            directive_theme.unwrap_or(Theme::Default)
+        },
+        highlight: options.highlight || directive_highlight.unwrap_or(false),
+    }
+}
+
+/// The HTML writer's state: the numbering pass, explicitly computed before
+/// rendering, and whether code blocks are highlighted.
+struct HtmlRender<'a> {
+    numbering: &'a numbering::Numbering,
+    highlight: bool,
+}
+
+struct TocNode<'a> {
+    entry: &'a numbering::TocEntry,
+    children: Vec<TocNode<'a>>,
+}
+
+/// The nesting tree of the table-of-contents entries: each entry is a child
+/// of the nearest preceding entry one level shallower.
+fn toc_tree(entries: &[numbering::TocEntry]) -> Vec<TocNode<'_>> {
+    let mut roots: Vec<TocNode<'_>> = Vec::new();
+    let mut stack: Vec<TocNode<'_>> = Vec::new();
+    for entry in entries {
+        let level = entry.level.min(stack.len());
+        while stack.len() > level {
+            let done = stack.pop().expect("the stack is non-empty");
+            match stack.last_mut() {
+                Some(parent) => parent.children.push(done),
+                None => roots.push(done),
+            }
+        }
+        stack.push(TocNode {
+            entry,
+            children: Vec::new(),
+        });
+    }
+    while let Some(done) = stack.pop() {
+        match stack.last_mut() {
+            Some(parent) => parent.children.push(done),
+            None => roots.push(done),
+        }
+    }
+    roots
 }
 
 fn document_title(root: &Node) -> String {
@@ -1224,38 +1473,97 @@ fn type_segment(type_value: &str) -> &str {
     type_value.rsplit('.').next().unwrap_or(type_value)
 }
 
-fn html_attrs(node: &Node) -> String {
-    let mut attrs = format!(" data-type=\"{}\"", html_escape(&node.type_value));
-    if let Some(id) = &node.id {
-        attrs.push_str(&format!(" id=\"{}\"", html_escape(id)));
+impl<'a> HtmlRender<'a> {
+    fn html_attrs(&self, node: &Node) -> String {
+        let mut attrs = format!(" data-type=\"{}\"", html_escape(&node.type_value));
+        if let Some(id) = &node.id {
+            attrs.push_str(&format!(" id=\"{}\"", html_escape(id)));
+        }
+        if let Some(locale) = &node.locale {
+            attrs.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
+        }
+        if let Some(number) = self.numbering.number(node) {
+            attrs.push_str(&format!(" data-number=\"{}\"", html_escape(number)));
+        }
+        attrs
     }
-    if let Some(locale) = &node.locale {
-        attrs.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
-    }
-    attrs
-}
 
-fn write_html_node(out: &mut String, node: &Node, indent: usize) {
-    let kind = type_segment(&node.type_value);
-    if kind == "raw" {
-        write_html_raw(out, node);
-    } else if node.slots.contains_key("depth") {
-        write_html_section(out, node, indent);
-    } else if kind == "table"
-        || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
-    {
-        write_html_table(out, node, indent);
-    } else if kind == "list" {
-        write_html_list(out, node, indent);
-    } else if is_code_kind(kind) {
-        write_html_code(out, node, indent);
-    } else if is_admonition_kind(kind) {
-        write_html_admonition(out, node, indent);
-    } else if kind == "figure" {
-        write_html_figure(out, node, indent);
-    } else {
-        let tag = if kind == "document" { "article" } else { "div" };
-        write_html_generic(out, node, indent, tag);
+    fn write_html_node(&self, out: &mut String, node: &Node, indent: usize) {
+        let kind = type_segment(&node.type_value);
+        if kind == "raw" {
+            write_html_raw(out, node);
+        } else if kind == "xref" {
+            self.write_html_xref(out, node, indent);
+        } else if node.slots.contains_key("depth") {
+            self.write_html_section(out, node, indent);
+        } else if kind == "table"
+            || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
+        {
+            self.write_html_table(out, node, indent);
+        } else if kind == "list" {
+            self.write_html_list(out, node, indent);
+        } else if is_code_kind(kind) {
+            self.write_html_code(out, node, indent);
+        } else if is_admonition_kind(kind) {
+            self.write_html_admonition(out, node, indent);
+        } else if kind == "figure" {
+            self.write_html_figure(out, node, indent);
+        } else if kind == "formula" {
+            self.write_html_formula(out, node, indent);
+        } else {
+            let tag = if kind == "document" { "article" } else { "div" };
+            self.write_html_generic(out, node, indent, tag);
+        }
+    }
+
+    /// A cross-reference placeholder node: a link to the target labelled with
+    /// its resolved reference text.
+    fn write_html_xref(&self, out: &mut String, node: &Node, indent: usize) {
+        let Some(xref) = numbering::xref_parts(node) else {
+            return;
+        };
+        let label =
+            self.numbering
+                .reference_label(xref.target, xref.slot, xref.locality, xref.style);
+        let pad = "  ".repeat(indent);
+        out.push_str(&format!(
+            "{pad}<a class=\"xref\" href=\"#{}\">{}</a>\n",
+            html_escape(xref.target),
+            html_escape(&label)
+        ));
+    }
+
+    /// The table of contents at the start of the body: a `<nav>` holding a
+    /// nested `<ol>` of links to the sections (selagraph/selagraph#70).
+    fn write_html_toc(&self, out: &mut String) {
+        let tree = toc_tree(self.numbering.toc());
+        out.push_str("<nav class=\"toc\" aria-label=\"Table of contents\">\n");
+        out.push_str("  <p class=\"toc-title\">Table of contents</p>\n");
+        self.write_html_toc_list(out, &tree, 1);
+        out.push_str("</nav>\n");
+    }
+
+    fn write_html_toc_list(&self, out: &mut String, nodes: &[TocNode<'_>], indent: usize) {
+        if nodes.is_empty() {
+            return;
+        }
+        let pad = "  ".repeat(indent);
+        out.push_str(&format!("{pad}<ol>\n"));
+        for node in nodes {
+            let label = html_escape(&node.entry.label);
+            let link = match &node.entry.id {
+                Some(id) => format!("<a href=\"#{}\">{label}</a>", html_escape(id)),
+                None => label,
+            };
+            if node.children.is_empty() {
+                out.push_str(&format!("{pad}  <li>{link}</li>\n"));
+            } else {
+                out.push_str(&format!("{pad}  <li>{link}\n"));
+                self.write_html_toc_list(out, &node.children, indent + 2);
+                out.push_str(&format!("{pad}  </li>\n"));
+            }
+        }
+        out.push_str(&format!("{pad}</ol>\n"));
     }
 }
 
@@ -1291,77 +1599,89 @@ fn section_heading_level(node: &Node) -> usize {
     }
 }
 
-fn write_html_section(out: &mut String, node: &Node, indent: usize) {
-    let pad = "  ".repeat(indent);
-    out.push_str(&format!("{pad}<section{}>\n", html_attrs(node)));
-    if let Some(Value::Text(title)) = node.slots.get("title") {
-        if !title.is_empty() {
+impl<'a> HtmlRender<'a> {
+    fn write_html_section(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        out.push_str(&format!("{pad}<section{}>\n", self.html_attrs(node)));
+        let title = match node.slots.get("title") {
+            Some(Value::Text(title)) => title.as_str(),
+            _ => "",
+        };
+        let number = self.numbering.number(node);
+        if !title.is_empty() || number.is_some() {
             let level = section_heading_level(node);
+            let text = self.numbering.heading_text(node, title);
             out.push_str(&format!(
                 "{pad}  <h{level}>{}</h{level}>\n",
-                html_escape(title)
+                html_escape(&text)
             ));
         }
+        self.write_html_slots(out, node, &["title", "depth"], indent + 1);
+        self.write_html_content(out, &node.content, indent + 1);
+        out.push_str(&format!("{pad}</section>\n"));
     }
-    write_html_slots(out, node, &["title", "depth"], indent + 1);
-    write_html_content(out, &node.content, indent + 1);
-    out.push_str(&format!("{pad}</section>\n"));
-}
 
-fn write_html_table(out: &mut String, node: &Node, indent: usize) {
-    let pad = "  ".repeat(indent);
-    let inner = "  ".repeat(indent + 1);
-    let cell = "  ".repeat(indent + 3);
-    out.push_str(&format!("{pad}<table{}>\n", html_attrs(node)));
-    if let Some(Value::Text(title)) = node.slots.get("title") {
-        if !title.is_empty() {
+    fn write_html_table(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let inner = "  ".repeat(indent + 1);
+        let cell = "  ".repeat(indent + 3);
+        out.push_str(&format!("{pad}<table{}>\n", self.html_attrs(node)));
+        let title = match node.slots.get("title") {
+            Some(Value::Text(title)) if !title.is_empty() => Some(title.as_str()),
+            _ => None,
+        };
+        let caption = match self.numbering.entry(node) {
+            Some(entry) if entry.number.is_some() => Some(entry.caption("Table", title)),
+            _ => title.map(str::to_string),
+        };
+        if let Some(caption) = caption {
             out.push_str(&format!(
                 "{inner}<caption>{}</caption>\n",
-                html_escape(title)
+                html_escape(&caption)
             ));
         }
-    }
-    let header_rows = match node.slots.get("header-rows") {
-        Some(Value::Number(number)) => number.max(0.0) as usize,
-        _ => 1,
-    };
-    let rows: Vec<Vec<String>> = node
-        .content
-        .iter()
-        .filter_map(|value| match value {
-            Value::Text(text) => Some(table_cells(text)),
-            _ => None,
-        })
-        .filter(|cells| !cells.is_empty())
-        .collect();
-    let header_count = header_rows.min(rows.len());
-    if header_count > 0 {
-        out.push_str(&format!("{inner}<thead>\n"));
-        for row in &rows[..header_count] {
-            out.push_str(&format!("{inner}  <tr>\n"));
-            for text in row {
-                out.push_str(&format!(
-                    "{cell}<th scope=\"col\">{}</th>\n",
-                    html_escape(text)
-                ));
+        let header_rows = match node.slots.get("header-rows") {
+            Some(Value::Number(number)) => number.max(0.0) as usize,
+            _ => 1,
+        };
+        let rows: Vec<Vec<String>> = node
+            .content
+            .iter()
+            .filter_map(|value| match value {
+                Value::Text(text) => Some(table_cells(text)),
+                _ => None,
+            })
+            .filter(|cells| !cells.is_empty())
+            .collect();
+        let header_count = header_rows.min(rows.len());
+        if header_count > 0 {
+            out.push_str(&format!("{inner}<thead>\n"));
+            for row in &rows[..header_count] {
+                out.push_str(&format!("{inner}  <tr>\n"));
+                for text in row {
+                    out.push_str(&format!(
+                        "{cell}<th scope=\"col\">{}</th>\n",
+                        html_escape(text)
+                    ));
+                }
+                out.push_str(&format!("{inner}  </tr>\n"));
             }
-            out.push_str(&format!("{inner}  </tr>\n"));
+            out.push_str(&format!("{inner}</thead>\n"));
         }
-        out.push_str(&format!("{inner}</thead>\n"));
-    }
-    if rows.len() > header_count {
-        out.push_str(&format!("{inner}<tbody>\n"));
-        for row in &rows[header_count..] {
-            out.push_str(&format!("{inner}  <tr>\n"));
-            for text in row {
-                out.push_str(&format!("{cell}<td>{}</td>\n", html_escape(text)));
+        if rows.len() > header_count {
+            out.push_str(&format!("{inner}<tbody>\n"));
+            for row in &rows[header_count..] {
+                out.push_str(&format!("{inner}  <tr>\n"));
+                for text in row {
+                    out.push_str(&format!("{cell}<td>{}</td>\n", html_escape(text)));
+                }
+                out.push_str(&format!("{inner}  </tr>\n"));
             }
-            out.push_str(&format!("{inner}  </tr>\n"));
+            out.push_str(&format!("{inner}</tbody>\n"));
         }
-        out.push_str(&format!("{inner}</tbody>\n"));
+        out.push_str(&format!("{pad}</table>\n"));
+        self.write_html_slots(out, node, &["title", "header-rows", "format"], indent);
     }
-    out.push_str(&format!("{pad}</table>\n"));
-    write_html_slots(out, node, &["title", "header-rows", "format"], indent);
 }
 
 /// The cells of a table row text: `|`-separated, trimmed, with the trailing
@@ -1377,25 +1697,27 @@ fn table_cells(text: &str) -> Vec<String> {
     cells
 }
 
-fn write_html_list(out: &mut String, node: &Node, indent: usize) {
-    let pad = "  ".repeat(indent);
-    let ordered = matches!(node.slots.get("ordered"), Some(Value::Boolean(true)));
-    let tag = if ordered { "ol" } else { "ul" };
-    out.push_str(&format!("{pad}<{tag}{}>\n", html_attrs(node)));
-    for value in &node.content {
-        match value {
-            Value::Node(child) => {
-                out.push_str(&format!("{pad}  <li>\n"));
-                write_html_node(out, child, indent + 2);
-                out.push_str(&format!("{pad}  </li>\n"));
-            }
-            other => {
-                out.push_str(&format!("{pad}  <li>{}</li>\n", html_value(other)));
+impl<'a> HtmlRender<'a> {
+    fn write_html_list(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let ordered = matches!(node.slots.get("ordered"), Some(Value::Boolean(true)));
+        let tag = if ordered { "ol" } else { "ul" };
+        out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node)));
+        for value in &node.content {
+            match value {
+                Value::Node(child) => {
+                    out.push_str(&format!("{pad}  <li>\n"));
+                    self.write_html_node(out, child, indent + 2);
+                    out.push_str(&format!("{pad}  </li>\n"));
+                }
+                other => {
+                    out.push_str(&format!("{pad}  <li>{}</li>\n", self.html_value(other)));
+                }
             }
         }
+        out.push_str(&format!("{pad}</{tag}>\n"));
+        self.write_html_slots(out, node, &["ordered"], indent);
     }
-    out.push_str(&format!("{pad}</{tag}>\n"));
-    write_html_slots(out, node, &["ordered"], indent);
 }
 
 fn is_code_kind(kind: &str) -> bool {
@@ -1405,28 +1727,38 @@ fn is_code_kind(kind: &str) -> bool {
     )
 }
 
-fn write_html_code(out: &mut String, node: &Node, indent: usize) {
-    let pad = "  ".repeat(indent);
-    let mut attrs = html_attrs(node);
-    for (key, value) in &node.slots {
-        attrs.push_str(&format!(
-            " data-{key}=\"{}\"",
-            html_escape(&value_inline(value))
-        ));
+impl<'a> HtmlRender<'a> {
+    fn write_html_code(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let mut attrs = self.html_attrs(node);
+        for (key, value) in &node.slots {
+            attrs.push_str(&format!(
+                " data-{key}=\"{}\"",
+                html_escape(&value_inline(value))
+            ));
+        }
+        let text = node
+            .content
+            .iter()
+            .filter_map(|value| match value {
+                Value::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let kind = type_segment(&node.type_value);
+        let inner = if self.highlight && matches!(kind, "code" | "pseudocode") {
+            match node.slots.get("surface") {
+                Some(Value::Text(surface)) => {
+                    highlight::highlight(&text, surface).unwrap_or_else(|| html_escape(&text))
+                }
+                _ => html_escape(&text),
+            }
+        } else {
+            html_escape(&text)
+        };
+        out.push_str(&format!("{pad}<pre{attrs}><code>{inner}</code></pre>\n"));
     }
-    let text = node
-        .content
-        .iter()
-        .filter_map(|value| match value {
-            Value::Text(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    out.push_str(&format!(
-        "{pad}<pre{attrs}><code>{}</code></pre>\n",
-        html_escape(&text)
-    ));
 }
 
 fn is_admonition_kind(kind: &str) -> bool {
@@ -1436,174 +1768,230 @@ fn is_admonition_kind(kind: &str) -> bool {
     )
 }
 
-fn write_html_admonition(out: &mut String, node: &Node, indent: usize) {
-    let pad = "  ".repeat(indent);
-    let kind = type_segment(&node.type_value);
-    out.push_str(&format!(
-        "{pad}<aside class=\"admonition {kind}\"{}>\n",
-        html_attrs(node)
-    ));
-    if let Some(Value::Text(title)) = node.slots.get("title") {
-        if !title.is_empty() {
-            out.push_str(&format!(
-                "{pad}  <p class=\"title\">{}</p>\n",
-                html_escape(title)
-            ));
+impl<'a> HtmlRender<'a> {
+    fn write_html_admonition(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let kind = type_segment(&node.type_value);
+        out.push_str(&format!(
+            "{pad}<aside class=\"admonition {kind}\"{}>\n",
+            self.html_attrs(node)
+        ));
+        if let Some(Value::Text(title)) = node.slots.get("title") {
+            if !title.is_empty() {
+                out.push_str(&format!(
+                    "{pad}  <p class=\"title\">{}</p>\n",
+                    html_escape(title)
+                ));
+            }
         }
+        self.write_html_slots(out, node, &["title"], indent + 1);
+        self.write_html_content(out, &node.content, indent + 1);
+        out.push_str(&format!("{pad}</aside>\n"));
     }
-    write_html_slots(out, node, &["title"], indent + 1);
-    write_html_content(out, &node.content, indent + 1);
-    out.push_str(&format!("{pad}</aside>\n"));
-}
 
-fn write_html_figure(out: &mut String, node: &Node, indent: usize) {
-    let pad = "  ".repeat(indent);
-    let alt = match node.slots.get("alt") {
-        Some(Value::Text(text)) => text.clone(),
-        _ => String::new(),
-    };
-    let src = match node.slots.get("path") {
-        Some(Value::Text(path)) => path.clone(),
-        _ => node
-            .content
-            .iter()
-            .find_map(|value| match value {
-                Value::Text(text) => {
-                    let text = text.trim();
-                    let text = text.strip_prefix('!').map(str::trim).unwrap_or(text);
-                    (!text.is_empty()).then(|| text.to_string())
-                }
-                _ => None,
-            })
-            .unwrap_or_default(),
-    };
-    out.push_str(&format!("{pad}<figure{}>\n", html_attrs(node)));
-    out.push_str(&format!(
-        "{pad}  <img src=\"{}\" alt=\"{}\">\n",
-        html_escape(&src),
-        html_escape(&alt)
-    ));
-    if let Some(Value::Text(title)) = node.slots.get("title") {
-        if !title.is_empty() {
+    fn write_html_figure(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        let alt = match node.slots.get("alt") {
+            Some(Value::Text(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let src = match node.slots.get("path") {
+            Some(Value::Text(path)) => path.clone(),
+            _ => node
+                .content
+                .iter()
+                .find_map(|value| match value {
+                    Value::Text(text) => {
+                        let text = text.trim();
+                        let text = text.strip_prefix('!').map(str::trim).unwrap_or(text);
+                        (!text.is_empty()).then(|| text.to_string())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        };
+        out.push_str(&format!("{pad}<figure{}>\n", self.html_attrs(node)));
+        out.push_str(&format!(
+            "{pad}  <img src=\"{}\" alt=\"{}\">\n",
+            html_escape(&src),
+            html_escape(&alt)
+        ));
+        let title = match node.slots.get("title") {
+            Some(Value::Text(title)) if !title.is_empty() => Some(title.as_str()),
+            _ => None,
+        };
+        let caption = match self.numbering.entry(node) {
+            Some(entry) if entry.number.is_some() => {
+                let fallback = (!alt.trim().is_empty()).then_some(alt.as_str());
+                Some(entry.caption("Figure", title.or(fallback)))
+            }
+            _ => title.map(str::to_string),
+        };
+        if let Some(caption) = caption {
             out.push_str(&format!(
                 "{pad}  <figcaption>{}</figcaption>\n",
-                html_escape(title)
+                html_escape(&caption)
             ));
         }
-    }
-    write_html_slots(out, node, &["alt", "path", "title"], indent + 1);
-    for value in &node.content {
-        if let Value::Node(child) = value {
-            write_html_node(out, child, indent + 1);
+        self.write_html_slots(out, node, &["alt", "path", "title"], indent + 1);
+        for value in &node.content {
+            if let Value::Node(child) = value {
+                self.write_html_node(out, child, indent + 1);
+            }
         }
+        out.push_str(&format!("{pad}</figure>\n"));
     }
-    out.push_str(&format!("{pad}</figure>\n"));
-}
 
-fn write_html_generic(out: &mut String, node: &Node, indent: usize, tag: &str) {
-    let pad = "  ".repeat(indent);
-    out.push_str(&format!("{pad}<{tag}{}>\n", html_attrs(node)));
-    write_html_slots(out, node, &[], indent + 1);
-    write_html_content(out, &node.content, indent + 1);
-    out.push_str(&format!("{pad}</{tag}>\n"));
-}
-
-/// The slots of a node the surrounding element did not consume, as a
-/// definition list.
-fn write_html_slots(out: &mut String, node: &Node, consumed: &[&str], indent: usize) {
-    let remaining: Vec<(&String, &Value)> = node
-        .slots
-        .iter()
-        .filter(|(key, _)| !consumed.contains(&key.as_str()))
-        .collect();
-    if remaining.is_empty() {
-        return;
-    }
-    let pad = "  ".repeat(indent);
-    out.push_str(&format!("{pad}<dl class=\"slots\">\n"));
-    for (key, value) in remaining {
-        out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
-        out.push_str(&format!("{pad}  <dd>{}</dd>\n", html_value(value)));
-    }
-    out.push_str(&format!("{pad}</dl>\n"));
-}
-
-fn write_html_content(out: &mut String, content: &[Value], indent: usize) {
-    let pad = "  ".repeat(indent);
-    for value in content {
-        match value {
-            Value::Node(node) => write_html_node(out, node, indent),
-            Value::Text(text) => {
-                out.push_str(&format!("{pad}<p>{}</p>\n", html_escape(text)));
-            }
-            Value::List(items) => {
-                out.push_str(&format!("{pad}<ul>\n"));
-                for item in items {
-                    out.push_str(&format!("{pad}  <li>{}</li>\n", html_value(item)));
-                }
-                out.push_str(&format!("{pad}</ul>\n"));
-            }
-            Value::Map(map) => {
-                out.push_str(&format!("{pad}<dl>\n"));
-                for (key, value) in map {
-                    out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
-                    out.push_str(&format!("{pad}  <dd>{}</dd>\n", html_value(value)));
-                }
-                out.push_str(&format!("{pad}</dl>\n"));
-            }
-            Value::Nil => {}
-            other => out.push_str(&format!("{pad}<p>{}</p>\n", html_value(other))),
+    /// A formula node: a `<div class="formula">` carrying its number as
+    /// `(n)` when numbering is on.
+    fn write_html_formula(&self, out: &mut String, node: &Node, indent: usize) {
+        let pad = "  ".repeat(indent);
+        out.push_str(&format!(
+            "{pad}<div class=\"formula\"{}>\n",
+            self.html_attrs(node)
+        ));
+        if let Some(number) = self.numbering.number(node) {
+            out.push_str(&format!(
+                "{pad}  <span class=\"formula-number\">({})</span>\n",
+                html_escape(number)
+            ));
         }
+        self.write_html_slots(out, node, &[], indent + 1);
+        self.write_html_content(out, &node.content, indent + 1);
+        out.push_str(&format!("{pad}</div>\n"));
     }
-}
 
-/// A slot or content value as HTML text: escaped scalars, a list as `<ul>`, a
-/// map as `<dl>`, a localized value as one `<span lang="…">` per locale, a
-/// reference as a link to its anchor and a nested node as its own element.
-fn html_value(value: &Value) -> String {
-    match value {
-        Value::Text(text) => html_escape(text),
-        Value::Number(number) => html_escape(&number_text(*number)),
-        Value::Quantity(quantity) => html_escape(&quantity.render()),
-        Value::Boolean(boolean) => boolean.to_string(),
-        Value::Nil => String::new(),
-        Value::Localized(map) => map
+    fn write_html_generic(&self, out: &mut String, node: &Node, indent: usize, tag: &str) {
+        let pad = "  ".repeat(indent);
+        out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node)));
+        self.write_html_slots(out, node, &[], indent + 1);
+        self.write_html_content(out, &node.content, indent + 1);
+        out.push_str(&format!("{pad}</{tag}>\n"));
+    }
+
+    /// The slots of a node the surrounding element did not consume, as a
+    /// definition list.
+    fn write_html_slots(&self, out: &mut String, node: &Node, consumed: &[&str], indent: usize) {
+        let remaining: Vec<(&String, &Value)> = node
+            .slots
             .iter()
-            .map(|(locale, text)| {
-                format!(
-                    "<span lang=\"{}\">{}</span>",
-                    html_escape(locale),
-                    html_escape(text)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-        Value::List(items) => format!(
-            "<ul>{}</ul>",
-            items
-                .iter()
-                .map(|item| format!("<li>{}</li>", html_value(item)))
-                .collect::<String>()
-        ),
-        Value::Map(map) => format!(
-            "<dl>{}</dl>",
-            map.iter()
-                .map(|(key, value)| format!(
-                    "<dt>{}</dt><dd>{}</dd>",
-                    html_escape(key),
-                    html_value(value)
-                ))
-                .collect::<String>()
-        ),
-        Value::Reference(id) => {
-            let id = html_escape(id);
-            format!("<a href=\"#{id}\">#{id}</a>")
+            .filter(|(key, _)| !consumed.contains(&key.as_str()))
+            .collect();
+        if remaining.is_empty() {
+            return;
         }
-        Value::Expression(text) => format!("<code>= {}</code>", html_escape(text)),
-        Value::Node(node) => {
-            let mut buffer = String::new();
-            write_html_node(&mut buffer, node, 0);
-            buffer.trim().to_string()
+        let pad = "  ".repeat(indent);
+        out.push_str(&format!("{pad}<dl class=\"slots\">\n"));
+        for (key, value) in remaining {
+            out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
+            out.push_str(&format!("{pad}  <dd>{}</dd>\n", self.html_value(value)));
+        }
+        out.push_str(&format!("{pad}</dl>\n"));
+    }
+
+    fn write_html_content(&self, out: &mut String, content: &[Value], indent: usize) {
+        let pad = "  ".repeat(indent);
+        for value in content {
+            match value {
+                Value::Node(node) => self.write_html_node(out, node, indent),
+                Value::Text(text) => {
+                    let parts = numbering::inline_parts(text, self.numbering);
+                    if parts.len() == 1 {
+                        if let numbering::InlinePart::Text(text) = &parts[0] {
+                            out.push_str(&format!("{pad}<p>{}</p>\n", html_escape(text)));
+                            continue;
+                        }
+                    }
+                    out.push_str(&format!("{pad}<p>"));
+                    for part in &parts {
+                        match part {
+                            numbering::InlinePart::Text(text) => out.push_str(&html_escape(text)),
+                            numbering::InlinePart::Reference { id, label } => {
+                                out.push_str(&format!(
+                                    "<a class=\"xref\" href=\"#{}\">{}</a>",
+                                    html_escape(id),
+                                    html_escape(label)
+                                ))
+                            }
+                        }
+                    }
+                    out.push_str("</p>\n");
+                }
+                Value::List(items) => {
+                    out.push_str(&format!("{pad}<ul>\n"));
+                    for item in items {
+                        out.push_str(&format!("{pad}  <li>{}</li>\n", self.html_value(item)));
+                    }
+                    out.push_str(&format!("{pad}</ul>\n"));
+                }
+                Value::Map(map) => {
+                    out.push_str(&format!("{pad}<dl>\n"));
+                    for (key, value) in map {
+                        out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
+                        out.push_str(&format!("{pad}  <dd>{}</dd>\n", self.html_value(value)));
+                    }
+                    out.push_str(&format!("{pad}</dl>\n"));
+                }
+                Value::Nil => {}
+                other => out.push_str(&format!("{pad}<p>{}</p>\n", self.html_value(other))),
+            }
+        }
+    }
+
+    /// A slot or content value as HTML text: escaped scalars, a list as
+    /// `<ul>`, a map as `<dl>`, a localized value as one `<span lang="…">`
+    /// per locale, a reference as a link labelled with its resolved
+    /// reference text and a nested node as its own element.
+    fn html_value(&self, value: &Value) -> String {
+        match value {
+            Value::Text(text) => html_escape(text),
+            Value::Number(number) => html_escape(&number_text(*number)),
+            Value::Quantity(quantity) => html_escape(&quantity.render()),
+            Value::Boolean(boolean) => boolean.to_string(),
+            Value::Nil => String::new(),
+            Value::Localized(map) => map
+                .iter()
+                .map(|(locale, text)| {
+                    format!(
+                        "<span lang=\"{}\">{}</span>",
+                        html_escape(locale),
+                        html_escape(text)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+            Value::List(items) => format!(
+                "<ul>{}</ul>",
+                items
+                    .iter()
+                    .map(|item| format!("<li>{}</li>", self.html_value(item)))
+                    .collect::<String>()
+            ),
+            Value::Map(map) => format!(
+                "<dl>{}</dl>",
+                map.iter()
+                    .map(|(key, value)| format!(
+                        "<dt>{}</dt><dd>{}</dd>",
+                        html_escape(key),
+                        self.html_value(value)
+                    ))
+                    .collect::<String>()
+            ),
+            Value::Reference(reference) => {
+                let href = reference.split('.').next().unwrap_or(reference);
+                let label = self.numbering.reference_label(reference, None, None, None);
+                format!(
+                    "<a class=\"xref\" href=\"#{}\">{}</a>",
+                    html_escape(href),
+                    html_escape(&label)
+                )
+            }
+            Value::Expression(text) => format!("<code>= {}</code>", html_escape(text)),
+            Value::Node(node) => {
+                let mut buffer = String::new();
+                self.write_html_node(&mut buffer, node, 0);
+                buffer.trim().to_string()
+            }
         }
     }
 }
@@ -1624,30 +2012,50 @@ enum FlowBlock {
 }
 
 /// Extract the blocks of a node's graph in document order: headings,
-/// paragraphs, table rows and code blocks; raw blocks are skipped.
-fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>) {
+/// paragraphs, table rows and code blocks; raw blocks are skipped. A node the
+/// numbering pass numbered carries its number (`1.2 Title`, `Table 1 — …`),
+/// and a cross-reference resolves to its target's label.
+fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::Numbering) {
     let kind = type_segment(&node.type_value);
     if kind == "raw" {
         return;
     }
+    if let Some(xref) = numbering::xref_parts(node) {
+        let label = numbering.reference_label(xref.target, xref.slot, xref.locality, xref.style);
+        blocks.push(FlowBlock::Paragraph(label));
+        return;
+    }
     if node.slots.contains_key("depth") {
-        if let Some(Value::Text(title)) = node.slots.get("title") {
-            if !title.trim().is_empty() {
-                blocks.push(FlowBlock::Heading {
-                    level: section_heading_level(node),
-                    text: title.trim().to_string(),
-                });
-            }
+        let title = match node.slots.get("title") {
+            Some(Value::Text(title)) => title.trim(),
+            _ => "",
+        };
+        if !title.is_empty() || numbering.number(node).is_some() {
+            blocks.push(FlowBlock::Heading {
+                level: section_heading_level(node),
+                text: numbering.heading_text(node, title),
+            });
         }
-        flow_value_blocks(&node.content, blocks);
+        flow_value_blocks(&node.content, blocks, numbering);
         return;
     }
     if kind == "table"
         || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
     {
-        if let Some(Value::Text(title)) = node.slots.get("title") {
-            if !title.trim().is_empty() {
-                blocks.push(FlowBlock::Paragraph(title.trim().to_string()));
+        let title = match node.slots.get("title") {
+            Some(Value::Text(title)) if !title.trim().is_empty() => Some(title.trim().to_string()),
+            _ => None,
+        };
+        match numbering.entry(node) {
+            Some(entry) if entry.number.is_some() => {
+                blocks.push(FlowBlock::Paragraph(
+                    entry.caption("Table", title.as_deref()),
+                ));
+            }
+            _ => {
+                if let Some(title) = title {
+                    blocks.push(FlowBlock::Paragraph(title));
+                }
             }
         }
         for value in &node.content {
@@ -1658,7 +2066,7 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>) {
                         blocks.push(FlowBlock::TableRow(cells));
                     }
                 }
-                Value::Node(child) => flow_blocks(child, blocks),
+                Value::Node(child) => flow_blocks(child, blocks, numbering),
                 other => {
                     let text = value_inline(other);
                     if !text.trim().is_empty() {
@@ -1668,6 +2076,44 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>) {
             }
         }
         return;
+    }
+    if kind == "figure" {
+        if let Some(entry) = numbering.entry(node) {
+            if entry.number.is_some() {
+                let title = match node.slots.get("title") {
+                    Some(Value::Text(title)) if !title.trim().is_empty() => Some(title.trim()),
+                    _ => None,
+                };
+                let alt = match node.slots.get("alt") {
+                    Some(Value::Text(alt)) if !alt.trim().is_empty() => Some(alt.trim()),
+                    _ => None,
+                };
+                blocks.push(FlowBlock::Paragraph(entry.caption("Figure", title.or(alt))));
+                flow_value_blocks(&node.content, blocks, numbering);
+                return;
+            }
+        }
+    }
+    if kind == "formula" {
+        if let Some(number) = numbering.number(node) {
+            let text = node
+                .content
+                .iter()
+                .filter_map(|value| match value {
+                    Value::Text(text) => Some(text.trim()),
+                    _ => None,
+                })
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let label = if text.is_empty() {
+                format!("Formula {number}")
+            } else {
+                format!("Formula {number}: {text}")
+            };
+            blocks.push(FlowBlock::Paragraph(label));
+            return;
+        }
     }
     if is_code_kind(kind) {
         let text = node
@@ -1687,7 +2133,7 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>) {
     if kind == "list" {
         for value in &node.content {
             match value {
-                Value::Node(child) => flow_blocks(child, blocks),
+                Value::Node(child) => flow_blocks(child, blocks, numbering),
                 Value::Text(text) => {
                     if !text.trim().is_empty() {
                         blocks.push(FlowBlock::Paragraph(format!("- {}", text.trim())));
@@ -1709,29 +2155,40 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>) {
                 blocks.push(FlowBlock::Paragraph(title.trim().to_string()));
             }
         }
-        flow_value_blocks(&node.content, blocks);
+        flow_value_blocks(&node.content, blocks, numbering);
         return;
     }
-    flow_value_blocks(&node.content, blocks);
+    flow_value_blocks(&node.content, blocks, numbering);
 }
 
-fn flow_value_blocks(content: &[Value], blocks: &mut Vec<FlowBlock>) {
+fn flow_value_blocks(
+    content: &[Value],
+    blocks: &mut Vec<FlowBlock>,
+    numbering: &numbering::Numbering,
+) {
     for value in content {
         match value {
-            Value::Node(child) => flow_blocks(child, blocks),
+            Value::Node(child) => flow_blocks(child, blocks, numbering),
             Value::Text(text) => {
+                let text = numbering::resolve_inline_text(text, numbering);
                 if !text.trim().is_empty() {
-                    blocks.push(FlowBlock::Paragraph(text.clone()));
+                    blocks.push(FlowBlock::Paragraph(text));
                 }
             }
             Value::List(items) => {
                 if items.iter().all(|item| matches!(item, Value::Node(_))) {
-                    flow_value_blocks(items, blocks);
+                    flow_value_blocks(items, blocks, numbering);
                 } else {
                     let text = value_inline(value);
                     if !text.trim().is_empty() {
                         blocks.push(FlowBlock::Paragraph(text));
                     }
+                }
+            }
+            Value::Reference(reference) => {
+                let label = numbering.reference_label(reference, None, None, None);
+                if !label.trim().is_empty() {
+                    blocks.push(FlowBlock::Paragraph(label));
                 }
             }
             Value::Nil => {}
@@ -1742,6 +2199,25 @@ fn flow_value_blocks(content: &[Value], blocks: &mut Vec<FlowBlock>) {
                 }
             }
         }
+    }
+}
+
+/// The table-of-contents blocks at the start of a paged projection: a heading
+/// followed by the numbered titles, one per line, indented by nesting level.
+fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>) {
+    if numbering.toc().is_empty() {
+        return;
+    }
+    blocks.push(FlowBlock::Heading {
+        level: 1,
+        text: "Table of contents".to_string(),
+    });
+    for entry in numbering.toc() {
+        blocks.push(FlowBlock::Paragraph(format!(
+            "{}{}",
+            "  ".repeat(entry.level),
+            entry.label
+        )));
     }
 }
 
@@ -2037,15 +2513,24 @@ fn pdf_text(text: &str) -> String {
 /// heading level, the section depth less one) and Courier for code. Paragraphs
 /// wrap to the page width, table rows are their cells joined by ` | `, and
 /// raw blocks are skipped. A line that would overflow the page starts a new
-/// page. The output has no timestamps: the same graph produces byte-identical
-/// bytes.
+/// page. Where the document numbers its sections, figures, tables and
+/// formulas, their numbers prefix headings and captions and cross-references
+/// resolve to their labels; where the document's `output` directive sets
+/// `toc: true`, a table of contents listing the numbered titles starts the
+/// document. The output has no timestamps: the same graph produces
+/// byte-identical bytes.
 ///
 /// The file is `%PDF-1.4`: the catalog, the page tree, the three font objects,
 /// one page and one content stream per page, a cross-reference table with the
 /// exact byte offset of every object, the trailer and `%%EOF`.
 pub fn to_pdf(document: &Document) -> Vec<u8> {
+    let presentation = numbering::presentation(document, "pdf");
+    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let mut blocks = Vec::new();
-    flow_blocks(&document.root, &mut blocks);
+    if presentation.toc {
+        toc_flow_blocks(&numbering, &mut blocks);
+    }
+    flow_blocks(&document.root, &mut blocks, &numbering);
     let lines = pdf_lines(&blocks);
     let pages = pdf_paginate(&lines);
     let page_count = pages.len();
@@ -2171,14 +2656,23 @@ fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
 /// pixel wide canvas whose height is derived from the line count (22 pixels
 /// per line). Headings are larger and bold (sized by their level), paragraphs
 /// and table rows (` | `-joined cells) are body text, code lines are
-/// monospace, and raw blocks are skipped. Every text run is XML-escaped (`&`,
-/// `<`, `>`, `"`), so the same graph produces the same SVG bytes.
+/// monospace, and raw blocks are skipped. Where the document numbers its
+/// sections, figures, tables and formulas, their numbers prefix headings and
+/// captions and cross-references resolve to their labels; where the
+/// document's `output` directive sets `toc: true`, a table of contents listing
+/// the numbered titles starts the document. Every text run is XML-escaped
+/// (`&`, `<`, `>`, `"`), so the same graph produces the same SVG bytes.
 pub fn to_svg(document: &Document) -> String {
     const WIDTH: usize = 800;
     const LINE_HEIGHT: usize = 22;
     const MARGIN: usize = 24;
+    let presentation = numbering::presentation(document, "svg");
+    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let mut blocks = Vec::new();
-    flow_blocks(&document.root, &mut blocks);
+    if presentation.toc {
+        toc_flow_blocks(&numbering, &mut blocks);
+    }
+    flow_blocks(&document.root, &mut blocks, &numbering);
     let lines = svg_lines(&blocks);
     let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
     let mut out = format!(
@@ -3056,5 +3550,400 @@ models rice {
     fn a_document_without_model_declarations_has_an_empty_projection_matrix() {
         let document = scope_document();
         assert!(matrix(&document).is_empty());
+    }
+
+    /// A numbered document with nested sections, a table, a figure, a formula
+    /// and cross-references to them, with a table of contents.
+    fn numbered_document() -> Document {
+        let document = crate::parser::parse(
+            "document {\n  output {\n    numbering { sections: true, figures: true, tables: true, formulas: true }\n  }\n  toc: true\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nRice is a grain. See { xref(#tab-1) }, { xref(#fig-1) } and { xref(#clause-1) }.\n\n~~~ Terms\ntype: iso-standard.section.terms\nid: terms\n\n~~ Clause\ntype: iso-standard.section.clause\nid: clause-1\n\n{\ntype: table\nid: tab-1\nheader-rows: 1\ntitle: Measured values\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: figure\nid: fig-1\nalt: \"Grain figure\"\ntitle: Grain figure\n\n! grain.png\n}\n\n{ type: math.formula, id: eq-1 | t_90 = x }\n",
+        )
+        .expect("the document parses");
+        crate::eval::evaluate(&document).expect("the document evaluates")
+    }
+
+    #[test]
+    fn a_numbered_document_projects_to_html_with_numbers_xrefs_and_a_toc() {
+        let document = numbered_document();
+        let html = to_html(&document);
+        assert!(
+            html.contains("<nav class=\"toc\" aria-label=\"Table of contents\">"),
+            "{html}"
+        );
+        assert!(html.contains("<a href=\"#scope\">1 Scope</a>"), "{html}");
+        assert!(html.contains("<a href=\"#terms\">1.1 Terms</a>"), "{html}");
+        assert!(
+            html.contains("<a href=\"#clause-1\">2 Clause</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<section data-type=\"iso-standard.section.scope\" id=\"scope\" data-number=\"1\">"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("<h1>1 Scope</h1>"), "{html}");
+        assert!(html.contains("<h2>1.1 Terms</h2>"), "{html}");
+        assert!(html.contains("<h1>2 Clause</h1>"), "{html}");
+        assert!(
+            html.contains("<table data-type=\"table\" id=\"tab-1\" data-number=\"1\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<caption>Table 1: Measured values</caption>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<figure data-type=\"figure\" id=\"fig-1\" data-number=\"1\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<figcaption>Figure 1: Grain figure</figcaption>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<div class=\"formula\" data-type=\"math.formula\" id=\"eq-1\" data-number=\"1\">"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("<span class=\"formula-number\">(1)</span>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#tab-1\">Table 1</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#fig-1\">Figure 1</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#clause-1\">Clause 2</a>"),
+            "{html}"
+        );
+        assert_eq!(
+            project(&document, "html").unwrap(),
+            html.clone().into_bytes()
+        );
+    }
+
+    #[test]
+    fn a_numbered_document_projects_to_text_with_numbers_xrefs_and_a_toc() {
+        let document = numbered_document();
+        let text = to_text(&document);
+        assert!(
+            text.starts_with(
+                "table of contents:\n  1 Scope\n    1.1 Terms\n  2 Clause\nnode document\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("number: 1\n"), "{text}");
+        assert!(text.contains("number: 1.1\n"), "{text}");
+        assert!(text.contains("id: tab-1\n"), "{text}");
+        assert!(text.contains("id: fig-1\n"), "{text}");
+        assert!(text.contains("title: Measured values\n"), "{text}");
+        assert!(text.contains("reference: Table 1\n"), "{text}");
+        assert!(text.contains("reference: Figure 1\n"), "{text}");
+        assert!(text.contains("reference: Clause 2\n"), "{text}");
+        assert_eq!(
+            project(&document, "text").unwrap(),
+            text.clone().into_bytes()
+        );
+    }
+
+    #[test]
+    fn the_numbers_toc_and_xrefs_reach_pdf_and_svg() {
+        let document = numbered_document();
+        let pdf = to_pdf(&document);
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("(Table of contents) Tj"), "{pdf_text}");
+        assert!(pdf_text.contains("(1 Scope) Tj"), "{pdf_text}");
+        assert!(pdf_text.contains("(1.1 Terms) Tj"), "{pdf_text}");
+        assert!(
+            pdf_text.contains("(Table 1: Measured values) Tj"),
+            "{pdf_text}"
+        );
+        assert!(
+            pdf_text.contains("(Figure 1: Grain figure) Tj"),
+            "{pdf_text}"
+        );
+        assert!(pdf_text.contains("(Clause 2) Tj"), "{pdf_text}");
+        assert_eq!(
+            to_pdf(&document),
+            pdf,
+            "the pdf projection is deterministic"
+        );
+
+        let svg = to_svg(&document);
+        assert!(svg.contains(">Table of contents</text>"), "{svg}");
+        assert!(svg.contains(">1 Scope</text>"), "{svg}");
+        assert!(svg.contains(">1.1 Terms</text>"), "{svg}");
+        assert!(svg.contains(">Table 1: Measured values</text>"), "{svg}");
+        assert!(svg.contains(">Figure 1: Grain figure</text>"), "{svg}");
+        assert!(svg.contains(">Clause 2</text>"), "{svg}");
+        assert_eq!(
+            to_svg(&document),
+            svg,
+            "the svg projection is deterministic"
+        );
+    }
+
+    #[test]
+    fn numbering_is_the_same_whichever_target_projects_it() {
+        let document = numbered_document();
+        for target in ["html", "text", "pdf", "svg"] {
+            let first = project(&document, target).unwrap();
+            let second = project(&document, target).unwrap();
+            assert_eq!(first, second, "the `{target}` projection is deterministic");
+            let output = String::from_utf8_lossy(&first);
+            assert!(
+                output.contains("1.1 Terms"),
+                "`{target}` numbers the nested section: {output}"
+            );
+            if target == "text" {
+                assert!(
+                    output.contains("number: 1\n"),
+                    "`text` numbers the table: {output}"
+                );
+            } else {
+                assert!(
+                    output.contains("Table 1: Measured values"),
+                    "`{target}` numbers the table: {output}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_toc_requires_the_toc_directive_and_numbering_stands_without_it() {
+        let document = crate::parser::parse(
+            "document {\n  output {\n    numbering { sections: true }\n  }\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nBody.\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&document);
+        assert!(html.contains("<h1>1 Scope</h1>"), "{html}");
+        assert!(!html.contains("<nav class=\"toc\""), "{html}");
+        let text = to_text(&document);
+        assert!(!text.contains("table of contents:"), "{text}");
+    }
+
+    #[test]
+    fn an_xref_resolves_a_named_slot_and_a_bare_reference_in_content() {
+        let document = crate::parser::parse(
+            "document {\n  output {\n    numbering { sections: true }\n  }\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: clause-1\n\nSee { xref(#clause-1.title) }, { #clause-1 } and { type: link, target: #clause-1 | link }.\n",
+        )
+        .expect("the document parses");
+        let document = crate::eval::evaluate(&document).expect("the document evaluates");
+        let html = to_html(&document);
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#clause-1\">Scope</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#clause-1\">Clause 1</a>"),
+            "{html}"
+        );
+        let text = to_text(&document);
+        assert!(text.contains("reference: Scope\n"), "{text}");
+        assert!(text.contains("reference: Clause 1\n"), "{text}");
+        // The bare reference stands as a cross-reference, not a splice of the
+        // target node into the text.
+        assert_eq!(
+            html.matches("data-type=\"iso-standard.section.scope\"")
+                .count(),
+            1,
+            "the target section is rendered once: {html}"
+        );
+    }
+
+    #[test]
+    fn the_html_options_embed_a_theme_and_highlight_code() {
+        let document = crate::parser::parse(
+            "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\n{\ntype: table\nheader-rows: 1\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: code\nsurface: ruby\n\ndef greet(name)\n  puts \"<hi>\"\nend\n}\n\n{\ntype: code\nsurface: cobol\n\nDISPLAY \"HI\"\n}\n",
+        )
+        .expect("the document parses");
+        let default = to_html(&document);
+        assert!(
+            !default.contains("<style>"),
+            "the default stays structural: {default}"
+        );
+        assert!(
+            !default.contains("tok-"),
+            "the default is not highlighted: {default}"
+        );
+
+        let highlighted = to_html_with_options(
+            &document,
+            HtmlOptions {
+                theme: Theme::Light,
+                highlight: true,
+            },
+        );
+        assert!(
+            highlighted.contains("<style>\n:root { color-scheme: light;"),
+            "{highlighted}"
+        );
+        assert!(
+            highlighted.contains("prefers-color-scheme: dark"),
+            "{highlighted}"
+        );
+        assert!(highlighted.contains("@media print"), "{highlighted}");
+        assert!(
+            highlighted.contains("table { border-collapse: collapse"),
+            "{highlighted}"
+        );
+        assert!(highlighted.contains("tok-keyword"), "{highlighted}");
+        assert!(
+            highlighted.contains("<span class=\"tok-keyword\">def</span>"),
+            "{highlighted}"
+        );
+        assert!(
+            highlighted.contains("<span class=\"tok-string\">&quot;&lt;hi&gt;&quot;</span>"),
+            "{highlighted}"
+        );
+        assert!(
+            highlighted.contains("<pre data-type=\"code\" data-surface=\"cobol\"><code>DISPLAY &quot;HI&quot;</code></pre>"),
+            "an unknown surface renders plain escaped code: {highlighted}"
+        );
+        assert!(
+            !highlighted.contains("<hi>"),
+            "the code is escaped: {highlighted}"
+        );
+        assert_eq!(
+            highlighted,
+            to_html_with_options(
+                &document,
+                HtmlOptions {
+                    theme: Theme::Light,
+                    highlight: true
+                }
+            ),
+            "the html projection is deterministic"
+        );
+    }
+
+    #[test]
+    fn the_theme_option_changes_the_stylesheet() {
+        let document = scope_document();
+        let light = to_html_with_options(
+            &document,
+            HtmlOptions {
+                theme: Theme::Light,
+                highlight: false,
+            },
+        );
+        let dark = to_html_with_options(
+            &document,
+            HtmlOptions {
+                theme: Theme::Dark,
+                highlight: false,
+            },
+        );
+        let print = to_html_with_options(
+            &document,
+            HtmlOptions {
+                theme: Theme::Print,
+                highlight: false,
+            },
+        );
+        assert!(light.contains(":root { color-scheme: light;"));
+        assert!(dark.contains(":root { color-scheme: dark;"));
+        assert!(dark.contains("--bg: #0d1117;"));
+        assert!(print.contains("@media print"));
+        assert_ne!(light, dark);
+        assert_ne!(light, print);
+        assert_ne!(dark, print);
+        assert_eq!(
+            project_with_options(
+                &document,
+                "html",
+                &ProjectOptions {
+                    html: HtmlOptions {
+                        theme: Theme::Dark,
+                        highlight: false,
+                    },
+                },
+            )
+            .unwrap(),
+            dark.into_bytes()
+        );
+    }
+
+    #[test]
+    fn the_document_html_directive_sets_the_theme_and_highlighting() {
+        let document = crate::parser::parse(
+            "document {\n  output {\n    html { theme: dark, highlight: true }\n  }\n}\n\n~~ Scope\n\n{\ntype: code\nsurface: python\n\ndef f():\n    return 1\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&document);
+        assert!(html.contains(":root { color-scheme: dark;"), "{html}");
+        assert!(
+            html.contains("<span class=\"tok-keyword\">def</span>"),
+            "{html}"
+        );
+        // An explicit non-default option overrides the directive.
+        let light = to_html_with_options(
+            &document,
+            HtmlOptions {
+                theme: Theme::Light,
+                highlight: false,
+            },
+        );
+        assert!(light.contains(":root { color-scheme: light;"), "{light}");
+        assert!(
+            light.contains("<span class=\"tok-keyword\">def</span>"),
+            "{light}"
+        );
+    }
+
+    #[test]
+    fn highlighted_code_is_escaped_and_cannot_inject_markup() {
+        let document = crate::parser::parse(
+            "~~ Scope\n\n{\ntype: code\nsurface: javascript\n\nconst x = \"</code><script>alert(1)</script>\";\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html_with_options(
+            &document,
+            HtmlOptions {
+                theme: Theme::Light,
+                highlight: true,
+            },
+        );
+        assert!(!html.contains("<script>"), "{html}");
+        assert!(!html.contains("</code><script"), "{html}");
+        assert!(
+            html.contains("&lt;/code&gt;&lt;script&gt;alert(1)&lt;/script&gt;"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<span class=\"tok-keyword\">const</span>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn an_unevaluated_document_resolves_its_written_xrefs_in_the_presentations() {
+        let document = crate::parser::parse(
+            "document {\n  output {\n    numbering { sections: true, tables: true }\n  }\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nSee { xref(#clause-1) } and { #tab-1 }.\n\n~~~ Clause\ntype: iso-standard.section.clause\nid: clause-1\n\n{\ntype: table\nid: tab-1\n\n| A |\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&document);
+        assert!(
+            html.contains(
+                "<p>See <a class=\"xref\" href=\"#clause-1\">Clause 1.1</a> and <a class=\"xref\" href=\"#tab-1\">Table 1</a>.</p>"
+            ),
+            "{html}"
+        );
+        let text = to_text(&document);
+        assert!(
+            text.contains("text: See Clause 1.1 and Table 1.\n"),
+            "{text}"
+        );
+        let pdf = String::from_utf8_lossy(&to_pdf(&document)).into_owned();
+        assert!(pdf.contains("(See Clause 1.1 and Table 1.) Tj"), "{pdf}");
+        let svg = to_svg(&document);
+        assert!(svg.contains(">See Clause 1.1 and Table 1.</text>"), "{svg}");
     }
 }

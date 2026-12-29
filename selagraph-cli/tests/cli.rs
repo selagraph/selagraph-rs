@@ -273,6 +273,133 @@ fn render_reports_the_loss_of_a_lossy_target() {
     );
 }
 
+#[test]
+fn render_html_theme_and_highlight_flags_embed_css_and_tokens() {
+    let document = TempDocument::new(
+        "themed",
+        "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\n{\ntype: table\nheader-rows: 1\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: code\nsurface: ruby\n\ndef greet\n  puts \"<hi>\"\nend\n}\n",
+    );
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--theme",
+        "dark",
+        "--highlight",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let html = stdout(&output);
+    assert!(html.contains("<style>"), "{html}");
+    assert!(html.contains("prefers-color-scheme: dark"), "{html}");
+    assert!(html.contains(":root { color-scheme: dark;"), "{html}");
+    assert!(html.contains("table { border-collapse: collapse"), "{html}");
+    assert!(
+        html.contains("<span class=\"tok-keyword\">def</span>"),
+        "{html}"
+    );
+    assert!(html.contains("&lt;hi&gt;"), "{html}");
+    assert!(!html.contains("<hi>"), "{html}");
+}
+
+#[test]
+fn render_html_honours_the_document_theme_and_highlight_directive() {
+    let document = TempDocument::new(
+        "directive",
+        "document {\n  output {\n    html { theme: light, highlight: true }\n  }\n}\n\n~~ Scope\n\n{\ntype: code\nsurface: python\n\nreturn 1\n}\n",
+    );
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let html = stdout(&output);
+    assert!(html.contains("<style>"), "{html}");
+    assert!(html.contains(":root { color-scheme: light;"), "{html}");
+    assert!(html.contains("tok-keyword"), "{html}");
+}
+
+#[test]
+fn render_reports_an_unknown_theme() {
+    let document = TempDocument::new("theme", "~~ Scope\n");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--theme",
+        "solarized",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("unknown theme"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn render_resolves_numbering_xrefs_and_toc() {
+    let document = TempDocument::new(
+        "numbered",
+        "document {\n  output {\n    numbering { sections: true, figures: true, tables: true }\n  }\n  toc: true\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nSee { xref(#clause-1) } and { xref(#tab-1) }.\n\n~~ Clause\ntype: iso-standard.section.clause\nid: clause-1\n\n{\ntype: table\nid: tab-1\nheader-rows: 1\ntitle: Values\n\n| A | B |\n| 1 | 2 |\n}\n",
+    );
+    let html_output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+    ]);
+    assert_eq!(
+        html_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&html_output)
+    );
+    let html = stdout(&html_output);
+    assert!(html.contains("<nav class=\"toc\""), "{html}");
+    assert!(html.contains("<a href=\"#scope\">1 Scope</a>"), "{html}");
+    assert!(
+        html.contains("<a href=\"#clause-1\">2 Clause</a>"),
+        "{html}"
+    );
+    assert!(html.contains("<h1>2 Clause</h1>"), "{html}");
+    assert!(
+        html.contains("<a class=\"xref\" href=\"#clause-1\">Clause 2</a>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<a class=\"xref\" href=\"#tab-1\">Table 1</a>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<caption>Table 1: Values</caption>"),
+        "{html}"
+    );
+
+    let text_output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "text",
+    ]);
+    assert_eq!(
+        text_output.status.code(),
+        Some(0),
+        "{}",
+        stderr(&text_output)
+    );
+    let text = stdout(&text_output);
+    assert!(
+        text.starts_with("table of contents:\n  1 Scope\n  2 Clause\n"),
+        "{text}"
+    );
+    assert!(text.contains("reference: Clause 2"), "{text}");
+    assert!(text.contains("reference: Table 1"), "{text}");
+}
+
 fn lsp_frame(value: &serde_json::Value) -> String {
     let text = value.to_string();
     format!("Content-Length: {}\r\n\r\n{}", text.len(), text)

@@ -1536,6 +1536,12 @@ impl Expr {
                     {
                         return evaluate_project(args, context);
                     }
+                    if name == "xref"
+                        && block.is_none()
+                        && context.templates.template("xref").is_none()
+                    {
+                        return evaluate_xref(args, context);
+                    }
                     let has_lambda = args
                         .iter()
                         .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
@@ -2149,6 +2155,79 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
         map.insert("abstract".to_string(), Value::Boolean(class.is_abstract));
     }
     Ok(Value::Map(map))
+}
+
+/// Evaluate the builtin `xref(#id[, locality: …, style: …])`: the
+/// cross-reference placeholder the presentation projections resolve with the
+/// numbering pass (selagraph/selagraph#70). A reference that names no node is
+/// `SG-Ref-001`.
+fn evaluate_xref(arguments: &[Argument], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let Some(argument) = arguments.iter().find(|argument| argument.name.is_none()) else {
+        return Err(diagnostic("SG-Eval-005", "xref takes a reference `#id`"));
+    };
+    let (target, slot) = match &argument.value {
+        Expr::Reference(reference) => (reference.clone(), None),
+        Expr::Step { target, name } if matches!(target.as_ref(), Expr::Reference(_)) => {
+            let Expr::Reference(reference) = target.as_ref() else {
+                unreachable!("the guard checked the target is a reference")
+            };
+            (reference.clone(), Some(name.clone()))
+        }
+        other => match other.evaluate(context)? {
+            Value::Node(node) => match node.id.clone() {
+                Some(id) => (id, None),
+                None => {
+                    return Err(diagnostic(
+                        "SG-Eval-005",
+                        "xref takes a reference `#id` to a node with an identifier",
+                    ))
+                }
+            },
+            Value::Text(id) => (id, None),
+            _ => return Err(diagnostic("SG-Eval-005", "xref takes a reference `#id`")),
+        },
+    };
+    if find_node_by_id(&context.document.root, &target).is_none() {
+        return Err(diagnostic(
+            "SG-Ref-001",
+            format!("the reference `#{target}` names no node"),
+        ));
+    }
+    let mut locality = None;
+    let mut style = None;
+    for argument in arguments {
+        let Some(name) = argument.name.as_deref() else {
+            continue;
+        };
+        match name {
+            "locality" => locality = Some(argument_text(&argument.value, context)?),
+            "style" => style = Some(argument_text(&argument.value, context)?),
+            _ => {}
+        }
+    }
+    Ok(crate::projections::xref_value(
+        &target,
+        slot.as_deref(),
+        locality.as_deref(),
+        style.as_deref(),
+    ))
+}
+
+/// The text of an `xref` named argument: a text, a bare name (`style: short`)
+/// or an expression that evaluates to text.
+fn argument_text(expression: &Expr, context: &Context<'_>) -> Result<String, Diagnostic> {
+    match expression {
+        Expr::Name(name) => Ok(name.clone()),
+        Expr::Text(text) => Ok(text.clone()),
+        _ => match expression.evaluate(context)? {
+            Value::Text(text) => Ok(text),
+            Value::Number(number) => Ok(format!("{number}")),
+            other => Err(diagnostic(
+                "SG-Eval-005",
+                format!("an xref option is text, got {}", describe(&other)),
+            )),
+        },
+    }
 }
 
 /// Evaluate the builtin `project(value, target: ...)`: the description
@@ -2938,6 +3017,44 @@ mod tests {
         let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
         let context = Context::new(&document);
         let error = parse("#nosuch").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Ref-001");
+    }
+
+    #[test]
+    fn an_xref_evaluates_to_a_placeholder_with_its_options() {
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\nid: clause-1\n\nBody.\n");
+        let context = Context::new(&document);
+        let value = parse("xref(#clause-1, locality: \"clause 4\", style: short)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        let Value::Node(node) = value else {
+            panic!("expected an xref node, got {value:?}");
+        };
+        assert_eq!(node.type_value, "xref");
+        assert_eq!(
+            node.slots.get("target"),
+            Some(&Value::Reference("clause-1".to_string()))
+        );
+        assert_eq!(
+            node.slots.get("locality"),
+            Some(&Value::Text("clause 4".to_string()))
+        );
+        assert_eq!(
+            node.slots.get("style"),
+            Some(&Value::Text("short".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_xref_to_no_node_is_sg_ref_001() {
+        let document = document_from("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n");
+        let context = Context::new(&document);
+        let error = parse("xref(#nosuch)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
         assert_eq!(error.code, "SG-Ref-001");
     }
 }

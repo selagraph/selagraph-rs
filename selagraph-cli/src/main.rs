@@ -594,7 +594,7 @@ fn run_materialize(args: &[String]) -> ExitCode {
 }
 
 /// Render a document to a target: `selagraph render <file> --target <target>
-/// [--out <dir>] [--watch]`.
+/// [--out <dir>] [--watch] [--theme <theme>] [--highlight]`.
 ///
 /// The target names a projection of the engine (Extension 3). The rendered
 /// bytes go to stdout, or into `<dir>/<file stem>.<target extension>` where
@@ -602,12 +602,19 @@ fn run_materialize(args: &[String]) -> ExitCode {
 /// reported on standard error as `loss: <path>: <reason>`. With `--watch`, the
 /// document is rendered again whenever it changes, polling its modification
 /// time, until interrupted.
+///
+/// For the `html` target, `--theme` selects the embedded stylesheet
+/// (`default`, `light`, `dark`, `print`; `default` embeds none) and
+/// `--highlight` turns on syntax highlighting of code blocks; both override
+/// the document's `output { html { … } }` directive.
 fn run_render(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph render <file> --target <target> [--out <dir>] [--watch]";
+    const USAGE: &str = "selagraph render <file> --target <target> [--out <dir>] [--watch] [--theme <default|light|dark|print>] [--highlight]";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut out: Option<String> = None;
     let mut watch = false;
+    let mut theme: Option<String> = None;
+    let mut highlight = false;
     let mut index = 0usize;
     while index < args.len() {
         let argument = args[index].as_str();
@@ -632,6 +639,18 @@ fn run_render(args: &[String]) -> ExitCode {
         } else if argument == "--watch" {
             watch = true;
             index += 1;
+        } else if argument == "--theme" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            theme = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--theme=") {
+            theme = Some(value.to_string());
+            index += 1;
+        } else if argument == "--highlight" {
+            highlight = true;
+            index += 1;
         } else if argument.starts_with("--") {
             return usage(USAGE);
         } else if file.is_none() {
@@ -644,18 +663,41 @@ fn run_render(args: &[String]) -> ExitCode {
     let (Some(file), Some(target)) = (file, target) else {
         return usage(USAGE);
     };
+    let html_theme = match &theme {
+        Some(name) => match selagraph::projections::Theme::from_name(name) {
+            Some(theme) => theme,
+            None => {
+                eprintln!(
+                    "selagraph render: unknown theme `{name}` (expected default, light, dark or print)"
+                );
+                return ExitCode::from(1);
+            }
+        },
+        None => selagraph::projections::Theme::Default,
+    };
+    let options = selagraph::projections::ProjectOptions {
+        html: selagraph::projections::HtmlOptions {
+            theme: html_theme,
+            highlight,
+        },
+    };
     let path = PathBuf::from(&file);
     let directory = out.as_deref().map(Path::new);
     if watch {
         return watch_files(std::slice::from_ref(&path), || {
-            let _ = render_one(&path, &target, directory);
+            let _ = render_one(&path, &target, directory, &options);
         });
     }
-    render_one(&path, &target, directory)
+    render_one(&path, &target, directory, &options)
 }
 
 /// Render one document to `target`, to stdout or into `out`.
-fn render_one(path: &Path, target: &str, out: Option<&Path>) -> ExitCode {
+fn render_one(
+    path: &Path,
+    target: &str,
+    out: Option<&Path>,
+    options: &selagraph::projections::ProjectOptions,
+) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
@@ -670,7 +712,7 @@ fn render_one(path: &Path, target: &str, out: Option<&Path>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let bytes = match selagraph::projections::project(&evaluated, target) {
+    let bytes = match selagraph::projections::project_with_options(&evaluated, target, options) {
         Ok(bytes) => bytes,
         Err(diagnostics) => {
             print_errors(path, &diagnostics);
@@ -1081,7 +1123,7 @@ Evaluate a document and project it through a model's mappings to the target.
         }
         "render" => {
             "\
-selagraph render <file> --target <target> [--out <dir>] [--watch]
+selagraph render <file> --target <target> [--out <dir>] [--watch] [--theme <theme>] [--highlight]
 
 Evaluate a document and render it to a projection target. The output goes to
 stdout, or to <dir>/<stem>.<extension> where --out names a directory. Losses
@@ -1091,6 +1133,8 @@ of a lossy target are reported on standard error.
                          jsonld, html, pdf, svg)
   --out, -o <dir>        write the output into a directory
   --watch                render again when the document changes
+  --theme <theme>        the html stylesheet: default, light, dark or print
+  --highlight            syntax highlight code blocks in the html target
 "
         }
         "matrix" => {
@@ -1224,7 +1268,9 @@ fn print_help() {
     println!("                               write a document in its canonical form");
     println!("  evaluate <file>              evaluate a document and print its graph");
     println!("  materialize <file> --to <target>  project a document through a model's mappings");
-    println!("  render <file> --target <t> [--out <dir>] [--watch]  render a document to a target");
+    println!(
+        "  render <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight]  render a document to a target"
+    );
     println!("  matrix <file>                print the projection matrix from the loaded models");
     println!(
         "  round-trip <file>            format, reparse and report every difference of the graphs"
