@@ -21,6 +21,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.11
+- Release v0.0.10
+
+### Added
+
+- Browser bundle of the engine and the WASI CLI
+- Add document numbering, cross-reference resolution, TOC and HTML themes
+- Benchmarks, fuzzing and property tests with a CI guard ([#85](https://github.com/selagraph/selagraph-rs/pull/85))
+- Add repl, explain, mcp server and CLI polish ([#84](https://github.com/selagraph/selagraph-rs/pull/84))
+- Cache parsed documents and imported vocabularies
+
+### Fixed
+
+- Serialize in-memory suite installs with the vocabulary cache tests
+
+### Other
+
 - Release v0.0.10
 
 ### Added
