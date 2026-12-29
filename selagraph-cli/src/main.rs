@@ -1,7 +1,8 @@
 //! The `selagraph` command line.
 //!
 //! The verbs are the toolchain of Selagraph G5, *The toolchain*: `check`,
-//! `fmt`, `evaluate`, `materialize`, `render`, `matrix`, `test` and `lsp`. Each reads the
+//! `fmt`, `evaluate`, `materialize`, `render`, `matrix`, `round-trip`, `test`
+//! and `lsp`. Each reads the
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
 //! line is one more consumer of it. `test` runs the conformance suite of
@@ -25,6 +26,7 @@ const VERBS: &[&str] = &[
     "materialize",
     "render",
     "matrix",
+    "round-trip",
     "test",
     "lsp",
 ];
@@ -47,6 +49,7 @@ fn main() -> ExitCode {
         Some("materialize") => run_materialize(&args[1..]),
         Some("render") => run_render(&args[1..]),
         Some("matrix") => run_matrix(&args[1..]),
+        Some("round-trip") => run_round_trip(&args[1..]),
         Some("lsp") => lsp::run(),
         Some(verb) if VERBS.contains(&verb) => {
             not_implemented(verb, "tracked in selagraph/selagraph#15")
@@ -467,6 +470,43 @@ fn run_matrix(args: &[String]) -> ExitCode {
     }
 }
 
+/// Round-trip a document through its canonical form (Core II, *Round trip*):
+/// `selagraph round-trip <file>`.
+///
+/// The document is formatted, the canonical text parsed again and the two
+/// graphs compared by graph equality. A lossless round trip prints `lossless`
+/// and exits 0; a lossy round trip prints the path of every difference and
+/// exits 1; a document that does not parse prints its diagnostics and exits 1.
+fn run_round_trip(args: &[String]) -> ExitCode {
+    if args.len() != 1 || args[0].starts_with("--") {
+        return usage("selagraph round-trip <file>");
+    }
+    let path = Path::new(&args[0]);
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    match selagraph::fmt::round_trip(&source, path.parent()) {
+        Ok(differences) if differences.is_empty() => {
+            println!("lossless");
+            ExitCode::from(0)
+        }
+        Ok(differences) => {
+            for difference in &differences {
+                println!("{difference}");
+            }
+            ExitCode::from(1)
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// The file extension of a rendered target.
 fn target_extension(target: &str) -> &str {
     match target {
@@ -554,6 +594,9 @@ fn print_help() {
     println!("  materialize <file> --to <target>  project a document through a model's mappings");
     println!("  render <file> --target <t> [--out <dir>]  render a document to a target");
     println!("  matrix <file>                print the projection matrix from the loaded models");
+    println!(
+        "  round-trip <file>            format, reparse and report every difference of the graphs"
+    );
     println!("  test --conformance <dir>     run the conformance suite");
     println!("  lsp                          run the language server over stdin and stdout");
     println!();

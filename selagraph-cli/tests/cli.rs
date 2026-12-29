@@ -785,3 +785,26 @@ fn matrix_of_a_document_without_model_declarations_is_empty() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert_eq!(stdout(&output).trim(), "[]");
 }
+
+#[test]
+fn round_trip_reports_a_lossless_document() {
+    let document = TempDocument::new(
+        "round-trip",
+        "~~ Scope\ntype:   iso-standard.section.scope\n\nBody.\n",
+    );
+    let output = run(&["round-trip", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "lossless");
+}
+
+#[test]
+fn round_trip_reports_the_diagnostics_of_a_broken_document() {
+    let document = TempDocument::new("round-trip-broken", "{\ntype: note\n");
+    let output = run(&["round-trip", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("SG-Lex-002"),
+        "{}",
+        stderr(&output)
+    );
+}
