@@ -63,6 +63,22 @@ pub fn format_with_base(source: &str, base: Option<&Path>) -> Result<String, Vec
     Ok(format_text(source))
 }
 
+/// Round-trip a document through its canonical form (Core II, *Round trip*):
+/// format the source, parse the formatted text and compare the two graphs by
+/// graph equality.
+///
+/// The result is the loss report — the path of every difference between the
+/// graphs ([`crate::core::graph_differences`]) — which is empty when the
+/// round trip preserves the graph and names every difference otherwise. A
+/// source that does not parse, or whose canonical form does not parse,
+/// returns the diagnostics of the parse.
+pub fn round_trip(source: &str, base: Option<&Path>) -> Result<Vec<String>, Vec<Diagnostic>> {
+    let original = crate::parser::parse_with_base(source, base)?;
+    let formatted = format_with_base(source, base)?;
+    let again = crate::parser::parse_with_base(&formatted, base)?;
+    Ok(crate::core::graph_differences(&original.root, &again.root))
+}
+
 /// The kind of one line of a document (Selagraph R7, *Grammar reference*).
 ///
 /// The classification follows the `block_item` alternatives of the grammar so
@@ -846,5 +862,12 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 21);
+    }
+
+    #[test]
+    fn a_canonical_round_trip_is_lossless() {
+        let source = "~~ Scope\ntype:   iso-standard.section.scope\n\nBody.\n";
+        let report = round_trip(source, None).expect("the document round-trips");
+        assert!(report.is_empty(), "{report:?}");
     }
 }
