@@ -7,8 +7,8 @@
 //! re-implements a rule of the language — Rust-first.
 //!
 //! The ABI is tracked in selagraph/selagraph#15. Today it exposes the engine
-//! version and a parse entry point that reads a document through the sealed
-//! edition-5 grammar artifact (selagraph/selagraph#16).
+//! version, the parse, check, evaluate, project and format entry points, and
+//! the conformance runner (the verbs of Selagraph G5, *The toolchain*).
 
 use std::ffi::{c_char, CStr, CString};
 
@@ -191,6 +191,83 @@ pub unsafe extern "C" fn selagraph_project(
                 Err(diagnostics) => diagnostics_result(&diagnostics),
             },
         },
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Format a Selagraph document in its canonical form (Core II, *Normalizations*).
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"text":"…"}` — the canonical text — or
+/// `{"ok":false,"diagnostics":[…]}` when the document does not parse, and
+/// null when `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_fmt(source: *const c_char) -> *mut c_char {
+    if source.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(source).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::fmt::format(text) {
+        Ok(formatted) => format!("{{\"ok\":true,\"text\":{}}}", json_string(&formatted)),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Run the conformance suite in `suite_dir` (Selagraph R8).
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"passed":N,"failed":M,"failures":[{"id":"…","clause":"…","message":"…"}]}`
+/// when the directory is a suite, or `{"ok":false,"error":"…"}` when it is
+/// not, and null when `suite_dir` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `suite_dir` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_test(suite_dir: *const c_char) -> *mut c_char {
+    if suite_dir.is_null() {
+        return std::ptr::null_mut();
+    }
+    let directory = match CStr::from_ptr(suite_dir).to_str() {
+        Ok(directory) => directory,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match selagraph::conformance::run_suite(std::path::Path::new(directory)) {
+        Ok(report) => {
+            let failures: Vec<String> = report
+                .failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "{{\"id\":{},\"clause\":{},\"message\":{}}}",
+                        json_string(&failure.id),
+                        json_string(&failure.clause),
+                        json_string(&failure.message)
+                    )
+                })
+                .collect();
+            format!(
+                "{{\"ok\":true,\"passed\":{},\"failed\":{},\"failures\":[{}]}}",
+                report.passed,
+                report.failed,
+                failures.join(",")
+            )
+        }
+        Err(message) => format!("{{\"ok\":false,\"error\":{}}}", json_string(&message)),
     };
     match CString::new(result) {
         Ok(text) => text.into_raw(),
@@ -416,6 +493,83 @@ mod tests {
             selagraph_string_free(raw);
             selagraph_free(block, 6);
         }
+    }
+
+    #[test]
+    fn a_fmt_returns_the_canonical_text() {
+        let source = CString::new("~~   Scope\ntype:iso-standard.section.scope\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_fmt(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert_eq!(
+            text,
+            "{\"ok\":true,\"text\":\"~~ Scope\\ntype: iso-standard.section.scope\\n\"}"
+        );
+    }
+
+    #[test]
+    fn a_fmt_round_trips_the_model_graph() {
+        let source = "~~   Scope\ntype:iso-standard.section.scope\n\n{\ntype: iso-standard.section.scope\nid:   clause-1\ntags:[a,b]\n}\n";
+        let formatted = selagraph::fmt::format(source).expect("the document parses");
+        assert_eq!(
+            selagraph::parser::parse(source).unwrap(),
+            selagraph::parser::parse(&formatted).unwrap()
+        );
+    }
+
+    #[test]
+    fn an_invalid_document_reports_its_diagnostic_when_formatted() {
+        let source = CString::new("{\ntype: note\n").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_fmt(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(
+            text.starts_with("{\"ok\":false,\"diagnostics\":[{\"code\":\"SG-Lex-002\""),
+            "got {text}"
+        );
+    }
+
+    #[test]
+    fn a_null_format_source_is_null() {
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_fmt(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn a_test_runs_the_conformance_suite() {
+        let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite");
+        let source = CString::new(suite.to_str().unwrap()).unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_test(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":true,\"passed\":"), "got {text}");
+        assert!(text.contains("\"failed\":0"), "got {text}");
+        assert!(text.contains("\"failures\":[]"), "got {text}");
+    }
+
+    #[test]
+    fn a_test_reports_a_directory_that_is_not_a_suite() {
+        let directory =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite/samples");
+        let source = CString::new(directory.to_str().unwrap()).unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_test(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":false,\"error\":"), "got {text}");
+    }
+
+    #[test]
+    fn a_null_suite_directory_is_null() {
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_test(std::ptr::null()) }.is_null());
     }
 
     #[test]

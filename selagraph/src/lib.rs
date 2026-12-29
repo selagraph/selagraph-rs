@@ -35,6 +35,7 @@ pub mod conformance;
 pub mod core;
 pub mod data;
 pub mod eval;
+pub mod fmt;
 pub mod grammar;
 pub mod inline;
 pub mod lml;

@@ -56,5 +56,27 @@ int main(int argc, char **argv) {
     int projected_ok = strstr(projected, "\"output\":") != NULL;
     selagraph_string_free(projected);
 
-    return ok && diagnosed && graphed && checked_ok && evaluated_ok && projected_ok ? 0 : 1;
+    char *formatted = selagraph_fmt("~~   Scope\ntype:iso-standard.section.scope\n");
+    if (formatted == NULL) {
+        return 1;
+    }
+    printf("%s\n", formatted);
+    int formatted_ok = strstr(formatted, "\"text\":") != NULL;
+    selagraph_string_free(formatted);
+
+    /* The testsuite submodule is checked out for the test gate; the C ABI
+     * smoke job may run without it, so accept either a report or the
+     * not-a-suite error. */
+    char *tested = selagraph_test("testsuite");
+    if (tested == NULL) {
+        return 1;
+    }
+    printf("%s\n", tested);
+    int tested_ok = strstr(tested, "\"ok\":") != NULL;
+    selagraph_string_free(tested);
+
+    return ok && diagnosed && graphed && checked_ok && evaluated_ok && projected_ok &&
+                   formatted_ok && tested_ok
+               ? 0
+               : 1;
 }

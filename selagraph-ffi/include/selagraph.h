@@ -44,6 +44,22 @@ char *selagraph_evaluate(const char *source, const char *options_json);
  * {"ok":true,"output":"…"} or {"ok":false,"diagnostics":[…]}. */
 char *selagraph_project(const char *source, const char *target);
 
+/* Format a Selagraph document in its canonical form (Core II, Normalizations).
+ *
+ * Returns {"ok":true,"text":"…"} — the canonical text — or
+ * {"ok":false,"diagnostics":[…]} when the document does not parse, and null
+ * when `source` is null or not valid UTF-8. Free the result with
+ * selagraph_string_free. */
+char *selagraph_fmt(const char *source);
+
+/* Run the conformance suite in `suite_dir` (Selagraph R8).
+ *
+ * Returns {"ok":true,"passed":N,"failed":M,
+ * "failures":[{"id":"…","clause":"…","message":"…"}]} when the directory is a
+ * suite, {"ok":false,"error":"…"} when it is not, and null when `suite_dir` is
+ * null or not valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_test(const char *suite_dir);
+
 /* Free a string the engine returned. Null is admitted. */
 void selagraph_string_free(char *text);
 
