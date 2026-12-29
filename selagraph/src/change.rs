@@ -24,8 +24,7 @@
 //! applied as a unit is `SG-Diff-001`; an unresolved merge conflict is
 //! `SG-Diff-002` (reported as [`Conflict`] values); a review annotation's state
 //! outside the four states is `SG-Diff-003`; and two graphs that do not share a
-//! root type are `SG-Diff-004` (the next code of the `SG-Diff` family, since
-//! R3 lists `SG-Diff-001`–`SG-Diff-003`).
+//! root type are `SG-Diff-004`.
 //!
 //! The canonical diff is deterministic and locale-neutral: the same two graphs
 //! produce byte-identical output on every run.
