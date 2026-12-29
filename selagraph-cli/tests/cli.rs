@@ -941,3 +941,682 @@ fn lock_writes_a_deterministic_lockfile_and_verifies_the_model() {
         "a failed lock leaves the lockfile unchanged"
     );
 }
+
+// --- authoring verbs: repl, explain, mcp, new, completions, formats ---------
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "selagraph-cli-test-{}-dir-{name}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("the temporary directory creates");
+        TempDir { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_with_stdin(args: &[&str], input: &str) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the selagraph binary starts");
+    {
+        let mut stdin = child.stdin.take().expect("the child stdin");
+        stdin.write_all(input.as_bytes()).expect("the input writes");
+    }
+    child.wait_with_output().expect("the binary finishes")
+}
+
+fn mcp_send(stdin: &mut std::process::ChildStdin, value: &serde_json::Value) {
+    use std::io::Write;
+    stdin
+        .write_all(value.to_string().as_bytes())
+        .expect("the message writes");
+    stdin.write_all(b"\n").expect("the newline writes");
+    stdin.flush().expect("the message flushes");
+}
+
+fn mcp_read(reader: &mut std::io::BufReader<std::process::ChildStdout>) -> serde_json::Value {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let read = reader.read_line(&mut line).expect("the response reads");
+    assert!(read > 0, "the server closed its stdout");
+    serde_json::from_str(line.trim()).unwrap_or_else(|_| panic!("the response is JSON: {line}"))
+}
+
+fn mcp_tool_text(response: &serde_json::Value) -> serde_json::Value {
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a text content block: {response}"));
+    serde_json::from_str(text).unwrap_or_else(|_| panic!("the content text is JSON: {text}"))
+}
+
+fn wait_until<F: FnMut() -> bool>(mut predicate: F) {
+    let start = std::time::Instant::now();
+    while !predicate() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(10),
+            "the condition holds in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn repl_evaluates_expressions_and_commands_and_survives_errors() {
+    let first = TempDocument::new(
+        "repl-doc",
+        "use rice\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\n{\ntype: rice.sample\nid: s1\nmass: 2.5 µg\n}\n",
+    );
+    let second = TempDocument::new(
+        "repl-other",
+        "~~ One\ntype: iso-standard.section.scope\n\n~~ Two\ntype: iso-standard.section.scope\n",
+    );
+    let input = format!(
+        "count(sections)\n.type rice.sample\n.load {}\ncount(sections)\nsections.nope\n.help\n.quit\n",
+        second.path.display()
+    );
+    let output = run_with_stdin(&["repl", first.path.to_str().unwrap()], &input);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.lines().any(|line| line.trim() == "1"), "{text}");
+    assert!(text.contains("\"rice.sample\""), "{text}");
+    assert!(text.contains("loaded "), "{text}");
+    assert!(text.lines().any(|line| line.trim() == "2"), "{text}");
+    assert!(text.contains(".type"), "the help prints: {text}");
+    let errors = stderr(&output);
+    assert!(errors.contains("SG-"), "{errors}");
+    assert!(
+        errors.contains("resolves to no slot"),
+        "the diagnostic message prints: {errors}"
+    );
+}
+
+#[test]
+fn repl_handles_multiline_input_and_exits_zero_on_end_of_input() {
+    let document = TempDocument::new(
+        "repl-multiline",
+        "~~ One\ntype: iso-standard.section.scope\n\n~~ Two\ntype: iso-standard.section.scope\n",
+    );
+    let output = run_with_stdin(
+        &["repl", document.path.to_str().unwrap()],
+        "count(\nsections\n)\n1 + \\\n2\n",
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.lines().any(|line| line.trim() == "2"), "{text}");
+    assert!(text.lines().any(|line| line.trim() == "3"), "{text}");
+
+    let broken = TempDocument::new("repl-empty", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let output = run_with_stdin(
+        &["repl", broken.path.to_str().unwrap()],
+        "sections.nope\ncount(sections)\n",
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("SG-"), "{}", stderr(&output));
+    assert!(
+        stdout(&output).lines().any(|line| line.trim() == "1"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn explain_traces_rules_expressions_slots_and_failing_steps() {
+    let document = TempDocument::new(
+        "explain-rule",
+        "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nrule copy {\n  for s in sections {\n    {\n    type: outline.entry\n    title: { s.title }\n    }\n  }\n}\n",
+    );
+    let path = document.path.to_str().unwrap();
+
+    let document_trace = run(&["explain", path]);
+    assert_eq!(
+        document_trace.status.code(),
+        Some(0),
+        "{}",
+        stderr(&document_trace)
+    );
+    let text = stdout(&document_trace);
+    assert!(text.contains("steps:"), "{text}");
+    assert!(text.contains("rule copy"), "{text}");
+    assert!(text.contains("outline.entry"), "{text}");
+    assert!(text.contains("result:"), "{text}");
+
+    let expression = run(&["explain", path, "--expr", "count(sections)"]);
+    assert_eq!(expression.status.code(), Some(0), "{}", stderr(&expression));
+    let text = stdout(&expression);
+    assert!(text.contains("expression: count(sections)"), "{text}");
+    assert!(text.contains("expression sections =>"), "{text}");
+    assert!(text.contains("expression count(sections) => 1"), "{text}");
+    assert!(text.contains("result: 1"), "{text}");
+
+    let failing = run(&["explain", path, "--expr", "sections.nope"]);
+    assert_eq!(failing.status.code(), Some(1));
+    let text = stdout(&failing);
+    assert!(text.contains("sections.nope ! SG-Unresolved-002"), "{text}");
+    assert!(
+        stderr(&failing).contains("SG-Unresolved-002"),
+        "{}",
+        stderr(&failing)
+    );
+
+    let slot = run(&["explain", path, "--slot", "document.#scope.title"]);
+    assert_eq!(slot.status.code(), Some(0), "{}", stderr(&slot));
+    let text = stdout(&slot);
+    assert!(text.contains("slot: document.#scope.title"), "{text}");
+    assert!(text.contains("result: Scope"), "{text}");
+
+    let template_document = TempDocument::new(
+        "explain-template",
+        "template note(text: string) -> iso-standard.note {\n  text: text\n}\n",
+    );
+    let template = run(&[
+        "explain",
+        template_document.path.to_str().unwrap(),
+        "--expr=note(\"hi\")",
+    ]);
+    assert_eq!(template.status.code(), Some(0), "{}", stderr(&template));
+    let text = stdout(&template);
+    assert!(text.contains("template note"), "{text}");
+    assert!(text.contains("result:"), "{text}");
+}
+
+#[test]
+fn mcp_initializes_lists_tools_and_calls_them() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the MCP server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2024-11-05"}
+        }),
+    );
+    let initialized = mcp_read(&mut reader);
+    assert_eq!(initialized["id"], 1, "{initialized}");
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "selagraph");
+    assert_eq!(initialized["result"]["protocolVersion"], "2024-11-05");
+    assert!(initialized["result"]["capabilities"]["tools"].is_object());
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    );
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}),
+    );
+    let ping = mcp_read(&mut reader);
+    assert_eq!(ping["id"], 2, "the notification answered nothing: {ping}");
+    assert_eq!(ping["result"], serde_json::json!({}));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+    );
+    let listed = mcp_read(&mut reader);
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("the tools are an array");
+    let names: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    for name in [
+        "selagraph_parse",
+        "selagraph_check",
+        "selagraph_evaluate",
+        "selagraph_project",
+        "selagraph_describe",
+        "selagraph_matrix",
+        "selagraph_round_trip",
+        "selagraph_test",
+    ] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    assert!(tools
+        .iter()
+        .all(|tool| tool["inputSchema"]["type"] == "object"));
+
+    let call = |stdin: &mut std::process::ChildStdin,
+                id: u64,
+                name: &str,
+                arguments: serde_json::Value| {
+        mcp_send(
+            stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        );
+    };
+
+    call(
+        &mut stdin,
+        4,
+        "selagraph_parse",
+        serde_json::json!({"text": "~~ Scope\ntype: iso-standard.section.scope\n"}),
+    );
+    let parsed = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(parsed["ok"], true, "{parsed}");
+    assert_eq!(parsed["graph"]["type"], "document", "{parsed}");
+
+    call(
+        &mut stdin,
+        5,
+        "selagraph_project",
+        serde_json::json!({"text": "~~ Scope\ntype: iso-standard.section.scope\n", "target": "json"}),
+    );
+    let projected = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(projected["ok"], true, "{projected}");
+    assert_eq!(projected["target"], "json");
+    assert_eq!(projected["encoding"], "utf-8");
+    assert!(projected["output"]
+        .as_str()
+        .is_some_and(|text| text.contains("iso-standard.section.scope")));
+
+    call(
+        &mut stdin,
+        6,
+        "selagraph_describe",
+        serde_json::json!({"type": "rice.sample"}),
+    );
+    let described = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(described["ok"], true, "{described}");
+    assert_eq!(described["type"], "rice.sample");
+    assert_eq!(described["describe"]["type"], "rice.sample", "{described}");
+    assert_eq!(described["schema"]["title"], "rice.sample", "{described}");
+
+    call(
+        &mut stdin,
+        7,
+        "selagraph_check",
+        serde_json::json!({"text": "{\ntype: note\n"}),
+    );
+    let checked = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(checked["ok"], false, "{checked}");
+    assert_eq!(checked["diagnostics"][0]["code"], "SG-Lex-002", "{checked}");
+    assert_eq!(checked["diagnostics"][0]["span"]["line"], 1, "{checked}");
+
+    call(
+        &mut stdin,
+        8,
+        "selagraph_matrix",
+        serde_json::json!({"text": "~~ Scope\ntype: iso-standard.section.scope\n"}),
+    );
+    let matrix = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(matrix["ok"], true, "{matrix}");
+    assert_eq!(matrix["matrix"], serde_json::json!([]));
+
+    call(
+        &mut stdin,
+        9,
+        "selagraph_round_trip",
+        serde_json::json!({"text": "~~ Scope\ntype: iso-standard.section.scope\n"}),
+    );
+    let round_trip = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(round_trip["ok"], true, "{round_trip}");
+    assert_eq!(round_trip["lossless"], true, "{round_trip}");
+
+    call(
+        &mut stdin,
+        13,
+        "selagraph_evaluate",
+        serde_json::json!({"text": "~~ Scope\ntype: iso-standard.section.scope\n"}),
+    );
+    let evaluated = mcp_tool_text(&mcp_read(&mut reader));
+    assert_eq!(evaluated["ok"], true, "{evaluated}");
+    assert_eq!(evaluated["graph"]["type"], "document", "{evaluated}");
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "nope"}),
+    );
+    let unknown_method = mcp_read(&mut reader);
+    assert_eq!(unknown_method["error"]["code"], -32601, "{unknown_method}");
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {"name": "selagraph_nope", "arguments": {}}
+        }),
+    );
+    let unknown_tool = mcp_read(&mut reader);
+    assert_eq!(unknown_tool["error"]["code"], -32602, "{unknown_tool}");
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "shutdown"}),
+    );
+    let shutdown = mcp_read(&mut reader);
+    assert_eq!(shutdown["id"], 12, "{shutdown}");
+    assert!(shutdown["result"].is_null(), "{shutdown}");
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the MCP server exits");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn mcp_runs_the_conformance_suite_tool() {
+    use std::process::Stdio;
+    let suite = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testsuite");
+    if !suite.is_dir() {
+        return;
+    }
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the MCP server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "selagraph_test",
+                "arguments": {"dir": suite.to_str().unwrap()}
+            }
+        }),
+    );
+    let response = mcp_read(&mut reader);
+    let report = mcp_tool_text(&response);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["failed"], 0, "{report}");
+    assert!(
+        report["passed"].as_u64().is_some_and(|passed| passed > 0),
+        "{report}"
+    );
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the MCP server exits");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn new_scaffolds_a_clean_project_and_refuses_to_overwrite() {
+    let directory = TempDir::new("new-project");
+    let project = directory.path.join("project");
+    let output = run(&["new", project.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let document = project.join("document.sel");
+    let lock = project.join("selagraph.lock");
+    assert!(document.is_file(), "document.sel is created");
+    assert!(lock.is_file(), "selagraph.lock is created");
+    assert!(
+        stdout(&output).contains("document.sel"),
+        "{}",
+        stdout(&output)
+    );
+    let checked = run(&["check", document.to_str().unwrap()]);
+    assert_eq!(checked.status.code(), Some(0), "{}", stdout(&checked));
+    let formatted = run(&["fmt", "--check", document.to_str().unwrap()]);
+    assert_eq!(formatted.status.code(), Some(0), "{}", stdout(&formatted));
+
+    let original = fs::read_to_string(&document).expect("the starter reads");
+    let again = run(&["new", project.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        stderr(&again).contains("refusing to overwrite"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(
+        fs::read_to_string(&document).expect("the starter still reads"),
+        original
+    );
+
+    let model_project = directory.path.join("model-project");
+    let modelled = run(&["new", model_project.to_str().unwrap(), "--model"]);
+    assert_eq!(modelled.status.code(), Some(0), "{}", stderr(&modelled));
+    assert!(model_project.join("models/sample.lml").is_file());
+    let lock_text =
+        fs::read_to_string(model_project.join("selagraph.lock")).expect("the model lockfile reads");
+    assert!(lock_text.contains("sample:"), "{lock_text}");
+    let document = model_project.join("document.sel");
+    let checked = run(&["check", document.to_str().unwrap()]);
+    assert_eq!(checked.status.code(), Some(0), "{}", stdout(&checked));
+    let formatted = run(&["fmt", "--check", document.to_str().unwrap()]);
+    assert_eq!(formatted.status.code(), Some(0), "{}", stdout(&formatted));
+}
+
+#[test]
+fn fmt_diff_prints_a_unified_diff_and_check_sets_the_exit_code() {
+    let messy = TempDocument::new("fmt-diff", "~~   Scope\ntype:iso-standard.section.scope\n");
+    let path = messy.path.to_str().unwrap();
+    let output = run(&["fmt", "--diff", path]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.starts_with("--- "), "{text}");
+    assert!(text.contains("\n+++ "), "{text}");
+    assert!(text.contains("@@ -1,2 +1,2 @@"), "{text}");
+    assert!(text.contains("-~~   Scope"), "{text}");
+    assert!(text.contains("+~~ Scope"), "{text}");
+    assert!(text.contains("+type: iso-standard.section.scope"), "{text}");
+    assert!(!text.contains("not formatted"), "{text}");
+
+    let checked = run(&["fmt", "--diff", "--check", path]);
+    assert_eq!(checked.status.code(), Some(1));
+    assert_eq!(stdout(&checked), text);
+
+    let formatted = TempDocument::new(
+        "fmt-diff-clean",
+        "~~ Scope\ntype: iso-standard.section.scope\n",
+    );
+    let clean = run(&["fmt", "--diff", "--check", formatted.path.to_str().unwrap()]);
+    assert_eq!(clean.status.code(), Some(0), "{}", stderr(&clean));
+    assert!(stdout(&clean).is_empty(), "{}", stdout(&clean));
+}
+
+#[test]
+fn check_format_json_and_sarif_print_machine_readable_diagnostics() {
+    let broken = TempDocument::new("check-json", "{\ntype: note\n");
+    let path = broken.path.to_str().unwrap();
+    let json = run(&["check", "--format", "json", path]);
+    assert_eq!(json.status.code(), Some(1));
+    let text = stdout(&json);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    let object: serde_json::Value =
+        serde_json::from_str(lines[0]).expect("the diagnostic line is JSON");
+    for key in ["file", "code", "path", "slot", "value", "message", "span"] {
+        assert!(object.get(key).is_some(), "{key} missing from {object}");
+    }
+    assert_eq!(object["file"], path);
+    assert_eq!(object["code"], "SG-Lex-002");
+    assert_eq!(object["span"]["line"], 1, "{object}");
+
+    let clean = TempDocument::new(
+        "check-json-clean",
+        "~~ Scope\ntype: iso-standard.section.scope\n",
+    );
+    let output = run(&["check", "--format=json", clean.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+
+    let sarif = run(&["check", "--format", "sarif", path]);
+    assert_eq!(sarif.status.code(), Some(1));
+    let document: serde_json::Value =
+        serde_json::from_str(&stdout(&sarif)).expect("the SARIF output is JSON");
+    assert_eq!(document["version"], "2.1.0");
+    assert_eq!(document["runs"][0]["tool"]["driver"]["name"], "selagraph");
+    assert_eq!(document["runs"][0]["results"][0]["ruleId"], "SG-Lex-002");
+    assert_eq!(
+        document["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]
+            ["startLine"],
+        1
+    );
+
+    let invalid = run(&["check", "--format", "nope", path]);
+    assert_eq!(invalid.status.code(), Some(2));
+}
+
+#[test]
+fn check_watch_rechecks_when_a_document_changes() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let document = TempDocument::new("check-watch", "{\ntype: note\n");
+    let path = document.path.clone();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args(["check", "--watch", path.to_str().unwrap()])
+        .env("SELAGRAPH_WATCH_INTERVAL_MS", "50")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the watching checker starts");
+    let stdout = child.stdout.take().expect("the checker stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("the first check prints");
+    assert!(line.contains("SG-Lex-002"), "{line}");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        &path,
+        "~~ Scope\ntype: iso-standard.section.scope\n\nValue: = \"a\" + 1\n",
+    )
+    .expect("the document changes");
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("the re-check prints after the change");
+    assert!(line.contains("SG-Type-001"), "{line}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn render_watch_rerenders_when_the_document_changes() {
+    use std::process::Stdio;
+    let document = TempDocument::new(
+        "render-watch",
+        "~~ First\ntype: iso-standard.section.scope\n",
+    );
+    let out = document.directory.join("out");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args([
+            "render",
+            document.path.to_str().unwrap(),
+            "--target",
+            "text",
+            "--out",
+            out.to_str().unwrap(),
+            "--watch",
+        ])
+        .env("SELAGRAPH_WATCH_INTERVAL_MS", "50")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the watching renderer starts");
+    let rendered = out.join("render-watch.txt");
+    wait_until(|| {
+        fs::read_to_string(&rendered)
+            .map(|text| text.contains("First"))
+            .unwrap_or(false)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        &document.path,
+        "~~ Second\ntype: iso-standard.section.scope\n",
+    )
+    .expect("the document changes");
+    wait_until(|| {
+        fs::read_to_string(&rendered)
+            .map(|text| text.contains("Second"))
+            .unwrap_or(false)
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
+fn completions_and_help_print_scripts_and_usage_pages() {
+    for (shell, marker) in [
+        ("bash", "complete -F _selagraph selagraph"),
+        ("zsh", "#compdef selagraph"),
+        ("fish", "complete -c selagraph"),
+    ] {
+        let output = run(&["completions", shell]);
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        assert!(text.contains(marker), "{shell}: {text}");
+        for token in ["check", "fmt", "explain", "mcp", "repl", "completions"] {
+            assert!(text.contains(token), "{shell} misses {token}");
+        }
+        for flag in ["format", "diff", "watch", "expr", "slot", "model"] {
+            assert!(text.contains(flag), "{shell} misses {flag}");
+        }
+    }
+    let unknown = run(&["completions", "powershell"]);
+    assert_eq!(unknown.status.code(), Some(2));
+
+    let help = run(&["help", "check"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    let text = stdout(&help);
+    assert!(text.contains("selagraph check"), "{text}");
+    assert!(text.contains("--format"), "{text}");
+    assert!(text.contains("--watch"), "{text}");
+
+    let verb_help = run(&["check", "--help"]);
+    assert_eq!(verb_help.status.code(), Some(0), "{}", stderr(&verb_help));
+    assert!(stdout(&verb_help).contains("selagraph check"));
+
+    let general = run(&["help"]);
+    assert_eq!(general.status.code(), Some(0), "{}", stderr(&general));
+    assert!(
+        stdout(&general).contains("Document verbs"),
+        "{}",
+        stdout(&general)
+    );
+
+    let unknown_verb = run(&["help", "nope"]);
+    assert_eq!(unknown_verb.status.code(), Some(2));
+}

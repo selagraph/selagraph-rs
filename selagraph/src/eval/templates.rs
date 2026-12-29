@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use super::evaluate_content;
-use super::expr::{self, Argument, Context};
+use super::expr::{self, Argument, Context, TraceKind};
 use super::is_message_value;
 use crate::core::{Diagnostic, Document, Node, Value};
 
@@ -300,7 +300,35 @@ fn split_top_level(text: &str) -> Vec<String> {
 /// brace body to the block (`content`) parameter where one is supplied, check
 /// the arguments, evaluate the body and yield a node of the result type (or a
 /// list of nodes where the result type is a list).
+///
+/// Where the context carries a trace sink, the call is recorded with its
+/// result (or the diagnostic it failed with).
 pub fn call_template(
+    template: &Template,
+    arguments: &[Argument],
+    values: &[Value],
+    context: &Context<'_>,
+    block: Option<&str>,
+) -> Result<Value, Diagnostic> {
+    let result = call_template_inner(template, arguments, values, context, block);
+    if context.is_traced() {
+        let label = format!("template {}", template.name);
+        match &result {
+            Ok(value) => context.record(
+                TraceKind::Template,
+                label,
+                Some(expr::render_trace_value(value)),
+                None,
+            ),
+            Err(diagnostic) => {
+                context.record(TraceKind::Template, label, None, Some(diagnostic.clone()))
+            }
+        }
+    }
+    result
+}
+
+fn call_template_inner(
     template: &Template,
     arguments: &[Argument],
     values: &[Value],
