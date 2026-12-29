@@ -153,5 +153,12 @@ try {
     server.closeAllConnections?.();
     await new Promise((done) => server.close(done));
   }
-  rmSync(serveDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  // Best-effort cleanup: Chrome's child processes can still be writing into
+  // the profile directory just after the parent exits, so a failed rmdir of
+  // the temporary directory must not fail a passing smoke test.
+  try {
+    rmSync(serveDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch {
+    // leave the temporary directory for the OS to clean up
+  }
 }
