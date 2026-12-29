@@ -648,7 +648,7 @@ fn run_render(args: &[String]) -> ExitCode {
     let directory = out.as_deref().map(Path::new);
     if watch {
         return watch_files(std::slice::from_ref(&path), || {
-            render_one(&path, &target, directory);
+            let _ = render_one(&path, &target, directory);
         });
     }
     render_one(&path, &target, directory)
