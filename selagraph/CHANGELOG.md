@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run the suite from an in-memory file map
 - Superclass chains, views as default projection, block parameters
 
+### Other
+
+- Release v0.0.3
+
+### Added
+
+- Run the suite from an in-memory file map
+- Superclass chains, views as default projection, block parameters
+
 ### Added
 
 - This.path, backrefs, budgets and recursive rules ([#35](https://github.com/selagraph/selagraph-rs/pull/35))
