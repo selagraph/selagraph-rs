@@ -718,6 +718,9 @@ fn resolve_import_path(
             }
         }
     };
+    if crate::vfs::is_file(&resolved).unwrap_or(false) {
+        return Ok(resolved);
+    }
     match std::fs::metadata(&resolved) {
         Ok(metadata) if metadata.is_file() => Ok(resolved),
         Ok(_) => Err(import_diagnostic(
@@ -748,7 +751,11 @@ fn resolve_import_path(
 }
 
 fn load_module(module: &str, from: &str, path: &Path) -> Result<ModuleSchema, Diagnostic> {
-    let runtime = LmlRuntime::from_file(path).map_err(|error| {
+    let loaded = match crate::vfs::read_to_string(path) {
+        Some(text) => LmlRuntime::from_lml(&text),
+        None => LmlRuntime::from_file(path),
+    };
+    let runtime = loaded.map_err(|error| {
         let code = if error.kind == lutaml_rs::lml::LmlErrorKind::Io {
             "SG-IO-002"
         } else {

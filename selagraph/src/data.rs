@@ -239,7 +239,10 @@ fn validate_schema(
         return;
     };
     let path = resolve_schema_path(schema, base);
-    let text = match std::fs::read_to_string(&path) {
+    let read = crate::vfs::read_to_string(&path)
+        .map(Ok)
+        .unwrap_or_else(|| std::fs::read_to_string(&path));
+    let text = match read {
         Ok(text) => text,
         Err(error) => {
             diagnostics.push(Diagnostic {

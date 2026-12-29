@@ -892,6 +892,7 @@ name = "selagraph-ffi"
 version = "0.0.2"
 dependencies = [
  "selagraph",
+ "serde_json",
 ]
 
 [[package]]
