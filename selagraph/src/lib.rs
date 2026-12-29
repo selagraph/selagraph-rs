@@ -20,6 +20,8 @@
 //! - [`data`] — data blocks, their formats and their schemas.
 //! - [`inline`] — inline constructs read from content.
 //! - [`collection`] — collections and cross-document references.
+//! - [`change`] — semantic diff, canonical diff, three-way merge, change sets
+//!   and review annotations (Extension 10).
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`projections`] — projects and flattens the graph (including the `pdf`
 //!   and `svg` presentation targets).
@@ -41,6 +43,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod canonical;
+pub mod change;
 pub mod collection;
 pub mod conformance;
 pub mod core;
