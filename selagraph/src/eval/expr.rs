@@ -1397,6 +1397,12 @@ impl Expr {
                 block,
             } => {
                 if let Expr::Name(name) = callee.as_ref() {
+                    if name == "project"
+                        && block.is_none()
+                        && context.templates.template("project").is_none()
+                    {
+                        return evaluate_project(args, context);
+                    }
                     let has_lambda = args
                         .iter()
                         .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
@@ -1740,16 +1746,11 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
             "model.describe takes a type value",
         ));
     };
+    let class = context.document.vocabulary.class(type_value);
     let mut slots: Vec<Value> = Vec::new();
-    if let Some(class) = context.document.vocabulary.class(type_value) {
+    if let Some(class) = class {
         for name in class.slots.keys() {
             slots.push(Value::Text(name.clone()));
-        }
-    } else if let Some(Value::Node(node)) = &context.this {
-        if &node.type_value == type_value {
-            for key in node.slots.keys() {
-                slots.push(Value::Text(key.clone()));
-            }
         }
     }
     let prefix = format!("{type_value}.");
@@ -1768,11 +1769,146 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
             subtypes.push(Value::Text(found));
         }
     }
+    let mut slot_details = BTreeMap::new();
+    let mut mappings: Vec<Value> = Vec::new();
+    if let Some(class) = class {
+        for (name, slot) in &class.slots {
+            let mut detail = BTreeMap::new();
+            if let Some(type_name) = &slot.type_name {
+                detail.insert("type".to_string(), Value::Text(type_name.clone()));
+            }
+            detail.insert("required".to_string(), Value::Boolean(slot.required));
+            detail.insert("collection".to_string(), Value::Boolean(slot.collection));
+            if !slot.values.is_empty() {
+                detail.insert(
+                    "values".to_string(),
+                    Value::List(slot.values.iter().cloned().map(Value::Text).collect()),
+                );
+            }
+            if let Some(pattern) = &slot.pattern {
+                detail.insert("pattern".to_string(), Value::Text(pattern.clone()));
+            }
+            if let Some(default) = &slot.default {
+                detail.insert("default".to_string(), default.clone());
+            }
+            slot_details.insert(name.clone(), Value::Map(detail));
+        }
+        for mapping in &class.field_mappings {
+            let mut entry = BTreeMap::new();
+            entry.insert(
+                "format".to_string(),
+                mapping
+                    .format
+                    .as_ref()
+                    .map(|format| Value::Text(format.clone()))
+                    .unwrap_or(Value::Nil),
+            );
+            entry.insert("slot".to_string(), Value::Text(mapping.slot.clone()));
+            entry.insert("wire".to_string(), Value::Text(mapping.wire_name.clone()));
+            mappings.push(Value::Map(entry));
+        }
+    }
     let mut map = BTreeMap::new();
     map.insert("type".to_string(), Value::Text(type_value.clone()));
     map.insert("slots".to_string(), Value::List(slots));
     map.insert("subtypes".to_string(), Value::List(subtypes));
+    map.insert("slot-details".to_string(), Value::Map(slot_details));
+    map.insert("mappings".to_string(), Value::List(mappings));
+    if let Some(class) = class {
+        map.insert("class".to_string(), Value::Text(class.name.clone()));
+        if let Some((module, _)) = class.type_value.split_once('.') {
+            map.insert("model".to_string(), Value::Text(module.to_string()));
+        }
+        map.insert("abstract".to_string(), Value::Boolean(class.is_abstract));
+    }
     Ok(Value::Map(map))
+}
+
+/// Evaluate the builtin `project(value, target: ...)`: the description
+/// projects to a JSON Schema when its target is `json-schema`; any other
+/// target is `SG-Unresolved-006`, as for [`crate::projections::project`].
+fn evaluate_project(arguments: &[Argument], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let target = match arguments
+        .iter()
+        .find(|argument| argument.name.as_deref() == Some("target"))
+    {
+        Some(Argument {
+            value: Expr::Name(name),
+            ..
+        }) => name.clone(),
+        Some(Argument {
+            value: Expr::Text(text),
+            ..
+        }) => text.clone(),
+        Some(_) => {
+            return Err(diagnostic(
+                "SG-Eval-005",
+                "the target of `project` is a target name",
+            ))
+        }
+        None => {
+            return Err(diagnostic(
+                "SG-Eval-005",
+                "project takes a named `target` argument",
+            ))
+        }
+    };
+    let Some(argument) = arguments.iter().find(|argument| argument.name.is_none()) else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "project takes a value to project",
+        ));
+    };
+    let value = argument.value.evaluate(context)?;
+    match target.as_str() {
+        "json-schema" => project_json_schema(&value, context),
+        other => Err(crate::projections::unknown_target_diagnostic(
+            context.document,
+            other,
+        )),
+    }
+}
+
+fn project_json_schema(value: &Value, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let Value::Map(description) = value else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "project with target `json-schema` takes a model description, got {}",
+                describe(value)
+            ),
+        ));
+    };
+    let Some(Value::Text(type_value)) = description.get("type") else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "project with target `json-schema` takes a model description (a map with a `type`)",
+        ));
+    };
+    let Some(schema) = crate::schema::json_schema(&context.document.vocabulary, type_value) else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "the model description of `{type_value}` resolves to no class in the vocabulary"
+            ),
+        ));
+    };
+    Ok(value_from_json(&schema))
+}
+
+fn value_from_json(json: &serde_json::Value) -> Value {
+    match json {
+        serde_json::Value::Null => Value::Nil,
+        serde_json::Value::Bool(flag) => Value::Boolean(*flag),
+        serde_json::Value::Number(number) => Value::Number(number.as_f64().unwrap_or(0.0)),
+        serde_json::Value::String(text) => Value::Text(text.clone()),
+        serde_json::Value::Array(items) => Value::List(items.iter().map(value_from_json).collect()),
+        serde_json::Value::Object(map) => Value::Map(
+            map.iter()
+                .map(|(key, value)| (key.clone(), value_from_json(value)))
+                .collect(),
+        ),
+    }
 }
 
 fn step(value: &Value, name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
