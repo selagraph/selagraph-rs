@@ -50,10 +50,10 @@ passes.
    │ projections projections and flattening             │
    └────────────────────────────────────────────────────┘
         │                    │                    │
-  selagraph-ffi        selagraph-cli        wasm (planned)
-   (C ABI cdylib)        (binaries)          selagraph-ts
+  selagraph-ffi        selagraph-cli        selagraph-wasm
+   (C ABI cdylib)     (binaries; WASI)     (browser bundle)
         │
-  selagraph-ruby · selagraph-py
+  selagraph-ruby · selagraph-py · selagraph-ts
 ```
 
 - **Parser** — the Selagraph grammar in PARG, compiled by
@@ -168,7 +168,11 @@ selagraph_string_free(result);
 - `selagraph/` — the engine crate (`core`, `parser`, `eval`, `projections`) and
   its grammar (`selagraph/grammar/`; `edition-4/` the baseline).
 - `selagraph-ffi/` — the C ABI cdylib and its header (`include/selagraph.h`).
-- `selagraph-cli/` — the `selagraph` command line (G5, *The toolchain*).
+- `selagraph-cli/` — the `selagraph` command line (G5, *The toolchain*); it
+  also builds for `wasm32-wasip1` for sandboxed runners.
+- `selagraph-wasm/` — the browser bundle: `browser.mjs` (ESM), `browser.d.ts`
+  (TypeScript declarations), the `selagraph/browser` npm export map, and the
+  Node and browser tests that run the conformance suite in memory.
 - `testsuite/` — the submodule of selagraph/testsuite.
 - `deny.toml`, `typos.toml`, `release-plz.toml`, `.pre-commit-config.yaml`,
   `.githooks/pre-commit` — the gates and the processes.
@@ -183,6 +187,16 @@ cargo fmt --all -- --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo bench --no-run
 python3 testsuite/tools/validate.py
+
+# the browser bundle (Node and headless Chrome) and the WASI CLI
+cargo build -p selagraph-ffi --target wasm32-unknown-unknown --release
+SELAGRAPH_WASM=target/wasm32-unknown-unknown/release/selagraph.wasm \
+  node --test selagraph-wasm/test/*.test.mjs
+SELAGRAPH_WASM=target/wasm32-unknown-unknown/release/selagraph.wasm \
+  node selagraph-wasm/test/browser-smoke.mjs
+cargo build -p selagraph-cli --target wasm32-wasip1 --release
+wasmtime run --dir .::/suite target/wasm32-wasip1/release/selagraph.wasm \
+  test --conformance /suite/testsuite
 ```
 
 ### Benchmarks, fuzzing and property tests

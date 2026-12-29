@@ -28,7 +28,7 @@
 //!
 //! The evaluator is tracked in selagraph/selagraph#18.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use crate::core::{Diagnostic, Document, Node, Value};
@@ -154,6 +154,63 @@ pub fn evaluate_expression_traced(
     };
     let steps = trace.borrow().clone();
     (result, steps)
+}
+
+/// The machine-readable description of a type value over a document: the
+/// value the evaluator's `model.describe(<type>)` computes (Core II,
+/// *Machine-readable model descriptions*).
+///
+/// The description is [`crate::schema::describe`] of the document's
+/// vocabulary, with the type values under the type's dotted prefix that occur
+/// in the document's graph added to `subtypes` before the vocabulary's own, in
+/// document order.
+pub fn describe(document: &Document, type_value: &str) -> Value {
+    let mut description =
+        expr::value_from_json(&crate::schema::describe(&document.vocabulary, type_value));
+    let prefix = format!("{type_value}.");
+    let mut subtypes: Vec<Value> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    expr::collect_type_values(&document.root, &mut |found| {
+        if found.starts_with(&prefix) && seen.insert(found.to_string()) {
+            subtypes.push(Value::Text(found.to_string()));
+        }
+    });
+    if let Value::Map(map) = &mut description {
+        let vocabulary_subtypes = match map.get("subtypes") {
+            Some(Value::List(items)) => items.clone(),
+            _ => Vec::new(),
+        };
+        for item in vocabulary_subtypes {
+            let keep = match &item {
+                Value::Text(text) => seen.insert(text.clone()),
+                _ => true,
+            };
+            if keep {
+                subtypes.push(item);
+            }
+        }
+        map.insert("subtypes".to_string(), Value::List(subtypes));
+    }
+    description
+}
+
+/// Every type value a document has available: the type values its nodes
+/// carry in document order, then the type values of its vocabulary not
+/// already seen — the `types.available` introspection.
+pub fn available_types(document: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    expr::collect_type_values(&document.root, &mut |type_value| {
+        if seen.insert(type_value.to_string()) {
+            out.push(type_value.to_string());
+        }
+    });
+    for type_value in document.vocabulary.type_values() {
+        if seen.insert(type_value.clone()) {
+            out.push(type_value);
+        }
+    }
+    out
 }
 
 /// The values of the document's interpolations (`{ expr }`), in document

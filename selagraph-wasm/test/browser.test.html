@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en" data-result="pending">
+  <head>
+    <meta charset="utf-8" />
+    <title>selagraph browser smoke</title>
+  </head>
+  <body>
+    <pre id="result">pending</pre>
+    <script type="module">
+      import { loadEngine } from "./browser.mjs";
+
+      function sendResult(outcome) {
+        document.getElementById("result").textContent = JSON.stringify(outcome);
+        document.documentElement.dataset.result = outcome.ok ? "pass" : "fail";
+        // The smoke driver reads the result from the server that served this
+        // page; a static server without a POST endpoint still shows the DOM.
+        return fetch("/result", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(outcome),
+        }).catch(() => undefined);
+      }
+
+      async function run() {
+        const engine = await loadEngine("./selagraph.wasm");
+        const response = await fetch("./suite.json");
+        if (!response.ok) throw new Error(`suite.json: ${response.status}`);
+        const suite = await response.json();
+        const report = engine.testFiles(suite);
+        const matrix = engine.matrix("~~ Scope\n\nBody.\n");
+        const roundTrip = engine.roundTrip(
+          "~~   Scope\ntype:iso-standard.section.scope\n\nBody.\n"
+        );
+        const description = engine.describe("rice.sample");
+        const types = engine.types();
+        const evaluated = engine.evaluate(
+          "~~ Scope\ntype: iso-standard.section.scope\n\nThere are { count(sections) } sections.\n"
+        );
+        if (!report.ok) throw new Error(JSON.stringify(report));
+        const ok =
+          report.failed === 0 &&
+          report.passed >= 23 &&
+          matrix.ok === true &&
+          Array.isArray(matrix.matrix) &&
+          roundTrip.ok === true &&
+          roundTrip.lossless === true &&
+          description.ok === true &&
+          description.description.class === "Sample" &&
+          types.ok === true &&
+          types.types.includes("rice.sample") &&
+          evaluated.ok === true &&
+          JSON.stringify(evaluated.graph).includes("There are 1 sections.");
+        await sendResult({
+          ok,
+          version: engine.version(),
+          passed: report.passed,
+          failed: report.failed,
+          failures: report.failures,
+        });
+      }
+
+      run().catch(async (error) => {
+        await sendResult({
+          ok: false,
+          error: String((error && error.stack) || error),
+        });
+      });
+    </script>
+  </body>
+</html>

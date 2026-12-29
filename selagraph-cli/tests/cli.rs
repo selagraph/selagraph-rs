@@ -121,6 +121,65 @@ fn fmt_check_walks_a_directory() {
 }
 
 #[test]
+fn parse_prints_the_model_graph() {
+    let document = TempDocument::new("parse", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let output = run(&["parse", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.starts_with("{\"type\":\"document\""), "{text}");
+    assert!(
+        text.contains("\"type\":\"iso-standard.section.scope\""),
+        "{text}"
+    );
+}
+
+#[test]
+fn parse_reports_the_diagnostics_of_a_broken_document() {
+    let document = TempDocument::new("parse-broken", "{\ntype: note\n");
+    let output = run(&["parse", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("SG-Lex-002"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn project_prints_the_target_to_stdout() {
+    let document = TempDocument::new("project", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let with_flag = run(&[
+        "project",
+        document.path.to_str().unwrap(),
+        "--target",
+        "json",
+    ]);
+    assert_eq!(with_flag.status.code(), Some(0), "{}", stderr(&with_flag));
+    assert!(
+        stdout(&with_flag).contains("iso-standard.section.scope"),
+        "{}",
+        stdout(&with_flag)
+    );
+
+    let positional = run(&["project", document.path.to_str().unwrap(), "json"]);
+    assert_eq!(positional.status.code(), Some(0), "{}", stderr(&positional));
+    assert_eq!(stdout(&with_flag), stdout(&positional));
+
+    let unknown = run(&[
+        "project",
+        document.path.to_str().unwrap(),
+        "--target",
+        "nope",
+    ]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        stderr(&unknown).contains("SG-Unresolved-006"),
+        "{}",
+        stderr(&unknown)
+    );
+}
+
+#[test]
 fn evaluate_prints_the_evaluated_graph() {
     let document = TempDocument::new(
         "evaluate",

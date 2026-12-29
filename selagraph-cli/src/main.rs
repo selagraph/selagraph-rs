@@ -1,9 +1,10 @@
 //! The `selagraph` command line.
 //!
-//! The verbs are the toolchain of Selagraph G5, *The toolchain*: `check`,
-//! `fmt`, `evaluate`, `materialize`, `render`, `matrix`, `round-trip`, `lock`,
-//! `test` and `lsp`, and the authoring and integration verbs `new`, `repl`,
-//! `explain`, `mcp`, `completions` and `help`. Each reads the
+//! The verbs are the toolchain of Selagraph G5, *The toolchain*: `parse`,
+//! `check`, `fmt`, `evaluate`, `materialize`, `project`, `render`, `matrix`,
+//! `round-trip`, `lock`, `test` and `lsp`, and the authoring and integration
+//! verbs `new`, `repl`, `explain`, `mcp`, `completions` and `help`. Each reads
+//! the
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
 //! line is one more consumer of it. `test` runs the conformance suite of
@@ -38,10 +39,12 @@ use selagraph::core::{Diagnostic, Document};
 
 /// The verbs of the toolchain.
 pub(crate) const VERBS: &[&str] = &[
+    "parse",
     "check",
     "fmt",
     "evaluate",
     "materialize",
+    "project",
     "render",
     "matrix",
     "round-trip",
@@ -78,10 +81,12 @@ fn main() -> ExitCode {
         }
         Some("help") => run_help(&args[1..]),
         Some("test") => run_test(&args[1..]),
+        Some("parse") => run_parse(&args[1..]),
         Some("check") => run_check(&args[1..]),
         Some("fmt") => run_fmt(&args[1..]),
         Some("evaluate") => run_evaluate(&args[1..]),
         Some("materialize") => run_materialize(&args[1..]),
+        Some("project") => run_project(&args[1..]),
         Some("render") => run_render(&args[1..]),
         Some("matrix") => run_matrix(&args[1..]),
         Some("round-trip") => run_round_trip(&args[1..]),
@@ -500,6 +505,28 @@ fn collect_documents_in(directory: &Path, out: &mut Vec<PathBuf>, failed: &mut b
     }
 }
 
+/// Parse a document and print its model graph as JSON: `selagraph parse <file>`.
+///
+/// The graph is the model graph of Selagraph Core 0 as JSON (the shape the
+/// C ABI's `selagraph_parse_json` and the projection target `json` write); a
+/// document that does not parse prints its diagnostics on standard error and
+/// exits 1.
+fn run_parse(args: &[String]) -> ExitCode {
+    if args.len() != 1 || args[0].starts_with("--") {
+        return usage("selagraph parse <file>");
+    }
+    let path = Path::new(&args[0]);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    println!("{}", selagraph::projections::to_json(&document));
+    ExitCode::from(0)
+}
+
 /// Evaluate a document and print its evaluated graph JSON:
 /// `selagraph evaluate <file>`.
 fn run_evaluate(args: &[String]) -> ExitCode {
@@ -579,6 +606,76 @@ fn run_materialize(args: &[String]) -> ExitCode {
             let mut stdout = std::io::stdout();
             if let Err(error) = stdout.write_all(&bytes) {
                 eprintln!("selagraph materialize: {error}");
+                return ExitCode::from(1);
+            }
+            if !bytes.ends_with(b"\n") {
+                let _ = stdout.write_all(b"\n");
+            }
+            ExitCode::from(0)
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Project a document to a target and print the output:
+/// `selagraph project <file> --target <target>` (or `<file> <target>`).
+///
+/// The target names a projection of the engine (Extension 3), the same
+/// targets `render` serves; the projected bytes go to standard output.
+fn run_project(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph project <file> --target <target>";
+    let mut file: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--target" || argument == "-t" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            target = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--target=") {
+            target = Some(value.to_string());
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else if file.is_none() {
+            file = Some(argument.to_string());
+            index += 1;
+        } else if target.is_none() {
+            target = Some(argument.to_string());
+            index += 1;
+        } else {
+            return usage(USAGE);
+        }
+    }
+    let (Some(file), Some(target)) = (file, target) else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    match selagraph::projections::project(&evaluated, &target) {
+        Ok(bytes) => {
+            let mut stdout = std::io::stdout();
+            if let Err(error) = stdout.write_all(&bytes) {
+                eprintln!("selagraph project: {error}");
                 return ExitCode::from(1);
             }
             if !bytes.ends_with(b"\n") {
@@ -1080,6 +1177,13 @@ fn print_verb_help(verb: &str) -> ExitCode {
 /// The usage page of a verb.
 fn verb_help(verb: &str) -> Option<&'static str> {
     Some(match verb {
+        "parse" => {
+            "\
+selagraph parse <file>
+
+Parse a document and print its model graph as JSON.
+"
+        }
         "check" => {
             "\
 selagraph check [--format text|json|sarif] [--watch] <file...>
@@ -1119,6 +1223,15 @@ Evaluate a document and print the evaluated model graph as JSON.
 selagraph materialize <file> --to <target>
 
 Evaluate a document and project it through a model's mappings to the target.
+"
+        }
+        "project" => {
+            "\
+selagraph project <file> --target <target>
+
+Evaluate a document and print its projection to the target on standard output.
+The target names a projection of the engine (json, yaml, xml, csv, text,
+jsonld, html, pdf, svg).
 "
         }
         "render" => {
@@ -1262,12 +1375,14 @@ fn print_help() {
     println!("Usage: selagraph <verb> [args]");
     println!();
     println!("Document verbs:");
+    println!("  parse <file>                 print the parsed model graph as JSON");
     println!("  check [--format text|json|sarif] [--watch] <file...>");
     println!("                               validate documents against their loaded models");
     println!("  fmt [--check] [--diff] <file...>");
     println!("                               write a document in its canonical form");
     println!("  evaluate <file>              evaluate a document and print its graph");
     println!("  materialize <file> --to <target>  project a document through a model's mappings");
+    println!("  project <file> --target <t>  project a document to a target on standard output");
     println!(
         "  render <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight]  render a document to a target"
     );

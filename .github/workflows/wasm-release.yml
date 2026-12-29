@@ -1,5 +1,7 @@
-# Attach the wasm build of the C ABI to the selagraph release: selagraph.wasm
-# and its SHA-256 checksum (selagraph/selagraph-rs#6).
+# Attach the wasm builds of the engine to the selagraph release: selagraph.wasm
+# (the C ABI cdylib, the browser bundle's wasm) and selagraph-cli.wasm (the
+# WASI build of the command line), each with its SHA-256 checksum
+# (selagraph/selagraph-rs#6, #76).
 name: Release Wasm
 
 on:
@@ -43,4 +45,35 @@ jobs:
           files: |
             selagraph.wasm
             selagraph.wasm.sha256
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  wasi:
+    name: Upload the WASI CLI artifact
+    runs-on: ubuntu-latest
+    if: startsWith(github.event.release.tag_name, 'selagraph-v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - name: Build the WASI CLI
+        run: cargo build -p selagraph-cli --target wasm32-wasip1 --release
+      - name: Checksum
+        run: |
+          cp target/wasm32-wasip1/release/selagraph.wasm selagraph-cli.wasm
+          sha256sum selagraph-cli.wasm > selagraph-cli.wasm.sha256
+      - name: Upload the workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: selagraph-cli-wasi
+          path: |
+            selagraph-cli.wasm
+            selagraph-cli.wasm.sha256
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            selagraph-cli.wasm
+            selagraph-cli.wasm.sha256
           token: ${{ secrets.GITHUB_TOKEN }}
