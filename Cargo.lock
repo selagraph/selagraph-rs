@@ -878,7 +878,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "lutaml-rs",
  "parsanol",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "selagraph",
  "serde_json",
@@ -897,7 +897,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "selagraph",
  "serde_json",
