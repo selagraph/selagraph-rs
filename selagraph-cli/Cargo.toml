@@ -19,5 +19,5 @@ doc = false
 # (`test`, the conformance runner); cargo-machete keeps an unused dependency
 # out.
 [dependencies]
-selagraph = { version = "0.0.4", path = "../selagraph" }
+selagraph = { version = "0.0.5", path = "../selagraph" }
 serde_json = "1"
