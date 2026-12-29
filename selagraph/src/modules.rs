@@ -258,6 +258,7 @@ fn rice_module() -> BuiltinModule {
             name: "rice".to_string(),
             namespaces: BTreeMap::new(),
             classes,
+            source: None,
         }),
         regions: BTreeMap::new(),
     }

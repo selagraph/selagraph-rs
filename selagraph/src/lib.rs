@@ -41,6 +41,7 @@ pub mod fmt;
 pub mod grammar;
 pub mod inline;
 pub mod lml;
+pub mod materialize;
 pub mod modules;
 pub mod parser;
 pub mod projections;

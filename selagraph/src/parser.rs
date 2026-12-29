@@ -153,6 +153,7 @@ pub fn parse_recovering(
     }
     document.vocabulary = vocabulary;
     document.vocabulary.resolve_inheritance();
+    crate::lml::resolve_slot_components(&mut document);
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
     let locale = document_locale(&document.root);
     resolve_titles(&mut document.root, &active, &locale);
