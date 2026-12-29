@@ -17,3 +17,4 @@ doc = false
 
 [dependencies]
 selagraph = { path = "../selagraph" }
+serde_json = "1"

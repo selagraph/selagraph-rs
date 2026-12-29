@@ -29,9 +29,9 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
         if let Some(Value::Text(file)) = member.slots.get("file") {
             if let Some(base) = base {
                 let path = resolve_member_path(file, base);
-                match std::fs::metadata(&path) {
-                    Ok(metadata) if metadata.is_file() => {}
-                    Ok(_) => diagnostics.push(Diagnostic {
+                match member_file_is_file(&path) {
+                    Ok(true) => {}
+                    Ok(false) => diagnostics.push(Diagnostic {
                         code: "SG-Collection-001".to_string(),
                         path: String::new(),
                         slot: Some("file".to_string()),
@@ -155,6 +155,15 @@ fn resolve_member_path(file: &str, base: &Path) -> std::path::PathBuf {
     } else {
         base.join(path)
     }
+}
+
+/// Whether the member path is a file: the virtual file map first (a suite run
+/// in memory), then the filesystem.
+fn member_file_is_file(path: &Path) -> std::io::Result<bool> {
+    if let Some(is_file) = crate::vfs::is_file(path) {
+        return Ok(is_file);
+    }
+    std::fs::metadata(path).map(|metadata| metadata.is_file())
 }
 
 /// The cross-document references of a text: `xref(#docid#anchor)` names the

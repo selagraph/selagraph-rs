@@ -1,0 +1,77 @@
+//! A read-only in-memory file map for running the conformance suite on
+//! targets without a filesystem (`wasm32-unknown-unknown`).
+//!
+//! [`install`] puts a map of path → text in place. The engine file reads
+//! (`read_to_string`, `is_file`, `is_dir`, `yaml_files_under`) consult
+//! the virtual map first and return `None` for a path the map does not hold,
+//! so the caller falls back to `std::fs`: on a host the engine reads the real
+//! filesystem, and a suite in memory is a separate tree (a synthetic root, not
+//! a real path) that never shadows the host's files.
+//!
+//! The map is process-wide because the engine reads models and schemas through
+//! the plain [`std::path::Path`] values of the parse options; the wasm build
+//! has no filesystem for those reads to reach.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
+
+static FILES: OnceLock<RwLock<BTreeMap<PathBuf, String>>> = OnceLock::new();
+
+fn store() -> &'static RwLock<BTreeMap<PathBuf, String>> {
+    FILES.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Install the virtual files (path → text), replacing any previous map.
+pub fn install(files: BTreeMap<PathBuf, String>) {
+    *store().write().expect("the virtual file map lock") = files;
+}
+
+/// The text of `path` in the virtual map, where the map holds it.
+pub(crate) fn read_to_string(path: &Path) -> Option<String> {
+    store()
+        .read()
+        .expect("the virtual file map lock")
+        .get(path)
+        .cloned()
+}
+
+/// Whether `path` is a file of the virtual map: `Some(true)` when the map
+/// holds it, `None` when the path is not the map's.
+pub(crate) fn is_file(path: &Path) -> Option<bool> {
+    store()
+        .read()
+        .expect("the virtual file map lock")
+        .contains_key(path)
+        .then_some(true)
+}
+
+/// Whether `path` is a directory of the virtual map: `Some(true)` when the map
+/// holds a file under it, `None` when the map holds no file under it.
+pub(crate) fn is_dir(path: &Path) -> Option<bool> {
+    let map = store().read().expect("the virtual file map lock");
+    if map.keys().any(|key| key.starts_with(path)) {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Every `.yaml` file under `directory` in the virtual map, sorted by path;
+/// `None` when the map holds no file under the directory.
+pub(crate) fn yaml_files_under(directory: &Path) -> Option<Vec<PathBuf>> {
+    let map = store().read().expect("the virtual file map lock");
+    let files: Vec<PathBuf> = map
+        .keys()
+        .filter(|key| {
+            key.starts_with(directory)
+                && key.extension().is_some_and(|extension| extension == "yaml")
+        })
+        .cloned()
+        .collect();
+    if files.is_empty() {
+        None
+    } else {
+        Some(files)
+    }
+}

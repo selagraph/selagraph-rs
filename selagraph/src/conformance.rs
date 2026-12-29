@@ -4,10 +4,13 @@
 //! under `cases/<document>/`, every file a `cases` sequence of test cases.
 //! [`run_suite`] reads every case, runs it against the engine and reports the
 //! cases that failed with their identifier, their clause and a message.
+//! [`run_suite_from_files`] runs the same suite given in memory, for targets
+//! without a filesystem (`wasm32-unknown-unknown`).
 //!
 //! A case whose expectation the engine cannot satisfy yet is a failure of that
 //! case with a clear message, never a panic and never an error of the run.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -70,7 +73,7 @@ pub struct Report {
 /// suite*).
 pub fn load_suite(directory: &Path) -> Result<Vec<Case>, String> {
     let cases_dir = directory.join("cases");
-    if !cases_dir.is_dir() {
+    if !crate::vfs::is_dir(&cases_dir).unwrap_or_else(|| cases_dir.is_dir()) {
         return Err(format!("{}: no cases directory", cases_dir.display()));
     }
     let mut files = Vec::new();
@@ -78,8 +81,12 @@ pub fn load_suite(directory: &Path) -> Result<Vec<Case>, String> {
     files.sort();
     let mut cases = Vec::new();
     for path in files {
-        let text =
-            fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let text = match crate::vfs::read_to_string(&path) {
+            Some(text) => text,
+            None => {
+                fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?
+            }
+        };
         let value: Yaml = serde_yaml_ng::from_str(&text)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let mapping = value
@@ -126,7 +133,36 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
     Ok(report)
 }
 
+/// Run a conformance suite given in memory: every entry of `files` is a path
+/// relative to the suite root and the text of the file.
+///
+/// The suite runs exactly as [`run_suite`] runs a directory — the same cases,
+/// the same expectations, the same report. A runtime whose target has no
+/// filesystem (the wasm build) reads the suite with its host runtime and
+/// passes the files in; on a host the map is a separate synthetic tree and
+/// never shadows the real filesystem.
+pub fn run_suite_from_files(files: &BTreeMap<String, String>) -> Result<Report, String> {
+    static IN_MEMORY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = IN_MEMORY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let root = Path::new("suite");
+    let map: BTreeMap<PathBuf, String> = files
+        .iter()
+        .map(|(path, text)| (root.join(path), text.clone()))
+        .collect();
+    crate::vfs::install(map);
+    let report = run_suite(root);
+    crate::vfs::install(BTreeMap::new());
+    drop(guard);
+    report
+}
+
 fn collect_yaml_files(directory: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    if let Some(files) = crate::vfs::yaml_files_under(directory) {
+        out.extend(files);
+        return Ok(());
+    }
     let entries =
         fs::read_dir(directory).map_err(|error| format!("{}: {error}", directory.display()))?;
     let mut paths = Vec::new();
@@ -1052,5 +1088,35 @@ mod tests {
         assert!(
             compare_value(&Value::Text("Scope ".into()), &Yaml::String("Scope".into())).is_err()
         );
+    }
+
+    fn collect_suite_files(root: &Path, directory: &Path, out: &mut BTreeMap<String, String>) {
+        for entry in fs::read_dir(directory).expect("the suite directory reads") {
+            let entry = entry.expect("the suite entry reads");
+            let path = entry.path();
+            if path.is_dir() {
+                collect_suite_files(root, &path, out);
+            } else if path.extension().is_some_and(|extension| {
+                matches!(extension.to_str(), Some("yaml" | "json" | "xsd"))
+            }) {
+                let relative = path
+                    .strip_prefix(root)
+                    .expect("the file is under the suite root");
+                out.insert(
+                    relative.to_string_lossy().replace('\\', "/"),
+                    fs::read_to_string(&path).expect("the suite file reads"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_suite_in_memory_equals_the_suite_on_disk() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite");
+        let mut files = BTreeMap::new();
+        collect_suite_files(&root, &root, &mut files);
+        let from_disk = run_suite(&root).expect("the suite runs from disk");
+        let from_memory = run_suite_from_files(&files).expect("the suite runs from memory");
+        assert_eq!(from_memory, from_disk);
     }
 }

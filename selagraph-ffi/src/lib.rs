@@ -246,7 +246,52 @@ pub unsafe extern "C" fn selagraph_test(suite_dir: *const c_char) -> *mut c_char
         Ok(directory) => directory,
         Err(_) => return std::ptr::null_mut(),
     };
-    let result = match selagraph::conformance::run_suite(std::path::Path::new(directory)) {
+    let result = suite_result(selagraph::conformance::run_suite(std::path::Path::new(
+        directory,
+    )));
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Run a conformance suite given in memory (Selagraph R8).
+///
+/// `files_json` is a JSON object mapping each suite-relative path to the text
+/// of the file (`{"cases/core-1/heading.yaml":"cases:\n…", …}`). The wasm
+/// runtime, whose target has no filesystem, reads the suite with its host and
+/// passes it in. Returns the same JSON result as [`selagraph_test`], and null
+/// when `files_json` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `files_json` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_test_files(files_json: *const c_char) -> *mut c_char {
+    if files_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let text = match CStr::from_ptr(files_json).to_str() {
+        Ok(text) => text,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let result = match serde_json::from_str::<std::collections::BTreeMap<String, String>>(text) {
+        Ok(files) => suite_result(selagraph::conformance::run_suite_from_files(&files)),
+        Err(error) => format!(
+            "{{\"ok\":false,\"error\":{}}}",
+            json_string(&format!(
+                "the suite files are not a JSON object of path to text: {error}"
+            ))
+        ),
+    };
+    match CString::new(result) {
+        Ok(text) => text.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+fn suite_result(result: Result<selagraph::conformance::Report, String>) -> String {
+    match result {
         Ok(report) => {
             let failures: Vec<String> = report
                 .failures
@@ -268,10 +313,6 @@ pub unsafe extern "C" fn selagraph_test(suite_dir: *const c_char) -> *mut c_char
             )
         }
         Err(message) => format!("{{\"ok\":false,\"error\":{}}}", json_string(&message)),
-    };
-    match CString::new(result) {
-        Ok(text) => text.into_raw(),
-        Err(_) => std::ptr::null_mut(),
     }
 }
 
@@ -570,6 +611,40 @@ mod tests {
     fn a_null_suite_directory_is_null() {
         // SAFETY: null is admitted and returns null.
         assert!(unsafe { selagraph_test(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn test_files_runs_a_suite_given_in_memory() {
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            "cases/core-1/probe.yaml".to_string(),
+            "cases:\n  - id: core-1/probe/001\n    clause: core-1#heading\n    kind: read\n    input: |\n      ~~ Scope\n      type: iso-standard.section.scope\n    expect:\n      node: iso-standard.section.scope\n      title: Scope\n".to_string(),
+        );
+        let source = CString::new(serde_json::to_string(&files).unwrap()).unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_test_files(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":true,\"passed\":1"), "got {text}");
+        assert!(text.contains("\"failed\":0"), "got {text}");
+    }
+
+    #[test]
+    fn test_files_rejects_text_that_is_not_a_json_object() {
+        let source = CString::new("not json").unwrap();
+        // SAFETY: `source` is a valid null-terminated string; the result is freed.
+        let raw = unsafe { selagraph_test_files(source.as_ptr()) };
+        assert!(!raw.is_null());
+        let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
+        unsafe { selagraph_string_free(raw) };
+        assert!(text.starts_with("{\"ok\":false,\"error\":"), "got {text}");
+    }
+
+    #[test]
+    fn a_null_test_files_is_null() {
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_test_files(std::ptr::null()) }.is_null());
     }
 
     #[test]

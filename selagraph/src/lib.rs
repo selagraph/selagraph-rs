@@ -22,6 +22,8 @@
 //! - [`collection`] — collections and cross-document references.
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`projections`] — projects and flattens the graph.
+//! - [`vfs`] — the in-memory file map the conformance suite runs from on
+//!   targets without a filesystem.
 //!
 //! Each module reports one stable diagnostic until the issue that fills it
 //! lands (selagraph/selagraph#15–#22).
@@ -42,6 +44,7 @@ pub mod lml;
 pub mod modules;
 pub mod parser;
 pub mod projections;
+pub mod vfs;
 
 pub use core::{Diagnostic, Document, Node, Quantity, TypeValue, Value};
 pub use eval::templates::{Parameter, Template, Templates, View};
