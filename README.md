@@ -102,7 +102,7 @@ the usage page of a verb.
 | `matrix <file>` | print the projection matrix of the loaded models |
 | `round-trip <file>` | report the differences of the canonical round trip |
 | `lock <file>` | resolve model imports and write `selagraph.lock` |
-| `test --conformance <dir>` | run the conformance suite (R8) |
+| `test --conformance <dir> [--class <class>]` | run the conformance suite (R8); `--class` runs one conformance class (`reader`, `evaluator`, `validator`, `projector` or `engine`, the default: every case) |
 | `lsp` | the language server over stdin and stdout |
 | `mcp` | the Model Context Protocol server over stdio |
 | `repl [file]` | evaluate expressions interactively (`.type <name>`, `.load <file>`, `.doc`, `.help`, `.quit`) |

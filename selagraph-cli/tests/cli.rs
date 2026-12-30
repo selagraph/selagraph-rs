@@ -708,6 +708,58 @@ fn test_runs_the_conformance_suite() {
     let output = run(&["test", "--conformance", suite.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).contains("0 failed"), "{}", stdout(&output));
+    assert!(
+        stdout(&output).contains("class: engine"),
+        "{}",
+        stdout(&output)
+    );
+}
+
+#[test]
+fn test_runs_the_conformance_suite_by_class() {
+    let suite = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testsuite");
+    if !suite.is_dir() {
+        return;
+    }
+    let directory = suite.to_str().unwrap();
+    for (class, cases) in [
+        ("reader", 11),
+        ("evaluator", 16),
+        ("validator", 18),
+        ("projector", 19),
+        ("engine", 59),
+    ] {
+        let output = run(&["test", "--conformance", directory, "--class", class]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{class}: {}",
+            stderr(&output)
+        );
+        let text = stdout(&output);
+        assert!(text.contains(&format!("class: {class}")), "{class}: {text}");
+        assert!(
+            text.contains(&format!("0 failed, {cases} passed")),
+            "{class}: {text}"
+        );
+    }
+    let conformance = format!("--conformance={directory}");
+    let equals = run(&["test", &conformance, "--class=evaluator"]);
+    assert_eq!(equals.status.code(), Some(0), "{}", stderr(&equals));
+    assert!(
+        stdout(&equals).contains("0 failed, 16 passed"),
+        "{}",
+        stdout(&equals)
+    );
+    let unknown = run(&["test", "--conformance", directory, "--class", "nope"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        stderr(&unknown).contains("unknown conformance class `nope`"),
+        "{}",
+        stderr(&unknown)
+    );
+    let missing = run(&["test", "--conformance", directory, "--class"]);
+    assert_eq!(missing.status.code(), Some(2));
 }
 
 #[test]
