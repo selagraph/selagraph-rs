@@ -14,7 +14,9 @@
 //! Context Protocol server; `repl` evaluates expressions interactively;
 //! `explain` prints the steps of an evaluation; `new` scaffolds a project;
 //! `completions` prints a shell completion script; `help` prints a verb's
-//! usage.
+//! usage. `diff` and `merge` compute the semantic diff and the three-way
+//! merge of documents, and `review` lists their review annotations (Extension
+//! 10).
 //!
 //! `check` also speaks `--format json` (one diagnostic JSON object per line)
 //! and `--format sarif` (a SARIF 2.1.0 document), watches with `--watch`, and
@@ -33,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
+mod change;
 mod completions;
 mod diff;
 mod explain;
@@ -48,6 +51,9 @@ pub(crate) const VERBS: &[&str] = &[
     "parse",
     "check",
     "fmt",
+    "diff",
+    "merge",
+    "review",
     "evaluate",
     "materialize",
     "project",
@@ -91,6 +97,9 @@ fn main() -> ExitCode {
         Some("parse") => run_parse(&args[1..]),
         Some("check") => run_check(&args[1..]),
         Some("fmt") => run_fmt(&args[1..]),
+        Some("diff") => change::run_diff(&args[1..]),
+        Some("merge") => change::run_merge(&args[1..]),
+        Some("review") => change::run_review(&args[1..]),
         Some("evaluate") => run_evaluate(&args[1..]),
         Some("materialize") => run_materialize(&args[1..]),
         Some("project") => run_project(&args[1..]),
@@ -1686,6 +1695,57 @@ file is printed in its canonical form.
                    and the canonical form instead of the whole text
 "
         }
+        "diff" => {
+            "\
+selagraph diff <left> <right> [--format text|json] [--canonical] [--locale <tag>]
+
+Compute the semantic diff of two documents (Extension 10): nodes are matched
+by identity and slots by name, and every change is one operation in the
+canonical order. The exit status is 0 when the graphs are equal and 1 when
+they differ.
+
+  --format text    one line per change operation (the default)
+  --format json    the canonical diff form of Extension 10: a JSON object
+                   {diff: [...]} of the change operations, deterministic
+  --canonical      print the canonical diff form (the same as --format json)
+  --locale <tag>   localize diagnostic messages in <tag>
+"
+        }
+        "merge" => {
+            "\
+selagraph merge <base> <ours> <theirs> [--out <file>] [--format text|json] [--policy ours|theirs|both] [--locale <tag>]
+
+Combine two documents, ours and theirs, against a common base (Extension 10).
+A change made on one side only is applied. A change made on both sides to the
+same node or slot is a conflict: the conflict is reported with both sides,
+nothing is written and the exit status is 1. With a policy each conflict is
+resolved and its resolution is recorded on its conflict node.
+
+A clean merge prints the merged document on standard output, or writes it to
+--out and prints its path, and exits 0: in the canonical graph serialization
+with --format json, else in the graph's text projection.
+
+  --out, -o <file>       write the merged document to <file>
+  --format text|json     the form of the merged document (default text)
+  --policy ours|theirs|both  resolve conflicts with our side, their side or
+                         both values
+  --locale <tag>         localize diagnostic messages in <tag>
+"
+        }
+        "review" => {
+            "\
+selagraph review <file> [--format text|json] [--locale <tag>]
+
+Print the review annotations of a document (Extension 10): each annotation's
+path, reviewer, date, target, state and text. A state outside open, accepted,
+rejected and resolved is reported as the diagnostic SG-Diff-003 on standard
+error and exits 1.
+
+  --format text    one line per annotation (the default)
+  --format json    {reviews: [...]} as a JSON object
+  --locale <tag>   localize diagnostic messages in <tag>
+"
+        }
         "evaluate" => {
             "\
 selagraph evaluate [--locale <tag>] <file>
@@ -1878,6 +1938,10 @@ fn print_help() {
     println!("                               validate documents against their loaded models");
     println!("  fmt [--check] [--diff] <file...>");
     println!("                               write a document in its canonical form");
+    println!("  diff <left> <right> [--format text|json] [--canonical]  semantic diff of two documents (Extension 10)");
+    println!("  merge <base> <ours> <theirs> [--out <file>] [--format text|json] [--policy ours|theirs|both]");
+    println!("                               three-way merge of two documents against a base");
+    println!("  review <file> [--format text|json]  list the review annotations of a document");
     println!("  evaluate [--locale <tag>] <file>  evaluate a document and print its graph");
     println!("  materialize [--locale <tag>] <file> --to <target>  project a document through a model's mappings");
     println!("  project [--locale <tag>] <file> --target <t>  project a document to a target on standard output");
