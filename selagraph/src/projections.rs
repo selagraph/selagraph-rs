@@ -1306,34 +1306,50 @@ fn jsonld_type(type_value: &str, prefixes: &BTreeMap<String, String>) -> String 
 /// projections*; *A worked example*).
 ///
 /// The output is a complete HTML document: `<!DOCTYPE html>`, a `<html>`
-/// element carrying the document's locale as `lang` where it declares one, a
-/// `<head>` with the UTF-8 charset and the document title (the root title, or
-/// the title of the first section that has one), and a `<body>` holding the
-/// rendered graph. The structure of the graph is the structure of the HTML:
+/// element carrying the document's locale as `lang` and `dir="rtl"` where the
+/// locale is written right-to-left (`ar`, `he`, `fa`, `ur`), a `<head>` with
+/// the UTF-8 charset and the document title (the root title, or the title of
+/// the first section that has one, selected in the document's locale from a
+/// localized value), and a `<body>` holding the rendered graph inside a
+/// labelled `<main>` landmark. Every element bears the `lang` of the locale in
+/// scope — the node's `locale` where it declares one, else the document's —
+/// and `dir="rtl"` where that locale is right-to-left. The structure of the
+/// graph is the structure of the HTML:
 ///
 /// * the root `document` node is an `<article data-type="document">`;
 /// * a section node (a node carrying a `depth` slot) is a `<section>` with
 ///   its `title` slot as a heading `h1`–`h6` (the heading level is the
 ///   section depth less one) and its content inside;
 /// * a `table` node, or a node whose `format` slot is `table`, is a
-///   `<table>` with the `title` slot as its `<caption>` and its content rows
-///   (text rows of `|`-separated cells) as `<tr>` rows: the first
-///   `header-rows` rows (one by default) are `<th scope="col">` within
-///   `<thead>`, the rest `<td>` within `<tbody>`;
+///   `<table>` with the `title` slot (localized in the locale in scope) as
+///   its `<caption>`, an accessible summary as its `aria-label` (the
+///   `summary` slot where declared, else the caption and the shape of the
+///   table: `2 rows, 2 columns`), and its content rows (text rows of
+///   `|`-separated cells) as `<tr>` rows: the first `header-rows` rows (one
+///   by default) are `<th scope="col">` within `<thead>`, the rest `<td>`
+///   within `<tbody>`;
 /// * a `list` node is a `<ul>`, or an `<ol>` where its `ordered` slot is
 ///   true, with one `<li>` per content item;
 /// * `code`, `verbatim`, `pseudocode`, `diagram` and `output` nodes are
 ///   `<pre><code>` blocks, their slots as `data-*` attributes;
 /// * `note`, `warning`, `tip`, `important`, `caution` and `example` nodes are
 ///   `<aside class="admonition …">` elements;
-/// * a `figure` node is a `<figure>` with an `<img src="…" alt="…">` and a
-///   `<figcaption>` from its `title` slot;
+/// * a `figure` node is a `<figure>` with an `<img src="…" alt="…">` — the
+///   `alt` slot localized in the locale in scope — and a `<figcaption>` from
+///   its `title` slot (localized the same way);
 /// * a `raw` node whose `target` slot is `html` is passed through verbatim; a
 ///   raw node of any other target is not rendered (Extension 3, *Raw blocks*);
 /// * any other node is a `<div>` carrying its type value and its slots in a
 ///   `<dl class="slots">` definition list;
 /// * a text content value is a `<p>`, a list a `<ul>`, a map a `<dl>`, and a
-///   localized value one `<span lang="…">` per locale.
+///   localized value one `<span lang="…">` per locale (with `dir="rtl"` for a
+///   right-to-left locale).
+///
+/// The text-bearing elements carry the locale in scope as `lang` (`<p>`,
+/// `<li>`, `<h1>`–`<h6>`, `<caption>`, `<figcaption>`, `<th>`, `<td>`,
+/// `<dt>`, `<dd>`, links and spans) so assistive technology pronounces the
+/// content in its language; the navigation landmark `<nav class="toc"
+/// aria-label="Table of contents">` and the `<main>` landmark are labelled.
 ///
 /// * the document's `output` directive enables numbering
 ///   (`numbering { sections: true, … }`), resolved cross-references and a
@@ -1371,12 +1387,12 @@ pub fn to_html_with_options(document: &Document, options: impl Into<HtmlOptions>
         numbering: &numbering,
         highlight: effective.highlight,
     };
+    let document_locale = crate::parser::document_locale(&document.root);
+    let language = locale_attrs(&document_locale);
+    let title = document_title(&document.root, &document_locale);
     let mut out = String::from("<!DOCTYPE html>\n");
-    out.push_str("<html");
-    if let Some(locale) = &document.root.locale {
-        out.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
-    }
-    out.push_str(">\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str(&format!("<html{language}>\n"));
+    out.push_str("<head>\n<meta charset=\"utf-8\">\n");
     if let Some(css) = effective.theme.css() {
         out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
         out.push_str("<style>\n");
@@ -1387,13 +1403,17 @@ pub fn to_html_with_options(document: &Document, options: impl Into<HtmlOptions>
         out.push_str("</style>\n");
     }
     out.push_str("<title>");
-    out.push_str(&html_escape(&document_title(&document.root)));
+    out.push_str(&html_escape(&title));
     out.push_str("</title>\n</head>\n<body>\n");
     if presentation.toc && !numbering.toc().is_empty() {
-        render.write_html_toc(&mut out);
+        render.write_html_toc(&mut out, &document_locale);
     }
-    render.write_html_node(&mut out, &document.root, 0);
-    out.push_str("</body>\n</html>\n");
+    out.push_str(&format!(
+        "<main aria-label=\"{}\"{language}>\n",
+        html_escape(&title)
+    ));
+    render.write_html_node(&mut out, &document.root, 1, &document_locale);
+    out.push_str("</main>\n</body>\n</html>\n");
     out
 }
 
@@ -1451,28 +1471,24 @@ fn toc_tree(entries: &[numbering::TocEntry]) -> Vec<TocNode<'_>> {
     roots
 }
 
-fn document_title(root: &Node) -> String {
-    if let Some(Value::Text(title)) = root.slots.get("title") {
-        if !title.trim().is_empty() {
-            return title.trim().to_string();
-        }
+fn document_title(root: &Node, locale: &str) -> String {
+    if let Some(title) = localized_text(root.slots.get("title"), locale) {
+        return title;
     }
-    fn first_title(node: &Node) -> Option<String> {
+    fn first_title(node: &Node, locale: &str) -> Option<String> {
         for value in &node.content {
             if let Value::Node(child) = value {
-                if let Some(Value::Text(title)) = child.slots.get("title") {
-                    if !title.trim().is_empty() {
-                        return Some(title.trim().to_string());
-                    }
+                if let Some(title) = localized_text(child.slots.get("title"), locale) {
+                    return Some(title);
                 }
-                if let Some(found) = first_title(child) {
+                if let Some(found) = first_title(child, locale) {
                     return Some(found);
                 }
             }
         }
         None
     }
-    first_title(root).unwrap_or_else(|| "Selagraph document".to_string())
+    first_title(root, locale).unwrap_or_else(|| "Selagraph document".to_string())
 }
 
 fn html_escape(text: &str) -> String {
@@ -1495,52 +1511,117 @@ fn type_segment(type_value: &str) -> &str {
     type_value.rsplit('.').next().unwrap_or(type_value)
 }
 
+/// The text of a value in `locale`: a text as written, a localized value
+/// selected through the fallback chain — the exact tag, its primary language,
+/// `en`, then any declared entry — or a map of locale tags to text selected
+/// the same way. `None` where the value is absent, empty or not text.
+pub(crate) fn localized_text(value: Option<&Value>, locale: &str) -> Option<String> {
+    match value? {
+        Value::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Localized(map) => localized_entry(map, locale),
+        Value::Map(map) => {
+            let entries: BTreeMap<String, String> = map
+                .iter()
+                .filter_map(|(tag, value)| match value {
+                    Value::Text(text) => Some((tag.clone(), text.clone())),
+                    _ => None,
+                })
+                .collect();
+            if entries.is_empty() {
+                None
+            } else {
+                localized_entry(&entries, locale)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The entry of a localized map selected for `locale`: the exact tag, its
+/// primary language, `en`, then the first non-empty entry.
+fn localized_entry(map: &BTreeMap<String, String>, locale: &str) -> Option<String> {
+    let non_empty = |text: &String| !text.trim().is_empty();
+    if let Some(text) = map.get(locale).filter(|text| non_empty(text)) {
+        return Some(text.trim().to_string());
+    }
+    let language = locale.split(['-', '_']).next().unwrap_or(locale);
+    if let Some(text) = map
+        .iter()
+        .find(|(tag, text)| tag.split(['-', '_']).next() == Some(language) && non_empty(text))
+        .map(|(_, text)| text)
+    {
+        return Some(text.trim().to_string());
+    }
+    if let Some(text) = map.get("en").filter(|text| non_empty(text)) {
+        return Some(text.trim().to_string());
+    }
+    map.values()
+        .find(|text| non_empty(text))
+        .map(|text| text.trim().to_string())
+}
+
+/// The `lang` attribute of an element in `locale`, and the `dir="rtl"`
+/// attribute where the locale is written right-to-left (Extension 3,
+/// *Accessible projections*).
+fn locale_attrs(locale: &str) -> String {
+    let mut attrs = format!(" lang=\"{}\"", html_escape(locale));
+    if crate::locales::is_rtl(locale) {
+        attrs.push_str(" dir=\"rtl\"");
+    }
+    attrs
+}
+
 impl<'a> HtmlRender<'a> {
-    fn html_attrs(&self, node: &Node) -> String {
+    /// The attributes of a node's element: its type value, identifier, the
+    /// effective locale (`lang`, and `dir="rtl"` where the locale is
+    /// right-to-left) and its number.
+    fn html_attrs(&self, node: &Node, locale: &str) -> String {
         let mut attrs = format!(" data-type=\"{}\"", html_escape(&node.type_value));
         if let Some(id) = &node.id {
             attrs.push_str(&format!(" id=\"{}\"", html_escape(id)));
         }
-        if let Some(locale) = &node.locale {
-            attrs.push_str(&format!(" lang=\"{}\"", html_escape(locale)));
-        }
+        attrs.push_str(&locale_attrs(locale));
         if let Some(number) = self.numbering.number(node) {
             attrs.push_str(&format!(" data-number=\"{}\"", html_escape(number)));
         }
         attrs
     }
 
-    fn write_html_node(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_node(&self, out: &mut String, node: &Node, indent: usize, parent_locale: &str) {
+        let locale = match node.locale.as_deref() {
+            Some(locale) => locale,
+            None => parent_locale,
+        };
         let kind = type_segment(&node.type_value);
         if kind == "raw" {
             write_html_raw(out, node);
         } else if kind == "xref" {
-            self.write_html_xref(out, node, indent);
+            self.write_html_xref(out, node, indent, locale);
         } else if node.slots.contains_key("depth") {
-            self.write_html_section(out, node, indent);
+            self.write_html_section(out, node, indent, locale);
         } else if kind == "table"
             || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
         {
-            self.write_html_table(out, node, indent);
+            self.write_html_table(out, node, indent, locale);
         } else if kind == "list" {
-            self.write_html_list(out, node, indent);
+            self.write_html_list(out, node, indent, locale);
         } else if is_code_kind(kind) {
-            self.write_html_code(out, node, indent);
+            self.write_html_code(out, node, indent, locale);
         } else if is_admonition_kind(kind) {
-            self.write_html_admonition(out, node, indent);
+            self.write_html_admonition(out, node, indent, locale);
         } else if kind == "figure" {
-            self.write_html_figure(out, node, indent);
+            self.write_html_figure(out, node, indent, locale);
         } else if kind == "formula" {
-            self.write_html_formula(out, node, indent);
+            self.write_html_formula(out, node, indent, locale);
         } else {
             let tag = if kind == "document" { "article" } else { "div" };
-            self.write_html_generic(out, node, indent, tag);
+            self.write_html_generic(out, node, indent, tag, locale);
         }
     }
 
     /// A cross-reference placeholder node: a link to the target labelled with
     /// its resolved reference text.
-    fn write_html_xref(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_xref(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let Some(xref) = numbering::xref_parts(node) else {
             return;
         };
@@ -1549,39 +1630,50 @@ impl<'a> HtmlRender<'a> {
                 .reference_label(xref.target, xref.slot, xref.locality, xref.style);
         let pad = "  ".repeat(indent);
         out.push_str(&format!(
-            "{pad}<a class=\"xref\" href=\"#{}\">{}</a>\n",
+            "{pad}<a class=\"xref\" href=\"#{}\"{}>{}</a>\n",
             html_escape(xref.target),
+            locale_attrs(locale),
             html_escape(&label)
         ));
     }
 
     /// The table of contents at the start of the body: a `<nav>` holding a
     /// nested `<ol>` of links to the sections (selagraph/selagraph#70).
-    fn write_html_toc(&self, out: &mut String) {
+    fn write_html_toc(&self, out: &mut String, locale: &str) {
         let tree = toc_tree(self.numbering.toc());
         out.push_str("<nav class=\"toc\" aria-label=\"Table of contents\">\n");
-        out.push_str("  <p class=\"toc-title\">Table of contents</p>\n");
-        self.write_html_toc_list(out, &tree, 1);
+        out.push_str(&format!(
+            "  <p class=\"toc-title\"{}>Table of contents</p>\n",
+            locale_attrs(locale)
+        ));
+        self.write_html_toc_list(out, &tree, 1, locale);
         out.push_str("</nav>\n");
     }
 
-    fn write_html_toc_list(&self, out: &mut String, nodes: &[TocNode<'_>], indent: usize) {
+    fn write_html_toc_list(
+        &self,
+        out: &mut String,
+        nodes: &[TocNode<'_>],
+        indent: usize,
+        locale: &str,
+    ) {
         if nodes.is_empty() {
             return;
         }
         let pad = "  ".repeat(indent);
-        out.push_str(&format!("{pad}<ol>\n"));
+        let attrs = locale_attrs(locale);
+        out.push_str(&format!("{pad}<ol{attrs}>\n"));
         for node in nodes {
             let label = html_escape(&node.entry.label);
             let link = match &node.entry.id {
-                Some(id) => format!("<a href=\"#{}\">{label}</a>", html_escape(id)),
+                Some(id) => format!("<a href=\"#{}\"{attrs}>{label}</a>", html_escape(id)),
                 None => label,
             };
             if node.children.is_empty() {
-                out.push_str(&format!("{pad}  <li>{link}</li>\n"));
+                out.push_str(&format!("{pad}  <li{attrs}>{link}</li>\n"));
             } else {
-                out.push_str(&format!("{pad}  <li>{link}\n"));
-                self.write_html_toc_list(out, &node.children, indent + 2);
+                out.push_str(&format!("{pad}  <li{attrs}>{link}\n"));
+                self.write_html_toc_list(out, &node.children, indent + 2, locale);
                 out.push_str(&format!("{pad}  </li>\n"));
             }
         }
@@ -1622,46 +1714,37 @@ fn section_heading_level(node: &Node) -> usize {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_section(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_section(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
-        out.push_str(&format!("{pad}<section{}>\n", self.html_attrs(node)));
-        let title = match node.slots.get("title") {
-            Some(Value::Text(title)) => title.as_str(),
-            _ => "",
-        };
+        out.push_str(&format!(
+            "{pad}<section{}>\n",
+            self.html_attrs(node, locale)
+        ));
+        let title = localized_text(node.slots.get("title"), locale).unwrap_or_default();
         let number = self.numbering.number(node);
         if !title.is_empty() || number.is_some() {
             let level = section_heading_level(node);
-            let text = self.numbering.heading_text(node, title);
+            let text = self.numbering.heading_text(node, &title);
             out.push_str(&format!(
-                "{pad}  <h{level}>{}</h{level}>\n",
-                html_escape(&text)
+                "{pad}  <h{level}{locale_attrs}>{}</h{level}>\n",
+                html_escape(&text),
+                locale_attrs = locale_attrs(locale)
             ));
         }
-        self.write_html_slots(out, node, &["title", "depth"], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &["title", "depth"], indent + 1, locale);
+        self.write_html_content(out, &node.content, indent + 1, locale);
         out.push_str(&format!("{pad}</section>\n"));
     }
 
-    fn write_html_table(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_table(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
         let inner = "  ".repeat(indent + 1);
         let cell = "  ".repeat(indent + 3);
-        out.push_str(&format!("{pad}<table{}>\n", self.html_attrs(node)));
-        let title = match node.slots.get("title") {
-            Some(Value::Text(title)) if !title.is_empty() => Some(title.as_str()),
-            _ => None,
-        };
+        let title = localized_text(node.slots.get("title"), locale);
         let caption = match self.numbering.entry(node) {
-            Some(entry) if entry.number.is_some() => Some(entry.caption("Table", title)),
-            _ => title.map(str::to_string),
+            Some(entry) if entry.number.is_some() => Some(entry.caption("Table", title.as_deref())),
+            _ => title,
         };
-        if let Some(caption) = caption {
-            out.push_str(&format!(
-                "{inner}<caption>{}</caption>\n",
-                html_escape(&caption)
-            ));
-        }
         let header_rows = match node.slots.get("header-rows") {
             Some(Value::Number(number)) => number.max(0.0) as usize,
             _ => 1,
@@ -1675,6 +1758,31 @@ impl<'a> HtmlRender<'a> {
             })
             .filter(|cells| !cells.is_empty())
             .collect();
+        let row_count = rows.len();
+        let column_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+        let summary = localized_text(node.slots.get("summary"), locale).unwrap_or_else(|| {
+            let shape = format!(
+                "{}, {}",
+                count_label(row_count, "row"),
+                count_label(column_count, "column")
+            );
+            match &caption {
+                Some(caption) => format!("{caption} ({shape})"),
+                None => shape,
+            }
+        });
+        let attrs = self.html_attrs(node, locale);
+        out.push_str(&format!(
+            "{pad}<table{attrs} aria-label=\"{}\">\n",
+            html_escape(&summary)
+        ));
+        if let Some(caption) = caption {
+            out.push_str(&format!(
+                "{inner}<caption{}>{}</caption>\n",
+                locale_attrs(locale),
+                html_escape(&caption)
+            ));
+        }
         let header_count = header_rows.min(rows.len());
         if header_count > 0 {
             out.push_str(&format!("{inner}<thead>\n"));
@@ -1682,7 +1790,8 @@ impl<'a> HtmlRender<'a> {
                 out.push_str(&format!("{inner}  <tr>\n"));
                 for text in row {
                     out.push_str(&format!(
-                        "{cell}<th scope=\"col\">{}</th>\n",
+                        "{cell}<th scope=\"col\"{}>{}</th>\n",
+                        locale_attrs(locale),
                         html_escape(text)
                     ));
                 }
@@ -1695,14 +1804,33 @@ impl<'a> HtmlRender<'a> {
             for row in &rows[header_count..] {
                 out.push_str(&format!("{inner}  <tr>\n"));
                 for text in row {
-                    out.push_str(&format!("{cell}<td>{}</td>\n", html_escape(text)));
+                    out.push_str(&format!(
+                        "{cell}<td{}>{}</td>\n",
+                        locale_attrs(locale),
+                        html_escape(text)
+                    ));
                 }
                 out.push_str(&format!("{inner}  </tr>\n"));
             }
             out.push_str(&format!("{inner}</tbody>\n"));
         }
         out.push_str(&format!("{pad}</table>\n"));
-        self.write_html_slots(out, node, &["title", "header-rows", "format"], indent);
+        self.write_html_slots(
+            out,
+            node,
+            &["title", "header-rows", "format", "summary"],
+            indent,
+            locale,
+        );
+    }
+}
+
+/// The count with its noun: `1 row`, `2 rows`.
+fn count_label(count: usize, noun: &str) -> String {
+    if count == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{count} {noun}s")
     }
 }
 
@@ -1720,25 +1848,29 @@ fn table_cells(text: &str) -> Vec<String> {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_list(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_list(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
         let ordered = matches!(node.slots.get("ordered"), Some(Value::Boolean(true)));
         let tag = if ordered { "ol" } else { "ul" };
-        out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node)));
+        out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node, locale)));
+        let attrs = locale_attrs(locale);
         for value in &node.content {
             match value {
                 Value::Node(child) => {
-                    out.push_str(&format!("{pad}  <li>\n"));
-                    self.write_html_node(out, child, indent + 2);
+                    out.push_str(&format!("{pad}  <li{attrs}>\n"));
+                    self.write_html_node(out, child, indent + 2, locale);
                     out.push_str(&format!("{pad}  </li>\n"));
                 }
                 other => {
-                    out.push_str(&format!("{pad}  <li>{}</li>\n", self.html_value(other)));
+                    out.push_str(&format!(
+                        "{pad}  <li{attrs}>{}</li>\n",
+                        self.html_value(other, locale)
+                    ));
                 }
             }
         }
         out.push_str(&format!("{pad}</{tag}>\n"));
-        self.write_html_slots(out, node, &["ordered"], indent);
+        self.write_html_slots(out, node, &["ordered"], indent, locale);
     }
 }
 
@@ -1750,9 +1882,9 @@ fn is_code_kind(kind: &str) -> bool {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_code(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_code(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
-        let mut attrs = self.html_attrs(node);
+        let mut attrs = self.html_attrs(node, locale);
         for (key, value) in &node.slots {
             attrs.push_str(&format!(
                 " data-{key}=\"{}\"",
@@ -1791,32 +1923,28 @@ fn is_admonition_kind(kind: &str) -> bool {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_admonition(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_admonition(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
         let kind = type_segment(&node.type_value);
         out.push_str(&format!(
             "{pad}<aside class=\"admonition {kind}\"{}>\n",
-            self.html_attrs(node)
+            self.html_attrs(node, locale)
         ));
-        if let Some(Value::Text(title)) = node.slots.get("title") {
-            if !title.is_empty() {
-                out.push_str(&format!(
-                    "{pad}  <p class=\"title\">{}</p>\n",
-                    html_escape(title)
-                ));
-            }
+        if let Some(title) = localized_text(node.slots.get("title"), locale) {
+            out.push_str(&format!(
+                "{pad}  <p class=\"title\"{}>{}</p>\n",
+                locale_attrs(locale),
+                html_escape(&title)
+            ));
         }
-        self.write_html_slots(out, node, &["title"], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &["title"], indent + 1, locale);
+        self.write_html_content(out, &node.content, indent + 1, locale);
         out.push_str(&format!("{pad}</aside>\n"));
     }
 
-    fn write_html_figure(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_figure(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
-        let alt = match node.slots.get("alt") {
-            Some(Value::Text(text)) => text.clone(),
-            _ => String::new(),
-        };
+        let alt = localized_text(node.slots.get("alt"), locale).unwrap_or_default();
         let src = match node.slots.get("path") {
             Some(Value::Text(path)) => path.clone(),
             _ => node
@@ -1832,33 +1960,32 @@ impl<'a> HtmlRender<'a> {
                 })
                 .unwrap_or_default(),
         };
-        out.push_str(&format!("{pad}<figure{}>\n", self.html_attrs(node)));
+        out.push_str(&format!("{pad}<figure{}>\n", self.html_attrs(node, locale)));
         out.push_str(&format!(
-            "{pad}  <img src=\"{}\" alt=\"{}\">\n",
+            "{pad}  <img src=\"{}\" alt=\"{}\"{language}>\n",
             html_escape(&src),
-            html_escape(&alt)
+            html_escape(&alt),
+            language = locale_attrs(locale)
         ));
-        let title = match node.slots.get("title") {
-            Some(Value::Text(title)) if !title.is_empty() => Some(title.as_str()),
-            _ => None,
-        };
+        let title = localized_text(node.slots.get("title"), locale);
         let caption = match self.numbering.entry(node) {
             Some(entry) if entry.number.is_some() => {
                 let fallback = (!alt.trim().is_empty()).then_some(alt.as_str());
-                Some(entry.caption("Figure", title.or(fallback)))
+                Some(entry.caption("Figure", title.as_deref().or(fallback)))
             }
-            _ => title.map(str::to_string),
+            _ => title,
         };
         if let Some(caption) = caption {
             out.push_str(&format!(
-                "{pad}  <figcaption>{}</figcaption>\n",
+                "{pad}  <figcaption{}>{}</figcaption>\n",
+                locale_attrs(locale),
                 html_escape(&caption)
             ));
         }
-        self.write_html_slots(out, node, &["alt", "path", "title"], indent + 1);
+        self.write_html_slots(out, node, &["alt", "path", "title"], indent + 1, locale);
         for value in &node.content {
             if let Value::Node(child) = value {
-                self.write_html_node(out, child, indent + 1);
+                self.write_html_node(out, child, indent + 1, locale);
             }
         }
         out.push_str(&format!("{pad}</figure>\n"));
@@ -1866,34 +1993,49 @@ impl<'a> HtmlRender<'a> {
 
     /// A formula node: a `<div class="formula">` carrying its number as
     /// `(n)` when numbering is on.
-    fn write_html_formula(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_formula(&self, out: &mut String, node: &Node, indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
         out.push_str(&format!(
             "{pad}<div class=\"formula\"{}>\n",
-            self.html_attrs(node)
+            self.html_attrs(node, locale)
         ));
         if let Some(number) = self.numbering.number(node) {
             out.push_str(&format!(
-                "{pad}  <span class=\"formula-number\">({})</span>\n",
+                "{pad}  <span class=\"formula-number\"{}>({})</span>\n",
+                locale_attrs(locale),
                 html_escape(number)
             ));
         }
-        self.write_html_slots(out, node, &[], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &[], indent + 1, locale);
+        self.write_html_content(out, &node.content, indent + 1, locale);
         out.push_str(&format!("{pad}</div>\n"));
     }
 
-    fn write_html_generic(&self, out: &mut String, node: &Node, indent: usize, tag: &str) {
+    fn write_html_generic(
+        &self,
+        out: &mut String,
+        node: &Node,
+        indent: usize,
+        tag: &str,
+        locale: &str,
+    ) {
         let pad = "  ".repeat(indent);
-        out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node)));
-        self.write_html_slots(out, node, &[], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node, locale)));
+        self.write_html_slots(out, node, &[], indent + 1, locale);
+        self.write_html_content(out, &node.content, indent + 1, locale);
         out.push_str(&format!("{pad}</{tag}>\n"));
     }
 
     /// The slots of a node the surrounding element did not consume, as a
     /// definition list.
-    fn write_html_slots(&self, out: &mut String, node: &Node, consumed: &[&str], indent: usize) {
+    fn write_html_slots(
+        &self,
+        out: &mut String,
+        node: &Node,
+        consumed: &[&str],
+        indent: usize,
+        locale: &str,
+    ) {
         let remaining: Vec<(&String, &Value)> = node
             .slots
             .iter()
@@ -1903,34 +2045,39 @@ impl<'a> HtmlRender<'a> {
             return;
         }
         let pad = "  ".repeat(indent);
-        out.push_str(&format!("{pad}<dl class=\"slots\">\n"));
+        let attrs = locale_attrs(locale);
+        out.push_str(&format!("{pad}<dl class=\"slots\"{attrs}>\n"));
         for (key, value) in remaining {
-            out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
-            out.push_str(&format!("{pad}  <dd>{}</dd>\n", self.html_value(value)));
+            out.push_str(&format!("{pad}  <dt{attrs}>{}</dt>\n", html_escape(key)));
+            out.push_str(&format!(
+                "{pad}  <dd{attrs}>{}</dd>\n",
+                self.html_value(value, locale)
+            ));
         }
         out.push_str(&format!("{pad}</dl>\n"));
     }
 
-    fn write_html_content(&self, out: &mut String, content: &[Value], indent: usize) {
+    fn write_html_content(&self, out: &mut String, content: &[Value], indent: usize, locale: &str) {
         let pad = "  ".repeat(indent);
+        let attrs = locale_attrs(locale);
         for value in content {
             match value {
-                Value::Node(node) => self.write_html_node(out, node, indent),
+                Value::Node(node) => self.write_html_node(out, node, indent, locale),
                 Value::Text(text) => {
                     let parts = numbering::inline_parts(text, self.numbering);
                     if parts.len() == 1 {
                         if let numbering::InlinePart::Text(text) = &parts[0] {
-                            out.push_str(&format!("{pad}<p>{}</p>\n", html_escape(text)));
+                            out.push_str(&format!("{pad}<p{attrs}>{}</p>\n", html_escape(text)));
                             continue;
                         }
                     }
-                    out.push_str(&format!("{pad}<p>"));
+                    out.push_str(&format!("{pad}<p{attrs}>"));
                     for part in &parts {
                         match part {
                             numbering::InlinePart::Text(text) => out.push_str(&html_escape(text)),
                             numbering::InlinePart::Reference { id, label } => {
                                 out.push_str(&format!(
-                                    "<a class=\"xref\" href=\"#{}\">{}</a>",
+                                    "<a class=\"xref\" href=\"#{}\"{attrs}>{}</a>",
                                     html_escape(id),
                                     html_escape(label)
                                 ))
@@ -1940,22 +2087,31 @@ impl<'a> HtmlRender<'a> {
                     out.push_str("</p>\n");
                 }
                 Value::List(items) => {
-                    out.push_str(&format!("{pad}<ul>\n"));
+                    out.push_str(&format!("{pad}<ul{attrs}>\n"));
                     for item in items {
-                        out.push_str(&format!("{pad}  <li>{}</li>\n", self.html_value(item)));
+                        out.push_str(&format!(
+                            "{pad}  <li{attrs}>{}</li>\n",
+                            self.html_value(item, locale)
+                        ));
                     }
                     out.push_str(&format!("{pad}</ul>\n"));
                 }
                 Value::Map(map) => {
-                    out.push_str(&format!("{pad}<dl>\n"));
+                    out.push_str(&format!("{pad}<dl{attrs}>\n"));
                     for (key, value) in map {
-                        out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
-                        out.push_str(&format!("{pad}  <dd>{}</dd>\n", self.html_value(value)));
+                        out.push_str(&format!("{pad}  <dt{attrs}>{}</dt>\n", html_escape(key)));
+                        out.push_str(&format!(
+                            "{pad}  <dd{attrs}>{}</dd>\n",
+                            self.html_value(value, locale)
+                        ));
                     }
                     out.push_str(&format!("{pad}</dl>\n"));
                 }
                 Value::Nil => {}
-                other => out.push_str(&format!("{pad}<p>{}</p>\n", self.html_value(other))),
+                other => out.push_str(&format!(
+                    "{pad}<p{attrs}>{}</p>\n",
+                    self.html_value(other, locale)
+                )),
             }
         }
     }
@@ -1964,7 +2120,8 @@ impl<'a> HtmlRender<'a> {
     /// `<ul>`, a map as `<dl>`, a localized value as one `<span lang="…">`
     /// per locale, a reference as a link labelled with its resolved
     /// reference text and a nested node as its own element.
-    fn html_value(&self, value: &Value) -> String {
+    fn html_value(&self, value: &Value, locale: &str) -> String {
+        let attrs = locale_attrs(locale);
         match value {
             Value::Text(text) => html_escape(text),
             Value::Number(number) => html_escape(&number_text(*number)),
@@ -1973,29 +2130,25 @@ impl<'a> HtmlRender<'a> {
             Value::Nil => String::new(),
             Value::Localized(map) => map
                 .iter()
-                .map(|(locale, text)| {
-                    format!(
-                        "<span lang=\"{}\">{}</span>",
-                        html_escape(locale),
-                        html_escape(text)
-                    )
+                .map(|(tag, text)| {
+                    format!("<span{}>{}</span>", locale_attrs(tag), html_escape(text))
                 })
                 .collect::<Vec<_>>()
                 .join(" "),
             Value::List(items) => format!(
-                "<ul>{}</ul>",
+                "<ul{attrs}>{}</ul>",
                 items
                     .iter()
-                    .map(|item| format!("<li>{}</li>", self.html_value(item)))
+                    .map(|item| format!("<li{attrs}>{}</li>", self.html_value(item, locale)))
                     .collect::<String>()
             ),
             Value::Map(map) => format!(
-                "<dl>{}</dl>",
+                "<dl{attrs}>{}</dl>",
                 map.iter()
                     .map(|(key, value)| format!(
-                        "<dt>{}</dt><dd>{}</dd>",
+                        "<dt{attrs}>{}</dt><dd{attrs}>{}</dd>",
                         html_escape(key),
-                        self.html_value(value)
+                        self.html_value(value, locale)
                     ))
                     .collect::<String>()
             ),
@@ -2003,15 +2156,17 @@ impl<'a> HtmlRender<'a> {
                 let href = reference.split('.').next().unwrap_or(reference);
                 let label = self.numbering.reference_label(reference, None, None, None);
                 format!(
-                    "<a class=\"xref\" href=\"#{}\">{}</a>",
+                    "<a class=\"xref\" href=\"#{}\"{attrs}>{}</a>",
                     html_escape(href),
                     html_escape(&label)
                 )
             }
-            Value::Expression(text) => format!("<code>= {}</code>", html_escape(text)),
+            Value::Expression(text) => {
+                format!("<code{attrs}>= {}</code>", html_escape(text))
+            }
             Value::Node(node) => {
                 let mut buffer = String::new();
-                self.write_html_node(&mut buffer, node, 0);
+                self.write_html_node(&mut buffer, node, 0, locale);
                 buffer.trim().to_string()
             }
         }
@@ -2100,14 +2255,21 @@ fn flow_blocks(
 pub(crate) struct FlowContext<'a> {
     pub(crate) numbering: &'a numbering::Numbering,
     pub(crate) rules: &'a pdf::FlowRules,
+    /// The locale the document selects, for localized titles and alt text.
+    pub(crate) locale: String,
     next_group: usize,
 }
 
 impl<'a> FlowContext<'a> {
-    pub(crate) fn new(numbering: &'a numbering::Numbering, rules: &'a pdf::FlowRules) -> Self {
+    pub(crate) fn new(
+        numbering: &'a numbering::Numbering,
+        rules: &'a pdf::FlowRules,
+        locale: String,
+    ) -> Self {
         FlowContext {
             numbering,
             rules,
+            locale,
             next_group: 0,
         }
     }
@@ -2266,16 +2428,13 @@ fn flow_node_body(
         return;
     }
     if node.slots.contains_key("depth") {
-        let title = match node.slots.get("title") {
-            Some(Value::Text(title)) => title.trim(),
-            _ => "",
-        };
+        let title = localized_text(node.slots.get("title"), &context.locale).unwrap_or_default();
         if !title.is_empty() || numbering.number(node).is_some() {
             push_flow(
                 blocks,
                 FlowKind::Heading {
                     level: section_heading_level(node),
-                    text: numbering.heading_text(node, title),
+                    text: numbering.heading_text(node, &title),
                     outline: true,
                 },
                 orientation,
@@ -2287,10 +2446,7 @@ fn flow_node_body(
     if kind == "table"
         || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
     {
-        let title = match node.slots.get("title") {
-            Some(Value::Text(title)) if !title.trim().is_empty() => Some(title.trim().to_string()),
-            _ => None,
-        };
+        let title = localized_text(node.slots.get("title"), &context.locale);
         match numbering.entry(node) {
             Some(entry) if entry.number.is_some() => {
                 push_flow(
@@ -2327,15 +2483,9 @@ fn flow_node_body(
     if kind == "figure" {
         if let Some(entry) = numbering.entry(node) {
             if entry.number.is_some() {
-                let title = match node.slots.get("title") {
-                    Some(Value::Text(title)) if !title.trim().is_empty() => Some(title.trim()),
-                    _ => None,
-                };
-                let alt = match node.slots.get("alt") {
-                    Some(Value::Text(alt)) if !alt.trim().is_empty() => Some(alt.trim()),
-                    _ => None,
-                };
-                let caption = match (title, alt) {
+                let title = localized_text(node.slots.get("title"), &context.locale);
+                let alt = localized_text(node.slots.get("alt"), &context.locale);
+                let caption = match (title.as_deref(), alt.as_deref()) {
                     (Some(title), Some(alt)) if !title.eq_ignore_ascii_case(alt) => {
                         format!("{title} ({alt})")
                     }
@@ -2691,7 +2841,8 @@ pub fn to_svg(document: &Document) -> String {
         toc_flow_blocks(&numbering, &mut blocks);
     }
     let rules = pdf::FlowRules::default();
-    let mut context = FlowContext::new(&numbering, &rules);
+    let locale = crate::parser::document_locale(&document.root);
+    let mut context = FlowContext::new(&numbering, &rules, locale);
     flow_blocks(&document.root, &mut blocks, &mut context, None);
     let lines = svg_lines(&blocks);
     let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
@@ -3240,7 +3391,10 @@ models rice {
         )
         .expect("the document parses");
         let html = to_html(&document);
-        assert!(html.starts_with("<!DOCTYPE html>\n<html>"), "{html}");
+        assert!(
+            html.starts_with("<!DOCTYPE html>\n<html lang=\"en\">"),
+            "{html}"
+        );
         assert!(html.contains("<meta charset=\"utf-8\">"), "{html}");
         assert!(html.contains("<title>Scope</title>"), "{html}");
         assert!(
@@ -3249,20 +3403,31 @@ models rice {
             ),
             "{html}"
         );
-        assert!(html.contains("<h1>Scope</h1>"), "{html}");
+        assert!(html.contains("<h1 lang=\"en\">Scope</h1>"), "{html}");
         assert!(
-            html.contains("<p>Rice is &lt; a &gt; grain &amp; more.</p>"),
+            html.contains("<p lang=\"en\">Rice is &lt; a &gt; grain &amp; more.</p>"),
             "{html}"
         );
-        assert!(html.contains("<table data-type=\"table\">"), "{html}");
         assert!(
-            html.contains("<caption>Measured values</caption>"),
+            html.contains(
+                "<table data-type=\"table\" lang=\"en\" aria-label=\"Measured values (2 rows, 2 columns)\">"
+            ),
             "{html}"
         );
-        assert!(html.contains("<th scope=\"col\">Sample</th>"), "{html}");
-        assert!(html.contains("<th scope=\"col\">Moisture</th>"), "{html}");
-        assert!(html.contains("<td>A</td>"), "{html}");
-        assert!(html.contains("<td>14.2 %</td>"), "{html}");
+        assert!(
+            html.contains("<caption lang=\"en\">Measured values</caption>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th scope=\"col\" lang=\"en\">Sample</th>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th scope=\"col\" lang=\"en\">Moisture</th>"),
+            "{html}"
+        );
+        assert!(html.contains("<td lang=\"en\">A</td>"), "{html}");
+        assert!(html.contains("<td lang=\"en\">14.2 %</td>"), "{html}");
         assert!(
             html.contains("<span>ready-made markup</span>"),
             "the raw html block is passed through verbatim: {html}"
@@ -3291,16 +3456,16 @@ models rice {
         let html = to_html(&document);
         assert!(
             html.contains(
-                "<pre data-type=\"code\" data-surface=\"ruby\"><code>puts &quot;&lt;hi&gt;&quot;</code></pre>"
+                "<pre data-type=\"code\" lang=\"en\" data-surface=\"ruby\"><code>puts &quot;&lt;hi&gt;&quot;</code></pre>"
             ),
             "{html}"
         );
         assert!(
-            html.contains("<figure data-type=\"figure\" id=\"fig-1\">"),
+            html.contains("<figure data-type=\"figure\" id=\"fig-1\" lang=\"en\">"),
             "{html}"
         );
         assert!(
-            html.contains("<img src=\"grain.png\" alt=\"Moisture loss in hulling\">"),
+            html.contains("<img src=\"grain.png\" alt=\"Moisture loss in hulling\" lang=\"en\">"),
             "{html}"
         );
     }
@@ -3316,7 +3481,214 @@ models rice {
             .iter()
             .any(|diagnostic| diagnostic.code == "SG-IO-005"));
         let html = to_html(&output.document);
-        assert!(html.contains("<img src=\"grain.png\" alt=\"\">"), "{html}");
+        assert!(
+            html.contains("<img src=\"grain.png\" alt=\"\" lang=\"en\">"),
+            "{html}"
+        );
+    }
+
+    /// A document in an Arabic locale with a localized section title, figure
+    /// and table.
+    fn arabic_document() -> Document {
+        crate::parser::parse(
+            "locale: \"ar\"\n\n~~\n\
+             type: iso-standard.section.scope\n\
+             id: scope\n\
+             title: { en: \"Scope\", ar: \"النطاق\" }\n\n\
+             Body.\n\n\
+             {\ntype: figure\nid: fig-1\n\
+             alt: { en: \"A hulled grain\", ar: \"حبة مقشرة\" }\n\
+             title: { en: \"Grain\", ar: \"حبة\" }\n\n\
+             ! grain.png\n}\n\n\
+             {\ntype: table\nid: tab-1\nheader-rows: 1\n\
+             title: { en: \"Samples\", ar: \"العينات\" }\n\n\
+             | Sample | Moisture |\n| A | 14.2 % |\n}\n",
+        )
+        .expect("the Arabic document parses")
+    }
+
+    #[test]
+    fn an_rtl_locale_renders_lang_and_dir_rtl_on_nodes_and_localized_text() {
+        let document = arabic_document();
+        let html = to_html(&document);
+        assert!(html.contains("<html lang=\"ar\" dir=\"rtl\">"), "{html}");
+        assert!(
+            html.contains("<main aria-label=\"النطاق\" lang=\"ar\" dir=\"rtl\">"),
+            "the main landmark is labelled with the localized document title: {html}"
+        );
+        assert!(
+            html.contains(
+                "<section data-type=\"iso-standard.section.scope\" id=\"scope\" lang=\"ar\" dir=\"rtl\">"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains("<h1 lang=\"ar\" dir=\"rtl\">النطاق</h1>"),
+            "the section title is localized in Arabic: {html}"
+        );
+        assert!(
+            html.contains("<p lang=\"ar\" dir=\"rtl\">Body.</p>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<figure data-type=\"figure\" id=\"fig-1\" lang=\"ar\" dir=\"rtl\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<img src=\"grain.png\" alt=\"حبة مقشرة\" lang=\"ar\" dir=\"rtl\">"),
+            "the alt text is localized in Arabic: {html}"
+        );
+        assert!(
+            html.contains("<figcaption lang=\"ar\" dir=\"rtl\">حبة</figcaption>"),
+            "the figure caption is localized in Arabic: {html}"
+        );
+        assert!(
+            html.contains("<table data-type=\"table\" id=\"tab-1\" lang=\"ar\" dir=\"rtl\" aria-label=\"العينات (2 rows, 2 columns)\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<caption lang=\"ar\" dir=\"rtl\">العينات</caption>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th scope=\"col\" lang=\"ar\" dir=\"rtl\">Sample</th>"),
+            "header cells keep their scope and take the locale: {html}"
+        );
+        assert!(
+            html.contains("<td lang=\"ar\" dir=\"rtl\">A</td>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn localized_titles_and_alts_are_chosen_by_the_document_locale_with_english_fallback() {
+        let french = crate::parser::parse(
+            "locale: \"fr\"\n\n~~\n\
+             type: iso-standard.section.scope\n\
+             id: scope\n\
+             title: { en: \"Scope\", fr: \"Domaine d'application\" }\n\n\
+             {\ntype: figure\nid: fig-1\n\
+             alt: { en: \"A hulled grain\", fr: \"Un grain décortiqué\" }\n\
+             title: { en: \"Grain\", fr: \"Grain décortiqué\" }\n\n\
+             ! grain.png\n}\n",
+        )
+        .expect("the French document parses");
+        let html = to_html(&french);
+        assert!(
+            html.contains("<h1 lang=\"fr\">Domaine d'application</h1>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<img src=\"grain.png\" alt=\"Un grain décortiqué\" lang=\"fr\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<figcaption lang=\"fr\">Grain décortiqué</figcaption>"),
+            "{html}"
+        );
+        assert!(!html.contains(" dir=\"rtl\""), "{html}");
+
+        let german = crate::parser::parse(
+            "locale: \"de\"\n\n~~\n\
+             type: iso-standard.section.scope\n\
+             id: scope\n\
+             title: { en: \"Scope\", fr: \"Domaine d'application\" }\n\n\
+             {\ntype: figure\nid: fig-1\n\
+             alt: { en: \"A hulled grain\", fr: \"Un grain décortiqué\" }\n\n\
+             ! grain.png\n}\n",
+        )
+        .expect("the German document parses");
+        let html = to_html(&german);
+        assert!(
+            html.contains("<html lang=\"de\">"),
+            "the document language is the declared one: {html}"
+        );
+        assert!(
+            html.contains("<h1 lang=\"de\">Scope</h1>"),
+            "untranslated titles fall back to English: {html}"
+        );
+        assert!(
+            html.contains("<img src=\"grain.png\" alt=\"A hulled grain\" lang=\"de\">"),
+            "untranslated alt text falls back to English: {html}"
+        );
+    }
+
+    #[test]
+    fn a_table_renders_header_scope_caption_and_an_accessible_summary() {
+        let document = crate::parser::parse(
+            "{\ntype: table\nid: t1\nheader-rows: 1\n\
+             title: Measured values\n\
+             summary: Moisture of the two samples\n\n\
+             | Sample | Moisture |\n| A | 14.2 % |\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&document);
+        assert!(
+            html.contains("<table data-type=\"table\" id=\"t1\" lang=\"en\" aria-label=\"Moisture of the two samples\">"),
+            "the table carries the declared summary as its accessible label: {html}"
+        );
+        assert!(
+            html.contains("<caption lang=\"en\">Measured values</caption>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th scope=\"col\" lang=\"en\">Sample</th>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<th scope=\"col\" lang=\"en\">Moisture</th>"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("<dt lang=\"en\">summary</dt>"),
+            "the summary is consumed by the table, not repeated as a slot: {html}"
+        );
+
+        let derived = crate::parser::parse(
+            "{\ntype: table\nheader-rows: 1\ntitle: Measured values\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n",
+        )
+        .expect("the document parses");
+        let html = to_html(&derived);
+        assert!(
+            html.contains("aria-label=\"Measured values (2 rows, 2 columns)\""),
+            "without a summary slot the table summarizes its shape: {html}"
+        );
+    }
+
+    #[test]
+    fn the_html_projection_has_labelled_landmarks_and_a_heading_hierarchy() {
+        let document = numbered_document();
+        let html = to_html(&document);
+        assert!(
+            html.contains("<main aria-label=\"Scope\" lang=\"en\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<nav class=\"toc\" aria-label=\"Table of contents\">"),
+            "{html}"
+        );
+        let first = html
+            .find("<h1 lang=\"en\">1 Scope</h1>")
+            .expect("scope heading");
+        let nested = html
+            .find("<h2 lang=\"en\">1.1 Terms</h2>")
+            .expect("nested heading");
+        let second = html
+            .find("<h1 lang=\"en\">2 Clause</h1>")
+            .expect("second clause heading");
+        assert!(first < nested && nested < second, "{html}");
+        assert!(
+            html.contains("<img src=\"grain.png\" alt=\"Grain figure\" lang=\"en\">"),
+            "the figure has its alternative text: {html}"
+        );
+        assert!(
+            html.contains("<table data-type=\"table\" id=\"tab-1\" lang=\"en\" data-number=\"1\" aria-label=\"Table 1: Measured values (2 rows, 2 columns)\">"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<caption lang=\"en\">Table 1: Measured values</caption>"),
+            "{html}"
+        );
     }
 
     #[test]
@@ -3324,9 +3696,9 @@ models rice {
         let document = crate::parser::parse("~~ Scope\n\n~~~ Clause\n\n~~~~ Subclause\n\nBody.\n")
             .expect("the document parses");
         let html = to_html(&document);
-        assert!(html.contains("<h1>Scope</h1>"), "{html}");
-        assert!(html.contains("<h2>Clause</h2>"), "{html}");
-        assert!(html.contains("<h3>Subclause</h3>"), "{html}");
+        assert!(html.contains("<h1 lang=\"en\">Scope</h1>"), "{html}");
+        assert!(html.contains("<h2 lang=\"en\">Clause</h2>"), "{html}");
+        assert!(html.contains("<h3 lang=\"en\">Subclause</h3>"), "{html}");
     }
 
     #[test]
@@ -3589,57 +3961,67 @@ models rice {
             html.contains("<nav class=\"toc\" aria-label=\"Table of contents\">"),
             "{html}"
         );
-        assert!(html.contains("<a href=\"#scope\">1 Scope</a>"), "{html}");
-        assert!(html.contains("<a href=\"#terms\">1.1 Terms</a>"), "{html}");
         assert!(
-            html.contains("<a href=\"#clause-1\">2 Clause</a>"),
+            html.contains("<a href=\"#scope\" lang=\"en\">1 Scope</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"#terms\" lang=\"en\">1.1 Terms</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a href=\"#clause-1\" lang=\"en\">2 Clause</a>"),
             "{html}"
         );
         assert!(
             html.contains(
-                "<section data-type=\"iso-standard.section.scope\" id=\"scope\" data-number=\"1\">"
+                "<section data-type=\"iso-standard.section.scope\" id=\"scope\" lang=\"en\" data-number=\"1\">"
             ),
             "{html}"
         );
-        assert!(html.contains("<h1>1 Scope</h1>"), "{html}");
-        assert!(html.contains("<h2>1.1 Terms</h2>"), "{html}");
-        assert!(html.contains("<h1>2 Clause</h1>"), "{html}");
+        assert!(html.contains("<h1 lang=\"en\">1 Scope</h1>"), "{html}");
+        assert!(html.contains("<h2 lang=\"en\">1.1 Terms</h2>"), "{html}");
+        assert!(html.contains("<h1 lang=\"en\">2 Clause</h1>"), "{html}");
         assert!(
-            html.contains("<table data-type=\"table\" id=\"tab-1\" data-number=\"1\">"),
+            html.contains(
+                "<table data-type=\"table\" id=\"tab-1\" lang=\"en\" data-number=\"1\" aria-label=\"Table 1: Measured values (2 rows, 2 columns)\">"
+            ),
             "{html}"
         );
         assert!(
-            html.contains("<caption>Table 1: Measured values</caption>"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<figure data-type=\"figure\" id=\"fig-1\" data-number=\"1\">"),
-            "{html}"
-        );
-        assert!(
-            html.contains("<figcaption>Figure 1: Grain figure</figcaption>"),
+            html.contains("<caption lang=\"en\">Table 1: Measured values</caption>"),
             "{html}"
         );
         assert!(
             html.contains(
-                "<div class=\"formula\" data-type=\"math.formula\" id=\"eq-1\" data-number=\"1\">"
+                "<figure data-type=\"figure\" id=\"fig-1\" lang=\"en\" data-number=\"1\">"
             ),
             "{html}"
         );
         assert!(
-            html.contains("<span class=\"formula-number\">(1)</span>"),
+            html.contains("<figcaption lang=\"en\">Figure 1: Grain figure</figcaption>"),
             "{html}"
         );
         assert!(
-            html.contains("<a class=\"xref\" href=\"#tab-1\">Table 1</a>"),
+            html.contains(
+                "<div class=\"formula\" data-type=\"math.formula\" id=\"eq-1\" lang=\"en\" data-number=\"1\">"
+            ),
             "{html}"
         );
         assert!(
-            html.contains("<a class=\"xref\" href=\"#fig-1\">Figure 1</a>"),
+            html.contains("<span class=\"formula-number\" lang=\"en\">(1)</span>"),
             "{html}"
         );
         assert!(
-            html.contains("<a class=\"xref\" href=\"#clause-1\">Clause 2</a>"),
+            html.contains("<a class=\"xref\" href=\"#tab-1\" lang=\"en\">Table 1</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#fig-1\" lang=\"en\">Figure 1</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"xref\" href=\"#clause-1\" lang=\"en\">Clause 2</a>"),
             "{html}"
         );
         assert_eq!(
@@ -3742,7 +4124,7 @@ models rice {
         )
         .expect("the document parses");
         let html = to_html(&document);
-        assert!(html.contains("<h1>1 Scope</h1>"), "{html}");
+        assert!(html.contains("<h1 lang=\"en\">1 Scope</h1>"), "{html}");
         assert!(!html.contains("<nav class=\"toc\""), "{html}");
         let text = to_text(&document);
         assert!(!text.contains("table of contents:"), "{text}");
@@ -3757,11 +4139,11 @@ models rice {
         let document = crate::eval::evaluate(&document).expect("the document evaluates");
         let html = to_html(&document);
         assert!(
-            html.contains("<a class=\"xref\" href=\"#clause-1\">Scope</a>"),
+            html.contains("<a class=\"xref\" href=\"#clause-1\" lang=\"en\">Scope</a>"),
             "{html}"
         );
         assert!(
-            html.contains("<a class=\"xref\" href=\"#clause-1\">Clause 1</a>"),
+            html.contains("<a class=\"xref\" href=\"#clause-1\" lang=\"en\">Clause 1</a>"),
             "{html}"
         );
         let text = to_text(&document);
@@ -3823,7 +4205,7 @@ models rice {
             "{highlighted}"
         );
         assert!(
-            highlighted.contains("<pre data-type=\"code\" data-surface=\"cobol\"><code>DISPLAY &quot;HI&quot;</code></pre>"),
+            highlighted.contains("<pre data-type=\"code\" lang=\"en\" data-surface=\"cobol\"><code>DISPLAY &quot;HI&quot;</code></pre>"),
             "an unknown surface renders plain escaped code: {highlighted}"
         );
         assert!(
@@ -3951,7 +4333,7 @@ models rice {
         let html = to_html(&document);
         assert!(
             html.contains(
-                "<p>See <a class=\"xref\" href=\"#clause-1\">Clause 1.1</a> and <a class=\"xref\" href=\"#tab-1\">Table 1</a>.</p>"
+                "<p lang=\"en\">See <a class=\"xref\" href=\"#clause-1\" lang=\"en\">Clause 1.1</a> and <a class=\"xref\" href=\"#tab-1\" lang=\"en\">Table 1</a>.</p>"
             ),
             "{html}"
         );

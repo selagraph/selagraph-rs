@@ -1,6 +1,14 @@
 # Configuration for typos spell checker — https://github.com/crate-ci/typos
 [files]
-extend-exclude = ["target/", ".git/", "testsuite/", "selagraph/grammar/edition-4/"]
+# The French message catalogue is French prose, not English: the English
+# spell checker does not read it.
+extend-exclude = [
+    "target/",
+    ".git/",
+    "testsuite/",
+    "selagraph/grammar/edition-4/",
+    "selagraph/locales/fr.json",
+]
 
 [default.extend-words]
 # Project terms

@@ -31,6 +31,10 @@
 //! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
 //! - [`message`] — message formatting: `plural` and `select` variants
 //!   resolved by the locale of the node (Extension 6, *Message formatting*).
+//! - [`locales`] — the shipped diagnostic message catalogues: localized
+//!   templates by diagnostic code, selected by the document locale, the
+//!   command line's `--locale` or the language server's `locale` setting
+//!   (Extension 3, *Localization*).
 //! - [`projections`] — projects and flattens the graph (including the `pdf`
 //!   and `svg` presentation targets).
 //! - [`mod@canonical`] — the deterministic canonical serialization of the graph
@@ -67,6 +71,7 @@ pub mod grammar;
 pub mod inline;
 pub mod interop;
 pub mod lml;
+pub mod locales;
 pub mod materialize;
 pub mod message;
 pub mod modules;
