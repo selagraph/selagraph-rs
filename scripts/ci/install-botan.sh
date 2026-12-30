@@ -128,9 +128,9 @@ if [ "$installed" = "false" ]; then
   # src/scripts/install.py (make install cannot run); stage the same
   # outputs the crate's build() copies: the static archive, the generated
   # public headers, and the pkg-config file configure.py wrote for $PREFIX.
-  mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include/botan-3"
+  mkdir -p "$PREFIX/lib/pkgconfig" "$PREFIX/include/botan-3/botan"
   cp "$BUILD_DIR/libbotan-3.a" "$PREFIX/lib/libbotan-3.a"
-  cp -R "$BUILD_DIR/build/include/public/botan" "$PREFIX/include/botan-3/"
+  cp -R "$BUILD_DIR/build/include/public/botan/." "$PREFIX/include/botan-3/botan/"
   cp "$BUILD_DIR/build/botan-3.pc" "$PREFIX/lib/pkgconfig/botan-3.pc"
   printf '%s\n' "$expected_stamp" > "$stamp"
 fi
@@ -163,4 +163,36 @@ if [ -n "${GITHUB_ENV:-}" ]; then
     echo "LD_LIBRARY_PATH=$PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     echo "DYLD_LIBRARY_PATH=$PREFIX/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
   } >> "$GITHUB_ENV"
+fi
+
+# Point the linker at the libstdc++ of the default C++ compiler. The
+# vendored librnp build compiles Botan with that compiler (g++), but rustc's
+# bundled rust-lld linker (the default on recent stable/beta
+# x86_64-unknown-linux-gnu) does not search GCC's private library
+# directories, so a libstdc++ reference from the C++ objects can go
+# unresolved when the system runtime is older than the compiler headers.
+# Adding the compiler's own libstdc++ directory keeps the linked runtime and
+# the compiled objects consistent.
+if [ "$(uname -s)" = "Linux" ] && [ -z "$MUSL_TARGET" ]; then
+  stdcxx_path="$(g++ -print-file-name=libstdc++.so 2>/dev/null || true)"
+  if [ -n "$stdcxx_path" ] && [ -e "$stdcxx_path" ]; then
+    stdcxx_dir="$(cd "$(dirname "$stdcxx_path")" && pwd)"
+    extra="-L native=$stdcxx_dir"
+    rustflags="${RUSTFLAGS:-}"
+    case " $rustflags " in
+      *" $extra "*) ;;
+      *)
+        new_rustflags="$extra"
+        if [ -n "$rustflags" ]; then
+          new_rustflags="$rustflags $extra"
+        fi
+        export RUSTFLAGS="$new_rustflags"
+        echo "export RUSTFLAGS=\"$new_rustflags\"" >> "$repo_root/target/ci-env.sh"
+        if [ -n "${GITHUB_ENV:-}" ]; then
+          echo "RUSTFLAGS=$new_rustflags" >> "$GITHUB_ENV"
+        fi
+        echo "install-botan: linking libstdc++ from $stdcxx_dir"
+        ;;
+    esac
+  fi
 fi
