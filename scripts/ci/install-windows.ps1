@@ -257,6 +257,15 @@ if (-not $rustflags) { $rustflags = "" }
 if ($rustflags -notmatch '-L\s+native=') {
     $rustflags = ("$rustflags --remap-path-prefix=/usr/local/cargo=/cargo -L native=$Env:PREFIX/lib").Trim()
 }
+# The static MSVC stack's system libraries. rnp-sys's non-vendored link path
+# emits only `dylib=rnp`; librnp's file-utils references SHGetFolderPathW
+# (shell32.lib), and statically linked Botan/librnp need the Win32 system
+# libraries rnp-sys's vendored path emits (crypt32, ws2_32, user32, bcrypt).
+if ($rustflags -notmatch 'link-arg=shell32\.lib') {
+    foreach ($lib in @('shell32.lib', 'crypt32.lib', 'ws2_32.lib', 'advapi32.lib', 'user32.lib', 'bcrypt.lib')) {
+        $rustflags += " -C link-arg=$lib"
+    }
+}
 $Env:RUSTFLAGS = $rustflags
 Set-StackEnv "RUSTFLAGS" $rustflags
 

@@ -39,9 +39,9 @@ PREFIX="$(cd "$PREFIX" && pwd)"
 # Fingerprint the expected install so a restored cache (or a Swatinem target
 # cache) carrying a different Botan version or module list is rebuilt rather
 # than reused.
-botan_version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$SRC_DIR/release.toml" 2>/dev/null | head -n 1)"
+botan_id="$(cat "$SRC_DIR/.ci-botan-id" 2>/dev/null || true)"
 stamp="$PREFIX/.ci-stack-stamp"
-expected_stamp="$botan_version|$MUSL_TARGET|$MODULES"
+expected_stamp="$botan_id|$MUSL_TARGET|$MODULES"
 installed=false
 if [ -e "$PREFIX/lib/libbotan-3.a" ] && [ -e "$PREFIX/lib/pkgconfig/botan-3.pc" ] \
   && [ "$(cat "$stamp" 2>/dev/null || true)" = "$expected_stamp" ]; then

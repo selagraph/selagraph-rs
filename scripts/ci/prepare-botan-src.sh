@@ -65,6 +65,9 @@ botan_top="$(dirname "$configure_py")"
 rm -rf "$src_dir"
 mkdir -p "$(dirname "$src_dir")"
 mv "$botan_top" "$src_dir"
+# The repacked tarball carries no release.toml; record the crate version the
+# source came from so later steps can fingerprint the install.
+printf '%s\n' "$botan_src_version" > "$src_dir/.ci-botan-id"
 
 mv "$src_dir/configure.py" "$src_dir/configure.py.botan-src"
 cat > "$src_dir/configure.py" <<'PY'
