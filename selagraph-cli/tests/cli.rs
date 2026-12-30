@@ -2777,3 +2777,541 @@ fn lsp_localizes_diagnostics_in_the_document_locale() {
     );
     let _ = child.wait();
 }
+
+const RECOMMENDED_CLAUSE: &str =
+    "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\n}\n";
+const NORMATIVE_CLAUSE: &str = "{\ntype: probe.clause\nid: clause-7\nobligation: normative\n}\n";
+const MAY_CLAUSE: &str = "{\ntype: probe.clause\nid: clause-7\nobligation: may\n}\n";
+
+#[test]
+fn diff_reports_identical_documents_with_exit_zero() {
+    let left = TempDocument::new("diff-identical-left", RECOMMENDED_CLAUSE);
+    let right = TempDocument::new("diff-identical-right", RECOMMENDED_CLAUSE);
+    let left_path = left.path.to_str().unwrap();
+    let right_path = right.path.to_str().unwrap();
+
+    let output = run(&["diff", left_path, right_path]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+
+    let json = run(&["diff", "--format", "json", left_path, right_path]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
+    assert_eq!(stdout(&json).trim(), "{\"diff\":[]}");
+
+    let canonical = run(&["diff", "--canonical", left_path, right_path]);
+    assert_eq!(canonical.status.code(), Some(0), "{}", stderr(&canonical));
+    assert_eq!(stdout(&canonical), stdout(&json));
+    assert_eq!(stdout(&canonical).trim(), "{\"diff\":[]}");
+}
+
+#[test]
+fn diff_reports_slot_node_and_content_changes_in_canonical_order() {
+    let left = TempDocument::new(
+        "diff-changes-left",
+        "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\ntags: [a, b]\n}\n\n{\ntype: probe.clause\nid: clause-8\n}\n",
+    );
+    let right = TempDocument::new(
+        "diff-changes-right",
+        "{\ntype: probe.clause\nid: clause-7\nobligation: normative\ntags: [b, a]\n}\n\n{\ntype: probe.clause\nid: clause-9\n}\n",
+    );
+    let left_path = left.path.to_str().unwrap();
+    let right_path = right.path.to_str().unwrap();
+
+    let output = run(&["diff", left_path, right_path]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "node-removed target: document.#clause-8\n\
+slot-changed target: document.#clause-7 slot: obligation from: \"recommended\" to: \"normative\"\n\
+slot-changed target: document.#clause-7 slot: tags from: [\"a\",\"b\"] to: [\"b\",\"a\"]\n\
+node-added target: document.#clause-9 type: probe.clause\n"
+    );
+
+    let json = run(&["diff", "--format", "json", left_path, right_path]);
+    assert_eq!(json.status.code(), Some(1), "{}", stderr(&json));
+    let value: serde_json::Value =
+        serde_json::from_str(stdout(&json).trim()).expect("the canonical diff is JSON");
+    let entries = value["diff"].as_array().expect("the diff is a list");
+    assert_eq!(entries.len(), 4, "{value}");
+    assert_eq!(entries[0]["kind"], "node-removed");
+    assert_eq!(entries[0]["target"], "document.#clause-8");
+    assert_eq!(entries[1]["kind"], "slot-changed");
+    assert_eq!(entries[1]["slot"], "obligation");
+    assert_eq!(entries[1]["from"], "recommended");
+    assert_eq!(entries[1]["to"], "normative");
+    assert_eq!(entries[2]["slot"], "tags");
+    assert_eq!(entries[2]["from"], serde_json::json!(["a", "b"]));
+    assert_eq!(entries[2]["to"], serde_json::json!(["b", "a"]));
+    assert_eq!(entries[3]["kind"], "node-added");
+    assert_eq!(entries[3]["target"], "document.#clause-9");
+    assert_eq!(entries[3]["type"], "probe.clause");
+
+    // The same two documents produce the same canonical diff on every run.
+    let again = run(&["diff", "--format", "json", left_path, right_path]);
+    assert_eq!(stdout(&again), stdout(&json));
+    let canonical = run(&["diff", "--canonical", left_path, right_path]);
+    assert_eq!(stdout(&canonical), stdout(&json));
+}
+
+#[test]
+fn diff_reports_a_content_change() {
+    let left = TempDocument::new("diff-content-left", "{\ntype: note\n\nA.\n}\n");
+    let right = TempDocument::new("diff-content-right", "{\ntype: note\n\nB.\n}\n");
+    let output = run(&[
+        "diff",
+        left.path.to_str().unwrap(),
+        right.path.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "content-changed target: document.note\n");
+}
+
+#[test]
+fn diff_reports_document_errors_and_differing_root_types() {
+    let broken = TempDocument::new("diff-broken", "{\ntype: note\n");
+    let good = TempDocument::new("diff-good", RECOMMENDED_CLAUSE);
+    let output = run(&[
+        "diff",
+        broken.path.to_str().unwrap(),
+        good.path.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("SG-Lex-002"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+
+    let left = TempDocument::new("diff-root-left", "Body.\n");
+    let right = TempDocument::new("diff-root-right", "type: other-root\n\nBody.\n");
+    let output = run(&[
+        "diff",
+        left.path.to_str().unwrap(),
+        right.path.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("SG-Diff-004"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn diff_rejects_bad_usage() {
+    let left = TempDocument::new("diff-usage-left", RECOMMENDED_CLAUSE);
+    let right = TempDocument::new("diff-usage-right", NORMATIVE_CLAUSE);
+    let left_path = left.path.to_str().unwrap();
+    let right_path = right.path.to_str().unwrap();
+    for args in [
+        vec!["diff"],
+        vec!["diff", left_path],
+        vec!["diff", left_path, right_path, right_path],
+        vec!["diff", left_path, right_path, "--format", "xml"],
+        vec!["diff", left_path, right_path, "--format"],
+        vec!["diff", left_path, right_path, "--out", "merged.sel"],
+        vec!["diff", left_path, right_path, "--nope"],
+    ] {
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).starts_with("usage: selagraph diff "),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn merge_applies_the_changes_of_both_sides_when_they_do_not_conflict() {
+    let base = TempDocument::new(
+        "merge-clean-base",
+        "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\ntitle: A\n}\n",
+    );
+    let ours = TempDocument::new(
+        "merge-clean-ours",
+        "{\ntype: probe.clause\nid: clause-7\nobligation: normative\ntitle: A\n}\n",
+    );
+    let theirs = TempDocument::new(
+        "merge-clean-theirs",
+        "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\ntitle: B\n}\n",
+    );
+    let base_path = base.path.to_str().unwrap();
+    let ours_path = ours.path.to_str().unwrap();
+    let theirs_path = theirs.path.to_str().unwrap();
+
+    let output = run(&["merge", base_path, ours_path, theirs_path]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("obligation: normative"), "{text}");
+    assert!(text.contains("title: B"), "{text}");
+    assert!(!text.contains("conflict"), "{text}");
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    let json = run(&[
+        "merge",
+        "--format",
+        "json",
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
+    let value: serde_json::Value =
+        serde_json::from_str(stdout(&json).trim()).expect("the merged document is JSON");
+    assert_eq!(value["type"], "document");
+    let clause = &value["content"][0];
+    assert_eq!(clause["id"], "clause-7");
+    assert_eq!(clause["slots"]["obligation"], "normative");
+    assert_eq!(clause["slots"]["title"], "B");
+    assert!(
+        value["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|node| node["type"] != "conflict"),
+        "{value}"
+    );
+}
+
+#[test]
+fn merge_reports_a_conflict_with_both_sides_and_writes_nothing() {
+    let base = TempDocument::new("merge-conflict-base", RECOMMENDED_CLAUSE);
+    let ours = TempDocument::new("merge-conflict-ours", NORMATIVE_CLAUSE);
+    let theirs = TempDocument::new("merge-conflict-theirs", MAY_CLAUSE);
+    let base_path = base.path.to_str().unwrap();
+    let ours_path = ours.path.to_str().unwrap();
+    let theirs_path = theirs.path.to_str().unwrap();
+
+    let output = run(&["merge", base_path, ours_path, theirs_path]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "conflict conflict-1 target: document.#clause-7 slot: obligation ours: \"normative\" theirs: \"may\"\n"
+    );
+
+    let json = run(&[
+        "merge",
+        "--format",
+        "json",
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(json.status.code(), Some(1), "{}", stderr(&json));
+    let value: serde_json::Value =
+        serde_json::from_str(stdout(&json).trim()).expect("the conflict report is JSON");
+    let conflicts = value["conflicts"].as_array().expect("a conflict list");
+    assert_eq!(conflicts.len(), 1, "{value}");
+    assert_eq!(conflicts[0]["id"], "conflict-1");
+    assert_eq!(conflicts[0]["target"], "document.#clause-7");
+    assert_eq!(conflicts[0]["slot"], "obligation");
+    assert_eq!(conflicts[0]["ours"], "normative");
+    assert_eq!(conflicts[0]["theirs"], "may");
+    assert!(conflicts[0]["resolution"].is_null(), "{value}");
+
+    // A merge with conflicts writes nothing to --out.
+    let out = base.directory.join("merged.json");
+    let output = run(&[
+        "merge",
+        "--out",
+        out.to_str().unwrap(),
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(!out.exists(), "a merge with conflicts must write nothing");
+}
+
+#[test]
+fn merge_policies_resolve_a_conflict_and_record_the_resolution() {
+    let base = TempDocument::new("merge-policy-base", RECOMMENDED_CLAUSE);
+    let ours = TempDocument::new("merge-policy-ours", NORMATIVE_CLAUSE);
+    let theirs = TempDocument::new("merge-policy-theirs", MAY_CLAUSE);
+    let base_path = base.path.to_str().unwrap();
+    let ours_path = ours.path.to_str().unwrap();
+    let theirs_path = theirs.path.to_str().unwrap();
+
+    for (policy, expected) in [
+        ("ours", serde_json::json!("normative")),
+        ("theirs", serde_json::json!("may")),
+        ("both", serde_json::json!(["normative", "may"])),
+    ] {
+        let output = run(&[
+            "merge",
+            "--policy",
+            policy,
+            "--format",
+            "json",
+            base_path,
+            ours_path,
+            theirs_path,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{policy}: {}",
+            stderr(&output)
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(stdout(&output).trim()).expect("the merged document is JSON");
+        let clause = &value["content"][0];
+        assert_eq!(clause["slots"]["obligation"], expected, "{policy}: {value}");
+        let conflict = value["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|node| node["type"] == "conflict")
+            .unwrap_or_else(|| panic!("{policy}: the conflict node is recorded: {value}"));
+        assert_eq!(conflict["id"], "conflict-1");
+        assert_eq!(conflict["slots"]["resolution"], policy, "{value}");
+        assert_eq!(conflict["slots"]["ours"], "normative");
+        assert_eq!(conflict["slots"]["theirs"], "may");
+        assert!(
+            stderr(&output).contains("resolved conflict conflict-1"),
+            "{policy}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(&format!("policy: {policy}")),
+            "{policy}: {}",
+            stderr(&output)
+        );
+    }
+
+    let unknown = run(&[
+        "merge",
+        "--policy",
+        "mine",
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(
+        stderr(&unknown).starts_with("usage: selagraph merge "),
+        "{}",
+        stderr(&unknown)
+    );
+}
+
+#[test]
+fn merge_reports_a_removal_against_a_change_as_a_conflict() {
+    let base = TempDocument::new("merge-removal-base", RECOMMENDED_CLAUSE);
+    let ours = TempDocument::new("merge-removal-ours", "");
+    let theirs = TempDocument::new("merge-removal-theirs", NORMATIVE_CLAUSE);
+    let output = run(&[
+        "merge",
+        base.path.to_str().unwrap(),
+        ours.path.to_str().unwrap(),
+        theirs.path.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        stdout(&output),
+        "conflict conflict-1 target: document.#clause-7 slot: obligation ours: null theirs: \"normative\"\n"
+    );
+}
+
+#[test]
+fn merge_writes_the_merged_document_to_out() {
+    let base = TempDocument::new("merge-out-base", RECOMMENDED_CLAUSE);
+    let ours = TempDocument::new("merge-out-ours", NORMATIVE_CLAUSE);
+    let theirs = TempDocument::new("merge-out-theirs", RECOMMENDED_CLAUSE);
+    let base_path = base.path.to_str().unwrap();
+    let ours_path = ours.path.to_str().unwrap();
+    let theirs_path = theirs.path.to_str().unwrap();
+
+    let out = base.directory.join("merged.json");
+    let output = run(&[
+        "merge",
+        "--out",
+        out.to_str().unwrap(),
+        "--format",
+        "json",
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), out.to_str().unwrap());
+    let written = fs::read_to_string(&out).expect("the merged document is written");
+    let value: serde_json::Value =
+        serde_json::from_str(&written).expect("the merged document is canonical JSON");
+    assert_eq!(value["content"][0]["slots"]["obligation"], "normative");
+
+    // Without --out the same document prints on standard output.
+    let printed = run(&[
+        "merge",
+        "--format",
+        "json",
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(stdout(&printed).trim(), written.trim());
+
+    let text_out = base.directory.join("merged.txt");
+    let text = run(&[
+        "merge",
+        "--out",
+        text_out.to_str().unwrap(),
+        base_path,
+        ours_path,
+        theirs_path,
+    ]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    let written_text = fs::read_to_string(&text_out).expect("the merged text is written");
+    assert!(
+        written_text.contains("obligation: normative"),
+        "{written_text}"
+    );
+}
+
+#[test]
+fn merge_reports_a_side_with_a_different_root_type() {
+    let base = TempDocument::new("merge-root-base", RECOMMENDED_CLAUSE);
+    let ours = TempDocument::new("merge-root-ours", "type: other-root\n\nBody.\n");
+    let theirs = TempDocument::new("merge-root-theirs", RECOMMENDED_CLAUSE);
+    let out = base.directory.join("merged.json");
+    let output = run(&[
+        "merge",
+        "--out",
+        out.to_str().unwrap(),
+        base.path.to_str().unwrap(),
+        ours.path.to_str().unwrap(),
+        theirs.path.to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("SG-Diff-004"),
+        "{}",
+        stderr(&output)
+    );
+    assert!(
+        !out.exists(),
+        "no document is written for an incomparable side"
+    );
+}
+
+#[test]
+fn merge_rejects_bad_usage() {
+    let base = TempDocument::new("merge-usage-base", RECOMMENDED_CLAUSE);
+    let ours = TempDocument::new("merge-usage-ours", NORMATIVE_CLAUSE);
+    let theirs = TempDocument::new("merge-usage-theirs", MAY_CLAUSE);
+    let base_path = base.path.to_str().unwrap();
+    let ours_path = ours.path.to_str().unwrap();
+    let theirs_path = theirs.path.to_str().unwrap();
+    for args in [
+        vec!["merge"],
+        vec!["merge", base_path, ours_path],
+        vec!["merge", base_path, ours_path, theirs_path, theirs_path],
+        vec![
+            "merge",
+            base_path,
+            ours_path,
+            theirs_path,
+            "--format",
+            "xml",
+        ],
+        vec!["merge", base_path, ours_path, theirs_path, "--out"],
+        vec!["merge", base_path, ours_path, theirs_path, "--nope"],
+    ] {
+        let output = run(&args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).starts_with("usage: selagraph merge "),
+            "{args:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn review_lists_annotations_and_validates_their_states() {
+    let document = TempDocument::new(
+        "review-valid",
+        "{\ntype: review\nid: review-1\ntarget: #change-1\nstate: accepted\ntext: The obligation should stay recommended.\n}\n\nreview(name: ISO, date: 20170101) {\n  target: #change-1\n  state: open\n  text: Keep it.\n}\n",
+    );
+    let path = document.path.to_str().unwrap();
+    let output = run(&["review", path]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].starts_with("review document.#review-1"), "{text}");
+    assert!(lines[0].contains("state: \"accepted\""), "{text}");
+    assert!(lines[0].contains("target: \"#change-1\""), "{text}");
+    assert!(lines[1].contains("reviewer: \"ISO\""), "{text}");
+    assert!(lines[1].contains("date: \"20170101\""), "{text}");
+    assert!(lines[1].contains("state: \"open\""), "{text}");
+
+    let json = run(&["review", "--format", "json", path]);
+    assert_eq!(json.status.code(), Some(0), "{}", stderr(&json));
+    let value: serde_json::Value =
+        serde_json::from_str(stdout(&json).trim()).expect("the review report is JSON");
+    let reviews = value["reviews"].as_array().expect("a review list");
+    assert_eq!(reviews.len(), 2, "{value}");
+    assert_eq!(reviews[0]["path"], "document.#review-1");
+    assert_eq!(reviews[0]["state"], "accepted");
+    assert_eq!(reviews[1]["reviewer"], "ISO");
+    assert_eq!(reviews[1]["date"], "20170101");
+    assert_eq!(reviews[1]["state"], "open");
+}
+
+#[test]
+fn review_reports_a_state_outside_the_four_states() {
+    let document = TempDocument::new(
+        "review-invalid",
+        "{\ntype: review\nid: review-1\ntarget: #change-1\nstate: pending\ntext: A note.\n}\n",
+    );
+    let path = document.path.to_str().unwrap();
+    let output = run(&["review", path]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("state: \"pending\""),
+        "{}",
+        stdout(&output)
+    );
+    assert!(
+        stderr(&output).contains("SG-Diff-003"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn the_change_verbs_have_help_pages() {
+    let help = run(&["--help"]);
+    assert_eq!(help.status.code(), Some(0));
+    let text = stdout(&help);
+    for verb in ["diff", "merge", "review"] {
+        assert!(text.contains(verb), "help misses {verb}: {text}");
+    }
+    for verb in ["diff", "merge", "review"] {
+        let output = run(&[verb, "--help"]);
+        assert_eq!(output.status.code(), Some(0), "{verb}: {}", stderr(&output));
+        assert!(
+            stdout(&output).starts_with(&format!("selagraph {verb} ")),
+            "{verb}: {}",
+            stdout(&output)
+        );
+        let via_help = run(&["help", verb]);
+        assert_eq!(via_help.status.code(), Some(0));
+        assert_eq!(stdout(&via_help), stdout(&output));
+    }
+}

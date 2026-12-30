@@ -96,6 +96,9 @@ the usage page of a verb.
 |---|---|
 | `check [--format text\|json\|sarif] [--watch] <file...>` | validate documents against their loaded models; `json` prints one `{file, code, path, slot, value, message, span}` object per line, `sarif` a SARIF 2.1.0 document, `--watch` re-checks on change |
 | `fmt [--check] [--diff] <file...>` | write the canonical form; `--check` verifies it (exit 1 when it differs), `--diff` prints a unified diff |
+| `diff <left> <right> [--format text\|json] [--canonical]` | semantic diff of two documents (Extension 10); `json` and `--canonical` print the canonical diff form; exit 0 when equal, 1 when they differ |
+| `merge <base> <ours> <theirs> [--out <file>] [--format text\|json] [--policy ours\|theirs\|both]` | three-way merge (Extension 10); a clean merge prints or writes the merged document (exit 0), a conflict reports both sides and writes nothing (exit 1) |
+| `review <file> [--format text\|json]` | list the review annotations of a document and validate their resolution states (`SG-Diff-003`) |
 | `evaluate <file>` | evaluate a document and print its graph JSON |
 | `materialize <file> --to <target>` | project a document through a model's mappings |
 | `render <file> --target <t> [--out <dir>] [--watch]` | render a document to a target |

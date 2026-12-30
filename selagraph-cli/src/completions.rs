@@ -54,6 +54,46 @@ const VERBS: &[Verb] = &[
         ],
     },
     Verb {
+        name: "diff",
+        description: "compute the semantic diff of two documents",
+        flags: &[
+            Flag {
+                name: "--format",
+                description: "output format: text or json",
+            },
+            Flag {
+                name: "--canonical",
+                description: "print the canonical diff form",
+            },
+        ],
+    },
+    Verb {
+        name: "merge",
+        description: "three-way merge of two documents against a base",
+        flags: &[
+            Flag {
+                name: "--out",
+                description: "output file of the merged document",
+            },
+            Flag {
+                name: "--format",
+                description: "output format: text or json",
+            },
+            Flag {
+                name: "--policy",
+                description: "conflict policy: ours, theirs or both",
+            },
+        ],
+    },
+    Verb {
+        name: "review",
+        description: "list the review annotations of a document",
+        flags: &[Flag {
+            name: "--format",
+            description: "output format: text or json",
+        }],
+    },
+    Verb {
         name: "evaluate",
         description: "evaluate a document and print its graph",
         flags: &[],
