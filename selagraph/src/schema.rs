@@ -102,6 +102,36 @@ pub fn describe(vocabulary: &Vocabulary, type_value: &str) -> Json {
             description.insert("description".to_string(), Json::String(text.clone()));
         }
         insert_deprecation(&mut description, class.deprecation.as_ref());
+        if let Some(role) = vocabulary.class_role(type_value) {
+            description.insert("role".to_string(), Json::String(role));
+        }
+        if let Some(content) = vocabulary.class_content_model(type_value) {
+            let mut content_json = JsonMap::new();
+            content_json.insert(
+                "requires".to_string(),
+                Json::Array(
+                    content
+                        .requires
+                        .iter()
+                        .map(|entry| Json::String(entry.name.clone()))
+                        .collect(),
+                ),
+            );
+            content_json.insert(
+                "allows".to_string(),
+                Json::Array(
+                    content
+                        .allows
+                        .iter()
+                        .map(|entry| Json::String(entry.name.clone()))
+                        .collect(),
+                ),
+            );
+            if let Some(title) = &content.title {
+                content_json.insert("title".to_string(), Json::String(title.region.clone()));
+            }
+            description.insert("content".to_string(), Json::Object(content_json));
+        }
     } else if let Some(enumeration) = vocabulary.enumeration(type_value) {
         description.insert("enum".to_string(), Json::Bool(true));
         if let Some((module, _)) = enumeration.type_value.split_once('.') {

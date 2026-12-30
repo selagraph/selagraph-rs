@@ -1218,6 +1218,33 @@ fn build_document(shape: &Json, source: &str, diagnostics: &mut Vec<Diagnostic>)
     }
 }
 
+/// Parse the body of a template declaration a model profile declares into
+/// the declaration node the document template machinery reads. The synthetic
+/// document holds the one template block; no import, validation or evaluation
+/// runs on it.
+pub(crate) fn parse_model_template_declaration(head: &str, body: &str) -> Option<Node> {
+    let source = format!("{head} {{\n{body}\n}}\n");
+    let artifact = crate::grammar::artifact().ok()?;
+    let shape = artifact.parse_shape("document", &source).ok()?;
+    let mut diagnostics = Vec::new();
+    let document = build_document(&shape, &source, &mut diagnostics);
+    find_template_node(&document.root)
+}
+
+fn find_template_node(node: &Node) -> Option<Node> {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            if child.type_value == "template" {
+                return Some((**child).clone());
+            }
+            if let Some(found) = find_template_node(child) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Nesting {
     Delimiters,

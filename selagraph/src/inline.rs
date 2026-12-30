@@ -21,35 +21,89 @@ pub struct Inline {
 }
 
 /// Every inline construct of a document's content, in document order.
+///
+/// Both forms are read: a braced inline construct (`{ type: … | … }`) and
+/// every shorthand declared in the shared set or in a model profile
+/// (`shorthand strong: "**"` expands `**text**` to an inline construct of type
+/// `strong`).
 pub fn inlines(document: &Document) -> Vec<Inline> {
+    let shorthands = shorthands(document);
     let mut out = Vec::new();
-    collect_node(&document.root, &mut out);
+    collect_node(&document.root, &shorthands, &mut out);
     out
 }
 
-fn collect_node(node: &Node, out: &mut Vec<Inline>) {
+/// A shorthand spelling: the marker text and the inline type it expands to.
+struct Shorthand {
+    marker: Vec<char>,
+    type_value: String,
+}
+
+/// The shorthand set in scope for a document: the shared set of Core I,
+/// overlaid by the shorthands the loaded model profiles declare, longest
+/// marker first so `~~` beats `~`.
+fn shorthands(document: &Document) -> Vec<Shorthand> {
+    let mut by_marker: BTreeMap<String, String> = [
+        ("**", "strong"),
+        ("~~", "strike"),
+        ("==", "highlight"),
+        ("`", "code"),
+        ("_", "emphasis"),
+        ("^", "superscript"),
+        ("~", "subscript"),
+    ]
+    .into_iter()
+    .map(|(marker, type_value)| (marker.to_string(), type_value.to_string()))
+    .collect();
+    for module in document.vocabulary.modules.values() {
+        for profile in &module.profiles {
+            for shorthand in &profile.shorthands {
+                if !shorthand.value.is_empty() && !shorthand.name.is_empty() {
+                    by_marker.insert(shorthand.value.clone(), shorthand.name.clone());
+                }
+            }
+        }
+    }
+    let mut shorthands: Vec<Shorthand> = by_marker
+        .into_iter()
+        .map(|(marker, type_value)| Shorthand {
+            marker: marker.chars().collect(),
+            type_value,
+        })
+        .collect();
+    shorthands.sort_by(|left, right| {
+        right
+            .marker
+            .len()
+            .cmp(&left.marker.len())
+            .then_with(|| right.marker.cmp(&left.marker))
+    });
+    shorthands
+}
+
+fn collect_node(node: &Node, shorthands: &[Shorthand], out: &mut Vec<Inline>) {
     for value in &node.content {
-        collect_value(value, out);
+        collect_value(value, shorthands, out);
     }
     for value in node.slots.values() {
-        collect_nodes(value, out);
+        collect_nodes(value, shorthands, out);
     }
 }
 
 /// Collect the inline constructs of a content value and the content nodes it
 /// holds.
-fn collect_value(value: &Value, out: &mut Vec<Inline>) {
+fn collect_value(value: &Value, shorthands: &[Shorthand], out: &mut Vec<Inline>) {
     match value {
-        Value::Text(text) => collect_text(text, out),
-        Value::Node(child) => collect_node(child, out),
+        Value::Text(text) => collect_text(text, shorthands, out),
+        Value::Node(child) => collect_node(child, shorthands, out),
         Value::List(items) => {
             for item in items {
-                collect_value(item, out);
+                collect_value(item, shorthands, out);
             }
         }
         Value::Map(map) => {
             for item in map.values() {
-                collect_value(item, out);
+                collect_value(item, shorthands, out);
             }
         }
         _ => {}
@@ -58,24 +112,24 @@ fn collect_value(value: &Value, out: &mut Vec<Inline>) {
 
 /// Descend into the content nodes a slot value holds; text slots are slot
 /// values and not content.
-fn collect_nodes(value: &Value, out: &mut Vec<Inline>) {
+fn collect_nodes(value: &Value, shorthands: &[Shorthand], out: &mut Vec<Inline>) {
     match value {
-        Value::Node(child) => collect_node(child, out),
+        Value::Node(child) => collect_node(child, shorthands, out),
         Value::List(items) => {
             for item in items {
-                collect_nodes(item, out);
+                collect_nodes(item, shorthands, out);
             }
         }
         Value::Map(map) => {
             for item in map.values() {
-                collect_nodes(item, out);
+                collect_nodes(item, shorthands, out);
             }
         }
         _ => {}
     }
 }
 
-fn collect_text(text: &str, out: &mut Vec<Inline>) {
+fn collect_text(text: &str, shorthands: &[Shorthand], out: &mut Vec<Inline>) {
     let chars: Vec<char> = text.chars().collect();
     let mut index = 0usize;
     while index < chars.len() {
@@ -91,9 +145,80 @@ fn collect_text(text: &str, out: &mut Vec<Inline>) {
                 }
                 None => break,
             },
-            _ => index += 1,
+            _ => {
+                if let Some((inline, end)) = match_shorthand(&chars, index, shorthands) {
+                    out.push(inline);
+                    index = end;
+                } else {
+                    index += 1;
+                }
+            }
         }
     }
+}
+
+/// Match a shorthand marker at `index`, returning the expanded inline
+/// construct and the character index after its closing marker.
+fn match_shorthand(
+    chars: &[char],
+    index: usize,
+    shorthands: &[Shorthand],
+) -> Option<(Inline, usize)> {
+    for shorthand in shorthands {
+        let marker = &shorthand.marker;
+        if marker.is_empty() || index + marker.len() >= chars.len() {
+            continue;
+        }
+        if chars[index..index + marker.len()] != marker[..] {
+            continue;
+        }
+        if marker.len() == 1 {
+            let marker_char = marker[0];
+            if (marker_char.is_alphanumeric() || marker_char == '_')
+                && index > 0
+                && (chars[index - 1].is_alphanumeric() || chars[index - 1] == '_')
+            {
+                continue;
+            }
+        }
+        let content_start = index + marker.len();
+        if chars.get(content_start).is_some_and(|c| c.is_whitespace()) {
+            continue;
+        }
+        let close = find_closing_marker(chars, content_start, marker)?;
+        if close == content_start {
+            continue;
+        }
+        let content: String = chars[content_start..close].iter().collect();
+        let end = close + marker.len();
+        return Some((
+            Inline {
+                type_value: shorthand.type_value.clone(),
+                slots: BTreeMap::new(),
+                content: Some(content.trim().to_string()),
+            },
+            end,
+        ));
+    }
+    None
+}
+
+/// The index of the closing occurrence of `marker` at or after `start`,
+/// skipping escaped characters and requiring the character after the closing
+/// marker not to extend a word.
+fn find_closing_marker(chars: &[char], start: usize, marker: &[char]) -> Option<usize> {
+    let mut index = start;
+    while index + marker.len() <= chars.len() {
+        if chars[index] == '\\' {
+            index += 2;
+            continue;
+        }
+        if chars[index..index + marker.len()] == marker[..] {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
 }
 
 fn matching_brace(chars: &[char], start: usize) -> Option<usize> {

@@ -408,8 +408,14 @@ pub struct Context<'a> {
     pub bindings: BTreeMap<String, Value>,
     /// The templates and views the document declares.
     pub templates: Templates,
+    /// The functions the loaded models declare in their document profiles,
+    /// by name.
+    pub functions: Rc<BTreeMap<String, crate::lml::FunctionSchema>>,
     /// The rule declarations of the document, by name.
     pub rules: BTreeMap<String, Node>,
+    /// Whether this context is a pure model-function body: only its bound
+    /// parameters and pure operations are readable.
+    pub pure: bool,
     /// The template and rule recursion depth.
     pub depth: usize,
     /// The limits the evaluator enforces.
@@ -434,6 +440,10 @@ impl<'a> Context<'a> {
     /// A context over a document: the document root is in scope and no name
     /// is bound.
     pub fn new(document: &'a Document) -> Self {
+        let mut functions = BTreeMap::new();
+        for function in document.vocabulary.functions() {
+            functions.entry(function.name.clone()).or_insert(function);
+        }
         Context {
             document,
             this: Some(Value::Node(Box::new(document.root.clone()))),
@@ -442,7 +452,9 @@ impl<'a> Context<'a> {
             locale: crate::parser::document_locale(&document.root),
             bindings: BTreeMap::new(),
             templates: Templates::from_document(document),
+            functions: Rc::new(functions),
             rules: super::collect_rule_declarations(document),
+            pure: false,
             depth: 0,
             limits: Limits::for_document(document),
             usage: Rc::new(RefCell::new(Usage::default())),
@@ -513,7 +525,9 @@ impl<'a> Context<'a> {
             locale,
             bindings: self.bindings.clone(),
             templates: self.templates.clone(),
+            functions: Rc::clone(&self.functions),
             rules: self.rules.clone(),
+            pure: self.pure,
             depth: self.depth,
             limits: self.limits,
             usage: Rc::clone(&self.usage),
@@ -686,8 +700,8 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
             index += 1;
             continue;
         }
-        if character == '"' {
-            let (value, next) = lex_text(&chars, index)?;
+        if character == '"' || character == '\'' {
+            let (value, next) = lex_text(&chars, index, character)?;
             tokens.push(Token::Text(value));
             index = next;
             continue;
@@ -899,12 +913,12 @@ fn is_expression_keyword(unit: &str) -> bool {
     )
 }
 
-fn lex_text(chars: &[char], start: usize) -> Result<(String, usize), Diagnostic> {
+fn lex_text(chars: &[char], start: usize, quote: char) -> Result<(String, usize), Diagnostic> {
     let mut out = String::new();
     let mut index = start + 1;
     while index < chars.len() {
         match chars[index] {
-            '"' => return Ok((out, index + 1)),
+            character if character == quote => return Ok((out, index + 1)),
             '\\' => {
                 index += 1;
                 let Some(&escaped) = chars.get(index) else {
@@ -1582,83 +1596,7 @@ impl Expr {
                 callee,
                 args,
                 block,
-            } => {
-                if let Expr::Name(name) = callee.as_ref() {
-                    if name == "project" && block.is_none() {
-                        context.depend(Dependency::Template("project".to_string()));
-                        if context.templates.template("project").is_none() {
-                            return evaluate_project(args, context);
-                        }
-                    }
-                    if name == "xref" && block.is_none() {
-                        context.depend(Dependency::Template("xref".to_string()));
-                        if context.templates.template("xref").is_none() {
-                            return evaluate_xref(args, context);
-                        }
-                    }
-                    let has_lambda = args
-                        .iter()
-                        .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
-                    if has_lambda {
-                        if let Some(first) = args
-                            .iter()
-                            .find(|argument| !matches!(argument.value, Expr::Lambda { .. }))
-                        {
-                            let value = first.value.evaluate(context)?;
-                            if let Some(result) = apply_list_function(name, &value, args, context)?
-                            {
-                                return Ok(result);
-                            }
-                        }
-                        return Err(diagnostic(
-                            "SG-Eval-005",
-                            "a lambda argument is not supported here",
-                        ));
-                    }
-                }
-                let mut values = Vec::new();
-                for argument in args {
-                    values.push(argument.value.evaluate(context)?);
-                }
-                match callee.as_ref() {
-                    Expr::Name(name) => {
-                        context.depend(Dependency::Template(name.clone()));
-                        if let Some(template) = context.templates.template(name) {
-                            templates::call_template(
-                                template,
-                                args,
-                                &values,
-                                context,
-                                block.as_deref(),
-                            )
-                        } else if block.is_some() {
-                            Err(diagnostic(
-                                "SG-Type-011",
-                                format!(
-                                    "`{name}` is not a template: only a template takes a block parameter"
-                                ),
-                            ))
-                        } else {
-                            apply_function(name, &values, context)
-                        }
-                    }
-                    Expr::Step { target, name } => {
-                        if let Some(dotted) = type_name(callee) {
-                            if let Some(result) = apply_dotted(&dotted, &values, context) {
-                                return result;
-                            }
-                        }
-                        let receiver = target.evaluate(context)?;
-                        let mut receiver_args = vec![receiver];
-                        receiver_args.extend(values);
-                        apply_function(name, &receiver_args, context)
-                    }
-                    _ => Err(diagnostic(
-                        "SG-Eval-005",
-                        "only a named function can be called",
-                    )),
-                }
-            }
+            } => evaluate_call(callee, args, block.as_deref(), context),
             Expr::Unary { operator, operand } => {
                 let value = operand.evaluate(context)?;
                 match operator {
@@ -1739,6 +1677,154 @@ fn as_boolean(value: &Value) -> Result<bool, Diagnostic> {
 /// A short description of a value, for diagnostics.
 pub fn describe_value(value: &Value) -> &'static str {
     describe(value)
+}
+
+/// Evaluate a call expression: a builtin, a template, a model function or a
+/// method on a receiver. Kept out of [`Expr::evaluate`] so the recursive
+/// evaluation keeps a small stack frame.
+fn evaluate_call(
+    callee: &Expr,
+    args: &[Argument],
+    block: Option<&str>,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    if let Expr::Name(name) = callee {
+        if context.pure && matches!(name.as_str(), "project" | "xref") {
+            return Err(diagnostic(
+                "SG-Eval-005",
+                format!("`{name}` is not available in a pure model function"),
+            ));
+        }
+        if name == "project" && block.is_none() {
+            context.depend(Dependency::Template("project".to_string()));
+            if context.templates.template("project").is_none() {
+                return evaluate_project(args, context);
+            }
+        }
+        if name == "xref" && block.is_none() {
+            context.depend(Dependency::Template("xref".to_string()));
+            if context.templates.template("xref").is_none() {
+                return evaluate_xref(args, context);
+            }
+        }
+        let has_lambda = args
+            .iter()
+            .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
+        if has_lambda {
+            return evaluate_lambda_call(name, args, context);
+        }
+    }
+    let mut values = Vec::new();
+    for argument in args {
+        values.push(argument.value.evaluate(context)?);
+    }
+    match callee {
+        Expr::Name(name) => {
+            context.depend(Dependency::Template(name.clone()));
+            if let Some(template) = context.templates.template(name) {
+                templates::call_template(template, args, &values, context, block)
+            } else if block.is_some() {
+                Err(diagnostic(
+                    "SG-Type-011",
+                    format!("`{name}` is not a template: only a template takes a block parameter"),
+                ))
+            } else if let Some(function) = context.functions.get(name) {
+                context.depend(Dependency::Modules);
+                call_model_function(function, args, &values, context)
+            } else {
+                apply_function(name, &values, context)
+            }
+        }
+        Expr::Step { target, name } => {
+            evaluate_step_call(callee, target, name, args, block, values, context)
+        }
+        _ => Err(diagnostic(
+            "SG-Eval-005",
+            "only a named function can be called",
+        )),
+    }
+}
+
+/// Evaluate a call whose first argument is a lambda (`filter`, `map`).
+fn evaluate_lambda_call(
+    name: &str,
+    args: &[Argument],
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    if let Some(first) = args
+        .iter()
+        .find(|argument| !matches!(argument.value, Expr::Lambda { .. }))
+    {
+        let value = first.value.evaluate(context)?;
+        if let Some(result) = apply_list_function(name, &value, args, context)? {
+            return Ok(result);
+        }
+    }
+    Err(diagnostic(
+        "SG-Eval-005",
+        "a lambda argument is not supported here",
+    ))
+}
+
+/// Evaluate a call whose callee is a dotted step (`m.fn.percent(…)`,
+/// `user.name()`): a model function, a template, a special dotted builtin or
+/// a method on the receiver.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_step_call(
+    callee: &Expr,
+    target: &Expr,
+    name: &str,
+    args: &[Argument],
+    block: Option<&str>,
+    values: Vec<Value>,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    if let Some(dotted) = type_name(callee) {
+        if let Some(result) = apply_dotted(&dotted, &values, context) {
+            return result;
+        }
+        if let Some(template) = context.templates.template(&dotted) {
+            context.depend(Dependency::Template(dotted.clone()));
+            if context.pure && block.is_some() {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    "a block parameter is not available in a pure model function",
+                ));
+            }
+            return templates::call_template(template, args, &values, context, block);
+        }
+        if let Some(function) = context.functions.get(&dotted) {
+            context.depend(Dependency::Modules);
+            if block.is_some() {
+                return Err(diagnostic(
+                    "SG-Type-011",
+                    format!(
+                        "`{}` is a function, not a template; it takes no block parameter",
+                        function.name
+                    ),
+                ));
+            }
+            return call_model_function(function, args, &values, context);
+        }
+        if let Some(root) = callee_root_name(callee) {
+            if context.document.vocabulary.has_module(root) && !root_name_is_bound(context, root) {
+                return Err(diagnostic(
+                    "SG-Unresolved-010",
+                    format!("`{dotted}` resolves to no function declared by the model `{root}`"),
+                ));
+            }
+        }
+    }
+    if context.pure {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!("`{name}` is not available in a pure model function"),
+        ));
+    }
+    let receiver = target.evaluate(context)?;
+    let mut receiver_args = vec![receiver];
+    receiver_args.extend(values);
+    apply_function(name, &receiver_args, context)
 }
 
 /// The source-like text of an expression: the operands and operators of the
@@ -1998,6 +2084,24 @@ fn find_node_in_value<'a>(value: &'a Value, id: &str) -> Option<&'a Node> {
 }
 
 fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    if context.pure {
+        if let Some(value) = context.bindings.get(name) {
+            return Ok(value.clone());
+        }
+        if matches!(
+            name,
+            "this" | "self" | "root" | "doc" | "parent" | "sections" | "modules" | "types"
+        ) {
+            return Err(diagnostic(
+                "SG-Eval-005",
+                format!("`{name}` is not available in a pure model function"),
+            ));
+        }
+        return Err(diagnostic(
+            "SG-Unresolved-002",
+            format!("`{name}` resolves to no parameter of a pure model function"),
+        ));
+    }
     match name {
         "this" | "self" => Ok(context.this.clone().unwrap_or(Value::Nil)),
         "root" | "doc" => {
@@ -2789,7 +2893,17 @@ fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<V
         }
         ("exists", [Value::List(items)]) => Ok(Value::Boolean(!items.is_empty())),
         ("empty", [Value::List(items)]) => Ok(Value::Boolean(items.is_empty())),
+        ("convert", [Value::Quantity(quantity), Value::Text(target)]) => {
+            convert_quantity(quantity, target).map(Value::Quantity)
+        }
+        ("convert", _) => Err(set_error("convert", "a quantity and a target unit")),
         ("backrefs", [Value::Node(node)]) => {
+            if context.pure {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    "`backrefs` reads the document and is not available in a pure model function",
+                ));
+            }
             // The back-references of a node are read off the whole document.
             context.depend(Dependency::Document);
             Ok(backrefs(node, context))
@@ -2800,6 +2914,357 @@ fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<V
             format!("`{other}` resolves to no function"),
         )),
     }
+}
+
+/// Call a function a loaded model declares in its document profile (Core II,
+/// *Function declarations*): bind and type-check the arguments, then evaluate
+/// the body in a pure context that reads only the parameters.
+fn call_model_function(
+    function: &crate::lml::FunctionSchema,
+    arguments: &[Argument],
+    values: &[Value],
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    if context.depth >= context.limits.depth {
+        return Err(context.depth_exceeded("function", &function.name));
+    }
+    context.tick()?;
+    let bindings = bind_function_arguments(function, arguments, values, context)?;
+    let body = parse(&function.body)?;
+    let mut inner = context.clone();
+    inner.bindings = bindings;
+    inner.this = None;
+    inner.parent = None;
+    inner.path = format!("document.{}", function.name);
+    inner.pure = true;
+    inner.depth = context.depth + 1;
+    let result = body.evaluate(&inner)?;
+    if let Some(returns) = &function.returns {
+        if !value_matches_type_name(
+            &context.document.vocabulary,
+            &function.module,
+            returns,
+            &result,
+        ) {
+            return Err(Diagnostic {
+                code: "SG-Type-001".to_string(),
+                path: inner.path,
+                slot: None,
+                value: Some(returns.clone()),
+                message: format!(
+                    "the function `{}` returns {}, which is not its declared result type `{returns}`",
+                    function.name,
+                    describe(&result)
+                ),
+                span: None,
+            });
+        }
+    }
+    Ok(result)
+}
+
+/// Bind a model function's call arguments: positional arguments fill the
+/// parameters in order, named arguments by name, and every parameter is
+/// required and type-checked (`SG-Type-011`).
+fn bind_function_arguments(
+    function: &crate::lml::FunctionSchema,
+    arguments: &[Argument],
+    values: &[Value],
+    context: &Context<'_>,
+) -> Result<BTreeMap<String, Value>, Diagnostic> {
+    let parameters = &function.parameters;
+    if values.len() > parameters.len() {
+        return Err(Diagnostic {
+            code: "SG-Type-011".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(function.name.clone()),
+            message: format!(
+                "the function `{}` takes {} parameter(s), got {} argument(s)",
+                function.name,
+                parameters.len(),
+                values.len()
+            ),
+            span: None,
+        });
+    }
+    let mut bindings = BTreeMap::new();
+    let mut positional = 0usize;
+    for (index, value) in values.iter().enumerate() {
+        match arguments
+            .get(index)
+            .and_then(|argument| argument.name.as_ref())
+        {
+            Some(name) => {
+                if !parameters.iter().any(|(parameter, _)| parameter == name) {
+                    return Err(Diagnostic {
+                        code: "SG-Type-011".to_string(),
+                        path: String::new(),
+                        slot: Some(name.clone()),
+                        value: Some(function.name.clone()),
+                        message: format!(
+                            "the function `{}` has no parameter `{name}`",
+                            function.name
+                        ),
+                        span: None,
+                    });
+                }
+                bindings.insert(name.clone(), value.clone());
+            }
+            None => {
+                while positional < parameters.len()
+                    && bindings.contains_key(&parameters[positional].0)
+                {
+                    positional += 1;
+                }
+                if positional >= parameters.len() {
+                    return Err(Diagnostic {
+                        code: "SG-Type-011".to_string(),
+                        path: String::new(),
+                        slot: None,
+                        value: Some(function.name.clone()),
+                        message: format!(
+                            "the function `{}` takes {} parameter(s), got {} argument(s)",
+                            function.name,
+                            parameters.len(),
+                            values.len()
+                        ),
+                        span: None,
+                    });
+                }
+                bindings.insert(parameters[positional].0.clone(), value.clone());
+            }
+        }
+    }
+    for (name, type_name) in parameters {
+        let Some(value) = bindings.get(name).cloned() else {
+            return Err(Diagnostic {
+                code: "SG-Type-011".to_string(),
+                path: String::new(),
+                slot: Some(name.clone()),
+                value: Some(function.name.clone()),
+                message: format!(
+                    "the function `{}` requires the argument `{name}`",
+                    function.name
+                ),
+                span: None,
+            });
+        };
+        if let Some(type_name) = type_name {
+            let value = coerce_argument_value(type_name, &value);
+            if !value_matches_type_name(
+                &context.document.vocabulary,
+                &function.module,
+                type_name,
+                &value,
+            ) {
+                return Err(Diagnostic {
+                    code: "SG-Type-011".to_string(),
+                    path: String::new(),
+                    slot: Some(name.clone()),
+                    value: Some(function.name.clone()),
+                    message: format!(
+                        "the argument `{name}` of `{}` is {}, not a `{type_name}`",
+                        function.name,
+                        describe(&value)
+                    ),
+                    span: None,
+                });
+            }
+            bindings.insert(name.clone(), value);
+        }
+    }
+    Ok(bindings)
+}
+
+/// Coerce a declaration's text value to the declared scalar type where the
+/// engine stores slot values as text: a quantity slot written `2.5 µg` binds
+/// a quantity in a function body.
+fn coerce_argument_value(type_name: &str, value: &Value) -> Value {
+    let base = type_name
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches("[]")
+        .trim();
+    if base.eq_ignore_ascii_case("quantity") {
+        if let Value::Text(text) = value {
+            if let Ok(Expr::Quantity(quantity)) = parse(text.trim()) {
+                return Value::Quantity(quantity);
+            }
+        }
+    } else if matches!(
+        base.to_ascii_lowercase().as_str(),
+        "number" | "integer" | "int" | "float" | "decimal"
+    ) {
+        if let Value::Text(text) = value {
+            if let Ok(number) = text.trim().parse::<f64>() {
+                if number.is_finite() {
+                    return Value::Number(number);
+                }
+            }
+        }
+    } else if matches!(base.to_ascii_lowercase().as_str(), "boolean" | "bool") {
+        if let Value::Text(text) = value {
+            match text.trim() {
+                "true" => return Value::Boolean(true),
+                "false" => return Value::Boolean(false),
+                _ => {}
+            }
+        }
+    }
+    value.clone()
+}
+
+/// Whether a value fits a declared type name (Core II, *Types*; Extension 6):
+/// scalar types, collection forms and class types resolved in the declaring
+/// module.
+pub(crate) fn value_matches_type_name(
+    vocabulary: &crate::lml::Vocabulary,
+    module: &str,
+    type_name: &str,
+    value: &Value,
+) -> bool {
+    let type_name = type_name.trim();
+    if type_name.is_empty() || matches!(type_name, "content" | "any" | "value") {
+        return true;
+    }
+    let (base, collection) = if let Some(inner) = type_name
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        (inner.trim(), true)
+    } else if let Some(inner) = type_name.strip_suffix("[]") {
+        (inner.trim(), true)
+    } else {
+        (type_name, false)
+    };
+    if collection {
+        return match value {
+            Value::List(items) => items
+                .iter()
+                .all(|item| value_matches_type_name(vocabulary, module, base, item)),
+            _ => false,
+        };
+    }
+    match base.to_ascii_lowercase().as_str() {
+        "string" | "str" | "text" | "uri" | "token" | "date" | "time" | "datetime"
+        | "date_time" | "email" | "symbol" | "email_address" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+        }
+        "number" | "integer" | "int" | "float" | "double" | "decimal" | "rational" => {
+            matches!(value, Value::Number(_))
+        }
+        "boolean" | "bool" => matches!(value, Value::Boolean(_)),
+        "quantity" => matches!(value, Value::Quantity(_)),
+        "nil" | "null" => matches!(value, Value::Nil),
+        "map" | "object" | "hash" => matches!(value, Value::Map(_) | Value::Node(_)),
+        "list" => matches!(value, Value::List(_)),
+        _ => match value {
+            Value::Node(node) => {
+                let qualified = vocabulary.qualify_type_name(module, base);
+                node.type_value == base
+                    || node.type_value == qualified
+                    || node.type_value.starts_with(&format!("{qualified}."))
+                    || vocabulary.is_subtype(&node.type_value, &qualified)
+                    || vocabulary.is_subtype(&node.type_value, base)
+                    || node.type_value.rsplit('.').next() == Some(base)
+            }
+            _ => false,
+        },
+    }
+}
+
+/// Convert a quantity to the unit `target` (Extension 6, *Quantities and
+/// units*): an explicit conversion names its target unit; a conversion
+/// between dimensions is `SG-Eval-005`. The base factors cover the common SI
+/// units, the mass and length prefixes and the time and volume units the
+/// domain models use.
+fn convert_quantity(quantity: &Quantity, target: &str) -> Result<Quantity, Diagnostic> {
+    let target = target.trim();
+    if quantity.unit.trim() == target {
+        return Ok(quantity.clone());
+    }
+    let Some((source_base, source_factor)) = unit_base_factor(&quantity.unit) else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!("cannot convert from the unit `{}`", quantity.unit),
+        ));
+    };
+    let Some((target_base, target_factor)) = unit_base_factor(target) else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!("cannot convert to the unit `{target}`"),
+        ));
+    };
+    if source_base != target_base {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "cannot convert the unit `{}` to `{target}`: incompatible dimensions",
+                quantity.unit
+            ),
+        ));
+    }
+    let scale = source_factor / target_factor;
+    Ok(Quantity {
+        number: quantity.number * scale,
+        unit: target.to_string(),
+        uncertainty: quantity.uncertainty.map(|uncertainty| uncertainty * scale),
+        significant_figures: quantity.significant_figures,
+    })
+}
+
+fn unit_base_factor(unit: &str) -> Option<(&'static str, f64)> {
+    Some(match unit.trim() {
+        "kg" => ("g", 1000.0),
+        "g" => ("g", 1.0),
+        "mg" => ("g", 1e-3),
+        "µg" | "μg" | "ug" => ("g", 1e-6),
+        "ng" => ("g", 1e-9),
+        "t" | "tonne" => ("g", 1e6),
+        "km" => ("m", 1000.0),
+        "m" => ("m", 1.0),
+        "cm" => ("m", 0.01),
+        "mm" => ("m", 0.001),
+        "µm" | "μm" | "um" => ("m", 1e-6),
+        "nm" => ("m", 1e-9),
+        "s" => ("s", 1.0),
+        "ms" => ("s", 1e-3),
+        "min" => ("s", 60.0),
+        "h" => ("s", 3600.0),
+        "d" => ("s", 86400.0),
+        "L" | "l" => ("L", 1.0),
+        "mL" | "ml" => ("L", 1e-3),
+        "µL" | "μL" | "uL" => ("L", 1e-6),
+        "%" => ("%", 1.0),
+        "1" | "" => ("1", 1.0),
+        _ => return None,
+    })
+}
+
+/// The root name of a dotted callee (`rice.fn.percent` → `rice`).
+fn callee_root_name(expression: &Expr) -> Option<&str> {
+    match expression {
+        Expr::Name(name) => Some(name),
+        Expr::Step { target, .. } => callee_root_name(target),
+        _ => None,
+    }
+}
+
+/// Whether a name is bound in the current context (a parameter/binding, a
+/// slot of the node in scope, or a document global), so a dotted callee
+/// starting with it is not a model-qualified function name.
+fn root_name_is_bound(context: &Context<'_>, name: &str) -> bool {
+    if context.bindings.contains_key(name)
+        || matches!(
+            name,
+            "this" | "self" | "root" | "doc" | "parent" | "sections" | "modules" | "types"
+        )
+    {
+        return true;
+    }
+    matches!(&context.this, Some(Value::Node(node)) if node.slots.contains_key(name))
 }
 
 /// The nodes that reference the given node: a reference `#id`, an

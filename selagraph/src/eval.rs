@@ -324,7 +324,9 @@ fn collect_interpolations_in_node_at(
             .unwrap_or_else(|| context.locale.clone()),
         bindings: context.bindings.clone(),
         templates: context.templates.clone(),
+        functions: Rc::clone(&context.functions),
         rules: context.rules.clone(),
+        pure: context.pure,
         depth: context.depth,
         limits: context.limits,
         usage: Rc::clone(&context.usage),
@@ -668,7 +670,9 @@ fn evaluate_node_body(
             .unwrap_or_else(|| context.locale.clone()),
         bindings: context.bindings.clone(),
         templates: context.templates.clone(),
+        functions: Rc::clone(&context.functions),
         rules: context.rules.clone(),
+        pure: context.pure,
         depth: context.depth,
         limits: context.limits,
         usage: Rc::clone(&context.usage),
@@ -1597,6 +1601,50 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
                 span,
             }),
             Err(diagnostic) => errors.push(located(diagnostic, span)),
+        }
+    }
+    for module in document.vocabulary.modules.values() {
+        for profile in &module.profiles {
+            for assertion in &profile.assertions {
+                let text = assertion.expression.trim();
+                if text.is_empty() {
+                    continue;
+                }
+                match expr::parse(text).and_then(|expression| expression.evaluate(context)) {
+                    Ok(Value::Boolean(true)) => {}
+                    Ok(Value::Boolean(false)) => errors.push(Diagnostic {
+                        code: "SG-Eval-002".to_string(),
+                        path: "document".to_string(),
+                        slot: None,
+                        value: Some(module.name.clone()),
+                        message: format!(
+                            "the assertion `{text}` declared by the model `{}` is false",
+                            module.name
+                        ),
+                        span: None,
+                    }),
+                    Ok(other) => errors.push(Diagnostic {
+                        code: "SG-Eval-002".to_string(),
+                        path: "document".to_string(),
+                        slot: None,
+                        value: Some(module.name.clone()),
+                        message: format!(
+                            "the assertion `{text}` declared by the model `{}` is not a boolean: it evaluates to {}",
+                            module.name,
+                            expr::describe_value(&other)
+                        ),
+                        span: None,
+                    }),
+                    Err(diagnostic) => errors.push(Diagnostic {
+                        message: format!(
+                            "the assertion `{text}` declared by the model `{}` could not be evaluated: {}",
+                            module.name, diagnostic.message
+                        ),
+                        path: "document".to_string(),
+                        ..diagnostic
+                    }),
+                }
+            }
         }
     }
 }
