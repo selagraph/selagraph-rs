@@ -923,11 +923,15 @@ fn run_project(args: &[String]) -> ExitCode {
 
 /// Render a document to a target: `selagraph render [--locale <tag>] <file>
 /// --target <target> [--out <dir>] [--watch] [--theme <theme>]
-/// [--highlight]`.
+/// [--highlight] [--source-map]`.
 ///
 /// The target names a projection of the engine (Extension 3). The rendered
 /// bytes go to stdout, or into `<dir>/<file stem>.<target extension>` where
-/// `--out` names a directory. Where the target is lossy, every loss is
+/// `--out` names a directory. With `--source-map` (with `--out`), the source
+/// map of the projection is written beside the output as
+/// `<dir>/<file stem>.<target extension>.map.json`: the entries map the
+/// rendered output positions back to the source nodes, paths and spans
+/// (selagraph/selagraph#67). Where the target is lossy, every loss is
 /// reported on standard error as `loss: <path>: <reason>`. With `--watch`, the
 /// document is rendered again whenever it changes, polling its modification
 /// time, until interrupted.
@@ -939,13 +943,14 @@ fn run_project(args: &[String]) -> ExitCode {
 /// selects the diagnostic message catalogue (the document's locale
 /// otherwise).
 fn run_render(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph render [--locale <tag>] <file> --target <target> [--out <dir>] [--watch] [--theme <default|light|dark|print>] [--highlight]";
+    const USAGE: &str = "selagraph render [--locale <tag>] <file> --target <target> [--out <dir>] [--watch] [--theme <default|light|dark|print>] [--highlight] [--source-map]";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut out: Option<String> = None;
     let mut watch = false;
     let mut theme: Option<String> = None;
     let mut highlight = false;
+    let mut source_map = false;
     let mut locale: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
@@ -992,6 +997,9 @@ fn run_render(args: &[String]) -> ExitCode {
         } else if argument == "--highlight" {
             highlight = true;
             index += 1;
+        } else if argument == "--source-map" {
+            source_map = true;
+            index += 1;
         } else if argument.starts_with("--") {
             return usage(USAGE);
         } else if file.is_none() {
@@ -1024,22 +1032,43 @@ fn run_render(args: &[String]) -> ExitCode {
     };
     let path = PathBuf::from(&file);
     let directory = out.as_deref().map(Path::new);
+    if source_map && directory.is_none() {
+        eprintln!("selagraph render: --source-map requires --out <dir>");
+        return ExitCode::from(1);
+    }
     if watch {
         return watch_files(std::slice::from_ref(&path), || {
-            let _ = render_one(&path, &target, directory, &options, locale.as_deref());
+            let _ = render_one(
+                &path,
+                &target,
+                directory,
+                &options,
+                locale.as_deref(),
+                source_map,
+            );
         });
     }
-    render_one(&path, &target, directory, &options, locale.as_deref())
+    render_one(
+        &path,
+        &target,
+        directory,
+        &options,
+        locale.as_deref(),
+        source_map,
+    )
 }
 
 /// Render one document to `target`, to stdout or into `out`; diagnostics are
-/// localized in `locale` or the document's own locale.
+/// localized in `locale` or the document's own locale. With `source_map`, the
+/// projection's source map is written beside the output file as
+/// `<stem>.<extension>.map.json`.
 fn render_one(
     path: &Path,
     target: &str,
     out: Option<&Path>,
     options: &selagraph::projections::ProjectOptions,
     locale: Option<&str>,
+    source_map: bool,
 ) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
@@ -1056,11 +1085,21 @@ fn render_one(
             return ExitCode::from(1);
         }
     };
-    let bytes = match selagraph::projections::project_with_options(&evaluated, target, options) {
-        Ok(bytes) => bytes,
-        Err(diagnostics) => {
-            print_errors_in(path, &diagnostics, &effective);
-            return ExitCode::from(1);
+    let (bytes, map) = if source_map {
+        match selagraph::projections::project_with_options_and_map(&evaluated, target, options) {
+            Ok((bytes, map)) => (bytes, Some(map)),
+            Err(diagnostics) => {
+                print_errors_in(path, &diagnostics, &effective);
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match selagraph::projections::project_with_options(&evaluated, target, options) {
+            Ok(bytes) => (bytes, None),
+            Err(diagnostics) => {
+                print_errors_in(path, &diagnostics, &effective);
+                return ExitCode::from(1);
+            }
         }
     };
     if let Ok(losses) = selagraph::projections::loss_report(&evaluated, target) {
@@ -1092,6 +1131,16 @@ fn render_one(
     match fs::write(&output, &bytes) {
         Ok(()) => {
             println!("{}", output.display());
+            if let Some(map) = &map {
+                let map_path =
+                    directory.join(format!("{stem}.{}.map.json", target_extension(target)));
+                let text = format!("{}\n", map.to_json_pretty());
+                if let Err(error) = fs::write(&map_path, text) {
+                    eprintln!("{}: {error}", map_path.display());
+                    return ExitCode::from(1);
+                }
+                println!("{}", map_path.display());
+            }
             let _ = std::io::stdout().flush();
             ExitCode::from(0)
         }
@@ -1662,7 +1711,7 @@ jsonld, html, pdf, svg).
         }
         "render" => {
             "\
-selagraph render [--locale <tag>] <file> --target <target> [--out <dir>] [--watch] [--theme <theme>] [--highlight]
+selagraph render [--locale <tag>] <file> --target <target> [--out <dir>] [--watch] [--theme <theme>] [--highlight] [--source-map]
 
 Evaluate a document and render it to a projection target. The output goes to
 stdout, or to <dir>/<stem>.<extension> where --out names a directory. Losses
@@ -1674,6 +1723,9 @@ of a lossy target are reported on standard error.
   --watch                render again when the document changes
   --theme <theme>        the html stylesheet: default, light, dark or print
   --highlight            syntax highlight code blocks in the html target
+  --source-map           write <stem>.<extension>.map.json beside the output
+                         (requires --out): the source map of the projection,
+                         mapping output positions back to source spans
   --locale <tag>         localize diagnostic messages in <tag>
 "
         }
@@ -1830,7 +1882,7 @@ fn print_help() {
     println!("  materialize [--locale <tag>] <file> --to <target>  project a document through a model's mappings");
     println!("  project [--locale <tag>] <file> --target <t>  project a document to a target on standard output");
     println!(
-        "  render [--locale <tag>] <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight]  render a document to a target"
+        "  render [--locale <tag>] <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight] [--source-map]  render a document to a target"
     );
     println!("  convert <file> --from <surface> [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, pandoc-json)");
     println!("  matrix <file>                print the projection matrix from the loaded models");

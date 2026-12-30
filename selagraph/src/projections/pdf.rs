@@ -54,9 +54,11 @@
 use crate::core::{Diagnostic, Document, Node, Span, Value};
 
 use super::numbering;
+use super::sourcemap::MapBuilder;
 use super::{
-    flow_blocks, is_admonition_kind, is_code_kind, localized_text, number_text, toc_flow_blocks,
-    type_segment, wrap_flow_text, FlowBlock, FlowContext, FlowKind, FlowOrientation, FlowProps,
+    char_to_byte, find_char_offset, flow_blocks, is_admonition_kind, is_code_kind, localized_text,
+    number_text, toc_flow_blocks, type_segment, wrap_flow_text, FlowBlock, FlowCell, FlowContext,
+    FlowKind, FlowOrientation, FlowProps, FlowSource, SourceMap,
 };
 
 // --- page geometry -----------------------------------------------------------
@@ -1238,6 +1240,10 @@ struct PdfLine {
 struct PdfBlock {
     lines: Vec<PdfLine>,
     props: FlowProps,
+    /// The source of the block, for the source map.
+    source: Option<FlowSource>,
+    /// The cells of a table row block, for the source map.
+    cells: Vec<FlowCell>,
 }
 
 fn max_chars(width: f64, size: f64, factor: f64) -> usize {
@@ -1251,6 +1257,7 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
         let (width, _) = config.dimensions(orientation);
         let content_width = (width - 2.0 * PDF_MARGIN).max(10.0);
         let mut lines = Vec::new();
+        let mut cells = Vec::new();
         match &block.kind {
             FlowKind::Heading {
                 level,
@@ -1287,8 +1294,13 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
                     });
                 }
             }
-            FlowKind::TableRow(cells) => {
-                let text = cells.join(" | ");
+            FlowKind::TableRow(row_cells) => {
+                let text = row_cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                cells = row_cells.clone();
                 let size = config.body_size;
                 let max = max_chars(content_width, size, config.body.char_width());
                 for (index, line_text) in wrap_flow_text(&text, max).into_iter().enumerate() {
@@ -1328,6 +1340,8 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
         out.push(PdfBlock {
             lines,
             props: block.props.clone(),
+            source: block.source.clone(),
+            cells,
         });
     }
     out
@@ -1339,6 +1353,8 @@ struct PdfDraw {
     x: f64,
     y: f64,
     text: String,
+    /// The layout block the draw renders, where it renders one.
+    block: Option<usize>,
 }
 
 struct PdfPage {
@@ -1528,6 +1544,7 @@ fn paginate(blocks: &[PdfBlock], config: &PdfConfig) -> (Vec<PdfPage>, Vec<Outli
                 x: PDF_MARGIN,
                 y: baseline,
                 text: line.text.clone(),
+                block: Some(index),
             });
             paginator.cursor = baseline - (height - line.size);
             paginator.fresh = false;
@@ -1555,6 +1572,7 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
                 x: PDF_MARGIN,
                 y: height - PDF_HEADER_BASELINE_FROM_TOP,
                 text: header,
+                block: None,
             });
         }
         let footer = config.footer_text(number, total);
@@ -1567,6 +1585,7 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
                 x,
                 y: PDF_FOOTER_BASELINE,
                 text: footer,
+                block: None,
             });
         }
     }
@@ -1574,10 +1593,20 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
 
 // --- PDF writing -------------------------------------------------------------
 
-/// The content stream of one page: one text object per draw.
-fn content_stream(draws: &[PdfDraw]) -> String {
+/// The byte offsets of one draw in its page's content stream: where the text
+/// object starts and where the literal string of its text starts.
+struct DrawOffsets {
+    start: usize,
+    text_start: usize,
+}
+
+/// The content stream of one page: one text object per draw, with the byte
+/// offsets of every draw in the stream.
+fn content_stream(draws: &[PdfDraw]) -> (String, Vec<DrawOffsets>) {
     let mut out = String::new();
+    let mut offsets = Vec::with_capacity(draws.len());
     for draw in draws {
+        let start = out.len();
         out.push_str("BT\n");
         out.push_str(&format!(
             "/{} {} Tf\n",
@@ -1589,10 +1618,14 @@ fn content_stream(draws: &[PdfDraw]) -> String {
             pdf_number(draw.x),
             pdf_number(draw.y)
         ));
-        out.push_str(&format!("({}) Tj\n", pdf_text(&draw.text)));
+        out.push('(');
+        let text_start = out.len();
+        out.push_str(&pdf_text(&draw.text));
+        out.push_str(") Tj\n");
         out.push_str("ET\n");
+        offsets.push(DrawOffsets { start, text_start });
     }
-    out
+    (out, offsets)
 }
 
 fn pdf_number(value: f64) -> String {
@@ -1735,7 +1768,28 @@ fn outline_item_dict(
     dict
 }
 
-fn write_pdf(config: &PdfConfig, pages: &[PdfPage], outline: &[OutlineEntry]) -> Vec<u8> {
+/// Where a layout block was drawn in the PDF: its first draw's position, its
+/// last draw's end, the characters drawn and the first draw's text (for
+/// mapping a table row's cells).
+struct BlockPlacement {
+    page: usize,
+    line: usize,
+    start_offset: usize,
+    end_page: usize,
+    end_offset: usize,
+    length: usize,
+    draws: usize,
+    first_text_start: usize,
+    first_text: String,
+}
+
+fn write_pdf(
+    config: &PdfConfig,
+    pages: &[PdfPage],
+    outline: &[OutlineEntry],
+    layout: &[PdfBlock],
+    with_map: bool,
+) -> (Vec<u8>, Option<MapBuilder>) {
     let page_count = pages.len();
     // Objects 1..=5 are the catalog, the page tree and the three font
     // resources; then the pages with their content streams, the info object
@@ -1750,6 +1804,7 @@ fn write_pdf(config: &PdfConfig, pages: &[PdfPage], outline: &[OutlineEntry]) ->
     };
     let item_id = |index: usize| outline_root_id.unwrap_or(0) + 1 + index;
 
+    let mut placements: Vec<Option<BlockPlacement>> = (0..layout.len()).map(|_| None).collect();
     let mut objects: Vec<Vec<u8>> = Vec::new();
     // The catalog is patched once the outline root is known.
     objects.push(Vec::new());
@@ -1780,7 +1835,43 @@ fn write_pdf(config: &PdfConfig, pages: &[PdfPage], outline: &[OutlineEntry]) ->
             )
             .into_bytes(),
         );
-        let stream = content_stream(&page.draws);
+        let (stream, offsets) = content_stream(&page.draws);
+        if with_map {
+            let page_number = index + 1;
+            for (draw_index, (draw, offset)) in page.draws.iter().zip(&offsets).enumerate() {
+                let Some(block_index) = draw.block else {
+                    continue;
+                };
+                let Some(placement) = placements.get_mut(block_index) else {
+                    continue;
+                };
+                let draw_end = offsets
+                    .get(draw_index + 1)
+                    .map(|next| next.start)
+                    .unwrap_or(stream.len());
+                match placement {
+                    Some(placement) => {
+                        placement.end_page = page_number;
+                        placement.end_offset = draw_end;
+                        placement.length += draw.text.chars().count();
+                        placement.draws += 1;
+                    }
+                    None => {
+                        *placement = Some(BlockPlacement {
+                            page: page_number,
+                            line: draw_index + 1,
+                            start_offset: offset.start,
+                            end_page: page_number,
+                            end_offset: draw_end,
+                            length: draw.text.chars().count(),
+                            draws: 1,
+                            first_text_start: offset.text_start,
+                            first_text: draw.text.clone(),
+                        });
+                    }
+                }
+            }
+        }
         let bytes = stream.as_bytes();
         let mut body = Vec::new();
         body.extend_from_slice(format!("<< /Length {} >>\nstream\n", bytes.len()).as_bytes());
@@ -1832,7 +1923,78 @@ fn write_pdf(config: &PdfConfig, pages: &[PdfPage], outline: &[OutlineEntry]) ->
         )
         .as_bytes(),
     );
-    out
+    let map = if with_map {
+        Some(build_pdf_map(layout, &placements))
+    } else {
+        None
+    };
+    (out, map)
+}
+
+/// The source map of a laid-out PDF: every placed block maps its page and
+/// content-stream byte range to its source node; an unwrapped table row also
+/// maps each cell's text within the row's text object.
+fn build_pdf_map(layout: &[PdfBlock], placements: &[Option<BlockPlacement>]) -> MapBuilder {
+    let mut map = MapBuilder::default();
+    for (index, block) in layout.iter().enumerate() {
+        let Some(source) = &block.source else {
+            continue;
+        };
+        let Some(placement) = placements.get(index).and_then(Option::as_ref) else {
+            continue;
+        };
+        map.push_pdf(
+            source.kind,
+            &source.path,
+            source.span,
+            placement.page,
+            placement.start_offset,
+            placement.end_page,
+            placement.end_offset,
+            placement.line,
+            placement.length,
+        );
+        if block.cells.is_empty() || placement.draws != 1 {
+            continue;
+        }
+        let joined = block
+            .cells
+            .iter()
+            .map(|cell| cell.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        if placement.first_text != joined {
+            continue;
+        }
+        let mut cursor = 0usize;
+        for cell in &block.cells {
+            if cell.text.is_empty() {
+                continue;
+            }
+            let Some(offset) = find_char_offset(&placement.first_text, &cell.text, cursor) else {
+                continue;
+            };
+            cursor = offset + cell.text.chars().count();
+            let byte_start = char_to_byte(&placement.first_text, offset);
+            let byte_end = byte_start + cell.text.len();
+            let prefix = pdf_text(&placement.first_text[..byte_start]);
+            let cell_text = pdf_text(&placement.first_text[byte_start..byte_end]);
+            let cell_start = placement.first_text_start + prefix.len();
+            let cell_end = cell_start + cell_text.len();
+            map.push_pdf(
+                "table-cell",
+                &source.path,
+                cell.span.or(source.span),
+                placement.page,
+                cell_start,
+                placement.page,
+                cell_end,
+                placement.line,
+                cell_text.chars().count(),
+            );
+        }
+    }
+    map
 }
 
 // --- projection --------------------------------------------------------------
@@ -1840,6 +2002,25 @@ fn write_pdf(config: &PdfConfig, pages: &[PdfPage], outline: &[OutlineEntry]) ->
 /// Project a document's graph to a deterministic PDF document (see the module
 /// documentation for the layout, page flow, fonts and outline).
 pub(crate) fn to_pdf(document: &Document) -> Vec<u8> {
+    render_pdf(document, false).0
+}
+
+/// Project a document's graph to a deterministic PDF document together with
+/// its source map: every laid-out block — heading, paragraph, table row (and
+/// its cells), code block, figure caption — maps a page and a byte offset in
+/// that page's content stream back to its source node. The output is byte for
+/// byte the output of [`to_pdf`].
+pub(crate) fn to_pdf_with_map(document: &Document) -> (Vec<u8>, SourceMap) {
+    let (bytes, map) = render_pdf(document, true);
+    let map = map
+        .map(|map| map.finish_pdf("pdf"))
+        .unwrap_or_else(|| SourceMap::new("pdf", Vec::new()));
+    (bytes, map)
+}
+
+/// Render a document's graph to PDF, collecting its source map when
+/// `with_map` is set.
+fn render_pdf(document: &Document, with_map: bool) -> (Vec<u8>, Option<MapBuilder>) {
     let presentation = numbering::presentation(document, "pdf");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let (config, _diagnostics) = read_config(document);
@@ -1849,11 +2030,11 @@ pub(crate) fn to_pdf(document: &Document) -> Vec<u8> {
     }
     let locale = crate::parser::document_locale(&document.root);
     let mut context = FlowContext::new(&numbering, &config.rules, locale);
-    flow_blocks(&document.root, &mut blocks, &mut context, None);
+    flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let layout = layout_blocks(&blocks, &config);
     let (mut pages, outline) = paginate(&layout, &config);
     add_running_heads(&config, &mut pages);
-    write_pdf(&config, &pages, &outline)
+    write_pdf(&config, &pages, &outline, &layout, with_map)
 }
 
 #[cfg(test)]
