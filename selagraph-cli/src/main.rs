@@ -1461,39 +1461,65 @@ fn target_extension(target: &str) -> &str {
     }
 }
 
-/// Run the conformance suite: `selagraph test --conformance <dir>`.
+/// Run the conformance suite: `selagraph test --conformance <dir> [--class <class>]`.
 ///
-/// Every failing case is reported with its identifier and clause, followed by
-/// the summary `N failed, M passed` (Selagraph R8). The exit status is 0 when
-/// every case passes, 1 when one fails, and 2 when the directory is missing.
+/// The class is one of `reader`, `evaluator`, `validator`, `projector` or
+/// `engine`, the default and every case of the suite (Selagraph R8,
+/// *Conformance classes*). Every failing case is reported with its identifier
+/// and clause, followed by the class and the summary `N failed, M passed`.
+/// The exit status is 0 when every case of the class passes, 1 when one
+/// fails, and 2 when the directory is missing or the class is unknown.
 fn run_test(args: &[String]) -> ExitCode {
+    const USAGE: &str =
+        "selagraph test --conformance <dir> [--class reader|evaluator|validator|projector|engine]";
     let mut directory: Option<String> = None;
+    let mut class_name: Option<String> = None;
     let mut index = 0;
     while index < args.len() {
         let argument = args[index].as_str();
         if argument == "--conformance" {
             let Some(value) = args.get(index + 1) else {
-                return usage("selagraph test --conformance <dir>");
+                return usage(USAGE);
             };
             directory = Some(value.clone());
             index += 2;
         } else if let Some(value) = argument.strip_prefix("--conformance=") {
             directory = Some(value.to_string());
             index += 1;
+        } else if argument == "--class" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            class_name = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--class=") {
+            class_name = Some(value.to_string());
+            index += 1;
         } else {
-            return usage("selagraph test --conformance <dir>");
+            return usage(USAGE);
         }
     }
     let Some(directory) = directory else {
-        return usage("selagraph test --conformance <dir>");
+        return usage(USAGE);
+    };
+    let class = match class_name {
+        None => selagraph::conformance::ConformanceClass::Engine,
+        Some(name) => match selagraph::conformance::ConformanceClass::parse(&name) {
+            Some(class) => class,
+            None => {
+                eprintln!("selagraph test: unknown conformance class `{name}`");
+                return usage(USAGE);
+            }
+        },
     };
     let path = Path::new(&directory);
     if !path.is_dir() {
         eprintln!("selagraph test: no conformance directory at `{directory}`");
-        return usage("selagraph test --conformance <dir>");
+        return usage(USAGE);
     }
-    match selagraph::conformance::run_suite(path) {
+    match selagraph::conformance::run_suite_for_class(path, class) {
         Ok(report) => {
+            println!("class: {}", class.name());
             for failure in &report.failures {
                 println!("FAIL {} ({})", failure.id, failure.clause);
                 println!("     {}", failure.message);
@@ -1835,10 +1861,12 @@ lockfile and write selagraph.lock beside the document.
         }
         "test" => {
             "\
-selagraph test --conformance <dir>
+selagraph test --conformance <dir> [--class <class>]
 
 Run the conformance suite (Selagraph R8) in <dir> and print the failures and
-the summary `N failed, M passed`.
+the summary `N failed, M passed`. With --class, run the cases of one
+conformance class: reader, evaluator, validator, projector or engine (the
+default: every case of the suite).
 "
         }
         "lsp" => {
@@ -1962,7 +1990,7 @@ fn print_help() {
     println!("                               print the evaluation steps and the final value");
     println!();
     println!("Suite and interop:");
-    println!("  test --conformance <dir>     run the conformance suite");
+    println!("  test --conformance <dir> [--class <c>]  run the conformance suite");
     println!("  lsp                          run the language server over stdin and stdout");
     println!("  mcp                          run the Model Context Protocol server over stdio");
     println!("  completions <bash|zsh|fish>  print a shell completion script");

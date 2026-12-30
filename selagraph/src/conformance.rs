@@ -4,8 +4,11 @@
 //! under `cases/<document>/`, every file a `cases` sequence of test cases.
 //! [`run_suite`] reads every case, runs it against the engine and reports the
 //! cases that failed with their identifier, their clause and a message.
-//! [`run_suite_from_files`] runs the same suite given in memory, for targets
-//! without a filesystem (`wasm32-unknown-unknown`).
+//! [`run_suite_for_class`] runs the cases of one [`ConformanceClass`] of R8
+//! (`reader`, `evaluator`, `validator`, `projector` or `engine`);
+//! [`run_suite_from_files`] and [`run_suite_from_files_for_class`] run the
+//! same suites given in memory, for targets without a filesystem
+//! (`wasm32-unknown-unknown`).
 //!
 //! A case whose expectation the engine cannot satisfy yet is a failure of that
 //! case with a clear message, never a panic and never an error of the run.
@@ -66,6 +69,135 @@ pub struct Report {
     pub failures: Vec<Failure>,
 }
 
+/// A conformance class of Selagraph R8, *Conformance classes*.
+///
+/// A conformance class is the set of clauses an implementation claims. The
+/// classes are cumulative: each class runs every case of the class before it
+/// and adds the cases of its own scope. The scope of a class is read from the
+/// document of the case's clause (`<document>#<clause>`) and the case's
+/// `kind`:
+///
+/// | Class | Document | Kind |
+/// |---|---|---|
+/// | `reader` | Core I (`core-1`), R7 (`r7`) | `read`, `diagnose` |
+/// | `evaluator` | Core I (`core-1`), Core II (`core-2`) | `evaluate` |
+/// | `validator` | Core II (`core-2`), Extension 5 (`ext-rules`) | `diagnose` (validation) |
+/// | `projector` | Extension 3 (`ext-projections`) and every other document | `project` |
+/// | `engine` | every document | every kind |
+///
+/// R8 names four kinds — `read`, `diagnose`, `evaluate` and `project` — and no
+/// separate `validate` kind: validation reports diagnostics, so a *validation
+/// case* is a `diagnose` case, and the validator adds the `diagnose` cases of
+/// Core II and Extension 5. The projector adds the project cases of
+/// Extension 3; the suite tags a projection by `kind: project` wherever its
+/// clause lives (the shipped suite carries its project case in Extension 1,
+/// `ext-model/model-library/006`, the model-file projection to JSON-LD), so
+/// the projector runs every `project` case and takes any Extension 3 case
+/// automatically. The engine is the four classes together: it implements all
+/// four capabilities and runs every case of the suite, including the cases of
+/// the extension documents outside the individual class scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ConformanceClass {
+    /// Reads documents: the `read` and `diagnose` cases of Core I and R7.
+    Reader,
+    /// Reads and evaluates: adds the `evaluate` cases of Core I and Core II.
+    Evaluator,
+    /// Evaluates and validates: adds the validation cases of Core II and
+    /// Extension 5.
+    Validator,
+    /// Projects the graph: adds the project cases of Extension 3.
+    Projector,
+    /// The four classes together: every case of the suite.
+    Engine,
+}
+
+impl ConformanceClass {
+    /// Every conformance class, narrowest first (`engine` last).
+    ///
+    /// Because the classes are cumulative, a case in class `i` is also in
+    /// every class after `i`.
+    pub const ALL: [ConformanceClass; 5] = [
+        ConformanceClass::Reader,
+        ConformanceClass::Evaluator,
+        ConformanceClass::Validator,
+        ConformanceClass::Projector,
+        ConformanceClass::Engine,
+    ];
+
+    /// The name of the class as Selagraph R8 spells it: `reader`, `evaluator`,
+    /// `validator`, `projector` or `engine`.
+    pub fn name(self) -> &'static str {
+        match self {
+            ConformanceClass::Reader => "reader",
+            ConformanceClass::Evaluator => "evaluator",
+            ConformanceClass::Validator => "validator",
+            ConformanceClass::Projector => "projector",
+            ConformanceClass::Engine => "engine",
+        }
+    }
+
+    /// Parse a conformance class by its R8 name; `None` when the name is not
+    /// one of `reader`, `evaluator`, `validator`, `projector` or `engine`.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|class| class.name() == name)
+    }
+
+    /// Whether `case` is in the class: the case's scope or the scope of a
+    /// narrower class the class includes.
+    fn covers(self, case: &Case) -> bool {
+        let document = case_document(case);
+        match self {
+            ConformanceClass::Reader => {
+                matches!(case.kind.as_str(), "read" | "diagnose")
+                    && matches!(document, "core-1" | "r7")
+            }
+            ConformanceClass::Evaluator => {
+                ConformanceClass::Reader.covers(case)
+                    || (case.kind == "evaluate" && matches!(document, "core-1" | "core-2"))
+            }
+            ConformanceClass::Validator => {
+                ConformanceClass::Evaluator.covers(case)
+                    || (case.kind == "diagnose" && matches!(document, "core-2" | "ext-rules"))
+            }
+            ConformanceClass::Projector => {
+                ConformanceClass::Validator.covers(case) || case.kind == "project"
+            }
+            ConformanceClass::Engine => true,
+        }
+    }
+}
+
+/// The document a case belongs to: the `<document>` of its clause
+/// (`<document>#<clause>`), or the `<document>` of its identifier
+/// (`<document>/<clause-file>/<nnn>`) when the clause names no document.
+fn case_document(case: &Case) -> &str {
+    if let Some((document, _)) = case.clause.split_once('#') {
+        return document;
+    }
+    case.id.split('/').next().unwrap_or_default()
+}
+
+/// The narrowest conformance class whose set contains `case`.
+///
+/// Because the classes are cumulative, a case of `reader` is also a case of
+/// `evaluator`, `validator`, `projector` and `engine`; `class_of` names the
+/// first class that claims it. A case of an extension document outside the
+/// scopes R8 names for the individual classes belongs only to
+/// [`ConformanceClass::Engine`].
+pub fn class_of(case: &Case) -> ConformanceClass {
+    ConformanceClass::ALL
+        .into_iter()
+        .find(|class| class.covers(case))
+        .unwrap_or(ConformanceClass::Engine)
+}
+
+/// Whether a runner of `class` runs `case` (Selagraph R8, *Conformance
+/// classes*): the class claims the case when it is at least as broad as
+/// [`class_of`].
+pub fn case_in_class(case: &Case, class: ConformanceClass) -> bool {
+    class.covers(case)
+}
+
 /// Load every case of a conformance suite directory, in test identifier order.
 ///
 /// The suite is the directory's `cases/**/*.yaml`, sorted by path; every file
@@ -110,14 +242,28 @@ pub fn load_suite(directory: &Path) -> Result<Vec<Case>, String> {
 ///
 /// Every case is run in a fresh state and a failing case never stops the
 /// suite; failures are reported in test identifier order (R8, *The runner*).
+/// This is [`run_suite_for_class`] with [`ConformanceClass::Engine`], every
+/// case of the suite.
 pub fn run_suite(directory: &Path) -> Result<Report, String> {
+    run_suite_for_class(directory, ConformanceClass::Engine)
+}
+
+/// Run the cases of one conformance class of a suite directory and report the
+/// failures (Selagraph R8, *Conformance classes* and *The runner*).
+///
+/// Only the cases the class claims are run ([`case_in_class`]);
+/// [`ConformanceClass::Engine`] runs every case of the suite and so gives the
+/// same report as [`run_suite`]. Every case is run in a fresh state and a
+/// failing case never stops the suite; failures are reported in test
+/// identifier order.
+pub fn run_suite_for_class(directory: &Path, class: ConformanceClass) -> Result<Report, String> {
     let cases = load_suite(directory)?;
     let mut report = Report {
         passed: 0,
         failed: 0,
         failures: Vec::new(),
     };
-    for case in &cases {
+    for case in cases.iter().filter(|case| case_in_class(case, class)) {
         match run_case(case, directory) {
             Ok(()) => report.passed += 1,
             Err(message) => {
@@ -142,6 +288,17 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
 /// passes the files in; on a host the map is a separate synthetic tree and
 /// never shadows the real filesystem.
 pub fn run_suite_from_files(files: &BTreeMap<String, String>) -> Result<Report, String> {
+    run_suite_from_files_for_class(files, ConformanceClass::Engine)
+}
+
+/// Run the cases of one conformance class of a suite given in memory.
+///
+/// The class runs exactly as [`run_suite_for_class`] runs it on a directory:
+/// the same files, the same cases of the class, the same report.
+pub fn run_suite_from_files_for_class(
+    files: &BTreeMap<String, String>,
+    class: ConformanceClass,
+) -> Result<Report, String> {
     let guard = crate::vfs::INSTALL_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -151,7 +308,7 @@ pub fn run_suite_from_files(files: &BTreeMap<String, String>) -> Result<Report, 
         .map(|(path, text)| (root.join(path), text.clone()))
         .collect();
     crate::vfs::install(map);
-    let report = run_suite(root);
+    let report = run_suite_for_class(root, class);
     crate::vfs::install(BTreeMap::new());
     drop(guard);
     report
@@ -1112,13 +1269,324 @@ mod tests {
         }
     }
 
+    fn suite_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite")
+    }
+
+    fn case(id: &str, clause: &str, kind: &str) -> Case {
+        Case {
+            id: id.to_string(),
+            clause: clause.to_string(),
+            kind: kind.to_string(),
+            input: String::new(),
+            modules: Vec::new(),
+            schemas: Vec::new(),
+            expr: None,
+            target: None,
+            expect: Yaml::Null,
+        }
+    }
+
     #[test]
     fn a_suite_in_memory_equals_the_suite_on_disk() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../testsuite");
+        let root = suite_root();
         let mut files = BTreeMap::new();
         collect_suite_files(&root, &root, &mut files);
         let from_disk = run_suite(&root).expect("the suite runs from disk");
         let from_memory = run_suite_from_files(&files).expect("the suite runs from memory");
         assert_eq!(from_memory, from_disk);
+    }
+
+    #[test]
+    fn conformance_class_names_parse_and_round_trip() {
+        for class in ConformanceClass::ALL {
+            assert_eq!(ConformanceClass::parse(class.name()), Some(class));
+        }
+        let names: Vec<&str> = ConformanceClass::ALL
+            .iter()
+            .map(|class| class.name())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["reader", "evaluator", "validator", "projector", "engine"]
+        );
+        assert_eq!(ConformanceClass::parse("Reader"), None);
+        assert_eq!(ConformanceClass::parse("nope"), None);
+        assert_eq!(ConformanceClass::parse(""), None);
+    }
+
+    #[test]
+    fn conformance_class_membership_follows_document_and_kind() {
+        let read_core_1 = case("core-1/heading/001", "core-1#heading", "read");
+        let diagnose_core_1 = case("core-1/heading/003", "core-1#heading", "diagnose");
+        let diagnose_r7 = case("r7/recovery/001", "r7#recovery-boundaries", "diagnose");
+        let evaluate_core_1 = case("core-1/expression/001", "core-1#predicates", "evaluate");
+        let evaluate_core_2 = case("core-2/expression/001", "core-2#evaluation", "evaluate");
+        let validate_core_2 = case(
+            "core-2/validation/001",
+            "core-2#validation-constraints",
+            "diagnose",
+        );
+        let validate_ext_rules = case(
+            "ext-rules/validation/001",
+            "ext-rules#validation",
+            "diagnose",
+        );
+        let project_ext_projections = case(
+            "ext-projections/project/001",
+            "ext-projections#targets",
+            "project",
+        );
+        let project_ext_model = case(
+            "ext-model/model-library/006",
+            "ext-model#the-model-file",
+            "project",
+        );
+        let read_ext_domains = case(
+            "ext-domains/document/001",
+            "ext-domains#the-document-model",
+            "read",
+        );
+        let evaluate_ext_domains = case(
+            "ext-domains/document/002",
+            "ext-domains#numbering-and-title-variants",
+            "evaluate",
+        );
+
+        // Reader: the read and diagnose cases of Core I and R7.
+        assert_eq!(class_of(&read_core_1), ConformanceClass::Reader);
+        assert_eq!(class_of(&diagnose_core_1), ConformanceClass::Reader);
+        assert_eq!(class_of(&diagnose_r7), ConformanceClass::Reader);
+        assert!(case_in_class(&read_core_1, ConformanceClass::Reader));
+        assert!(!case_in_class(&evaluate_core_1, ConformanceClass::Reader));
+        assert!(!case_in_class(&project_ext_model, ConformanceClass::Reader));
+
+        // Evaluator: adds the evaluate cases of Core I and Core II.
+        assert_eq!(class_of(&evaluate_core_1), ConformanceClass::Evaluator);
+        assert_eq!(class_of(&evaluate_core_2), ConformanceClass::Evaluator);
+        assert!(case_in_class(&evaluate_core_1, ConformanceClass::Evaluator));
+        assert!(case_in_class(&evaluate_core_2, ConformanceClass::Evaluator));
+        assert!(case_in_class(&read_core_1, ConformanceClass::Evaluator));
+
+        // Validator: adds the validation (diagnose) cases of Core II and
+        // Extension 5.
+        assert_eq!(class_of(&validate_core_2), ConformanceClass::Validator);
+        assert_eq!(class_of(&validate_ext_rules), ConformanceClass::Validator);
+        assert!(!case_in_class(
+            &validate_core_2,
+            ConformanceClass::Evaluator
+        ));
+        assert!(case_in_class(&validate_core_2, ConformanceClass::Validator));
+        assert!(case_in_class(
+            &validate_ext_rules,
+            ConformanceClass::Validator
+        ));
+        assert!(case_in_class(&diagnose_core_1, ConformanceClass::Validator));
+
+        // Projector: adds the project cases (Extension 3's included).
+        assert_eq!(
+            class_of(&project_ext_projections),
+            ConformanceClass::Projector
+        );
+        assert_eq!(class_of(&project_ext_model), ConformanceClass::Projector);
+        assert!(!case_in_class(
+            &project_ext_model,
+            ConformanceClass::Validator
+        ));
+        assert!(case_in_class(
+            &project_ext_model,
+            ConformanceClass::Projector
+        ));
+        assert!(case_in_class(
+            &project_ext_projections,
+            ConformanceClass::Projector
+        ));
+
+        // A case of an extension document outside the individual class scopes
+        // belongs only to the engine.
+        assert_eq!(class_of(&read_ext_domains), ConformanceClass::Engine);
+        assert_eq!(class_of(&evaluate_ext_domains), ConformanceClass::Engine);
+        assert!(!case_in_class(
+            &read_ext_domains,
+            ConformanceClass::Projector
+        ));
+        assert!(case_in_class(&read_ext_domains, ConformanceClass::Engine));
+        assert!(case_in_class(
+            &evaluate_ext_domains,
+            ConformanceClass::Engine
+        ));
+    }
+
+    #[test]
+    fn the_conformance_classes_are_cumulative() {
+        let cases = load_suite(&suite_root()).expect("the bundled suite loads");
+        assert_eq!(cases.len(), 59);
+        for case in &cases {
+            let narrowest = class_of(case);
+            for class in ConformanceClass::ALL {
+                assert_eq!(
+                    case_in_class(case, class),
+                    class >= narrowest,
+                    "{} ({}) in {}",
+                    case.id,
+                    case.kind,
+                    class.name()
+                );
+            }
+            assert!(case_in_class(case, ConformanceClass::Engine));
+        }
+        for (index, narrow) in ConformanceClass::ALL.iter().enumerate() {
+            for broad in &ConformanceClass::ALL[index..] {
+                for case in &cases {
+                    if case_in_class(case, *narrow) {
+                        assert!(
+                            case_in_class(case, *broad),
+                            "{} in {} must be in {}",
+                            case.id,
+                            narrow.name(),
+                            broad.name()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_reader_class_excludes_evaluate_and_project_cases() {
+        let cases = load_suite(&suite_root()).expect("the bundled suite loads");
+        let reader: Vec<&Case> = cases
+            .iter()
+            .filter(|case| case_in_class(case, ConformanceClass::Reader))
+            .collect();
+        assert_eq!(reader.len(), 11);
+        for case in &reader {
+            assert!(
+                matches!(case.kind.as_str(), "read" | "diagnose"),
+                "{} has kind {}",
+                case.id,
+                case.kind
+            );
+            let document = case_document(case);
+            assert!(
+                matches!(document, "core-1" | "r7"),
+                "{} tests {document}",
+                case.id
+            );
+        }
+        assert!(cases
+            .iter()
+            .any(|case| case.kind == "evaluate" && !case_in_class(case, ConformanceClass::Reader)));
+        assert!(cases
+            .iter()
+            .any(|case| case.kind == "project" && !case_in_class(case, ConformanceClass::Reader)));
+    }
+
+    #[test]
+    fn the_conformance_classes_run_the_bundled_suite() {
+        let root = suite_root();
+        let cases = load_suite(&root).expect("the bundled suite loads");
+        let expected = [
+            (ConformanceClass::Reader, 11),
+            (ConformanceClass::Evaluator, 16),
+            (ConformanceClass::Validator, 18),
+            (ConformanceClass::Projector, 19),
+            (ConformanceClass::Engine, 59),
+        ];
+        let mut previous = 0;
+        for (class, count) in expected {
+            assert!(count >= previous, "{} adds no cases", class.name());
+            previous = count;
+            let selected = cases
+                .iter()
+                .filter(|case| case_in_class(case, class))
+                .count();
+            assert_eq!(selected, count, "{} selects {selected} cases", class.name());
+            let report = run_suite_for_class(&root, class).expect("the suite runs");
+            assert_eq!(
+                report.passed,
+                count,
+                "{}: {:?}",
+                class.name(),
+                report.failures
+            );
+            assert_eq!(report.failed, 0, "{}: {:?}", class.name(), report.failures);
+            assert!(report.failures.is_empty());
+        }
+        let engine = run_suite_for_class(&root, ConformanceClass::Engine).expect("the suite runs");
+        assert_eq!(
+            engine,
+            run_suite(&root).expect("the suite runs"),
+            "the engine class is every case of the suite"
+        );
+        assert_eq!(engine.passed, 59);
+        assert_eq!(engine.failed, 0);
+    }
+
+    #[test]
+    fn a_suite_in_memory_equals_the_suite_on_disk_for_every_class() {
+        let text = r#"cases:
+  - id: core-1/heading/001
+    clause: core-1#heading
+    kind: read
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+    expect:
+      node: iso-standard.section.scope
+      title: Scope
+  - id: core-1/expression/001
+    clause: core-1#predicates
+    kind: evaluate
+    input: |
+      ~~ Normative references
+      type: iso-standard.section.normref
+      obligation: normative
+
+      ~~ Terms
+      type: iso-standard.section.terms
+      obligation: informative
+    expr: sections[? obligation == "normative"] |> count
+    expect:
+      value: 1
+  - id: core-2/validation/001
+    clause: core-2#validation-constraints
+    kind: diagnose
+    modules: [rice]
+    input: |
+      {
+      type: rice.sample
+      id: sample-1
+      }
+    expect:
+      codes: [SG-Type-002]
+  - id: ext-domains/document/001
+    clause: ext-domains#the-document-model
+    kind: read
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+    expect:
+      node: iso-standard.section.scope
+      title: Scope
+"#;
+        let suite = TempSuite::new("memory-classes", text);
+        let files = BTreeMap::from([("cases/core-1/probe.yaml".to_string(), text.to_string())]);
+        for class in ConformanceClass::ALL {
+            let from_disk =
+                run_suite_for_class(&suite.path, class).expect("the suite runs from disk");
+            let from_memory =
+                run_suite_from_files_for_class(&files, class).expect("the suite runs from memory");
+            assert_eq!(from_memory, from_disk, "{}", class.name());
+            let count = match class {
+                ConformanceClass::Reader => 1,
+                ConformanceClass::Evaluator => 2,
+                ConformanceClass::Validator => 3,
+                ConformanceClass::Projector => 3,
+                ConformanceClass::Engine => 4,
+            };
+            assert_eq!(from_disk.passed, count, "{}", class.name());
+            assert_eq!(from_disk.failed, 0, "{}", class.name());
+        }
     }
 }

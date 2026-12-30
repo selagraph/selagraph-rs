@@ -176,10 +176,16 @@ const VERBS: &[Verb] = &[
     Verb {
         name: "test",
         description: "run the conformance suite",
-        flags: &[Flag {
-            name: "--conformance",
-            description: "directory of the conformance suite",
-        }],
+        flags: &[
+            Flag {
+                name: "--conformance",
+                description: "directory of the conformance suite",
+            },
+            Flag {
+                name: "--class",
+                description: "conformance class: reader, evaluator, validator, projector or engine",
+            },
+        ],
     },
     Verb {
         name: "lsp",
