@@ -13,6 +13,8 @@
 #   and in headless Chrome, and run the conformance suite in memory
 # - the WASI CLI: build selagraph-cli for wasm32-wasip1 and run the conformance
 #   suite in wasmtime
+# - the static musl CLI: cross-build for x86_64-unknown-linux-musl with zig and
+#   the enprot native stack (the release binary's toolchain)
 # - the benchmark compile and one-pass smoke (criterion)
 # - the deterministic fuzz smoke (fixed iteration count)
 # - coverage (cargo-llvm-cov)
@@ -250,6 +252,34 @@ jobs:
           run_wasi fmt /docs/doc.sel | grep -q '^~~ Scope$'
           run_wasi project /docs/doc.sel --target json | grep -q 'iso-standard.section.scope'
           run_wasi evaluate /docs/doc.sel | grep -q 'There are 1 sections'
+
+  musl:
+    name: Build the static musl CLI
+    runs-on: ubuntu-latest
+    needs: preflight
+    if: needs.preflight.outputs.should_run == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust with the musl target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: musl
+          cache-on-failure: true
+      - name: Setup enprot native stack
+        uses: ./.github/actions/setup-enprot-stack
+        with:
+          musl: true
+      - name: Build the musl CLI
+        run: cargo zigbuild --release -p selagraph-cli --target x86_64-unknown-linux-musl
+      - name: Check the binary is static and runs
+        run: |
+          file target/x86_64-unknown-linux-musl/release/selagraph | tee /tmp/file.out
+          grep -qE 'statically linked|static-pie linked' /tmp/file.out
+          target/x86_64-unknown-linux-musl/release/selagraph --version
 
   test:
     name: Test (${{ matrix.os }}, ${{ matrix.rust }})
