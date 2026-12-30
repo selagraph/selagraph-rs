@@ -18,7 +18,7 @@
 use serde_json::{Map as JsonMap, Value as Json};
 
 use crate::core::Value;
-use crate::lml::{SlotSchema, Vocabulary};
+use crate::lml::{Deprecation, EnumSchema, SlotSchema, Vocabulary};
 
 /// The JSON Schema dialect of the projected schema (draft 2020-12).
 pub const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/schema";
@@ -37,15 +37,28 @@ pub const JSON_SCHEMA_DIALECT: &str = "https://json-schema.org/draft/2020-12/sch
 /// `class` (the declared class name), `model` (the module that declares it)
 /// and `abstract`; a type that resolves to no class carries those fields
 /// absent and an empty `slots` list.
+///
+/// A class, slot or enum carries its documentation and deprecation where the
+/// model declares them: `description` (the `///` doc comment), `deprecated`
+/// (`true` where the declaration carries `@deprecated`), `deprecated-version`
+/// (the version the annotation names) and `replacement` (the replacement the
+/// annotation names). A slot whose type is an enum of the same module carries
+/// `value-details` for the enum values that declare documentation. A type
+/// that resolves to an enum carries `enum` (`true`), `values` (the value
+/// names) and `value-details`.
 pub fn describe(vocabulary: &Vocabulary, type_value: &str) -> Json {
     let class = vocabulary.class(type_value);
     let mut slots = Vec::new();
     let mut slot_details = JsonMap::new();
     let mut mappings = Vec::new();
     if let Some(class) = class {
+        let module = type_value
+            .split_once('.')
+            .map(|(module, _)| module)
+            .unwrap_or("");
         for (name, slot) in &class.slots {
             slots.push(Json::String(name.clone()));
-            slot_details.insert(name.clone(), slot_detail(slot));
+            slot_details.insert(name.clone(), slot_detail(vocabulary, module, slot));
         }
         for mapping in &class.field_mappings {
             let mut entry = JsonMap::new();
@@ -85,14 +98,60 @@ pub fn describe(vocabulary: &Vocabulary, type_value: &str) -> Json {
             description.insert("model".to_string(), Json::String(module.to_string()));
         }
         description.insert("abstract".to_string(), Json::Bool(class.is_abstract));
+        if let Some(text) = &class.description {
+            description.insert("description".to_string(), Json::String(text.clone()));
+        }
+        insert_deprecation(&mut description, class.deprecation.as_ref());
+    } else if let Some(enumeration) = vocabulary.enumeration(type_value) {
+        description.insert("enum".to_string(), Json::Bool(true));
+        if let Some((module, _)) = enumeration.type_value.split_once('.') {
+            description.insert("model".to_string(), Json::String(module.to_string()));
+        }
+        description.insert(
+            "values".to_string(),
+            Json::Array(
+                enumeration
+                    .values
+                    .iter()
+                    .map(|value| Json::String(value.name.clone()))
+                    .collect(),
+            ),
+        );
+        description.insert(
+            "value-details".to_string(),
+            Json::Object(value_details(enumeration)),
+        );
+        if let Some(text) = &enumeration.description {
+            description.insert("description".to_string(), Json::String(text.clone()));
+        }
+        insert_deprecation(&mut description, enumeration.deprecation.as_ref());
     }
     Json::Object(description)
 }
 
+/// Insert the deprecation fields of a model declaration into a JSON object:
+/// `deprecated` (`true`), `deprecated-version` and `replacement`.
+fn insert_deprecation(target: &mut JsonMap<String, Json>, deprecation: Option<&Deprecation>) {
+    let Some(deprecation) = deprecation else {
+        return;
+    };
+    target.insert("deprecated".to_string(), Json::Bool(true));
+    if let Some(version) = &deprecation.version {
+        target.insert(
+            "deprecated-version".to_string(),
+            Json::String(version.clone()),
+        );
+    }
+    if let Some(replacement) = &deprecation.replacement {
+        target.insert("replacement".to_string(), Json::String(replacement.clone()));
+    }
+}
+
 /// The detail entry of one slot in a model description: its declared type,
 /// whether it is required and a collection, its permitted values, pattern and
-/// default where the model declares them.
-fn slot_detail(slot: &SlotSchema) -> Json {
+/// default where the model declares them, its documentation and deprecation,
+/// and the documentation of the enum values where the slot's type is an enum.
+fn slot_detail(vocabulary: &Vocabulary, module: &str, slot: &SlotSchema) -> Json {
     let mut detail = JsonMap::new();
     if let Some(type_name) = &slot.type_name {
         detail.insert("type".to_string(), Json::String(type_name.clone()));
@@ -111,7 +170,53 @@ fn slot_detail(slot: &SlotSchema) -> Json {
     if let Some(default) = &slot.default {
         detail.insert("default".to_string(), value_to_json(default));
     }
+    if let Some(text) = &slot.description {
+        detail.insert("description".to_string(), Json::String(text.clone()));
+    }
+    insert_deprecation(&mut detail, slot.deprecation.as_ref());
+    if let Some(enumeration) = slot_enumeration(vocabulary, module, slot) {
+        let details = value_details(enumeration);
+        if !details.is_empty() {
+            detail.insert("value-details".to_string(), Json::Object(details));
+        }
+    }
     Json::Object(detail)
+}
+
+/// The enum an attribute's type names in the module that declares the class.
+fn slot_enumeration<'a>(
+    vocabulary: &'a Vocabulary,
+    module: &str,
+    slot: &SlotSchema,
+) -> Option<&'a EnumSchema> {
+    let type_name = slot.type_name.as_deref()?.trim();
+    let type_name = type_name.strip_suffix("[]").unwrap_or(type_name).trim();
+    if type_name.is_empty() {
+        return None;
+    }
+    if type_name.contains('.') {
+        return vocabulary.enumeration(type_name);
+    }
+    let schema = vocabulary.module(module)?;
+    let path = schema.enum_path_for(type_name)?;
+    vocabulary.enumeration(&format!("{module}.{path}"))
+}
+
+/// The documented and deprecated values of an enum: the detail entries by
+/// value name. Values that declare neither are omitted.
+fn value_details(enumeration: &EnumSchema) -> JsonMap<String, Json> {
+    let mut details = JsonMap::new();
+    for value in &enumeration.values {
+        let mut entry = JsonMap::new();
+        if let Some(text) = &value.description {
+            entry.insert("description".to_string(), Json::String(text.clone()));
+        }
+        insert_deprecation(&mut entry, value.deprecation.as_ref());
+        if !entry.is_empty() {
+            details.insert(value.name.clone(), Json::Object(entry));
+        }
+    }
+    details
 }
 
 /// The JSON Schema (draft 2020-12) of the class a type value resolves to in
@@ -122,7 +227,9 @@ fn slot_detail(slot: &SlotSchema) -> Json {
 /// `integer`, `Number` → `number`, `Boolean` → `boolean`, any other named type
 /// → `string`; a collection is an `array` of its item schema; an enumeration is
 /// an `enum`; a declared pattern is a `pattern`; a declared default is a
-/// `default`) and whose `required` lists the required slots by name.
+/// `default`) and whose `required` lists the required slots by name. A class
+/// or slot that declares documentation or a deprecation carries the JSON
+/// Schema `description` and `deprecated` keywords.
 pub fn json_schema(vocabulary: &Vocabulary, type_value: &str) -> Option<Json> {
     let class = vocabulary.class(type_value)?;
     let mut schema = JsonMap::new();
@@ -132,6 +239,12 @@ pub fn json_schema(vocabulary: &Vocabulary, type_value: &str) -> Option<Json> {
     );
     schema.insert("type".to_string(), Json::String("object".to_string()));
     schema.insert("title".to_string(), Json::String(type_value.to_string()));
+    if let Some(description) = &class.description {
+        schema.insert("description".to_string(), Json::String(description.clone()));
+    }
+    if class.deprecation.is_some() {
+        schema.insert("deprecated".to_string(), Json::Bool(true));
+    }
     let mut properties = JsonMap::new();
     let mut required = Vec::new();
     for (name, slot) in &class.slots {
@@ -170,6 +283,12 @@ fn slot_json_schema(slot: &SlotSchema) -> Json {
     };
     if let Some(default) = &slot.default {
         schema.insert("default".to_string(), value_to_json(default));
+    }
+    if let Some(description) = &slot.description {
+        schema.insert("description".to_string(), Json::String(description.clone()));
+    }
+    if slot.deprecation.is_some() {
+        schema.insert("deprecated".to_string(), Json::Bool(true));
     }
     Json::Object(schema)
 }
@@ -265,15 +384,127 @@ models M {
 "#;
 
     fn temp_document(source: &str) -> (std::path::PathBuf, crate::core::Document) {
+        temp_document_with_model(MODEL, source)
+    }
+
+    fn temp_document_with_model(
+        model: &str,
+        source: &str,
+    ) -> (std::path::PathBuf, crate::core::Document) {
         let unique = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("selagraph-schema-{}-{unique}", std::process::id()));
         let models = dir.join("models");
         std::fs::create_dir_all(&models).expect("the temp directory is created");
-        std::fs::write(models.join("m.lml"), MODEL).expect("the model file is written");
+        std::fs::write(models.join("m.lml"), model).expect("the model file is written");
         let document = crate::parser::parse_with_base(source, Some(&dir))
             .expect("the document and its model import parse");
         (dir, document)
+    }
+
+    const DOCUMENTED_MODEL: &str = r#"lml "1.0"
+
+models M {
+  /// A documented requirement.
+  class Requirement {
+    /// The statement text.
+    attribute statement, String { cardinality 1 }
+
+    /// The old kind.
+    @deprecated: "1.1", replacement: statement
+    attribute kind, Obligation
+  }
+
+  /// How a requirement binds.
+  enum Obligation {
+    /// Required.
+    value normative
+    value informative
+  }
+}
+"#;
+
+    #[test]
+    fn documentation_and_deprecation_flow_into_describe_and_json_schema() {
+        let (dir, document) =
+            temp_document_with_model(DOCUMENTED_MODEL, "use m from \"models/m.lml\"\n");
+        let description = describe(&document.vocabulary, "m.requirement");
+        assert_eq!(
+            description.get("description").and_then(Json::as_str),
+            Some("A documented requirement.")
+        );
+        let details = description
+            .get("slot-details")
+            .and_then(Json::as_object)
+            .expect("the description carries slot details");
+        assert_eq!(
+            details.get("statement"),
+            Some(&serde_json::json!({
+                "type": "String",
+                "required": true,
+                "collection": false,
+                "description": "The statement text."
+            }))
+        );
+        assert_eq!(
+            details.get("kind"),
+            Some(&serde_json::json!({
+                "type": "Obligation",
+                "required": false,
+                "collection": false,
+                "values": ["normative", "informative"],
+                "description": "The old kind.",
+                "deprecated": true,
+                "deprecated-version": "1.1",
+                "replacement": "statement",
+                "value-details": {
+                    "normative": {"description": "Required."}
+                }
+            }))
+        );
+        let schema = json_schema(&document.vocabulary, "m.requirement")
+            .expect("the class resolves in the vocabulary");
+        assert_eq!(
+            schema.get("description").and_then(Json::as_str),
+            Some("A documented requirement.")
+        );
+        let properties = schema
+            .get("properties")
+            .and_then(Json::as_object)
+            .expect("the schema has properties");
+        assert_eq!(
+            properties.get("statement"),
+            Some(&serde_json::json!({
+                "type": "string",
+                "description": "The statement text."
+            }))
+        );
+        assert_eq!(
+            properties.get("kind"),
+            Some(&serde_json::json!({
+                "type": "string",
+                "enum": ["normative", "informative"],
+                "description": "The old kind.",
+                "deprecated": true
+            }))
+        );
+        let enumeration = describe(&document.vocabulary, "m.obligation");
+        assert_eq!(enumeration.get("enum"), Some(&Json::Bool(true)));
+        assert_eq!(
+            enumeration.get("description").and_then(Json::as_str),
+            Some("How a requirement binds.")
+        );
+        assert_eq!(
+            enumeration.get("values"),
+            Some(&serde_json::json!(["normative", "informative"]))
+        );
+        assert_eq!(
+            enumeration.get("value-details"),
+            Some(&serde_json::json!({
+                "normative": {"description": "Required."}
+            }))
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

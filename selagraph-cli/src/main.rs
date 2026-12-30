@@ -878,12 +878,16 @@ fn run_matrix(args: &[String]) -> ExitCode {
     let rows: Vec<serde_json::Value> = selagraph::projections::matrix(&document)
         .into_iter()
         .map(|row| {
-            serde_json::json!({
+            let mut entry = serde_json::json!({
                 "type": row.type_value,
                 "model": row.model,
                 "projection": row.projection,
                 "target": row.target
-            })
+            });
+            if let Some(description) = row.description {
+                entry["description"] = serde_json::Value::String(description);
+            }
+            entry
         })
         .collect();
     match serde_json::to_string_pretty(&serde_json::Value::Array(rows)) {

@@ -54,6 +54,9 @@ pub struct ModuleSchema {
     pub namespaces: BTreeMap<String, NamespaceSchema>,
     /// The classes by class path (kebab-case, dotted for a nested path).
     pub classes: BTreeMap<String, ClassSchema>,
+    /// The enums by enum path (kebab-case), with their values and
+    /// documentation.
+    pub enums: BTreeMap<String, EnumSchema>,
     /// The LML transfer text of the model (lutaml-rs `to_json`), where the
     /// module was loaded from a model file: materialization recompiles the
     /// executable codec from it. `None` for a built-in module.
@@ -121,6 +124,66 @@ pub struct ClassSchema {
     /// The key-value field mappings the model declares for the class, in
     /// declaration order: the slot and the name it takes on the wire.
     pub field_mappings: Vec<FieldMapping>,
+    /// The documentation comment (`///`) of the class, where it carries one.
+    pub description: Option<String>,
+    /// The `@deprecated` annotation of the class, where it carries one.
+    pub deprecation: Option<Deprecation>,
+}
+
+/// An enum of an imported model: its values and its documentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumSchema {
+    /// The enum name as the model declares it (`Obligation`).
+    pub name: String,
+    /// The type value of the enum (`rice.obligation`).
+    pub type_value: String,
+    /// The documentation comment (`///`) of the enum, where it carries one.
+    pub description: Option<String>,
+    /// The `@deprecated` annotation of the enum, where it carries one.
+    pub deprecation: Option<Deprecation>,
+    /// The values of the enum in declaration order, with their documentation.
+    pub values: Vec<EnumValueSchema>,
+}
+
+/// A value of an enum: its name and documentation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumValueSchema {
+    /// The value name as the model declares it.
+    pub name: String,
+    /// The documentation comment (`///`) of the value, where it carries one.
+    pub description: Option<String>,
+    /// The `@deprecated` annotation of the value, where it carries one.
+    pub deprecation: Option<Deprecation>,
+}
+
+/// Documentation attached to a model declaration: the `///` doc comment lines
+/// that precede it and the Core II annotations it carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Documentation {
+    /// The doc comment text: the `///` lines joined with newlines, where the
+    /// declaration carries any.
+    pub description: Option<String>,
+    /// The `@deprecated` annotation, where the declaration carries one.
+    pub deprecated: Option<Deprecation>,
+}
+
+impl Documentation {
+    /// Whether the declaration carries neither documentation nor a
+    /// deprecation annotation.
+    pub fn is_empty(&self) -> bool {
+        self.description.is_none() && self.deprecated.is_none()
+    }
+}
+
+/// A `@deprecated` annotation (Core II, *Model versioning and deprecation*):
+/// the version at which a declaration is deprecated and the replacement the
+/// annotation names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Deprecation {
+    /// The version at which the declaration is deprecated (`"1.1"`).
+    pub version: Option<String>,
+    /// The replacement the annotation names (`rice.limit`).
+    pub replacement: Option<String>,
 }
 
 /// A declared key-value field mapping: the slot and the wire name it takes
@@ -157,6 +220,10 @@ pub struct SlotSchema {
     pub values: Vec<String>,
     /// The pattern a text value must match, where the model declares one.
     pub pattern: Option<String>,
+    /// The documentation comment (`///`) of the slot, where it carries one.
+    pub description: Option<String>,
+    /// The `@deprecated` annotation of the slot, where it carries one.
+    pub deprecation: Option<Deprecation>,
 }
 
 /// A declared cardinality: the minimum and the maximum tokens as the model
@@ -194,6 +261,13 @@ impl Vocabulary {
     pub fn class(&self, type_value: &str) -> Option<&ClassSchema> {
         let (module, class_path) = type_value.split_once('.')?;
         self.modules.get(module)?.classes.get(class_path)
+    }
+
+    /// The enum a type value resolves to: the first segment names a loaded
+    /// module and the remaining segments are the enum path in it.
+    pub fn enumeration(&self, type_value: &str) -> Option<&EnumSchema> {
+        let (module, class_path) = type_value.split_once('.')?;
+        self.modules.get(module)?.enums.get(class_path)
     }
 
     /// Whether a module is loaded under `name`.
@@ -349,6 +423,26 @@ impl ModuleSchema {
             .and_then(|rest| self.regions.get(rest))
     }
 
+    /// The path in this module an enum name names: an enum path, an enum name
+    /// (`Obligation`), or the kebab-case spelling of an enum name.
+    pub fn enum_path_for(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if self.enums.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let kebab = class_path(name);
+        if self.enums.contains_key(&kebab) {
+            return Some(kebab);
+        }
+        self.enums
+            .iter()
+            .find(|(_, enumeration)| enumeration.name == name)
+            .map(|(path, _)| path.clone())
+    }
+
     /// The type value of the superclass of `class`: a qualified parent is a
     /// type value already (`edoxen.meeting`), a bare parent names a class of
     /// this module.
@@ -477,11 +571,22 @@ fn resolve_local_inheritance(classes: &mut BTreeMap<String, ClassSchema>) {
 
 /// Build the vocabulary of one imported module from a loaded LML runtime.
 pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
+    module_from_runtime_with(module, runtime, &ModelDocumentation::default())
+}
+
+/// Build the vocabulary of one imported module from a loaded LML runtime and
+/// the documentation read from the model's source.
+fn module_from_runtime_with(
+    module: &str,
+    runtime: &LmlRuntime,
+    documentation: &ModelDocumentation,
+) -> ModuleSchema {
     let model = runtime.model();
     let mut classes = BTreeMap::new();
     for (name, class) in &model.classes {
         let class_path = class_path(name);
         let type_value = format!("{module}.{class_path}");
+        let class_docs = documentation.classes.get(name);
         let mut slots = BTreeMap::new();
         for attribute in &class.attributes {
             let values = if attribute.values.is_empty() {
@@ -493,6 +598,10 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
                 let resolved = attribute.resolved_type.type_name();
                 (!resolved.is_empty()).then_some(resolved)
             });
+            let slot_docs = documentation
+                .attributes
+                .get(name)
+                .and_then(|attributes| attributes.get(&attribute.name));
             slots.insert(
                 attribute.name.clone(),
                 SlotSchema {
@@ -507,6 +616,10 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
                         .map(|literal| value_from_json(&literal.0)),
                     values,
                     pattern: attribute.pattern.clone(),
+                    description: slot_docs
+                        .and_then(|docs| docs.description.clone())
+                        .or_else(|| non_empty_text(attribute.definition.as_deref())),
+                    deprecation: slot_docs.and_then(|docs| docs.deprecated.clone()),
                 },
             );
         }
@@ -542,10 +655,44 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
                 slots,
                 slot_order,
                 field_mappings,
+                description: class_docs
+                    .and_then(|docs| docs.description.clone())
+                    .or_else(|| non_empty_text(class.definition.as_deref())),
+                deprecation: class_docs.and_then(|docs| docs.deprecated.clone()),
             },
         );
     }
     resolve_local_inheritance(&mut classes);
+    let mut enums = BTreeMap::new();
+    for (name, enumeration) in &model.enums {
+        let class_path = class_path(name);
+        let type_value = format!("{module}.{class_path}");
+        let enum_docs = documentation.enums.get(name);
+        let values = enumeration
+            .values
+            .iter()
+            .map(|value| {
+                let value_docs = enum_docs.and_then(|docs| docs.values.get(value));
+                EnumValueSchema {
+                    name: value.clone(),
+                    description: value_docs.and_then(|docs| docs.description.clone()),
+                    deprecation: value_docs.and_then(|docs| docs.deprecated.clone()),
+                }
+            })
+            .collect();
+        enums.insert(
+            class_path,
+            EnumSchema {
+                name: name.clone(),
+                type_value,
+                description: enum_docs
+                    .and_then(|docs| docs.documentation.description.clone())
+                    .or_else(|| non_empty_text(enumeration.definition.as_deref())),
+                deprecation: enum_docs.and_then(|docs| docs.documentation.deprecated.clone()),
+                values,
+            },
+        );
+    }
     let namespaces = model
         .namespaces
         .iter()
@@ -564,11 +711,18 @@ pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
         name: module.to_string(),
         namespaces,
         classes,
+        enums,
         source: runtime.to_json().ok(),
         profiles: Vec::new(),
         regions: BTreeMap::new(),
         class_title_regions: BTreeMap::new(),
     }
+}
+
+/// A non-empty trimmed definition text, where the model declares one.
+fn non_empty_text(text: Option<&str>) -> Option<String> {
+    let text = text?.trim();
+    (!text.is_empty()).then(|| text.to_string())
 }
 
 impl Cardinality {
@@ -927,7 +1081,9 @@ fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchem
     })?;
     let (profile, stripped) = extract_document_profile(text);
     let source = stripped.as_deref().unwrap_or(text);
-    let runtime = LmlRuntime::from_lml(source).map_err(|error| {
+    let (documentation, cleaned) = extract_documentation(source);
+    let parse_source = cleaned.as_deref().unwrap_or(source);
+    let runtime = LmlRuntime::from_lml(parse_source).map_err(|error| {
         let code = if error.kind == lutaml_rs::lml::LmlErrorKind::Io {
             "SG-IO-002"
         } else {
@@ -939,7 +1095,7 @@ fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchem
             format!("`use {module} from \"{location}\"`: the model file does not load: {error}"),
         )
     })?;
-    let mut schema = module_from_runtime(module, &runtime);
+    let mut schema = module_from_runtime_with(module, &runtime, &documentation);
     schema.profiles = profile.profiles;
     schema.regions = profile.regions;
     schema.class_title_regions = profile.class_title_regions;
@@ -1730,6 +1886,604 @@ fn find_target_value(bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// The documentation a model's source declares, by declaration: classes,
+/// attributes, enums and enum values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelDocumentation {
+    /// Class documentation by the class name as the model declares it.
+    pub classes: BTreeMap<String, Documentation>,
+    /// Attribute documentation by class name and attribute name.
+    pub attributes: BTreeMap<String, BTreeMap<String, Documentation>>,
+    /// Enum documentation by the enum name as the model declares it.
+    pub enums: BTreeMap<String, EnumDocumentation>,
+}
+
+/// The documentation of an enum: its own and that of its values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnumDocumentation {
+    /// The documentation of the enum declaration.
+    pub documentation: Documentation,
+    /// The value documentation by value name.
+    pub values: BTreeMap<String, Documentation>,
+}
+
+/// Collect the documentation a model's LML source declares: `///` doc
+/// comments preceding a class, enum, attribute or enum value declaration, and
+/// Core II annotations (`@deprecated: "1.1", replacement: …`) attached to
+/// them.
+///
+/// The LML runtime does not keep doc comments on the compiled model, so the
+/// engine reads them from the model source as it does for `profile`
+/// declarations. Like [`extract_profiles`], the function returns the source
+/// without the annotation lines (the runtime does not read `@…` annotations;
+/// each line is replaced by spaces of the same length so line and column
+/// positions and every diagnostic are kept) as `Some` when the source
+/// declares any annotation and `None` otherwise. The `///` comment lines are
+/// left untouched in the source the runtime loads: they are ordinary LML line
+/// comments.
+pub fn extract_documentation(source: &str) -> (ModelDocumentation, Option<String>) {
+    let (tokens, annotation_spans) = tokenize_model_documentation(source);
+    let mut documentation = ModelDocumentation::default();
+    let mut frames: Vec<DocFrame> = Vec::new();
+    let mut pending = DocumentationBuilder::default();
+    let mut pending_frame: Option<DocFrame> = None;
+    let mut newline_after_pending_frame = false;
+    let mut last_was_newline = false;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let is_newline = matches!(token, DocToken::Newline);
+        if !is_newline {
+            if newline_after_pending_frame && !matches!(token, DocToken::LBrace) {
+                pending_frame = None;
+            }
+            newline_after_pending_frame = false;
+            if !matches!(token, DocToken::Doc(_)) && !matches!(token, DocToken::Annotation(_)) {
+                last_was_newline = false;
+            }
+        }
+        match token {
+            DocToken::Newline => {
+                if last_was_newline && !pending.is_empty() {
+                    pending = DocumentationBuilder::default();
+                }
+                last_was_newline = true;
+                if pending_frame.is_some() {
+                    newline_after_pending_frame = true;
+                }
+                index += 1;
+                continue;
+            }
+            DocToken::Doc(text) => {
+                last_was_newline = false;
+                pending.lines.push(text.clone());
+            }
+            DocToken::Annotation(raw) => {
+                last_was_newline = false;
+                if let Some(deprecation) = parse_deprecated_annotation(raw) {
+                    pending.deprecated = Some(deprecation);
+                }
+            }
+            DocToken::Word(word) => {
+                let frame = frames.last().cloned();
+                match word.as_str() {
+                    "class"
+                        if matches!(
+                            frame,
+                            None | Some(DocFrame::Container) | Some(DocFrame::Class(_))
+                        ) =>
+                    {
+                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
+                            let docs = pending.take();
+                            if !docs.is_empty() {
+                                documentation.classes.insert(name.clone(), docs);
+                            }
+                            pending_frame = Some(DocFrame::Class(name));
+                            index = next;
+                            continue;
+                        }
+                    }
+                    "enum"
+                        if matches!(
+                            frame,
+                            None | Some(DocFrame::Container) | Some(DocFrame::Class(_))
+                        ) =>
+                    {
+                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
+                            let docs = pending.take();
+                            if !docs.is_empty() {
+                                documentation
+                                    .enums
+                                    .entry(name.clone())
+                                    .or_default()
+                                    .documentation = docs;
+                            }
+                            pending_frame = Some(DocFrame::Enum(name));
+                            index = next;
+                            continue;
+                        }
+                    }
+                    "attribute" if matches!(frame, Some(DocFrame::Class(_))) => {
+                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
+                            let class = match &frame {
+                                Some(DocFrame::Class(class)) => class.clone(),
+                                _ => unreachable!("the guard checked the frame is a class"),
+                            };
+                            let docs = pending.take();
+                            if !docs.is_empty() {
+                                documentation
+                                    .attributes
+                                    .entry(class)
+                                    .or_default()
+                                    .insert(name, docs);
+                            }
+                            pending_frame = Some(DocFrame::Attribute);
+                            index = next;
+                            continue;
+                        }
+                    }
+                    "value" if matches!(frame, Some(DocFrame::Enum(_))) => {
+                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
+                            let enum_name = match &frame {
+                                Some(DocFrame::Enum(enum_name)) => enum_name.clone(),
+                                _ => unreachable!("the guard checked the frame is an enum"),
+                            };
+                            let docs = pending.take();
+                            if !docs.is_empty() {
+                                documentation
+                                    .enums
+                                    .entry(enum_name)
+                                    .or_default()
+                                    .values
+                                    .insert(name, docs);
+                            }
+                            pending_frame = Some(DocFrame::Other);
+                            index = next;
+                            continue;
+                        }
+                    }
+                    "models" | "package" => {
+                        if !pending.is_empty() {
+                            pending = DocumentationBuilder::default();
+                        }
+                        pending_frame = Some(DocFrame::Container);
+                    }
+                    "profile" | "mapping" | "namespace" | "data_type" | "datatype"
+                    | "primitive" | "diagram" | "association" | "operation" | "constraint"
+                    | "definition" | "from_table" => {
+                        let ignored = !pending.is_empty();
+                        if ignored {
+                            pending = DocumentationBuilder::default();
+                        }
+                        if matches!(
+                            word.as_str(),
+                            "profile"
+                                | "mapping"
+                                | "namespace"
+                                | "data_type"
+                                | "datatype"
+                                | "primitive"
+                                | "diagram"
+                                | "association"
+                        ) {
+                            pending_frame = Some(DocFrame::Other);
+                        }
+                    }
+                    _ => match frame {
+                        Some(DocFrame::Class(class)) => {
+                            if next_is_colon(&tokens, index + 1) {
+                                let docs = pending.take();
+                                if !docs.is_empty() {
+                                    documentation
+                                        .attributes
+                                        .entry(class)
+                                        .or_default()
+                                        .insert(word.clone(), docs);
+                                }
+                                pending_frame = Some(DocFrame::Attribute);
+                            } else if !pending.is_empty() {
+                                pending = DocumentationBuilder::default();
+                            }
+                        }
+                        Some(DocFrame::Enum(enum_name)) => {
+                            if !is_enum_block_keyword(word) {
+                                let docs = pending.take();
+                                if !docs.is_empty() {
+                                    documentation
+                                        .enums
+                                        .entry(enum_name)
+                                        .or_default()
+                                        .values
+                                        .insert(word.clone(), docs);
+                                }
+                            } else if !pending.is_empty() {
+                                pending = DocumentationBuilder::default();
+                            }
+                        }
+                        _ => {
+                            if !pending.is_empty() {
+                                pending = DocumentationBuilder::default();
+                            }
+                        }
+                    },
+                }
+            }
+            DocToken::LBrace => {
+                frames.push(pending_frame.take().unwrap_or(DocFrame::Other));
+            }
+            DocToken::RBrace => {
+                frames.pop();
+                pending_frame = None;
+                if !pending.is_empty() {
+                    pending = DocumentationBuilder::default();
+                }
+            }
+            DocToken::Semi => {
+                pending_frame = None;
+            }
+            DocToken::Str | DocToken::Colon | DocToken::Comma | DocToken::Other => {}
+        }
+        index += 1;
+    }
+    if annotation_spans.is_empty() {
+        return (documentation, None);
+    }
+    let mut bytes = source.as_bytes().to_vec();
+    for (start, end) in annotation_spans {
+        for byte in &mut bytes[start..end] {
+            if *byte != b'\n' && *byte != b'\r' {
+                *byte = b' ';
+            }
+        }
+    }
+    let cleaned = String::from_utf8(bytes).ok();
+    (documentation, cleaned)
+}
+
+/// A declaration context of the documentation scanner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocFrame {
+    /// A group of declarations (`models`, `package`).
+    Container,
+    /// A class body, by declared class name.
+    Class(String),
+    /// An enum body, by declared enum name.
+    Enum(String),
+    /// An attribute body: not scanned for declarations.
+    Attribute,
+    /// Any other block (`mapping`, `profile`, a value body, …).
+    Other,
+}
+
+/// The tokens of the documentation scanner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DocToken {
+    Word(String),
+    Str,
+    Doc(String),
+    Annotation(String),
+    LBrace,
+    RBrace,
+    Colon,
+    Comma,
+    Semi,
+    Newline,
+    Other,
+}
+
+/// The accumulation of the `///` lines and `@deprecated` annotation that
+/// precede the next declaration.
+#[derive(Debug, Clone, Default)]
+struct DocumentationBuilder {
+    lines: Vec<String>,
+    deprecated: Option<Deprecation>,
+}
+
+impl DocumentationBuilder {
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.deprecated.is_none()
+    }
+
+    fn take(&mut self) -> Documentation {
+        let lines = std::mem::take(&mut self.lines);
+        let deprecated = self.deprecated.take();
+        let text = lines.join("\n");
+        let text = text.trim();
+        Documentation {
+            description: (!text.is_empty()).then(|| text.to_string()),
+            deprecated,
+        }
+    }
+}
+
+/// Tokenize a model source for the documentation scanner, returning the
+/// tokens and the byte ranges of the `@…` annotation lines.
+fn tokenize_model_documentation(source: &str) -> (Vec<DocToken>, Vec<(usize, usize)>) {
+    let bytes = source.as_bytes();
+    let mut tokens = Vec::new();
+    let mut annotation_spans = Vec::new();
+    let mut index = 0usize;
+    let mut at_line_start = true;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'\n' => {
+                tokens.push(DocToken::Newline);
+                at_line_start = true;
+                index += 1;
+            }
+            _ if byte.is_ascii_whitespace() => {
+                index += 1;
+            }
+            b'/' if bytes[index..].starts_with(b"///") && !bytes[index..].starts_with(b"////") => {
+                let start = index + 3;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                let raw = &source[start..end];
+                let raw = raw.strip_suffix('\r').unwrap_or(raw);
+                let text = raw.strip_prefix(' ').unwrap_or(raw);
+                tokens.push(DocToken::Doc(text.trim_end().to_string()));
+                at_line_start = false;
+                index = end;
+            }
+            b'/' if bytes[index..].starts_with(b"//") => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                tokens.push(DocToken::Other);
+                at_line_start = false;
+            }
+            b'/' if bytes[index..].starts_with(b"/*") => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                tokens.push(DocToken::Other);
+                at_line_start = false;
+            }
+            b'"' | b'\'' => {
+                let quote = byte;
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == b'\\' {
+                        index += 2;
+                        continue;
+                    }
+                    if bytes[index] == quote {
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+                tokens.push(DocToken::Str);
+                at_line_start = false;
+            }
+            b'@' if at_line_start => {
+                let start = index + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'\n' {
+                    end += 1;
+                }
+                let raw = &source[start..end];
+                let raw = raw.strip_suffix('\r').unwrap_or(raw);
+                tokens.push(DocToken::Annotation(raw.to_string()));
+                annotation_spans.push((index, end));
+                at_line_start = false;
+                index = end;
+            }
+            b'{' => {
+                tokens.push(DocToken::LBrace);
+                at_line_start = false;
+                index += 1;
+            }
+            b'}' => {
+                tokens.push(DocToken::RBrace);
+                at_line_start = false;
+                index += 1;
+            }
+            b':' => {
+                tokens.push(DocToken::Colon);
+                at_line_start = false;
+                index += 1;
+            }
+            b',' => {
+                tokens.push(DocToken::Comma);
+                at_line_start = false;
+                index += 1;
+            }
+            b';' => {
+                tokens.push(DocToken::Semi);
+                at_line_start = false;
+                index += 1;
+            }
+            _ if byte.is_ascii_alphanumeric() || byte == b'_' => {
+                let start = index;
+                while index < bytes.len()
+                    && (bytes[index].is_ascii_alphanumeric()
+                        || matches!(bytes[index], b'_' | b'-' | b'.'))
+                {
+                    index += 1;
+                }
+                tokens.push(DocToken::Word(source[start..index].to_string()));
+                at_line_start = false;
+            }
+            _ => {
+                tokens.push(DocToken::Other);
+                at_line_start = false;
+                index += 1;
+            }
+        }
+    }
+    (tokens, annotation_spans)
+}
+
+/// The name declared after a declaration keyword (`class Foo`, `attribute
+/// bar`): the next word token, skipping newlines and trivia.
+fn read_declared_name(tokens: &[DocToken], mut index: usize) -> Option<(String, usize)> {
+    while index < tokens.len() {
+        match &tokens[index] {
+            DocToken::Word(name) => return Some((name.clone(), index + 1)),
+            DocToken::Newline | DocToken::Doc(_) | DocToken::Annotation(_) | DocToken::Other => {
+                index += 1
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Whether the next non-newline token is a colon: the attribute shorthand
+/// `<name>: <Type>`.
+fn next_is_colon(tokens: &[DocToken], mut index: usize) -> bool {
+    while index < tokens.len() {
+        match &tokens[index] {
+            DocToken::Newline => index += 1,
+            DocToken::Colon => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a word is a block keyword of an enum body and not a bare value.
+fn is_enum_block_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "definition"
+            | "class"
+            | "enum"
+            | "attribute"
+            | "mapping"
+            | "value"
+            | "from_table"
+            | "member_fields"
+    )
+}
+
+/// The deprecation a `@deprecated` annotation line declares. The annotation
+/// is `@deprecated`, `@deprecated: "1.1"`, or `@deprecated: "1.1",
+/// replacement: rice.limit` (Core II, *Model versioning and deprecation*).
+fn parse_deprecated_annotation(raw: &str) -> Option<Deprecation> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let name_end = trimmed
+        .find(|character: char| character == ':' || character.is_whitespace())
+        .unwrap_or(trimmed.len());
+    let name = trimmed[..name_end].trim();
+    if !name.eq_ignore_ascii_case("deprecated") {
+        return None;
+    }
+    let rest = trimmed[name_end..].trim_start();
+    let rest = rest.strip_prefix(':').map(str::trim_start).unwrap_or(rest);
+    if rest.is_empty() {
+        return Some(Deprecation::default());
+    }
+    let mut deprecation = Deprecation::default();
+    for (position, segment) in split_annotation_segments(rest).into_iter().enumerate() {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if let Some((key, value)) = split_annotation_key_value(segment) {
+            let value = unquote_annotation_value(value.trim());
+            match key.trim().to_ascii_lowercase().as_str() {
+                "version" | "since" => {
+                    if !value.is_empty() && deprecation.version.is_none() {
+                        deprecation.version = Some(value);
+                    }
+                }
+                "replacement" | "replaced-by" | "replaced_by" | "use" | "by"
+                    if !value.is_empty() =>
+                {
+                    deprecation.replacement = Some(value);
+                }
+                _ => {}
+            }
+        } else if position == 0 && deprecation.version.is_none() {
+            let value = unquote_annotation_value(segment);
+            if value.eq_ignore_ascii_case("false") {
+                return None;
+            }
+            if !value.is_empty() && !value.eq_ignore_ascii_case("true") {
+                deprecation.version = Some(value);
+            }
+        }
+    }
+    Some(deprecation)
+}
+
+/// Split an annotation's arguments on commas outside quotes.
+fn split_annotation_segments(text: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quote.is_some() => escaped = true,
+            '"' | '\'' => match quote {
+                Some(open) if open == character => quote = None,
+                None => quote = Some(character),
+                _ => {}
+            },
+            ',' if quote.is_none() => {
+                segments.push(&text[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&text[start..]);
+    segments
+}
+
+/// Split a `key: value` annotation argument outside quotes.
+fn split_annotation_key_value(text: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (index, character) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match character {
+            '\\' if quote.is_some() => escaped = true,
+            '"' | '\'' => match quote {
+                Some(open) if open == character => quote = None,
+                None => quote = Some(character),
+                _ => {}
+            },
+            ':' if quote.is_none() => return Some((&text[..index], &text[index + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Strip the matching quotes of an annotation value.
+fn unquote_annotation_value(value: &str) -> String {
+    let trimmed = value.trim();
+    for quote in ['"', '\''] {
+        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            let escaped = format!("\\{quote}");
+            let replacement = quote.to_string();
+            return inner.replace(&escaped, &replacement);
+        }
+    }
+    trimmed.to_string()
+}
+
 pub(crate) fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
     Diagnostic {
         code: code.to_string(),
@@ -2199,6 +2953,274 @@ models M {
         let (profiles, stripped) = extract_profiles("models M {\n  class Sample {}\n}\n");
         assert!(profiles.is_empty());
         assert!(stripped.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn doc_comments_and_deprecation_annotations_attach_to_declarations() {
+        let source = "lml \"1.0\"\n\nmodels M {\n  /// A requirement.\n  /// It has two lines.\n  class Requirement {\n    /// The statement text.\n    attribute statement, String\n\n    /// Old kind.\n    @deprecated: \"1.1\", replacement: requirement.statement\n    attribute kind, String\n  }\n\n  /// The obligation.\n  enum Obligation {\n    /// Normative.\n    value normative\n    @deprecated: \"1.2\"\n    value informative\n  }\n}\n";
+        let (docs, cleaned) = extract_documentation(source);
+        assert_eq!(
+            docs.classes["Requirement"].description.as_deref(),
+            Some("A requirement.\nIt has two lines.")
+        );
+        assert!(docs.classes["Requirement"].deprecated.is_none());
+        let attributes = &docs.attributes["Requirement"];
+        assert_eq!(
+            attributes["statement"].description.as_deref(),
+            Some("The statement text.")
+        );
+        let kind = attributes["kind"]
+            .deprecated
+            .as_ref()
+            .expect("the attribute is deprecated");
+        assert_eq!(kind.version.as_deref(), Some("1.1"));
+        assert_eq!(kind.replacement.as_deref(), Some("requirement.statement"));
+        let obligation = &docs.enums["Obligation"];
+        assert_eq!(
+            obligation.documentation.description.as_deref(),
+            Some("The obligation.")
+        );
+        assert_eq!(
+            obligation.values["normative"].description.as_deref(),
+            Some("Normative.")
+        );
+        assert_eq!(
+            obligation.values["informative"]
+                .deprecated
+                .as_ref()
+                .and_then(|deprecation| deprecation.version.as_deref()),
+            Some("1.2")
+        );
+        let cleaned = cleaned.expect("the annotation lines are removed from the LML text");
+        assert_eq!(cleaned.lines().count(), source.lines().count());
+        assert!(
+            cleaned.contains("/// A requirement."),
+            "the doc comments stay in the LML text: {cleaned}"
+        );
+        assert!(!cleaned.contains("@deprecated"), "{cleaned}");
+        assert!(cleaned.contains("class Requirement {"), "{cleaned}");
+    }
+
+    #[test]
+    fn a_model_with_no_annotations_keeps_its_source_unchanged() {
+        let source = "lml \"1.0\"\n\nmodels M {\n  /// A sample.\n  class Sample {\n    attribute mass, String\n  }\n}\n";
+        let (docs, cleaned) = extract_documentation(source);
+        assert_eq!(
+            docs.classes["Sample"].description.as_deref(),
+            Some("A sample.")
+        );
+        assert!(cleaned.is_none());
+    }
+
+    const DOCUMENTED_MODEL: &str = r#"lml "1.0"
+
+models M {
+  /// A requirement states what a sample must satisfy.
+  class Requirement {
+    /// The statement text.
+    attribute statement, String { cardinality 1 }
+
+    /// The kind of requirement.
+    @deprecated: "1.1", replacement: statement
+    attribute kind, Obligation
+  }
+
+  /// How a requirement binds.
+  enum Obligation {
+    /// Required.
+    value normative
+    /// Optional.
+    value informative
+  }
+
+  /// A retired class.
+  @deprecated: "1.2", replacement: requirement
+  class LegacyRequirement {
+    attribute note, String
+  }
+}
+"#;
+
+    #[test]
+    fn doc_comments_load_into_the_vocabulary() {
+        let (dir, _) = temp_model(DOCUMENTED_MODEL);
+        let document = crate::parser::parse_with_base("use m from \"models/m.lml\"\n", Some(&dir))
+            .expect("the document and its model import parse");
+        let requirement = document
+            .vocabulary
+            .class("m.requirement")
+            .expect("the class is loaded");
+        assert_eq!(
+            requirement.description.as_deref(),
+            Some("A requirement states what a sample must satisfy.")
+        );
+        assert!(requirement.deprecation.is_none());
+        assert_eq!(
+            requirement.slots["statement"].description.as_deref(),
+            Some("The statement text.")
+        );
+        let kind = &requirement.slots["kind"];
+        assert_eq!(
+            kind.description.as_deref(),
+            Some("The kind of requirement.")
+        );
+        let deprecation = kind.deprecation.as_ref().expect("the slot is deprecated");
+        assert_eq!(deprecation.version.as_deref(), Some("1.1"));
+        assert_eq!(deprecation.replacement.as_deref(), Some("statement"));
+        assert_eq!(
+            kind.values,
+            vec!["normative".to_string(), "informative".to_string()]
+        );
+        let legacy = document
+            .vocabulary
+            .class("m.legacy-requirement")
+            .expect("the deprecated class is still loaded");
+        assert_eq!(legacy.description.as_deref(), Some("A retired class."));
+        let deprecation = legacy
+            .deprecation
+            .as_ref()
+            .expect("the class is deprecated");
+        assert_eq!(deprecation.version.as_deref(), Some("1.2"));
+        assert_eq!(deprecation.replacement.as_deref(), Some("requirement"));
+        let obligation = document
+            .vocabulary
+            .enumeration("m.obligation")
+            .expect("the enum is loaded");
+        assert_eq!(
+            obligation.description.as_deref(),
+            Some("How a requirement binds.")
+        );
+        assert_eq!(obligation.values.len(), 2);
+        assert_eq!(obligation.values[0].name, "normative");
+        assert_eq!(
+            obligation.values[0].description.as_deref(),
+            Some("Required.")
+        );
+        assert_eq!(obligation.values[1].name, "informative");
+        assert_eq!(
+            obligation.values[1].description.as_deref(),
+            Some("Optional.")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn model_describe_and_json_schema_carry_documentation_and_deprecation() {
+        let (dir, _) = temp_model(DOCUMENTED_MODEL);
+        let document = crate::parser::parse_with_base("use m from \"models/m.lml\"\n", Some(&dir))
+            .expect("the document and its model import parse");
+        let description =
+            crate::eval::evaluate_expression(&document, "model.describe(\"m.requirement\")")
+                .expect("model.describe evaluates");
+        let Value::Map(description) = description else {
+            panic!("model.describe returns a map");
+        };
+        assert_eq!(
+            description.get("description"),
+            Some(&Value::Text(
+                "A requirement states what a sample must satisfy.".to_string()
+            ))
+        );
+        assert!(!description.contains_key("deprecated"));
+        let Some(Value::Map(details)) = description.get("slot-details") else {
+            panic!("the description carries slot-details");
+        };
+        let Some(Value::Map(statement)) = details.get("statement") else {
+            panic!("statement has a slot detail");
+        };
+        assert_eq!(
+            statement.get("description"),
+            Some(&Value::Text("The statement text.".to_string()))
+        );
+        let Some(Value::Map(kind)) = details.get("kind") else {
+            panic!("kind has a slot detail");
+        };
+        assert_eq!(
+            kind.get("description"),
+            Some(&Value::Text("The kind of requirement.".to_string()))
+        );
+        assert_eq!(kind.get("deprecated"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            kind.get("deprecated-version"),
+            Some(&Value::Text("1.1".to_string()))
+        );
+        assert_eq!(
+            kind.get("replacement"),
+            Some(&Value::Text("statement".to_string()))
+        );
+        let Some(Value::Map(value_details)) = kind.get("value-details") else {
+            panic!("kind carries its enum value details");
+        };
+        let Some(Value::Map(normative)) = value_details.get("normative") else {
+            panic!("normative carries documentation");
+        };
+        assert_eq!(
+            normative.get("description"),
+            Some(&Value::Text("Required.".to_string()))
+        );
+
+        let schema = crate::eval::evaluate_expression(
+            &document,
+            "project(model.describe(\"m.requirement\"), target: json-schema)",
+        )
+        .expect("the schema projection evaluates");
+        let Value::Map(schema) = schema else {
+            panic!("the schema projection is a map");
+        };
+        assert_eq!(
+            schema.get("description"),
+            Some(&Value::Text(
+                "A requirement states what a sample must satisfy.".to_string()
+            ))
+        );
+        let Some(Value::Map(properties)) = schema.get("properties") else {
+            panic!("the schema carries properties");
+        };
+        let Some(Value::Map(statement)) = properties.get("statement") else {
+            panic!("statement is a property");
+        };
+        assert_eq!(
+            statement.get("description"),
+            Some(&Value::Text("The statement text.".to_string()))
+        );
+        let Some(Value::Map(kind)) = properties.get("kind") else {
+            panic!("kind is a property");
+        };
+        assert_eq!(
+            kind.get("description"),
+            Some(&Value::Text("The kind of requirement.".to_string()))
+        );
+        assert_eq!(kind.get("deprecated"), Some(&Value::Boolean(true)));
+
+        let enumeration =
+            crate::eval::evaluate_expression(&document, "model.describe(\"m.obligation\")")
+                .expect("model.describe evaluates the enum");
+        let Value::Map(enumeration) = enumeration else {
+            panic!("an enum description is a map");
+        };
+        assert_eq!(enumeration.get("enum"), Some(&Value::Boolean(true)));
+        assert_eq!(
+            enumeration.get("description"),
+            Some(&Value::Text("How a requirement binds.".to_string()))
+        );
+        assert_eq!(
+            enumeration.get("values"),
+            Some(&Value::List(vec![
+                Value::Text("normative".to_string()),
+                Value::Text("informative".to_string()),
+            ]))
+        );
+        let Some(Value::Map(value_details)) = enumeration.get("value-details") else {
+            panic!("the enum carries value details");
+        };
+        let Some(Value::Map(informative)) = value_details.get("informative") else {
+            panic!("informative carries documentation");
+        };
+        assert_eq!(
+            informative.get("description"),
+            Some(&Value::Text("Optional.".to_string()))
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
