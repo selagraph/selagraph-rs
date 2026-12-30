@@ -51,7 +51,7 @@
 //!   carries a fixed creation date (`D:19700101000000Z`) and no generated
 //!   identifiers, so two runs produce byte-identical bytes.
 
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{Diagnostic, Document, Node, Span, Value};
 
 use super::numbering;
 use super::{
@@ -587,7 +587,7 @@ fn parse_font_size(text: &str) -> Option<f64> {
     }
 }
 
-fn unresolved_font_diagnostic(family: &str) -> Diagnostic {
+fn unresolved_font_diagnostic(family: &str, span: Option<Span>) -> Diagnostic {
     Diagnostic {
         code: "SG-IO-004".to_string(),
         path: "document.output.pdf".to_string(),
@@ -596,6 +596,7 @@ fn unresolved_font_diagnostic(family: &str) -> Diagnostic {
         message: format!(
             "the font family `{family}` does not resolve; the font model resolves Helvetica, Times and Courier"
         ),
+        span,
     }
 }
 
@@ -605,9 +606,10 @@ pub(crate) fn validate_fonts(document: &Document, diagnostics: &mut Vec<Diagnost
     let entries = output_entries(&document.root);
     let mut families = Vec::new();
     collect_font_families(&entries, &mut families);
+    let span = document.root.slot_span("output");
     for family in families {
         if resolve_family(&family).is_none() {
-            diagnostics.push(unresolved_font_diagnostic(&family));
+            diagnostics.push(unresolved_font_diagnostic(&family, span));
         }
     }
 }
