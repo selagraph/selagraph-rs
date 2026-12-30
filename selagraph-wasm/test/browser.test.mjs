@@ -19,7 +19,7 @@ const MODEL =
   'models M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n' +
   '    attribute note, String { default: "none" }\n  }\n}\n';
 const MODEL_SOURCE =
-  'use m from "models/m.lml"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n';
+  'use m from "models/m.selm"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n';
 
 test("version is the workspace version", () => {
   assert.equal(engine.version(), workspaceVersion());
@@ -144,7 +144,7 @@ test("a document without model declarations has an empty matrix", () => {
 });
 
 test("installFiles lets model imports resolve; matrix, describe and materialize run", () => {
-  const installed = engine.installFiles({ "models/m.lml": MODEL });
+  const installed = engine.installFiles({ "models/m.selm": MODEL });
   assert.deepEqual(installed, { ok: true, files: 1 });
   try {
     const matrix = engine.matrix(MODEL_SOURCE);
