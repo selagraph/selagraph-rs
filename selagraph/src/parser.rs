@@ -1930,7 +1930,9 @@ fn parse_value(raw: &str) -> Value {
         return Value::Text(unescape(&text[1..text.len() - 1]));
     }
     if let Ok(number) = text.parse::<f64>() {
-        return Value::Number(number);
+        if number.is_finite() {
+            return Value::Number(number);
+        }
     }
     Value::Text(text.to_string())
 }
@@ -2261,6 +2263,13 @@ mod tests {
             Some(Value::Node(node)) => *node,
             other => panic!("expected a node, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn non_finite_words_are_text_not_numbers() {
+        assert_eq!(parse_value("nan"), Value::Text("nan".to_string()));
+        assert_eq!(parse_value("inf"), Value::Text("inf".to_string()));
+        assert_eq!(parse_value("42"), Value::Number(42.0));
     }
 
     #[test]

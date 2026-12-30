@@ -53,6 +53,8 @@ pub fn materialize(
     document: &Document,
     format: &str,
 ) -> Result<Vec<Materialized>, Vec<Diagnostic>> {
+    let secured = crate::security::default_view(document)?;
+    let document = &secured;
     let format = model_format(format).ok_or_else(|| vec![unknown_format(format)])?;
     let runtimes = runtimes(document);
     let mut materializer = Materializer {

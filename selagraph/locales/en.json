@@ -43,5 +43,16 @@
   "SG-Diff-001": "{detail}",
   "SG-Diff-002": "a merge conflict is unresolved",
   "SG-Diff-003": "{detail}",
-  "SG-Diff-004": "{detail}"
+  "SG-Diff-004": "{detail}",
+  "SG-Type-009": "a node declares a classification lower than its parent's effective classification",
+  "SG-Security-001": "a key is used before it is declared",
+  "SG-Security-002": "{detail}",
+  "SG-Security-003": "{detail}",
+  "SG-Security-004": "a timed declassification is applied before its time",
+  "SG-Security-005": "{detail}",
+  "SG-Security-006": "the holder lacks a capability the view or a policy rule requires",
+  "SG-Security-007": "{detail}",
+  "SG-Security-009": "{detail}",
+  "SG-Security-010": "cryptographic protection is not available in this build",
+  "SG-Security-011": "{detail}"
 }

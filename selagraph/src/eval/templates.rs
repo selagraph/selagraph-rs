@@ -569,7 +569,9 @@ fn evaluate_default(text: &str, context: &Context<'_>) -> Value {
         _ => {}
     }
     if let Ok(number) = trimmed.parse::<f64>() {
-        return Value::Number(number);
+        if number.is_finite() {
+            return Value::Number(number);
+        }
     }
     match expr::parse(trimmed) {
         Ok(expression) => expression

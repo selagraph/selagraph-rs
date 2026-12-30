@@ -86,6 +86,7 @@ pub mod parser;
 pub mod projections;
 pub mod registry;
 pub mod schema;
+pub mod security;
 pub mod vfs;
 
 pub use canonical::canonical;

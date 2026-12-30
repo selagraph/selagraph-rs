@@ -1,4 +1,10 @@
 # Attach the selagraph CLI binaries to the selagraph-cli GitHub release.
+#
+# Each target builds with the enprot native C stack: static Botan 3 and
+# librnp on Unix (librnp built from source through rnp-src), the static MSVC
+# stack on Windows (Botan, json-c, zlib, bzip2, librnp). The musl target
+# cross-compiles with zig (cargo-zigbuild + zig cc/c++ targeting musl) and
+# links the same static stack, so all six assets are self-contained.
 name: Release Binaries
 
 on:
@@ -31,21 +37,31 @@ jobs:
             os: ubuntu-24.04-arm
           - target: x86_64-apple-darwin
             os: macos-15-intel
-          # Cross-compiled from the Intel runner: an Apple-to-Apple build
-          # needs no cross, and macOS arm64 hosted runners queue for hours.
+          # Run natively on the arm64 runner (macos-latest) with the macOS
+          # native stack; the C dependencies (Botan, librnp) are not
+          # cross-compiled from the Intel runner.
           - target: aarch64-apple-darwin
-            os: macos-15-intel
+            os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Setup enprot native stack
+        uses: ./.github/actions/setup-enprot-stack
+        with:
+          musl: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
       - name: Build and upload
         uses: taiki-e/upload-rust-binary-action@v1
         with:
           bin: selagraph
           package: selagraph-cli
           target: ${{ matrix.target }}
+          build-tool: ${{ matrix.target == 'x86_64-unknown-linux-musl' && 'cargo-zigbuild' || 'cargo' }}
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || '' }}
           token: ${{ secrets.GITHUB_TOKEN }}

@@ -33,6 +33,9 @@ use crate::lml::{SlotSchema, Vocabulary};
 pub fn check(document: &Document) -> Vec<Diagnostic> {
     let mut checker = Checker::new(document);
     checker.run();
+    checker
+        .diagnostics
+        .extend(crate::security::classify(document).diagnostics);
     checker.diagnostics
 }
 
