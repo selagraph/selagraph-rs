@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The protection pipeline delegating cryptography to enprot ([#113](https://github.com/selagraph/selagraph-rs/pull/113))
+
+### Fixed
+
+- Parse the Selagraph model-file extension in its own module ([#114](https://github.com/selagraph/selagraph-rs/pull/114))
+
+### Added
+
 - Incremental and streaming evaluation
 - Run the suite by R8 conformance class
 - Add the diff, merge and review verbs ([#103](https://github.com/selagraph/selagraph-rs/pull/103))
