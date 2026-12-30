@@ -1,0 +1,88 @@
+= Sample standard
+:docnumber: 123
+:edition: 1
+:language: en
+:status: working-draft
+
+.Foreword
+This document is the sample foreword.
+
+== Introduction
+
+This guide introduces the sample document.
+
+== Scope
+
+This document specifies minimum requirements for a sample and refers to
+<<table1>> and <<iso712>>.
+
+NOTE: The sample is drawn from the consignment.
+
+[[clause4]]
+== Specifications
+
+Kernels shall be sound, clean and free from foreign odours. See
+footnote:[The sample is drawn from the consignment.] and link:https://www.iso.org[ISO].
+
+=== Physical characteristics
+
+The mass fraction of moisture, determined in accordance with <<iso712>>, shall
+not be greater than 15 %.
+
+The defect tolerance is given in <<table1>>.
+
+[[table1]]
+.Maximum permissible mass fraction of defects
+[cols="1,2",options="header"]
+|===
+| Defect | Maximum permissible
+| Extraneous matter | 1,0
+| Paddy | 2,5
+|===
+
+.Sample code
+[source,ruby]
+----
+puts "Hello, world."
+----
+
+.Example of a typed block
+[example]
+====
+A formula is written in the asciimath surface:
+
+[source,text]
+----
+t_90 = (0.5 (x - mu)^2) / sigma
+----
+====
+
+[NOTE]
+====
+Only full red husked rice is considered.
+====
+
+[quote, ISO, #iso7301, section 1]
+____
+This International Standard gives the minimum specifications for rice.
+____
+
+[source,text]
+----
+The moisture{ type: footnote | determined as in ISO 712 } is measured.
+----
+
+[quote, ISO, "ISO 7301"]
+____
+A quoted statement.
+____
+
+== Normative references
+
+[bibliography]
+* [[[iso712,ISO 712]]] Cereals and cereal products — Determination of moisture content
+* [[[iso7301,ISO 7301]]] Rice — Specification
+
+== Bibliography
+
+* [[[ref1,ISO 7301]]] Rice — Specification

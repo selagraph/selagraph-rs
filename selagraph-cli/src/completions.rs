@@ -93,6 +93,28 @@ const VERBS: &[Verb] = &[
         ],
     },
     Verb {
+        name: "convert",
+        description: "convert between surfaces",
+        flags: &[
+            Flag {
+                name: "--from",
+                description: "source surface",
+            },
+            Flag {
+                name: "--to",
+                description: "target surface",
+            },
+            Flag {
+                name: "--out",
+                description: "output file",
+            },
+            Flag {
+                name: "--round-trip",
+                description: "read the projection back and report graph differences",
+            },
+        ],
+    },
+    Verb {
         name: "matrix",
         description: "print the projection matrix of the loaded models",
         flags: &[],

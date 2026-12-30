@@ -1,14 +1,14 @@
 //! The `selagraph` command line.
 //!
 //! The verbs are the toolchain of Selagraph G5, *The toolchain*: `parse`,
-//! `check`, `fmt`, `evaluate`, `materialize`, `project`, `render`, `matrix`,
-//! `round-trip`, `lock`, `test` and `lsp`, and the authoring and integration
+//! `check`, `fmt`, `evaluate`, `materialize`, `project`, `render`, `convert`,
+//! `matrix`, `round-trip`, `lock`, `test` and `lsp`, and the authoring and integration
 //! verbs `new`, `repl`, `explain`, `mcp`, `completions` and `help`. Each reads
 //! the
 //! same sealed grammar artifact and the same model registry as every other
 //! runtime of the engine — the engine is written once in Rust and the command
 //! line is one more consumer of it. `test` runs the conformance suite of
-//! Selagraph R8; `check`, `fmt`, `evaluate`, `materialize` and `render` are
+//! Selagraph R8; `check`, `fmt`, `evaluate`, `materialize`, `render` and `convert` are
 //! the document verbs; `lock` resolves model imports and writes the lockfile;
 //! `lsp` is the language server over stdin and stdout; `mcp` is the Model
 //! Context Protocol server; `repl` evaluates expressions interactively;
@@ -46,6 +46,7 @@ pub(crate) const VERBS: &[&str] = &[
     "materialize",
     "project",
     "render",
+    "convert",
     "matrix",
     "round-trip",
     "lock",
@@ -88,6 +89,7 @@ fn main() -> ExitCode {
         Some("materialize") => run_materialize(&args[1..]),
         Some("project") => run_project(&args[1..]),
         Some("render") => run_render(&args[1..]),
+        Some("convert") => run_convert(&args[1..]),
         Some("matrix") => run_matrix(&args[1..]),
         Some("round-trip") => run_round_trip(&args[1..]),
         Some("lock") => run_lock(&args[1..]),
@@ -855,6 +857,179 @@ fn render_one(
     }
 }
 
+/// Convert a document between surfaces (Selagraph Extension 2, *Document
+/// surfaces*):
+/// `selagraph convert <file> --from <surface> [--to <surface>] [--out <file>] [--round-trip]`.
+///
+/// `--from asciidoc|markdown|pandoc-json` imports the surface into a
+/// Selagraph document (the default `--to sel`): its sections and blocks are
+/// typed with the ISO document model where the mappings fit. `--from sel
+/// --to asciidoc|markdown` projects the model graph back to the surface. The
+/// converted text goes to standard output, or to `--out`; the loss report of
+/// the conversion prints on standard error as `loss: <path>: <reason>`.
+/// With `--round-trip` (with `--from sel`), the projected text is read back
+/// and the graphs compared: every difference prints as `difference: <path>`.
+fn run_convert(args: &[String]) -> ExitCode {
+    const USAGE: &str =
+        "selagraph convert <file> --from <surface> [--to <surface>] [--out <file>] [--round-trip]";
+    let mut file: Option<String> = None;
+    let mut from: Option<String> = None;
+    let mut to: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut check_round_trip = false;
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--from" || argument == "-f" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            from = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--from=") {
+            from = Some(value.to_string());
+            index += 1;
+        } else if argument == "--to" || argument == "-t" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            to = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--to=") {
+            to = Some(value.to_string());
+            index += 1;
+        } else if argument == "--out" || argument == "-o" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            out = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--out=") {
+            out = Some(value.to_string());
+            index += 1;
+        } else if argument == "--round-trip" {
+            check_round_trip = true;
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else if file.is_none() {
+            file = Some(argument.to_string());
+            index += 1;
+        } else {
+            return usage(USAGE);
+        }
+    }
+    let (Some(file), Some(from_name)) = (file, from) else {
+        return usage(USAGE);
+    };
+    let Some(from_surface) = selagraph::interop::Surface::parse_name(&from_name) else {
+        eprintln!(
+            "selagraph convert: unknown surface `{from_name}` (expected sel, asciidoc, markdown or pandoc-json)"
+        );
+        return ExitCode::from(1);
+    };
+    let to_surface = match &to {
+        Some(name) => match selagraph::interop::Surface::parse_name(name) {
+            Some(surface) => surface,
+            None => {
+                eprintln!(
+                    "selagraph convert: unknown surface `{name}` (expected sel, asciidoc, markdown or pandoc-json)"
+                );
+                return ExitCode::from(1);
+            }
+        },
+        None => selagraph::interop::Surface::Sel,
+    };
+    let path = Path::new(&file);
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let base = path.parent();
+    if check_round_trip {
+        if from_surface != selagraph::interop::Surface::Sel
+            || !matches!(
+                to_surface,
+                selagraph::interop::Surface::AsciiDoc | selagraph::interop::Surface::Markdown
+            )
+        {
+            return usage(USAGE);
+        }
+        let (document, diagnostics) = match selagraph::interop::read_sel(&source, base) {
+            Ok(read) => read,
+            Err(diagnostics) => {
+                print_errors(path, &diagnostics);
+                return ExitCode::from(1);
+            }
+        };
+        for diagnostic in &diagnostics {
+            eprintln!("{}", format_diagnostic(path, diagnostic));
+        }
+        match selagraph::interop::round_trip(&document, to_surface) {
+            Ok(report) => {
+                for loss in &report.losses {
+                    eprintln!("loss: {}: {}", loss.path, loss.reason);
+                }
+                for difference in &report.differences {
+                    eprintln!("difference: {difference}");
+                }
+                eprintln!("class: {}", report.class.name());
+                return write_converted(&report.text, out.as_deref());
+            }
+            Err(diagnostics) => {
+                print_errors(path, &diagnostics);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    match selagraph::interop::convert_with_base(&source, from_surface, to_surface, base) {
+        Ok(output) => {
+            for diagnostic in &output.diagnostics {
+                eprintln!("{}", format_diagnostic(path, diagnostic));
+            }
+            for loss in &output.losses {
+                eprintln!("loss: {}: {}", loss.path, loss.reason);
+            }
+            write_converted(&output.text, out.as_deref())
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Write converted text to `out`, or to standard output.
+fn write_converted(text: &str, out: Option<&str>) -> ExitCode {
+    match out {
+        Some(out) => match fs::write(out, text) {
+            Ok(()) => {
+                println!("{out}");
+                ExitCode::from(0)
+            }
+            Err(error) => {
+                eprintln!("{out}: {error}");
+                ExitCode::from(1)
+            }
+        },
+        None => {
+            let mut stdout = std::io::stdout();
+            if let Err(error) = stdout.write_all(text.as_bytes()) {
+                eprintln!("selagraph convert: {error}");
+                return ExitCode::from(1);
+            }
+            if !text.ends_with('\n') {
+                let _ = stdout.write_all(b"\n");
+            }
+            let _ = stdout.flush();
+            ExitCode::from(0)
+        }
+    }
+}
+
 /// Print the projection matrix of a document (Selagraph R4, *The projection
 /// matrix*): `selagraph matrix <file>`.
 ///
@@ -1262,6 +1437,25 @@ Print the projection matrix declared by the models the document loads, as a
 JSON array of {type, model, projection, target} objects.
 "
         }
+        "convert" => {
+            "\
+selagraph convert <file> --from <surface> [--to <surface>] [--out <file>] [--round-trip]
+
+Convert a document between surfaces (Extension 2). Importing
+(--from asciidoc|markdown|pandoc-json, --to sel by default) produces a
+Selagraph document typed with the ISO document model where the mappings fit;
+projecting (--from sel --to asciidoc|markdown) projects the model graph back
+to the surface. The converted text goes to standard output, or to --out; the
+loss report of the conversion prints on standard error as
+`loss: <path>: <reason>`.
+
+  --from, -f <surface>  sel, asciidoc (adoc), markdown (md) or pandoc-json
+  --to, -t <surface>    the target surface; defaults to sel
+  --out, -o <file>      write the converted text to <file>
+  --round-trip          with --from sel: read the projected text back and
+                        print every graph difference as `difference: <path>`
+"
+        }
         "round-trip" => {
             "\
 selagraph round-trip <file>
@@ -1390,6 +1584,7 @@ fn print_help() {
     println!(
         "  render <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight]  render a document to a target"
     );
+    println!("  convert <file> --from <surface> [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, pandoc-json)");
     println!("  matrix <file>                print the projection matrix from the loaded models");
     println!(
         "  round-trip <file>            format, reparse and report every difference of the graphs"

@@ -1938,3 +1938,223 @@ fn completions_and_help_print_scripts_and_usage_pages() {
     let unknown_verb = run(&["help", "nope"]);
     assert_eq!(unknown_verb.status.code(), Some(2));
 }
+
+#[test]
+fn convert_imports_asciidoc_to_a_model_fill_in_that_checks() {
+    let document = TempDocument::new(
+        "structure",
+        "\
+= Sample standard
+:docnumber: 123
+:language: en
+
+== Scope
+
+This document specifies requirements for ricefootnote:[A note.].
+
+The defect tolerance is given in <<table1>>.
+
+[[table1]]
+.Maximum permissible defects
+[cols=\"1,2\",options=\"header\"]
+|===
+| Defect | Maximum
+| Paddy | 2,5
+|===
+
+[source,ruby]
+----
+puts \"Hello, world.\"
+----
+",
+    );
+    let output = run(&[
+        "convert",
+        document.path.to_str().unwrap(),
+        "--from",
+        "asciidoc",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("type: iso-standard.document"), "{text}");
+    assert!(text.contains("type: iso-standard.section.scope"), "{text}");
+    assert!(text.contains("title-from: iso-standard.scope"), "{text}");
+    assert!(text.contains("type: table"), "{text}");
+    assert!(text.contains("id: table1"), "{text}");
+    assert!(text.contains("type: footnote | A note."), "{text}");
+    assert!(
+        text.contains("```ruby") || text.contains("surface: ruby"),
+        "{text}"
+    );
+    assert!(stderr(&output).is_empty(), "{}", stderr(&output));
+
+    let converted = TempDocument::new("converted", &text);
+    let check = run(&["check", converted.path.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(0), "{}", stdout(&check));
+}
+
+#[test]
+fn convert_projects_sel_to_markdown_and_back() {
+    let document = TempDocument::new(
+        "roundtrip",
+        "~~ Scope
+type: iso-standard.section.scope
+id: scope
+
+See { xref(#scope) } and { type: footnote | A note. }.
+",
+    );
+    let to_markdown = run(&[
+        "convert",
+        document.path.to_str().unwrap(),
+        "--from",
+        "sel",
+        "--to",
+        "markdown",
+    ]);
+    assert_eq!(
+        to_markdown.status.code(),
+        Some(0),
+        "{}",
+        stderr(&to_markdown)
+    );
+    let markdown = stdout(&to_markdown);
+    assert!(markdown.contains("## Scope {#scope}"), "{markdown}");
+    assert!(markdown.contains("[#scope](#scope)"), "{markdown}");
+    assert!(markdown.contains("[^fn-"), "{markdown}");
+    let back_document = TempDocument::new("back", &markdown);
+    let to_sel = run(&[
+        "convert",
+        back_document.path.to_str().unwrap(),
+        "--from",
+        "markdown",
+    ]);
+    assert_eq!(to_sel.status.code(), Some(0), "{}", stderr(&to_sel));
+    let sel = stdout(&to_sel);
+    assert!(sel.contains("type: iso-standard.section.scope"), "{sel}");
+    assert!(sel.contains("id: scope"), "{sel}");
+    assert!(sel.contains("{ xref(#scope) }"), "{sel}");
+    assert!(sel.contains("{ type: footnote | A note. }"), "{sel}");
+
+    let checked = TempDocument::new("checked", &sel);
+    let check = run(&["check", checked.path.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(0), "{}", stdout(&check));
+}
+
+#[test]
+fn convert_reports_round_trip_differences_and_losses() {
+    let document = TempDocument::new(
+        "lossy",
+        "~~ Scope
+type: iso-standard.section.scope
+id: scope
+
+{
+type: relaton.bibliographic-item
+id: iso712
+title: ISO 712
+}
+",
+    );
+    let output = run(&[
+        "convert",
+        document.path.to_str().unwrap(),
+        "--from",
+        "sel",
+        "--to",
+        "markdown",
+        "--round-trip",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let errors = stderr(&output);
+    assert!(errors.contains("loss: "), "{errors}");
+    assert!(errors.contains("difference: "), "{errors}");
+    assert!(errors.contains("class: lossy"), "{errors}");
+    assert!(
+        errors.contains("bibliographic item"),
+        "the difference is named: {errors}"
+    );
+}
+
+#[test]
+fn convert_prints_and_writes_the_converted_text() {
+    let input = TempDocument::new(
+        "pandoc",
+        "{\"pandoc-api-version\":[1,23],\"meta\":{},\"blocks\":[{\"t\":\"Header\",\"c\":[2,[{\"t\":\"Str\",\"c\":\"Scope\"}],[\"\",[],[]]]}]}",
+    );
+    let output = run(&[
+        "convert",
+        input.path.to_str().unwrap(),
+        "--from",
+        "pandoc-json",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("type: iso-standard.section.scope"), "{text}");
+
+    let out_path = input.directory.join("converted.sel");
+    let with_out = run(&[
+        "convert",
+        input.path.to_str().unwrap(),
+        "--from=pandoc-json",
+        &format!("--out={}", out_path.display()),
+    ]);
+    assert_eq!(with_out.status.code(), Some(0), "{}", stderr(&with_out));
+    assert!(stdout(&with_out).contains("converted.sel"));
+    let written = fs::read_to_string(&out_path).expect("the converted file writes");
+    assert_eq!(written, text);
+}
+
+#[test]
+fn convert_reports_an_unknown_surface() {
+    let document = TempDocument::new("unknown", "~~ Scope\n");
+    let output = run(&["convert", document.path.to_str().unwrap(), "--from", "rst"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("unknown surface `rst`"),
+        "{}",
+        stderr(&output)
+    );
+
+    let help = run(&["help", "convert"]);
+    assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
+    assert!(
+        stdout(&help).contains("selagraph convert"),
+        "{}",
+        stdout(&help)
+    );
+}
+
+#[test]
+fn convert_projects_sel_to_asciidoc() {
+    let document = TempDocument::new(
+        "to-asciidoc",
+        "~~ Scope
+type: iso-standard.section.scope
+id: scope
+
+A paragraph with { xref(#scope) }.
+
+{
+type: code
+surface: ruby
+
+puts 1
+}
+",
+    );
+    let output = run(&[
+        "convert",
+        document.path.to_str().unwrap(),
+        "--from",
+        "sel",
+        "--to",
+        "asciidoc",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("[[scope]]\n== Scope"), "{text}");
+    assert!(text.contains("<<scope>>"), "{text}");
+    assert!(text.contains("[source,ruby]"), "{text}");
+    assert!(text.contains("puts 1"), "{text}");
+}
