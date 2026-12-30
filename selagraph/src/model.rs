@@ -36,16 +36,19 @@
 //! [`ConfigDecl`], [`MetaDecl`], [`ShorthandDecl`], [`RegionDecl`],
 //! [`AnnotationDecl`] and [`DocCommentDecl`]).
 //!
-//! The engine applies the projection declarations (`profile` →
-//! `projection <name> { target: "…" }`, the projection matrix of R4), the
-//! region titles and the class title regions
-//! (`content: { title: region(<name>) }`) today. The role, content model
-//! (`requires`, `allows`), functions, templates, views, assertions, surfaces,
-//! configuration, metadata and shorthand declarations are parsed, validated
-//! and retained in the AST (and carried on [`crate::lml::ModuleSchema`]), but
-//! are not yet applied by the
-//! evaluator, validator or projector: this is a documented limitation, not a
-//! silent drop. Unknown members of a `profile` block or profile class block
+//! The engine applies every document-profile declaration: the projection
+//! declarations (`profile` → `projection <name> { target: "…" }`, the
+//! projection matrix of R4), the region titles and the class title regions
+//! (`content: { title: region(<name>) }`) to title delegation, the class role
+//! (`SG-Type-008`), the content model `requires`/`allows` (`SG-Type-007`,
+//! `SG-Type-006`), the pure model functions in the expression language
+//! (`SG-Type-011`, `SG-Unresolved-010`), the templates and views in the
+//! template registry and default projection, the assertions in evaluation
+//! (`SG-Eval-002`), the surface declarations on typed nodes
+//! (`SG-Unresolved-008`), the configuration options and defaults
+//! (`SG-Unresolved-012`), the metadata vocabulary on metadata nodes
+//! (`SG-Unresolved-002`, `SG-Type-001`) and the shorthands in inline
+//! extraction. Unknown members of a `profile` block or profile class block
 //! are `SG-Model-005`; malformed extension declarations are `SG-Model-004`.
 
 use std::collections::BTreeMap;
@@ -235,13 +238,15 @@ pub struct ProfileClassDecl {
     pub documentation: Documentation,
 }
 
-/// A typed parameter of a model function declaration.
+/// A typed parameter of a model function or template declaration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionParam {
     /// The parameter name.
     pub name: String,
     /// The parameter type, where declared.
     pub type_name: Option<String>,
+    /// The default value text, where declared after `=`.
+    pub default: Option<String>,
     /// The span of the parameter.
     pub span: Span,
 }
@@ -2682,6 +2687,7 @@ impl<'a> Parser<'a> {
                     let param_token = self.tokens[index].clone();
                     index += 1;
                     let mut type_name = None;
+                    let mut default = None;
                     let mut end_byte = param_token.span.end;
                     if matches!(
                         self.tokens.get(index).map(|token| &token.kind),
@@ -2689,6 +2695,7 @@ impl<'a> Parser<'a> {
                     ) {
                         index += 1;
                         let type_start = index;
+                        let mut equals_index = None;
                         while index < end
                             && !matches!(
                                 self.tokens[index].kind,
@@ -2698,10 +2705,16 @@ impl<'a> Parser<'a> {
                                     | TokenKind::LBrace
                             )
                         {
+                            if matches!(self.tokens[index].kind, TokenKind::Equals)
+                                && equals_index.is_none()
+                            {
+                                equals_index = Some(index);
+                            }
                             index += 1;
                         }
-                        if index > type_start {
-                            let last_span = self.tokens[index - 1].span;
+                        let type_end = equals_index.unwrap_or(index);
+                        if type_end > type_start {
+                            let last_span = self.tokens[type_end - 1].span;
                             let raw = self.source
                                 [self.tokens[type_start].span.start..last_span.end]
                                 .trim()
@@ -2716,7 +2729,6 @@ impl<'a> Parser<'a> {
                             } else {
                                 type_name = Some(raw);
                             }
-                            end_byte = last_span.end;
                         } else {
                             self.malformed(
                                 param_token.span,
@@ -2725,10 +2737,32 @@ impl<'a> Parser<'a> {
                                 ),
                             );
                         }
+                        if let Some(equals) = equals_index {
+                            if index > equals + 1 {
+                                let last_span = self.tokens[index - 1].span;
+                                default = Some(
+                                    self.source[self.tokens[equals + 1].span.start..last_span.end]
+                                        .trim()
+                                        .to_string(),
+                                );
+                            } else {
+                                self.malformed(
+                                    self.tokens[equals].span,
+                                    format!(
+                                        "parameter `{param_name}` of {noun} `{name}` declares no default value"
+                                    ),
+                                );
+                            }
+                        }
+                        if index > type_start {
+                            let last_span = self.tokens[index - 1].span;
+                            end_byte = last_span.end;
+                        }
                     }
                     params.push(FunctionParam {
                         name: param_name,
                         type_name,
+                        default,
                         span: Span::new(
                             param_token.span.start,
                             end_byte,
@@ -3236,6 +3270,18 @@ impl<'a> Parser<'a> {
                 ),
             });
             inner = value_end;
+        }
+        if !members.iter().any(|member| member.name == "parse") {
+            self.malformed(
+                keyword_span,
+                format!("surface `{name}` declares no `parse` operation"),
+            );
+        }
+        if !members.iter().any(|member| member.name == "render") {
+            self.malformed(
+                keyword_span,
+                format!("surface `{name}` declares no `render` operation"),
+            );
         }
         (
             Some(SurfaceDecl {

@@ -80,9 +80,12 @@ pub struct Templates {
 }
 
 impl Templates {
-    /// Read the `template` and `view` declarations of a document.
+    /// Read the `template` and `view` declarations of a document and of its
+    /// loaded model profiles. A document-local declaration overrides a model
+    /// declaration of the same name or type.
     pub fn from_document(document: &Document) -> Self {
         let mut templates = Templates::default();
+        collect_model_declarations(document, &mut templates);
         collect_declarations(&document.root, &mut templates);
         templates
     }
@@ -96,6 +99,73 @@ impl Templates {
     pub fn view(&self, type_value: &str) -> Option<&View> {
         self.views.get(type_value)
     }
+}
+
+fn collect_model_declarations(document: &Document, out: &mut Templates) {
+    let vocabulary = &document.vocabulary;
+    for module in vocabulary.modules.values() {
+        for profile in &module.profiles {
+            for declaration in &profile.templates {
+                if let Some(template) = template_from_decl(vocabulary, &module.name, declaration) {
+                    out.templates
+                        .entry(template.name.clone())
+                        .or_insert(template);
+                }
+            }
+            for view in &profile.views {
+                let type_value = vocabulary.qualify_type_name(&module.name, &view.type_value);
+                out.views.entry(type_value.clone()).or_insert(View {
+                    type_value,
+                    show: view.show.clone(),
+                });
+            }
+        }
+    }
+}
+
+/// Build the template registry entry for a template a model profile declares,
+/// qualifying its parameter and result types in the declaring module and
+/// reading its body through the document template parser.
+fn template_from_decl(
+    vocabulary: &crate::lml::Vocabulary,
+    module: &str,
+    declaration: &crate::lml::TemplateDecl,
+) -> Option<Template> {
+    let parameters: Vec<String> = declaration
+        .params
+        .iter()
+        .map(|parameter| {
+            let mut text = parameter.name.clone();
+            if let Some(type_name) = &parameter.type_name {
+                text.push_str(&format!(
+                    ": {}",
+                    vocabulary.qualify_type_name(module, type_name)
+                ));
+            }
+            if let Some(default) = &parameter.default {
+                text.push_str(&format!(" = {default}"));
+            }
+            text
+        })
+        .collect();
+    let returns = declaration
+        .returns
+        .as_deref()
+        .map(|name| vocabulary.qualify_type_name(module, name))
+        .unwrap_or_else(|| "node".to_string());
+    let head = format!(
+        "template {}({}) -> {}",
+        declaration.name,
+        parameters.join(", "),
+        returns
+    );
+    let mut declaration_node =
+        crate::parser::parse_model_template_declaration(&head, &declaration.body)?;
+    declaration_node.span = None;
+    declaration_node.type_span = None;
+    declaration_node.slot_spans.clear();
+    declaration_node.content_spans.clear();
+    template_from_node(&declaration_node)
 }
 
 fn collect_declarations(node: &Node, out: &mut Templates) {
@@ -645,6 +715,7 @@ fn check_value_type(
             "number" | "integer" | "int" | "float" | "Number" | "Integer" => {
                 matches!(value, Value::Number(_))
             }
+            "quantity" | "Quantity" => matches!(value, Value::Quantity(_)),
             "boolean" | "bool" | "Boolean" => matches!(value, Value::Boolean(_)),
             "nil" | "null" => matches!(value, Value::Nil),
             "content" | "any" | "value" => true,

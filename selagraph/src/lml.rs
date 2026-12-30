@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Value};
+use crate::core::{child_path, node_path, Diagnostic, Document, Node, Value};
 use crate::modules::Region;
 
 pub use crate::model::{
@@ -90,9 +90,13 @@ pub struct ModuleSchema {
     /// (Extension 3, *Declaring a projection* — the projection matrix is
     /// generated from them, R4), profile classes, functions, templates, views,
     /// assertions, surfaces, configuration, metadata and shorthands (Extension
-    /// 1, *The document profile*). The engine applies the projections, the
-    /// region titles and the class title regions; the other constructs are
-    /// parsed and retained but not applied yet (see [`crate::model`]).
+    /// 1, *The document profile*). The engine applies all of them: projections
+    /// to the matrix, region titles and class title regions to title
+    /// delegation, role and content model checks, model functions in the
+    /// expression language, templates and views in the template registry and
+    /// default projection, assertions at evaluation, surfaces on typed nodes,
+    /// configuration options and defaults, the metadata vocabulary and inline
+    /// shorthands.
     pub profiles: Vec<ProfileDecl>,
     /// The regions the model declares: a localized title a heading or class
     /// delegates to (Extension 1, *Region*), by region name.
@@ -100,6 +104,22 @@ pub struct ModuleSchema {
     /// The region each document-profile class binds its title to, by class
     /// path (`limit` → `rice.limit.title`).
     pub class_title_regions: BTreeMap<String, String>,
+}
+
+/// A function a loaded model declares in its document profile, with the
+/// parameter and result types qualified in their module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSchema {
+    /// The module that declares the function.
+    pub module: String,
+    /// The function name as declared (`rice.fn.percent`).
+    pub name: String,
+    /// The parameters in declaration order, with their qualified types.
+    pub parameters: Vec<(String, Option<String>)>,
+    /// The qualified result type, where declared.
+    pub returns: Option<String>,
+    /// The body expression text between the braces.
+    pub body: String,
 }
 
 /// A namespace a model declares: its name, its prefix and its base IRI
@@ -271,7 +291,216 @@ impl Vocabulary {
     pub fn class_title_region(&self, type_value: &str) -> Option<String> {
         let (module_name, class_path) = type_value.split_once('.')?;
         let module = self.modules.get(module_name)?;
-        module.class_title_regions.get(class_path).cloned()
+        module
+            .class_title_regions
+            .get(class_path)
+            .cloned()
+            .or_else(|| {
+                self.class_content_model(type_value)
+                    .and_then(|content| content.title)
+                    .map(|title| title.region)
+            })
+    }
+
+    /// The type name `name` qualified in `module` where it names a class of
+    /// the module: `Sample` in module `rice` becomes `rice.sample`; a scalar
+    /// type name, a collection form and a name already qualified are kept.
+    pub fn qualify_type_name(&self, module: &str, name: &str) -> String {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+        {
+            return format!("[{}]", self.qualify_type_name(module, inner));
+        }
+        if let Some(inner) = trimmed.strip_suffix("[]") {
+            return format!("{}[]", self.qualify_type_name(module, inner));
+        }
+        if trimmed.contains('.') || is_scalar_type_name(trimmed) {
+            return trimmed.to_string();
+        }
+        if let Some(schema) = self.modules.get(module) {
+            if let Some(path) = schema.class_path_for(trimmed) {
+                return format!("{module}.{path}");
+            }
+        }
+        trimmed.to_string()
+    }
+
+    /// The role a profile class declares for the type value, following the
+    /// profile class `parent` chain and the model superclass chain.
+    pub fn class_role(&self, type_value: &str) -> Option<String> {
+        let (module_name, class_path) = type_value.split_once('.')?;
+        if let Some(role) = profile_role_in_chain(self, module_name, class_path) {
+            return Some(role);
+        }
+        for ancestor in self.superclasses(type_value) {
+            if let Some((module, path)) = ancestor.split_once('.') {
+                if let Some(role) = profile_role_in_chain(self, module, path) {
+                    return Some(role);
+                }
+            }
+        }
+        None
+    }
+
+    /// The content model a profile class declares for the type value,
+    /// following the profile class `parent` chain and the model superclass
+    /// chain.
+    pub fn class_content_model(&self, type_value: &str) -> Option<ContentModelDecl> {
+        let (module_name, class_path) = type_value.split_once('.')?;
+        if let Some(content) = profile_content_in_chain(self, module_name, class_path) {
+            return Some(content);
+        }
+        for ancestor in self.superclasses(type_value) {
+            if let Some((module, path)) = ancestor.split_once('.') {
+                if let Some(content) = profile_content_in_chain(self, module, path) {
+                    return Some(content);
+                }
+            }
+        }
+        None
+    }
+
+    /// The functions the loaded models declare in their document profiles,
+    /// in module and declaration order, with the parameter and result types
+    /// qualified in their module.
+    pub fn functions(&self) -> Vec<FunctionSchema> {
+        let mut out = Vec::new();
+        for module in self.modules.values() {
+            for profile in &module.profiles {
+                for function in &profile.functions {
+                    out.push(FunctionSchema {
+                        module: module.name.clone(),
+                        name: function.name.clone(),
+                        parameters: function
+                            .params
+                            .iter()
+                            .map(|parameter| {
+                                (
+                                    parameter.name.clone(),
+                                    parameter
+                                        .type_name
+                                        .as_deref()
+                                        .map(|name| self.qualify_type_name(&module.name, name)),
+                                )
+                            })
+                            .collect(),
+                        returns: function
+                            .returns
+                            .as_deref()
+                            .map(|name| self.qualify_type_name(&module.name, name)),
+                        body: function.body.clone(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// The function a name declares in a loaded model profile, with its types
+    /// qualified in its module.
+    pub fn function(&self, name: &str) -> Option<FunctionSchema> {
+        self.functions()
+            .into_iter()
+            .find(|function| function.name == name)
+    }
+
+    /// The surface declarations a loaded module declares in its profiles.
+    pub fn module_surfaces(&self, module: &str) -> Vec<&SurfaceDecl> {
+        let Some(schema) = self.modules.get(module) else {
+            return Vec::new();
+        };
+        schema
+            .profiles
+            .iter()
+            .flat_map(|profile| profile.surfaces.iter())
+            .collect()
+    }
+
+    /// The configuration options a module declares in its profiles, with
+    /// their defaults; `None` when no profile of the module declares a
+    /// `config` block.
+    pub fn module_config_declared(&self, module: &str) -> Option<BTreeMap<String, Value>> {
+        let schema = self.modules.get(module)?;
+        let mut declared: Option<BTreeMap<String, Value>> = None;
+        for profile in &schema.profiles {
+            if let Some(config) = &profile.config {
+                let map = declared.get_or_insert_with(BTreeMap::new);
+                for option in &config.options {
+                    let default = option
+                        .default
+                        .as_deref()
+                        .map(parse_config_value)
+                        .unwrap_or(Value::Nil);
+                    map.insert(option.key.clone(), default);
+                }
+            }
+        }
+        declared
+    }
+
+    /// The configuration options the document sets in its module block for
+    /// `module`, flattened by dotted key (`section.refsig: Clause` →
+    /// `section.refsig`).
+    pub fn document_module_config(
+        &self,
+        document: &Document,
+        module: &str,
+    ) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        for value in document
+            .root
+            .slots
+            .values()
+            .chain(document.root.content.iter())
+        {
+            collect_module_config_value(value, module, &mut out);
+        }
+        out
+    }
+
+    /// The effective configuration of `module` for a document: the defaults
+    /// the module declares overlaid with the options the document sets.
+    pub fn resolve_module_config(
+        &self,
+        document: &Document,
+        module: &str,
+    ) -> BTreeMap<String, Value> {
+        let mut out = self.module_config_declared(module).unwrap_or_default();
+        out.extend(self.document_module_config(document, module));
+        out
+    }
+
+    /// The metadata slots a module declares in its profiles; `None` when no
+    /// profile declares a `meta` block.
+    pub fn module_meta_slots(&self, module: &str) -> Option<Vec<MetaSlot>> {
+        let schema = self.modules.get(module)?;
+        let mut slots: Option<Vec<MetaSlot>> = None;
+        for profile in &schema.profiles {
+            if let Some(meta) = &profile.meta {
+                slots
+                    .get_or_insert_with(Vec::new)
+                    .extend(meta.slots.iter().cloned());
+            }
+        }
+        slots
+    }
+
+    /// Every metadata slot the loaded modules declare in their profiles.
+    pub fn all_meta_slots(&self) -> Vec<MetaSlot> {
+        let mut slots = Vec::new();
+        for module in self.modules.values() {
+            for profile in &module.profiles {
+                if let Some(meta) = &profile.meta {
+                    slots.extend(meta.slots.iter().cloned());
+                }
+            }
+        }
+        slots
     }
 
     /// Every type value the vocabulary declares, in module and class order.
@@ -439,6 +668,188 @@ impl ModuleSchema {
             .class_path_for(parent)
             .unwrap_or_else(|| class_path(parent));
         Some(format!("{}.{path}", self.name))
+    }
+}
+
+/// Whether a type name is one of the scalar or built-in type names that are
+/// never qualified in a module.
+fn is_scalar_type_name(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "string"
+            | "str"
+            | "text"
+            | "number"
+            | "integer"
+            | "int"
+            | "float"
+            | "double"
+            | "decimal"
+            | "boolean"
+            | "bool"
+            | "quantity"
+            | "date"
+            | "time"
+            | "datetime"
+            | "date_time"
+            | "nil"
+            | "null"
+            | "content"
+            | "any"
+            | "value"
+            | "map"
+            | "list"
+            | "object"
+    )
+}
+
+/// A profile class block of a module by class path.
+fn profile_class_by_path<'a>(module: &'a ModuleSchema, path: &str) -> Option<&'a ProfileClassDecl> {
+    module
+        .profiles
+        .iter()
+        .flat_map(|profile| profile.classes.iter())
+        .find(|class| class_path(&class.name) == path)
+}
+
+/// The class path of a profile class's `parent` name within its module.
+fn profile_parent_path(module: &ModuleSchema, parent: &str) -> String {
+    let trimmed = parent.trim();
+    if let Some(rest) = trimmed.strip_prefix(&format!("{}.", module.name)) {
+        return class_path(rest);
+    }
+    if let Some(path) = module.class_path_for(trimmed) {
+        return path;
+    }
+    class_path(trimmed)
+}
+
+/// The role a profile class declares for `path` in `module_name`, following
+/// the profile class `parent` chain.
+fn profile_role_in_chain(vocabulary: &Vocabulary, module_name: &str, path: &str) -> Option<String> {
+    let module = vocabulary.modules.get(module_name)?;
+    let mut current = Some(path.to_string());
+    let mut seen = BTreeSet::new();
+    while let Some(path) = current {
+        if !seen.insert(path.clone()) {
+            break;
+        }
+        let Some(class) = profile_class_by_path(module, &path) else {
+            break;
+        };
+        if let Some(role) = &class.role {
+            return Some(role.role.clone());
+        }
+        current = class
+            .parent
+            .as_ref()
+            .map(|parent| profile_parent_path(module, parent));
+    }
+    None
+}
+
+/// The content model a profile class declares for `path` in `module_name`,
+/// following the profile class `parent` chain.
+fn profile_content_in_chain(
+    vocabulary: &Vocabulary,
+    module_name: &str,
+    path: &str,
+) -> Option<ContentModelDecl> {
+    let module = vocabulary.modules.get(module_name)?;
+    let mut current = Some(path.to_string());
+    let mut seen = BTreeSet::new();
+    while let Some(path) = current {
+        if !seen.insert(path.clone()) {
+            break;
+        }
+        let Some(class) = profile_class_by_path(module, &path) else {
+            break;
+        };
+        if let Some(content) = &class.content {
+            return Some(content.clone());
+        }
+        current = class
+            .parent
+            .as_ref()
+            .map(|parent| profile_parent_path(module, parent));
+    }
+    None
+}
+
+/// A configuration default written in a profile `config` block as a value.
+fn parse_config_value(text: &str) -> Value {
+    let trimmed = text.trim();
+    if trimmed == "true" {
+        return Value::Boolean(true);
+    }
+    if trimmed == "false" {
+        return Value::Boolean(false);
+    }
+    if trimmed == "nil" {
+        return Value::Nil;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+    {
+        return Value::Text(inner.to_string());
+    }
+    if let Ok(number) = trimmed.parse::<f64>() {
+        if number.is_finite() {
+            return Value::Number(number);
+        }
+    }
+    Value::Text(trimmed.to_string())
+}
+
+/// Collect the module configuration block of `module` in a document value.
+fn collect_module_config_value(value: &Value, module: &str, out: &mut BTreeMap<String, Value>) {
+    match value {
+        Value::Node(node) => {
+            if node.type_value == module {
+                for (key, value) in &node.slots {
+                    flatten_config_value(key, value, out);
+                }
+                return;
+            }
+            for child in node.slots.values() {
+                collect_module_config_value(child, module, out);
+            }
+            for child in &node.content {
+                collect_module_config_value(child, module, out);
+            }
+        }
+        Value::List(items) => {
+            for item in items {
+                collect_module_config_value(item, module, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_module_config_value(item, module, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Flatten one configuration entry into its dotted key: a nested group node
+/// or map contributes its children under `path.<key>`.
+fn flatten_config_value(path: &str, value: &Value, out: &mut BTreeMap<String, Value>) {
+    match value {
+        Value::Node(node) if !node.slots.is_empty() => {
+            for (key, value) in &node.slots {
+                flatten_config_value(&format!("{path}.{key}"), value, out);
+            }
+        }
+        Value::Map(map) if !map.is_empty() => {
+            for (key, value) in map {
+                flatten_config_value(&format!("{path}.{key}"), value, out);
+            }
+        }
+        other => {
+            out.insert(path.to_string(), other.clone());
+        }
     }
 }
 
@@ -1204,6 +1615,9 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
         &document.vocabulary,
         diagnostics,
     );
+    validate_inline_roles(document, diagnostics);
+    validate_module_configs(document, diagnostics);
+    validate_metadata(document, diagnostics);
 }
 
 /// Whether a node is a media node: a `figure`, `image` or `media` class,
@@ -1251,6 +1665,9 @@ fn validate_node(
     if let Some((module_name, class_path)) = node.type_value.split_once('.') {
         if let Some(module) = vocabulary.module(module_name) {
             match module.class(class_path) {
+                // A `<module>.meta { … }` metadata block is named by its
+                // module, not typed as a class; validate_metadata checks it.
+                None if class_path == "meta" && node.type_span.is_none() => {}
                 None => diagnostics.push(Diagnostic {
                     code: "SG-Unresolved-001".to_string(),
                     path: path.to_string(),
@@ -1262,7 +1679,12 @@ fn validate_node(
                     ),
                     span: node.type_span_or_span(),
                 }),
-                Some(class) => validate_slots(node, path, class, vocabulary, diagnostics),
+                Some(class) => {
+                    validate_role(node, path, vocabulary, diagnostics);
+                    validate_content_model(node, path, vocabulary, diagnostics);
+                    validate_surface(node, path, module_name, vocabulary, diagnostics);
+                    validate_slots(node, path, class, vocabulary, diagnostics);
+                }
             }
         }
     }
@@ -1379,6 +1801,506 @@ fn validate_slots(
                         slot.values.join(", ")
                     ),
                     span: node.slot_span(&slot.name),
+                });
+            }
+        }
+    }
+}
+
+/// The structural kind of a node for the role check and the content model:
+/// a heading is a section, a table or list shape is its kind, and any other
+/// node is a block.
+fn node_structural_kind(node: &Node) -> &'static str {
+    if node.slots.contains_key("depth") {
+        return "section";
+    }
+    let leaf = node
+        .type_value
+        .rsplit('.')
+        .next()
+        .unwrap_or(node.type_value.as_str());
+    if leaf == "table"
+        || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
+    {
+        return "table";
+    }
+    if leaf == "list" {
+        return "list";
+    }
+    "block"
+}
+
+/// Check the role a profile class declares against the construct the node is:
+/// a heading is a section, a table or list its own kind, and any other node a
+/// block (`SG-Type-008`).
+fn validate_role(
+    node: &Node,
+    path: &str,
+    vocabulary: &Vocabulary,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(role) = vocabulary.class_role(&node.type_value) else {
+        return;
+    };
+    let expected = node_structural_kind(node);
+    if role != expected {
+        diagnostics.push(Diagnostic {
+            code: "SG-Type-008".to_string(),
+            path: path.to_string(),
+            slot: None,
+            value: Some(role.clone()),
+            message: format!(
+                "the type value `{}` has the role `{role}`, which does not fit this `{expected}` construct",
+                node.type_value
+            ),
+            span: node.type_span_or_span(),
+        });
+    }
+}
+
+/// Whether a node is a declaration or control node that a content model does
+/// not govern.
+fn is_control_node(node: &Node) -> bool {
+    matches!(
+        node.type_value.as_str(),
+        "let"
+            | "assert"
+            | "use"
+            | "include"
+            | "data"
+            | "rule"
+            | "for"
+            | "repeat"
+            | "if"
+            | "template"
+            | "view"
+            | "meta"
+            | "preamble"
+    )
+}
+
+fn has_title(node: &Node) -> bool {
+    match node.slots.get("title") {
+        Some(Value::Text(text)) => !text.trim().is_empty(),
+        Some(Value::Localized(map)) => map.values().any(|text| !text.trim().is_empty()),
+        Some(Value::Nil) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// Whether a content-model entry names text content (`statement`,
+/// `paragraph`, `text`, `content`, `prose`).
+fn entry_matches_text(entry: &str) -> bool {
+    matches!(
+        entry.trim().to_ascii_lowercase().as_str(),
+        "statement" | "paragraph" | "text" | "content" | "prose"
+    )
+}
+
+/// Resolve a content-model entry naming a class of `module`.
+fn content_entry_class(vocabulary: &Vocabulary, module: &str, entry: &str) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
+    if entry.contains('.') {
+        return vocabulary
+            .class(entry)
+            .map(|class| class.type_value.clone());
+    }
+    let schema = vocabulary.module(module)?;
+    let path = schema.class_path_for(entry)?;
+    vocabulary
+        .class(&format!("{module}.{path}"))
+        .map(|class| class.type_value.clone())
+}
+
+/// Whether a child node matches a content-model entry: its class (or a
+/// superclass), its role or its structural kind, or the class leaf.
+fn entry_matches_child(entry: &str, child: &Node, module: &str, vocabulary: &Vocabulary) -> bool {
+    let entry = entry.trim();
+    if entry.is_empty() || entry == "title" {
+        return false;
+    }
+    let type_value = child.type_value.as_str();
+    if type_value == entry {
+        return true;
+    }
+    let leaf = type_value.rsplit('.').next().unwrap_or(type_value);
+    let entry_path = class_path(entry);
+    if leaf == entry || leaf == entry_path {
+        return true;
+    }
+    if let Some(expected) = content_entry_class(vocabulary, module, entry) {
+        if vocabulary.is_subtype(type_value, &expected) {
+            return true;
+        }
+    }
+    if let Some(role) = vocabulary.class_role(type_value) {
+        if role == entry {
+            return true;
+        }
+    }
+    node_structural_kind(child) == entry
+}
+
+/// Whether the content of a node satisfies a required content-model entry.
+fn content_satisfies(node: &Node, entry: &str, module: &str, vocabulary: &Vocabulary) -> bool {
+    for value in &node.content {
+        match value {
+            Value::Node(child) if !is_control_node(child) => {
+                if entry_matches_child(entry, child, module, vocabulary) {
+                    return true;
+                }
+            }
+            Value::Text(text) if !text.trim().is_empty() && entry_matches_text(entry) => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Check the `requires` and `allows` content model of a profile class against
+/// the node's content: a missing required child is `SG-Type-007`, a child the
+/// model does not admit is `SG-Type-006`.
+fn validate_content_model(
+    node: &Node,
+    path: &str,
+    vocabulary: &Vocabulary,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(content) = vocabulary.class_content_model(&node.type_value) else {
+        return;
+    };
+    if content.requires.is_empty() && content.allows.is_empty() {
+        return;
+    }
+    let module = node
+        .type_value
+        .split_once('.')
+        .map(|(module, _)| module)
+        .unwrap_or("");
+    for required in &content.requires {
+        let entry = required.name.trim();
+        if entry == "title" {
+            if !has_title(node) {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Type-007".to_string(),
+                    path: path.to_string(),
+                    slot: Some("title".to_string()),
+                    value: Some(entry.to_string()),
+                    message: format!(
+                        "`{}` requires a title, and the node fills no title and delegates to no region",
+                        node.type_value
+                    ),
+                    span: node.type_span_or_span(),
+                });
+            }
+            continue;
+        }
+        if !content_satisfies(node, entry, module, vocabulary) {
+            diagnostics.push(Diagnostic {
+                code: "SG-Type-007".to_string(),
+                path: path.to_string(),
+                slot: Some(entry.to_string()),
+                value: Some(entry.to_string()),
+                message: format!(
+                    "`{}` requires the child `{entry}`, and the node content does not carry it",
+                    node.type_value
+                ),
+                span: node.type_span_or_span(),
+            });
+        }
+    }
+    let mut allowed: Vec<&str> = content
+        .allows
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    allowed.extend(content.requires.iter().map(|entry| entry.name.as_str()));
+    for value in &node.content {
+        match value {
+            Value::Node(child) if !is_control_node(child) => {
+                if !allowed
+                    .iter()
+                    .any(|entry| entry_matches_child(entry, child, module, vocabulary))
+                {
+                    diagnostics.push(Diagnostic {
+                        code: "SG-Type-006".to_string(),
+                        path: child_path(path, child),
+                        slot: None,
+                        value: Some(child.type_value.clone()),
+                        message: format!(
+                            "`{}` is not allowed in the content of `{}`: the allowed children are {}",
+                            child.type_value,
+                            node.type_value,
+                            allowed.join(", ")
+                        ),
+                        span: child.type_span_or_span(),
+                    });
+                }
+            }
+            Value::Text(text)
+                if !text.trim().is_empty()
+                    && !allowed.iter().any(|entry| entry_matches_text(entry)) =>
+            {
+                let preview: String = text.trim().chars().take(40).collect();
+                diagnostics.push(Diagnostic {
+                    code: "SG-Type-006".to_string(),
+                    path: path.to_string(),
+                    slot: None,
+                    value: Some(preview),
+                    message: format!(
+                        "the text is not allowed in the content of `{}`: the allowed children are {}",
+                        node.type_value,
+                        allowed.join(", ")
+                    ),
+                    span: node.span,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Check that the surface a node of a module's model names is one the module
+/// declares in its document profile (`SG-Unresolved-008`).
+fn validate_surface(
+    node: &Node,
+    path: &str,
+    module: &str,
+    vocabulary: &Vocabulary,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(Value::Text(surface)) = node.slots.get("surface") else {
+        return;
+    };
+    let surfaces = vocabulary.module_surfaces(module);
+    if surfaces.is_empty() {
+        return;
+    }
+    let name = surface.trim();
+    if surfaces.iter().any(|declared| declared.name == name) {
+        return;
+    }
+    let names: Vec<&str> = surfaces
+        .iter()
+        .map(|declared| declared.name.as_str())
+        .collect();
+    diagnostics.push(Diagnostic {
+        code: "SG-Unresolved-008".to_string(),
+        path: format!("{path}.surface"),
+        slot: Some("surface".to_string()),
+        value: Some(name.to_string()),
+        message: format!(
+            "the surface `{name}` resolves to no surface the model `{module}` declares: {}",
+            names.join(", ")
+        ),
+        span: node.slot_span("surface"),
+    });
+}
+
+/// Check inline constructs typed by a class whose profile role is not
+/// `inline` (`SG-Type-008`).
+fn validate_inline_roles(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    for inline in crate::inline::inlines(document) {
+        if let Some(role) = document.vocabulary.class_role(&inline.type_value) {
+            if role != "inline" {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Type-008".to_string(),
+                    path: String::new(),
+                    slot: None,
+                    value: Some(inline.type_value.clone()),
+                    message: format!(
+                        "the inline construct `{}` has the role `{role}`, not `inline`",
+                        inline.type_value
+                    ),
+                    span: None,
+                });
+            }
+        }
+    }
+}
+
+/// Check that every configuration option a document sets in a module block is
+/// declared by a `config` block of the module's profiles (`SG-Unresolved-012`).
+fn validate_module_configs(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    for module in document.vocabulary.modules.keys() {
+        let Some(declared) = document.vocabulary.module_config_declared(module) else {
+            continue;
+        };
+        let settings = document.vocabulary.document_module_config(document, module);
+        for key in settings.keys() {
+            if !declared.contains_key(key) {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Unresolved-012".to_string(),
+                    path: format!("document.{module}.{key}"),
+                    slot: Some(key.clone()),
+                    value: Some(key.clone()),
+                    message: format!(
+                        "the module `{module}` declares no configuration option `{key}`"
+                    ),
+                    span: None,
+                });
+            }
+        }
+    }
+}
+
+/// Collect every metadata node of a document (`meta` and `<module>.meta`).
+fn collect_meta_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+    if node.type_value == "meta" || node.type_value.ends_with(".meta") {
+        out.push(node);
+    }
+    for value in node.slots.values() {
+        collect_meta_nodes_in_value(value, out);
+    }
+    for value in &node.content {
+        collect_meta_nodes_in_value(value, out);
+    }
+}
+
+fn collect_meta_nodes_in_value<'a>(value: &'a Value, out: &mut Vec<&'a Node>) {
+    match value {
+        Value::Node(node) => collect_meta_nodes(node, out),
+        Value::List(items) => {
+            for item in items {
+                collect_meta_nodes_in_value(item, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_meta_nodes_in_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a metadata value fits the declared metadata slot type.
+fn meta_value_matches(
+    vocabulary: &Vocabulary,
+    module: &str,
+    type_name: &str,
+    value: &Value,
+) -> bool {
+    let trimmed = type_name.trim();
+    let (base, collection) = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        (inner.trim(), true)
+    } else if let Some(inner) = trimmed.strip_suffix("[]") {
+        (inner.trim(), true)
+    } else {
+        (trimmed, false)
+    };
+    if collection {
+        return match value {
+            Value::List(items) => items
+                .iter()
+                .all(|item| meta_value_matches(vocabulary, module, base, item)),
+            _ => false,
+        };
+    }
+    match base.to_ascii_lowercase().as_str() {
+        "string" | "str" | "text" | "uri" | "token" | "date" | "time" | "datetime"
+        | "date_time" | "email" | "symbol" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+        }
+        "number" | "integer" | "int" | "float" | "double" | "decimal" => {
+            matches!(value, Value::Number(_))
+        }
+        "boolean" | "bool" => matches!(value, Value::Boolean(_)),
+        "quantity" => matches!(value, Value::Quantity(_)),
+        "nil" | "null" => matches!(value, Value::Nil),
+        "map" | "object" => matches!(value, Value::Map(_) | Value::Node(_)),
+        "list" => matches!(value, Value::List(_)),
+        _ => {
+            // A class-typed metadata slot accepts a nested node or map; a
+            // scalar value is checked against the enum or scalar fallback.
+            match value {
+                Value::Node(_) | Value::Map(_) => true,
+                _ => {
+                    if let Some(schema) = vocabulary.module(module) {
+                        if schema.class_path_for(base).is_none() {
+                            matches!(value, Value::Text(_))
+                        } else {
+                            false
+                        }
+                    } else {
+                        matches!(value, Value::Text(_))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Check the document's metadata nodes against the metadata vocabulary the
+/// loaded model profiles declare: an undeclared slot is `SG-Unresolved-002`,
+/// a value of the wrong type is `SG-Type-001`.
+fn validate_metadata(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    let mut nodes = Vec::new();
+    collect_meta_nodes(&document.root, &mut nodes);
+    for node in nodes {
+        let (module, schema) = if let Some(module) = node.type_value.strip_suffix(".meta") {
+            if document.vocabulary.has_module(module) {
+                (
+                    module,
+                    match document.vocabulary.module_meta_slots(module) {
+                        Some(slots) => Some(slots),
+                        None => continue,
+                    },
+                )
+            } else {
+                continue;
+            }
+        } else if node.type_value == "meta" {
+            let slots = document.vocabulary.all_meta_slots();
+            if slots.is_empty() {
+                continue;
+            }
+            ("", Some(slots))
+        } else {
+            continue;
+        };
+        let Some(schema) = schema else {
+            continue;
+        };
+        let path = node_path(&document.root, node).unwrap_or_else(|| "document.meta".to_string());
+        for (name, value) in &node.slots {
+            let Some(slot) = schema.iter().find(|slot| slot.name == *name) else {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Unresolved-002".to_string(),
+                    path: format!("{path}.{name}"),
+                    slot: Some(name.clone()),
+                    value: Some(node.type_value.clone()),
+                    message: format!(
+                        "`{name}` resolves to no metadata slot the model declares{}",
+                        if module.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (`{module}`)")
+                        }
+                    ),
+                    span: node.slot_span(name),
+                });
+                continue;
+            };
+            if !meta_value_matches(&document.vocabulary, module, &slot.type_name, value) {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Type-001".to_string(),
+                    path: format!("{path}.{name}"),
+                    slot: Some(name.clone()),
+                    value: Some(slot.type_name.clone()),
+                    message: format!(
+                        "`{name}` is not a `{}`, the type of the metadata slot of `{}`",
+                        slot.type_name, node.type_value
+                    ),
+                    span: node.slot_span(name),
                 });
             }
         }

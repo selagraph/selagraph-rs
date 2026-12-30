@@ -210,6 +210,7 @@ impl<'a> Site<'a> {
 struct Checker<'a> {
     document: &'a Document,
     templates: Templates,
+    functions: BTreeMap<String, crate::lml::FunctionSchema>,
     diagnostics: Vec<Diagnostic>,
     /// The source span of the expression or value being checked.
     current_span: Option<Span>,
@@ -217,9 +218,14 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn new(document: &'a Document) -> Self {
+        let mut functions = BTreeMap::new();
+        for function in document.vocabulary.functions() {
+            functions.entry(function.name.clone()).or_insert(function);
+        }
         Checker {
             document,
             templates: Templates::from_document(document),
+            functions,
             diagnostics: Vec::new(),
             current_span: None,
         }
@@ -268,8 +274,76 @@ impl<'a> Checker<'a> {
             self.check_let(node, &path, &mut env);
         }
         self.check_templates(&env);
+        self.check_model_functions();
         let root_site = Site::node(&document.root, None, "document".to_string());
+        self.check_model_assertions(&root_site, &env);
         self.walk_node(&document.root, &root_site, &env);
+    }
+
+    /// Statically check the bodies of the functions the loaded model profiles
+    /// declare, in an environment of their parameters.
+    fn check_model_functions(&mut self) {
+        let functions: Vec<crate::lml::FunctionSchema> = self.functions.values().cloned().collect();
+        for function in functions {
+            let mut env = Env::default();
+            for (name, type_name) in &function.parameters {
+                let ty = static_type_from_type_name(
+                    self.vocabulary(),
+                    "",
+                    type_name.as_deref().unwrap_or(""),
+                );
+                env.insert(name.clone(), ty, None);
+            }
+            let path = format!("document.{}", function.name);
+            let site = Site {
+                this: ThisRef::Unknown,
+                parent: None,
+                path,
+            };
+            match expr::parse(&function.body) {
+                Ok(expression) => {
+                    self.check_expression(&expression, &site, &env, &site.path);
+                }
+                Err(diagnostic) => {
+                    self.current_span = None;
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
+    }
+
+    /// Statically check the assertion expressions the loaded model profiles
+    /// declare, in the document context.
+    fn check_model_assertions(&mut self, site: &Site<'_>, env: &Env) {
+        let assertions: Vec<(String, String)> =
+            self.document
+                .vocabulary
+                .modules
+                .values()
+                .flat_map(|module| {
+                    module.profiles.iter().flat_map(move |profile| {
+                        profile.assertions.iter().map(move |assertion| {
+                            (module.name.clone(), assertion.expression.clone())
+                        })
+                    })
+                })
+                .collect();
+        for (module, text) in assertions {
+            let text = text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            match expr::parse(text) {
+                Ok(expression) => {
+                    let path = format!("document.{module}.assert");
+                    self.check_expression(&expression, site, env, &path);
+                }
+                Err(diagnostic) => {
+                    self.current_span = None;
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
     }
 
     // ---- collecting the expressions of the document ----
@@ -1128,6 +1202,9 @@ impl<'a> Checker<'a> {
                 }
                 return Checked::unknown();
             }
+            if let Some(function) = self.functions.get(name).cloned() {
+                return self.check_model_function_call(&function, args, site, env, path);
+            }
             let has_lambda = args
                 .iter()
                 .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
@@ -1142,11 +1219,45 @@ impl<'a> Checker<'a> {
             return Checked::new(builtin_function_result(name, &types));
         }
         if let Expr::Step { target, name } = callee {
+            if let Some(dotted) = type_name(callee) {
+                if let Some(function) = self.functions.get(&dotted).cloned() {
+                    return self.check_model_function_call(&function, args, site, env, path);
+                }
+                if let Some(template) = self.templates.template(&dotted).cloned() {
+                    let mut checks = Vec::new();
+                    for argument in args {
+                        checks.push(self.check_expression(&argument.value, site, env, path));
+                    }
+                    self.check_template_call(&template, args, &checks, block, path);
+                    return Checked::new(self.template_result_type(&template));
+                }
+            }
             if type_name(callee).as_deref() == Some("model.describe") {
                 for argument in args {
                     let _ = self.check_expression(&argument.value, site, env, path);
                 }
                 return Checked::new(StaticType::Map);
+            }
+            if let Some(dotted) = type_name(callee) {
+                if let Some((root, _)) = dotted.split_once('.') {
+                    if self.vocabulary().has_module(root)
+                        && !self.callee_root_is_bound(root, site, env)
+                    {
+                        for argument in args {
+                            let _ = self.check_expression(&argument.value, site, env, path);
+                        }
+                        self.push_diagnostic(
+                            "SG-Unresolved-010",
+                            path,
+                            None,
+                            Some(dotted.clone()),
+                            format!(
+                                "`{dotted}` resolves to no function declared by the model `{root}`"
+                            ),
+                        );
+                        return Checked::unknown();
+                    }
+                }
             }
             let receiver = self.check_expression(target, site, env, path);
             let mut types = vec![receiver.ty];
@@ -1161,6 +1272,132 @@ impl<'a> Checker<'a> {
             let _ = self.check_expression(&argument.value, site, env, path);
         }
         Checked::unknown()
+    }
+
+    /// Whether the root name of a dotted callee is bound in the checked
+    /// context, so it is a receiver expression rather than a model module.
+    fn callee_root_is_bound(&self, name: &str, site: &Site<'_>, env: &Env) -> bool {
+        if env.bindings.contains_key(name)
+            || matches!(
+                name,
+                "this" | "self" | "root" | "doc" | "parent" | "sections" | "modules" | "types"
+            )
+        {
+            return true;
+        }
+        if let Some(node) = site.this_node() {
+            if node.slots.contains_key(name) {
+                return true;
+            }
+        }
+        if let ThisRef::Static(StaticType::Node(node_type)) = &site.this {
+            if node_type.known_slots.contains(name) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Check a call of a function a loaded model profile declares against its
+    /// signature (`SG-Type-011`): named and positional arguments, arity and
+    /// parameter types; the checked type is the declared result type.
+    fn check_model_function_call(
+        &mut self,
+        function: &crate::lml::FunctionSchema,
+        args: &[Argument],
+        site: &Site<'_>,
+        env: &Env,
+        path: &str,
+    ) -> Checked {
+        let mut checks = Vec::new();
+        for argument in args {
+            checks.push(self.check_expression(&argument.value, site, env, path));
+        }
+        let parameters = &function.parameters;
+        if args.len() > parameters.len() {
+            self.push_diagnostic(
+                "SG-Type-011",
+                path,
+                None,
+                Some(function.name.clone()),
+                format!(
+                    "the function `{}` takes {} parameter(s), got {} argument(s)",
+                    function.name,
+                    parameters.len(),
+                    args.len()
+                ),
+            );
+        }
+        let mut bound: BTreeMap<String, StaticType> = BTreeMap::new();
+        let mut positional = 0usize;
+        for (index, argument) in args.iter().enumerate() {
+            let ty = checks
+                .get(index)
+                .map(|checked| checked.ty.clone())
+                .unwrap_or(StaticType::Unknown);
+            match argument.name.as_ref() {
+                Some(name) => {
+                    if !parameters.iter().any(|(parameter, _)| parameter == name) {
+                        self.push_diagnostic(
+                            "SG-Type-011",
+                            path,
+                            Some(name.clone()),
+                            Some(function.name.clone()),
+                            format!("the function `{}` has no parameter `{name}`", function.name),
+                        );
+                    } else {
+                        bound.insert(name.clone(), ty);
+                    }
+                }
+                None => {
+                    while positional < parameters.len()
+                        && bound.contains_key(&parameters[positional].0)
+                    {
+                        positional += 1;
+                    }
+                    if positional < parameters.len() {
+                        bound.insert(parameters[positional].0.clone(), ty);
+                    }
+                }
+            }
+        }
+        for (name, type_name) in parameters {
+            let Some(ty) = bound.get(name) else {
+                self.push_diagnostic(
+                    "SG-Type-011",
+                    path,
+                    Some(name.clone()),
+                    Some(function.name.clone()),
+                    format!(
+                        "the function `{}` requires the argument `{name}`",
+                        function.name
+                    ),
+                );
+                continue;
+            };
+            if let Some(type_name) = type_name {
+                if let Err(required) = check_static_argument(self.vocabulary(), ty, type_name) {
+                    self.push_diagnostic(
+                        "SG-Type-011",
+                        path,
+                        Some(name.clone()),
+                        Some(function.name.clone()),
+                        format!(
+                            "the argument `{name}` of `{}` is {}, not a `{required}`",
+                            function.name,
+                            static_value_description(ty)
+                        ),
+                    );
+                }
+            }
+        }
+        let result = match function.returns.as_deref() {
+            Some(returns) if !returns.trim().is_empty() => {
+                static_type_from_type_name(self.vocabulary(), "", returns)
+            }
+            _ => StaticType::Unknown,
+        };
+        Checked::new(result)
     }
 
     /// The higher-order functions: `filter(list, (x) -> …)`,
@@ -1563,6 +1800,10 @@ fn check_static_argument(
             StaticType::Number | StaticType::Unknown => Ok(()),
             _ => Err(type_name.to_string()),
         },
+        "quantity" | "Quantity" => match ty {
+            StaticType::Quantity | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
         "boolean" | "bool" | "Boolean" => match ty {
             StaticType::Boolean | StaticType::Unknown => Ok(()),
             _ => Err(type_name.to_string()),
@@ -1668,6 +1909,7 @@ fn builtin_function_result(name: &str, args: &[StaticType]) -> StaticType {
             _ => StaticType::Unknown,
         },
         "backrefs" => StaticType::List(Box::new(StaticType::Unknown)),
+        "convert" => StaticType::Quantity,
         _ => StaticType::Unknown,
     }
 }
