@@ -1208,11 +1208,11 @@ fn lsp_serves_hover_definition_completion_symbols_rename_and_code_actions() {
 fn matrix_prints_the_projection_matrix_of_the_loaded_models() {
     let document = TempDocument::new(
         "matrix",
-        "use m from \"models/m.lml\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n",
+        "use m from \"models/m.selm\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n",
     );
     fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
     fs::write(
-        document.directory.join("models/m.lml"),
+        document.directory.join("models/m.selm"),
         "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n  projection data { target: \"json\" }\n}\n\nmodels M {\n  class Sample {\n    attribute mass, String\n  }\n}\n",
     )
     .expect("the model writes");
@@ -1233,11 +1233,11 @@ fn matrix_prints_the_projection_matrix_of_the_loaded_models() {
 fn matrix_rows_carry_the_model_documentation() {
     let document = TempDocument::new(
         "matrix-doc",
-        "use m from \"models/m.lml\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n",
+        "use m from \"models/m.selm\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n",
     );
     fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
     fs::write(
-        document.directory.join("models/m.lml"),
+        document.directory.join("models/m.selm"),
         "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n}\n\nmodels M {\n  /// A sample of rice.\n  class Sample {\n    /// The mass of the sample.\n    attribute mass, String\n  }\n}\n",
     )
     .expect("the model writes");
@@ -1264,11 +1264,11 @@ fn lsp_hover_shows_model_documentation_comments() {
     use std::process::Stdio;
     let document = TempDocument::new(
         "lsp-hover-doc",
-        "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n",
+        "use m from \"models/m.selm\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n",
     );
     fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
     fs::write(
-        document.directory.join("models/m.lml"),
+        document.directory.join("models/m.selm"),
         "lml \"1.0\"\n\nmodels M {\n  /// A sample of rice.\n  class Sample {\n    /// The mass of the sample.\n    attribute mass, String { cardinality 1 }\n    /// A retired slot.\n    @deprecated: \"1.1\", replacement: mass\n    attribute moisture, String\n  }\n}\n",
     )
     .expect("the model writes");

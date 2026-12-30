@@ -4,8 +4,8 @@
 //! A `use <module>` declaration without `from` resolves through the model
 //! registry: the local registry directory named by the `SELAGRAPH_REGISTRY`
 //! environment variable. The registry layout is
-//! `<module>/<version>/model.lml`: each version of a model is a directory named
-//! for its version holding its `model.lml` file.
+//! `<module>/<version>/model.selm`: each version of a model is a directory named
+//! for its version holding its `model.selm` file.
 //!
 //! A version constraint is matched by components. `@1` admits every version
 //! whose first component is `1` (`1.0.0`, `1.2.0`), `@1.2` admits every version
@@ -22,7 +22,7 @@
 //! the SHA3-256 of the file content, and the version is the one the `use`
 //! statement declares (`@<version>` or `version: "<version>"`), or the
 //! version of an existing lock entry, or `0.0.0` where neither names one. For
-//! a registry-resolved model the location is the resolved `model.lml` path.
+//! a registry-resolved model the location is the resolved `model.selm` path.
 //!
 //! The lockfile `selagraph.lock` sits in the document's directory: a YAML
 //! mapping from module name to its `version`, `location` and `checksum`. A
@@ -64,7 +64,7 @@ pub struct LockEntry {
     /// The resolved version of the model.
     pub version: String,
     /// Where the model resolved: the location as written in a `use`
-    /// declaration, or the path of a registry model's `model.lml`.
+    /// declaration, or the path of a registry model's `model.selm`.
     pub location: String,
     /// The canonical checksum of the model: `sha3-256:<lowercase hex>`.
     pub checksum: String,
@@ -215,7 +215,7 @@ pub struct ResolvedModel {
     /// The resolved version.
     pub version: String,
     /// The recorded location: the `from` location as written, or the path of
-    /// a registry model's `model.lml`.
+    /// a registry model's `model.selm`.
     pub location: String,
     /// The checksum of the model bytes: `sha3-256:<lowercase hex>`.
     pub checksum: String,
@@ -549,7 +549,10 @@ fn resolve_named(
             }));
         }
         if let Some(registry) = registry {
-            let exact = registry.join(module).join(&entry.version).join("model.lml");
+            let exact = registry
+                .join(module)
+                .join(&entry.version)
+                .join("model.selm");
             if exact.is_file() {
                 let bytes = read_model_bytes(&exact).map_err(|error| {
                     lml::import_diagnostic(
@@ -624,7 +627,7 @@ fn resolve_registry(
             else {
                 continue;
             };
-            let model = path.join("model.lml");
+            let model = path.join("model.selm");
             if model.is_file() {
                 candidates.push((version, model));
             }
@@ -655,7 +658,7 @@ fn resolve_registry(
             .filter_map(Result::ok)
             .filter_map(|entry| {
                 let path = entry.path();
-                (path.is_dir() && path.join("model.lml").is_file())
+                (path.is_dir() && path.join("model.selm").is_file())
                     .then(|| entry.file_name().to_string_lossy().into_owned())
             })
             .collect();
@@ -904,7 +907,7 @@ mod tests {
     fn write_model(directory: &Path, name: &str, source: &str, marker: &str) -> PathBuf {
         let model_dir = directory.join(name);
         std::fs::create_dir_all(&model_dir).expect("the model directory is created");
-        let path = model_dir.join("model.lml");
+        let path = model_dir.join("model.selm");
         std::fs::write(&path, format!("{source}// {marker}\n")).expect("the model is written");
         path
     }
@@ -1205,10 +1208,10 @@ mod tests {
             panic!("the env registry resolves the import");
         };
         assert_eq!(resolved.version, "1.1.0");
-        assert_eq!(resolved.path, registry.join("m/1.1.0/model.lml"));
+        assert_eq!(resolved.path, registry.join("m/1.1.0/model.selm"));
         assert_eq!(
             resolved.checksum,
-            checksum_of(&std::fs::read(registry.join("m/1.1.0/model.lml")).unwrap())
+            checksum_of(&std::fs::read(registry.join("m/1.1.0/model.selm")).unwrap())
         );
         assert_ne!(resolved.path, model);
 

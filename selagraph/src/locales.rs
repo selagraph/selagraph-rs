@@ -266,6 +266,8 @@ mod tests {
         "SG-Model-001",
         "SG-Model-002",
         "SG-Model-003",
+        "SG-Model-004",
+        "SG-Model-005",
         "SG-Schema-001",
         "SG-Schema-002",
         "SG-Schema-003",

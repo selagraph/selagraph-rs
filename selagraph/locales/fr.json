@@ -33,6 +33,8 @@
   "SG-Model-001": "le modèle `{value}` ne se résout pas dans le registre",
   "SG-Model-002": "la somme de contrôle du modèle verrouillé `{value}` ne correspond pas",
   "SG-Model-003": "la version du modèle `{value}` du registre ne satisfait pas la contrainte",
+  "SG-Model-004": "{detail}",
+  "SG-Model-005": "{detail}",
   "SG-Schema-001": "une valeur du bloc de données viole son schéma",
   "SG-Schema-002": "le schéma `{value}` ne peut pas être importé",
   "SG-Schema-003": "le bloc de données nomme le schéma `{value}`, que le document ne déclare pas",

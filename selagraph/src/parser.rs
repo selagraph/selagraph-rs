@@ -6,10 +6,11 @@
 //! document through that artifact into the model graph of [`crate::core`],
 //! recovering at the construct boundaries R7 names.
 //!
-//! A `use <module> from "<path>.lml"` declaration loads an LML model schema
-//! through [`crate::lml`] relative to the document's base directory; the
-//! vocabulary attaches to the returned [`Document`] and the document's typed
-//! nodes are validated against it.
+//! A `use <module> from "<path>"` declaration loads a model file — a plain
+//! LutaML LML schema (`.lml`) or a Selagraph model file (`.selm`) — through
+//! [`crate::lml`] relative to the document's base directory; the vocabulary
+//! attaches to the returned [`Document`] and the document's typed nodes are
+//! validated against it.
 
 use std::path::Path;
 

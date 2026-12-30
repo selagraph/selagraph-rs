@@ -1,10 +1,23 @@
 //! LML model schemas imported through lutaml-rs.
 //!
-//! A document imports a model schema with `use <module> from "<path>.lml"`
-//! (Core I, *Type values*; Extension 1, *The model file*). The schema is
-//! written in the LutaML Model Language: this module loads it with
-//! [`lutaml_rs::lml::LmlRuntime`] and builds the vocabulary of the document
-//! from the runtime's compiled model — no LML syntax is re-read here.
+//! A document imports a model schema with `use <module> from "<path>"` (Core
+//! I, *Type values*; Extension 1, *The model file*). The model file is a
+//! LutaML LML schema (`.lml`) or a Selagraph model file (`.selm`: LutaML LML
+//! plus the Selagraph model extension).
+//!
+//! `lutaml-rs` parses the LML layer: this module hands the LutaML LML subset
+//! to [`lutaml_rs::lml::LmlRuntime::from_lml`] and builds the vocabulary of
+//! the document from the runtime's compiled model. No LML syntax is parsed
+//! here. The Selagraph model extension — the `profile` and `region` blocks,
+//! the `///` model documentation comments and the `@since` and `@deprecated`
+//! annotations — is parsed by [`crate::model`], which separates it from the
+//! LML subset explicitly (see that module's documentation) and returns a
+//! typed AST with diagnostics (`SG-Model-004`, `SG-Model-005`). A `.lml` file
+//! is handed to `lutaml-rs` verbatim; an extension declaration in a plain
+//! `.lml` file is `SG-Model-004`.
+//!
+//! Namespaces are LML model declarations: they are not part of the document
+//! profile and are read from the compiled model (`runtime.model().namespaces`).
 //!
 //! A class of an imported module becomes the type value
 //! `<module>.<kebab-case-class-name>` (`IsoIdentifier` →
@@ -16,13 +29,11 @@
 //! reports a media node without alternative text (`SG-IO-005`, Extension 3,
 //! *Accessible projections*).
 //!
-//! A model import is a `use <module> from "<path>"` whose path carries the
-//! `.lml` suffix (an imported LML schema) or the `.selm` suffix (a Selagraph
-//! model file, G3): both are LML and load the same way. A version may be given
-//! as `use <module>@<version> from "..."` or `use <module> from "..." version:
-//! "<version>"`; the constraint matches versions by component prefix (Extension
-//! 1, *The model registry and the lockfile*). A `use` with no `from` resolves
-//! through the model registry ([`crate::registry`]).
+//! A version may be given as `use <module>@<version> from "..."` or `use
+//! <module> from "..." version: "<version>"`; the constraint matches versions
+//! by component prefix (Extension 1, *The model registry and the lockfile*).
+//! A `use` with no `from` resolves through the model registry
+//! ([`crate::registry`]).
 //!
 //! When a `selagraph.lock` exists in the document's directory (`base`), the
 //! model bytes of an imported module are hashed and compared with the lock
@@ -35,6 +46,15 @@ use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime}
 
 use crate::core::{child_path, Diagnostic, Document, Node, Value};
 use crate::modules::Region;
+
+pub use crate::model::{
+    extract_document_profile, extract_documentation, extract_profiles, AnnotationDecl,
+    AnnotationKind, ConfigDecl, ConfigOption, ContentEntry, ContentModelDecl, Deprecation,
+    DocCommentDecl, DocumentProfile, Documentation, EnumDocumentation, FunctionDecl, FunctionParam,
+    MetaDecl, MetaSlot, ModelDocumentation, ModelExtension, ModelFile, ModelFileKind,
+    ProfileClassDecl, ProfileDecl, ProjectionDecl, RegionDecl, RoleDecl, ShorthandDecl,
+    SurfaceDecl, SurfaceMember, TitleRegionDecl,
+};
 
 /// A vocabulary: the model schemas loaded for a document, by module name.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -57,13 +77,22 @@ pub struct ModuleSchema {
     /// The enums by enum path (kebab-case), with their values and
     /// documentation.
     pub enums: BTreeMap<String, EnumSchema>,
-    /// The LML transfer text of the model (lutaml-rs `to_json`), where the
-    /// module was loaded from a model file: materialization recompiles the
-    /// executable codec from it. `None` for a built-in module.
+    /// The LML transfer text of the model (lutaml-rs `to_json`) — the
+    /// compiled LML model, where the module was loaded from a model file:
+    /// materialization recompiles the executable codec from it. `None` for a
+    /// built-in module.
     pub source: Option<String>,
-    /// The profiles the model declares: the projection declarations its
-    /// document profile carries (Extension 3, *Declaring a projection*). The
-    /// projection matrix is generated from them (R4).
+    /// The complete original model-file text verbatim, where the module was
+    /// loaded from a model file: the LutaML LML and the Selagraph model
+    /// extension exactly as written. `None` for a built-in module.
+    pub original_source: Option<String>,
+    /// The profile blocks the model declares, with their projections
+    /// (Extension 3, *Declaring a projection* — the projection matrix is
+    /// generated from them, R4), profile classes, functions, surfaces,
+    /// configuration, metadata and shorthands (Extension 1, *The document
+    /// profile*). The engine applies the projections, the region titles and
+    /// the class title regions; the other constructs are parsed and retained
+    /// but not applied yet (see [`crate::model`]).
     pub profiles: Vec<ProfileDecl>,
     /// The regions the model declares: a localized title a heading or class
     /// delegates to (Extension 1, *Region*), by region name.
@@ -73,26 +102,8 @@ pub struct ModuleSchema {
     pub class_title_regions: BTreeMap<String, String>,
 }
 
-/// A profile declaration of a model: `profile <name> { … }`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProfileDecl {
-    /// The name of the profile.
-    pub name: String,
-    /// The projections the profile declares.
-    pub projections: Vec<ProjectionDecl>,
-}
-
-/// A projection declaration of a model: `projection <name> { target: "…" }`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProjectionDecl {
-    /// The name of the projection.
-    pub name: String,
-    /// The target the projection serves.
-    pub target: String,
-}
-
 /// A namespace a model declares: its name, its prefix and its base IRI
-/// (`namespace rice prefix rice iri "https://example.org/ns/rice#"`).
+/// (`namespace rice { prefix rice uri "https://example.org/ns/rice#" }`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NamespaceSchema {
     /// The name of the namespace as the model declares it.
@@ -154,36 +165,6 @@ pub struct EnumValueSchema {
     pub description: Option<String>,
     /// The `@deprecated` annotation of the value, where it carries one.
     pub deprecation: Option<Deprecation>,
-}
-
-/// Documentation attached to a model declaration: the `///` doc comment lines
-/// that precede it and the Core II annotations it carries.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Documentation {
-    /// The doc comment text: the `///` lines joined with newlines, where the
-    /// declaration carries any.
-    pub description: Option<String>,
-    /// The `@deprecated` annotation, where the declaration carries one.
-    pub deprecated: Option<Deprecation>,
-}
-
-impl Documentation {
-    /// Whether the declaration carries neither documentation nor a
-    /// deprecation annotation.
-    pub fn is_empty(&self) -> bool {
-        self.description.is_none() && self.deprecated.is_none()
-    }
-}
-
-/// A `@deprecated` annotation (Core II, *Model versioning and deprecation*):
-/// the version at which a declaration is deprecated and the replacement the
-/// annotation names.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Deprecation {
-    /// The version at which the declaration is deprecated (`"1.1"`).
-    pub version: Option<String>,
-    /// The replacement the annotation names (`rice.limit`).
-    pub replacement: Option<String>,
 }
 
 /// A declared key-value field mapping: the slot and the wire name it takes
@@ -713,6 +694,7 @@ fn module_from_runtime_with(
         classes,
         enums,
         source: runtime.to_json().ok(),
+        original_source: None,
         profiles: Vec::new(),
         regions: BTreeMap::new(),
         class_title_regions: BTreeMap::new(),
@@ -980,7 +962,7 @@ pub(crate) fn load_imports_uncached(
                     Ok(module) => {
                         vocabulary.modules.insert(statement.module.clone(), module);
                     }
-                    Err(diagnostic) => diagnostics.push(diagnostic),
+                    Err(errors) => diagnostics.extend(errors),
                 }
             }
             Ok(crate::registry::ImportResolution::Skipped) => {}
@@ -1060,8 +1042,9 @@ fn collect_use_statements_into(node: &Node, out: &mut Vec<UseStatement>) {
     }
 }
 
-/// Whether an import path names a model file: `.lml` (an imported LML
-/// schema) or `.selm` (a Selagraph model file, G3).
+/// Whether an import path names a model file: `.lml` (a plain LutaML LML
+/// schema) or `.selm` (a Selagraph model file: LutaML LML plus the Selagraph
+/// model extension).
 pub(crate) fn is_model_path(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -1071,1417 +1054,42 @@ pub(crate) fn is_model_path(path: &str) -> bool {
         })
 }
 
-fn load_module(module: &str, location: &str, bytes: &[u8]) -> Result<ModuleSchema, Diagnostic> {
+fn load_module(
+    module: &str,
+    location: &str,
+    bytes: &[u8],
+) -> Result<ModuleSchema, Vec<Diagnostic>> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
-        import_diagnostic(
+        vec![import_diagnostic(
             "SG-IO-002",
             location,
             format!("`use {module} from \"{location}\"`: the model file is not UTF-8 text"),
-        )
+        )]
     })?;
-    let (profile, stripped) = extract_document_profile(text);
-    let source = stripped.as_deref().unwrap_or(text);
-    let (documentation, cleaned) = extract_documentation(source);
-    let parse_source = cleaned.as_deref().unwrap_or(source);
-    let runtime = LmlRuntime::from_lml(parse_source).map_err(|error| {
+    let model_file =
+        crate::model::ModelFile::parse(text, crate::model::ModelFileKind::for_location(location));
+    if !model_file.diagnostics.is_empty() {
+        return Err(model_file.diagnostics);
+    }
+    let runtime = LmlRuntime::from_lml(&model_file.lml).map_err(|error| {
         let code = if error.kind == lutaml_rs::lml::LmlErrorKind::Io {
             "SG-IO-002"
         } else {
             "SG-Lex-001"
         };
-        import_diagnostic(
+        vec![import_diagnostic(
             code,
             location,
             format!("`use {module} from \"{location}\"`: the model file does not load: {error}"),
-        )
+        )]
     })?;
-    let mut schema = module_from_runtime_with(module, &runtime, &documentation);
+    let mut schema = module_from_runtime_with(module, &runtime, &model_file.documentation);
+    let profile = model_file.document_profile();
     schema.profiles = profile.profiles;
     schema.regions = profile.regions;
     schema.class_title_regions = profile.class_title_regions;
-    for (name, namespace) in profile.namespaces {
-        schema.namespaces.insert(name, namespace);
-    }
+    schema.original_source = Some(text.to_string());
     Ok(schema)
-}
-
-/// The document profile a model declares: its `profile <name> { … }` blocks
-/// (with their projection declarations), its `region <name> { title: { … } }`
-/// blocks and the region each document-profile class binds its title to.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DocumentProfile {
-    /// The profiles the model declares, in declaration order.
-    pub profiles: Vec<ProfileDecl>,
-    /// The regions the model declares, by region name.
-    pub regions: BTreeMap<String, Region>,
-    /// The region a class of the profile binds its title to, by class path.
-    pub class_title_regions: BTreeMap<String, String>,
-    /// The namespaces the model declares, by namespace name (Extension 1,
-    /// *Namespaces*).
-    pub namespaces: BTreeMap<String, NamespaceSchema>,
-}
-
-/// Read the `profile` declarations of a model's LML source (Extension 3,
-/// *Declaring a projection*): each `profile <name> { … }` block, with the
-/// `projection <name> { target: "…" }` blocks it declares.
-///
-/// The LML runtime does not read `profile` blocks yet, so the function also
-/// returns the source without them (its line count kept, a block replaced by
-/// the newlines it spans), which is what the runtime loads. Returns `None` as
-/// the source when the model declares no profile.
-pub fn extract_profiles(source: &str) -> (Vec<ProfileDecl>, Option<String>) {
-    let (profile, stripped) = extract_document_profile(source);
-    (profile.profiles, stripped)
-}
-
-/// Read the document profile of a model's LML source (Extension 1, *The
-/// document profile*): the `profile` blocks and their projection
-/// declarations, the `region` blocks with their localized titles, and the
-/// region each class of a profile binds its title to (`title:
-/// region(<name>)`).
-///
-/// The LML runtime reads neither `profile` nor `region` blocks, so the
-/// function also returns the source without them (its line count kept, a
-/// block replaced by the newlines it spans), which is what the runtime loads.
-/// Returns `None` as the source when the model declares no profile or region.
-pub fn extract_document_profile(source: &str) -> (DocumentProfile, Option<String>) {
-    let bytes = source.as_bytes();
-    let mut profile = DocumentProfile::default();
-    let mut removed: Vec<(usize, usize)> = Vec::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' => {
-                index = skip_lml_string(bytes, index);
-            }
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if depth == 0 && keyword_at(bytes, index, "namespace") {
-                    if let Some((name, namespace, end)) = parse_namespace(bytes, index) {
-                        profile.namespaces.insert(name, namespace);
-                        removed.push((index, end));
-                        index = end;
-                        continue;
-                    }
-                }
-                if depth == 0 && keyword_at(bytes, index, "profile") {
-                    if let Some((parsed, end)) = parse_profile_block(bytes, index) {
-                        profile.profiles.extend(parsed.profiles);
-                        profile.regions.extend(parsed.regions);
-                        profile
-                            .class_title_regions
-                            .extend(parsed.class_title_regions);
-                        removed.push((index, end));
-                        index = end;
-                        continue;
-                    }
-                }
-                if depth == 0 && keyword_at(bytes, index, "region") {
-                    if let Some((name, region, end)) = parse_region_block(bytes, index) {
-                        profile.regions.insert(name, region);
-                        removed.push((index, end));
-                        index = end;
-                        continue;
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    if removed.is_empty() {
-        return (profile, None);
-    }
-    let mut cleaned = String::with_capacity(source.len());
-    let mut cursor = 0usize;
-    for (start, end) in removed {
-        cleaned.push_str(&source[cursor..start]);
-        cleaned.extend(
-            source[start..end]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .map(|_| '\n'),
-        );
-        cursor = end;
-    }
-    cleaned.push_str(&source[cursor..]);
-    (profile, Some(cleaned))
-}
-
-fn skip_lml_string(bytes: &[u8], start: usize) -> usize {
-    let mut index = start + 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            b'"' => return index + 1,
-            _ => index += 1,
-        }
-    }
-    bytes.len()
-}
-
-fn skip_lml_comment(bytes: &[u8], index: usize) -> Option<usize> {
-    if bytes[index..].starts_with(b"//") {
-        let mut end = index + 2;
-        while end < bytes.len() && bytes[end] != b'\n' {
-            end += 1;
-        }
-        Some(end)
-    } else if bytes[index..].starts_with(b"/*") {
-        let mut end = index + 2;
-        while end + 1 < bytes.len() && !(bytes[end] == b'*' && bytes[end + 1] == b'/') {
-            end += 1;
-        }
-        Some((end + 2).min(bytes.len()))
-    } else {
-        None
-    }
-}
-
-fn skip_lml_trivia(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() {
-        if bytes[index].is_ascii_whitespace() || bytes[index] == b';' {
-            index += 1;
-        } else if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-        } else {
-            break;
-        }
-    }
-    index
-}
-
-fn keyword_at(bytes: &[u8], index: usize, keyword: &str) -> bool {
-    if !bytes[index..].starts_with(keyword.as_bytes()) {
-        return false;
-    }
-    let before = index == 0
-        || !(bytes[index - 1].is_ascii_alphanumeric()
-            || bytes[index - 1] == b'_'
-            || bytes[index - 1] == b'-');
-    let after_index = index + keyword.len();
-    let after = after_index >= bytes.len()
-        || !(bytes[after_index].is_ascii_alphanumeric() || bytes[after_index] == b'_');
-    before && after
-}
-
-fn read_lml_identifier(bytes: &[u8], mut index: usize) -> (String, usize) {
-    let start = index;
-    while index < bytes.len()
-        && (bytes[index].is_ascii_alphanumeric()
-            || bytes[index] == b'_'
-            || bytes[index] == b'-'
-            || bytes[index] == b'.')
-    {
-        index += 1;
-    }
-    (
-        String::from_utf8_lossy(&bytes[start..index]).into_owned(),
-        index,
-    )
-}
-
-/// The index just past the `}` matching the `{` at `open`.
-fn matching_lml_brace(bytes: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut index = open;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' => index = skip_lml_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth -= 1;
-                index += 1;
-                if depth == 0 {
-                    return Some(index);
-                }
-            }
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-/// A namespace declaration of a model in either the block form
-/// (`namespace rice { prefix rice; uri "…" }`) or the one-line form
-/// (`namespace rice prefix rice iri "…"`). The name and the prefix may carry
-/// a hyphen (`legal-annotation`).
-fn parse_namespace(bytes: &[u8], start: usize) -> Option<(String, NamespaceSchema, usize)> {
-    let index = skip_lml_trivia(bytes, start + "namespace".len());
-    let (name, next) = read_lml_identifier(bytes, index);
-    if name.is_empty() {
-        return None;
-    }
-    let after_name = skip_lml_line_space(bytes, next);
-    if bytes.get(after_name) == Some(&b'{') {
-        let end = matching_lml_brace(bytes, after_name)?;
-        let body = &bytes[after_name + 1..end - 1];
-        let (prefix, uri) = parse_namespace_body(body);
-        return Some((name.clone(), NamespaceSchema { name, prefix, uri }, end));
-    }
-    let mut prefix = None;
-    let mut uri = None;
-    let mut cursor = after_name;
-    while cursor < bytes.len() {
-        cursor = skip_lml_line_space(bytes, cursor);
-        if cursor >= bytes.len() || matches!(bytes[cursor], b'\n' | b'\r' | b';' | b'{' | b'}') {
-            break;
-        }
-        let (key, after_key) = read_lml_identifier(bytes, cursor);
-        if key.is_empty() {
-            break;
-        }
-        let value_start = skip_lml_line_space(bytes, after_key);
-        let value_start = if bytes.get(value_start) == Some(&b':') {
-            skip_lml_line_space(bytes, value_start + 1)
-        } else {
-            value_start
-        };
-        let (value, after_value) = read_lml_namespace_value(bytes, value_start)?;
-        match key.as_str() {
-            "prefix" => prefix = Some(value),
-            "uri" | "iri" => uri = Some(value),
-            _ => {}
-        }
-        cursor = after_value;
-    }
-    Some((name.clone(), NamespaceSchema { name, prefix, uri }, cursor))
-}
-
-fn read_lml_namespace_value(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    if matches!(bytes.get(start), Some(b'"') | Some(b'\'')) {
-        return read_lml_quoted(bytes, start);
-    }
-    let mut index = start;
-    while index < bytes.len()
-        && !bytes[index].is_ascii_whitespace()
-        && !matches!(bytes[index], b';' | b'{' | b'}' | b',')
-    {
-        index += 1;
-    }
-    if index == start {
-        return None;
-    }
-    Some((
-        String::from_utf8_lossy(&bytes[start..index]).into_owned(),
-        index,
-    ))
-}
-
-fn parse_namespace_body(bytes: &[u8]) -> (Option<String>, Option<String>) {
-    let mut prefix = None;
-    let mut uri = None;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        index = skip_lml_trivia(bytes, index);
-        if index >= bytes.len() || bytes[index] == b'}' {
-            break;
-        }
-        let (key, next) = read_lml_identifier(bytes, index);
-        if key.is_empty() {
-            index += 1;
-            continue;
-        }
-        let mut cursor = skip_lml_line_space(bytes, next);
-        if bytes.get(cursor) == Some(&b':') {
-            cursor = skip_lml_line_space(bytes, cursor + 1);
-        }
-        match read_lml_namespace_value(bytes, cursor) {
-            Some((value, after)) => {
-                match key.as_str() {
-                    "prefix" => prefix = Some(value),
-                    "uri" | "iri" => uri = Some(value),
-                    _ => {}
-                }
-                index = after;
-            }
-            None => index = next,
-        }
-    }
-    (prefix, uri)
-}
-
-fn skip_lml_line_space(bytes: &[u8], mut index: usize) -> usize {
-    while index < bytes.len() && matches!(bytes[index], b' ' | b'\t') {
-        index += 1;
-    }
-    index
-}
-
-fn parse_profile_block(bytes: &[u8], start: usize) -> Option<(DocumentProfile, usize)> {
-    let mut index = skip_lml_trivia(bytes, start + "profile".len());
-    let (name, next) = read_lml_identifier(bytes, index);
-    if name.is_empty() {
-        return None;
-    }
-    index = skip_lml_trivia(bytes, next);
-    if bytes.get(index) != Some(&b'{') {
-        return None;
-    }
-    let end = matching_lml_brace(bytes, index)?;
-    let body = &bytes[index + 1..end - 1];
-    let projections = parse_projection_blocks(body);
-    let regions = parse_region_blocks(body);
-    let class_title_regions = parse_class_title_regions(body);
-    Some((
-        DocumentProfile {
-            profiles: vec![ProfileDecl { name, projections }],
-            regions,
-            class_title_regions,
-            namespaces: BTreeMap::new(),
-        },
-        end,
-    ))
-}
-
-/// The `region <name> { title: { … } }` blocks of a profile body.
-fn parse_region_blocks(bytes: &[u8]) -> BTreeMap<String, Region> {
-    let mut regions = BTreeMap::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' => index = skip_lml_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if depth == 0 && keyword_at(bytes, index, "region") {
-                    if let Some((name, region, end)) = parse_region_block(bytes, index) {
-                        regions.insert(name, region);
-                        index = end;
-                        continue;
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    regions
-}
-
-/// A `region <name> { title: { <locale>: "<title>", … } }` block: its name,
-/// its region and the index just past its closing brace.
-fn parse_region_block(bytes: &[u8], start: usize) -> Option<(String, Region, usize)> {
-    let mut index = skip_lml_trivia(bytes, start + "region".len());
-    let (name, next) = read_lml_identifier(bytes, index);
-    if name.is_empty() {
-        return None;
-    }
-    index = skip_lml_trivia(bytes, next);
-    if bytes.get(index) != Some(&b'{') {
-        return None;
-    }
-    let end = matching_lml_brace(bytes, index)?;
-    let body = &bytes[index + 1..end - 1];
-    let titles = parse_region_titles(body);
-    Some((name, Region { titles }, end))
-}
-
-/// The localized titles of a region body: the `title: { <locale>: "…" }`
-/// entries.
-fn parse_region_titles(bytes: &[u8]) -> BTreeMap<String, String> {
-    let mut titles = BTreeMap::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' | b'\'' => index = skip_lml_quoted_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if depth == 0 && keyword_at(bytes, index, "title") {
-                    let mut cursor = skip_lml_trivia(bytes, index + "title".len());
-                    if bytes.get(cursor) == Some(&b':') {
-                        cursor = skip_lml_trivia(bytes, cursor + 1);
-                    }
-                    if bytes.get(cursor) == Some(&b'{') {
-                        if let Some(end) = matching_lml_brace(bytes, cursor) {
-                            titles.extend(parse_locale_titles(&bytes[cursor + 1..end - 1]));
-                            index = end;
-                            continue;
-                        }
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    titles
-}
-
-/// The `<locale>: "<title>"` entries of a localized value body.
-fn parse_locale_titles(bytes: &[u8]) -> BTreeMap<String, String> {
-    let mut titles = BTreeMap::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        index = skip_lml_trivia(bytes, index);
-        if index >= bytes.len() {
-            break;
-        }
-        match bytes[index] {
-            b',' => {
-                index += 1;
-                continue;
-            }
-            b'"' | b'\'' => {
-                let Some((key, next)) = read_lml_quoted(bytes, index) else {
-                    break;
-                };
-                index = next;
-                if let Some(next) = parse_locale_value(bytes, &key, &mut titles, index) {
-                    index = next;
-                } else {
-                    break;
-                }
-            }
-            _ => {
-                let start = index;
-                while index < bytes.len()
-                    && !bytes[index].is_ascii_whitespace()
-                    && !matches!(bytes[index], b':' | b',' | b'{' | b'}' | b'"' | b'\'')
-                {
-                    index += 1;
-                }
-                if index == start {
-                    index += 1;
-                    continue;
-                }
-                let key = String::from_utf8_lossy(&bytes[start..index]).into_owned();
-                if let Some(next) = parse_locale_value(bytes, &key, &mut titles, index) {
-                    index = next;
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-    titles
-}
-
-/// Read the `: "<title>"` value of one locale entry and insert it.
-fn parse_locale_value(
-    bytes: &[u8],
-    key: &str,
-    titles: &mut BTreeMap<String, String>,
-    mut index: usize,
-) -> Option<usize> {
-    index = skip_lml_trivia(bytes, index);
-    if bytes.get(index) == Some(&b':') {
-        index = skip_lml_trivia(bytes, index + 1);
-    }
-    if matches!(bytes.get(index), Some(b'"') | Some(b'\'')) {
-        let (value, next) = read_lml_quoted(bytes, index)?;
-        titles.insert(key.to_string(), value);
-        Some(next)
-    } else {
-        let start = index;
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && !matches!(bytes[index], b',' | b'}' | b'{')
-        {
-            index += 1;
-        }
-        if index == start {
-            return None;
-        }
-        let value = String::from_utf8_lossy(&bytes[start..index]).into_owned();
-        titles.insert(key.to_string(), value);
-        Some(index)
-    }
-}
-
-/// The class declarations of a profile body that bind their title to a
-/// region (`content: { title: region(<name>) }`), by class path.
-fn parse_class_title_regions(bytes: &[u8]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' => index = skip_lml_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if depth == 0 && keyword_at(bytes, index, "class") {
-                    let start = skip_lml_trivia(bytes, index + "class".len());
-                    let (name, next) = read_lml_identifier(bytes, start);
-                    if !name.is_empty() {
-                        if let Some(brace) = find_class_body_brace(bytes, next) {
-                            if let Some(end) = matching_lml_brace(bytes, brace) {
-                                let body = &bytes[brace + 1..end - 1];
-                                if let Some(region) = find_title_region(body) {
-                                    out.insert(class_path(&name), region);
-                                }
-                                index = end;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    out
-}
-
-/// The index of the `{` that opens the body of a class header starting at
-/// `start`.
-fn find_class_body_brace(bytes: &[u8], mut index: usize) -> Option<usize> {
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'{' => return Some(index),
-            b'}' | b';' => return None,
-            b'"' => index = skip_lml_string(bytes, index),
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-/// The region name of the first `title: region(<name>)` declaration in a
-/// class body.
-fn find_title_region(bytes: &[u8]) -> Option<String> {
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' | b'\'' => index = skip_lml_quoted_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if keyword_at(bytes, index, "title") {
-                    let mut cursor = skip_lml_trivia(bytes, index + "title".len());
-                    if bytes.get(cursor) == Some(&b':') {
-                        cursor = skip_lml_trivia(bytes, cursor + 1);
-                    }
-                    if keyword_at(bytes, cursor, "region") {
-                        cursor = skip_lml_trivia(bytes, cursor + "region".len());
-                        if bytes.get(cursor) == Some(&b'(') {
-                            let (name, next) = read_lml_identifier(bytes, cursor + 1);
-                            let close = skip_lml_trivia(bytes, next);
-                            if !name.is_empty() && bytes.get(close) == Some(&b')') {
-                                return Some(name);
-                            }
-                        }
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    None
-}
-
-/// The index just past a quoted string at `start` (single or double quotes).
-fn skip_lml_quoted_string(bytes: &[u8], start: usize) -> usize {
-    let Some(quote) = bytes.get(start) else {
-        return bytes.len();
-    };
-    let mut index = start + 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            ch if ch == *quote => return index + 1,
-            _ => index += 1,
-        }
-    }
-    bytes.len()
-}
-
-/// A quoted string at `start` (single or double quotes): its unescaped text
-/// and the index just past the closing quote.
-fn read_lml_quoted(bytes: &[u8], start: usize) -> Option<(String, usize)> {
-    let quote = *bytes.get(start)?;
-    if quote != b'"' && quote != b'\'' {
-        return None;
-    }
-    let mut index = start + 1;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\\' => index += 2,
-            ch if ch == quote => {
-                let text = unescape_lml_quoted(&bytes[start + 1..index]);
-                return Some((text, index + 1));
-            }
-            _ => index += 1,
-        }
-    }
-    None
-}
-
-fn unescape_lml_quoted(raw: &[u8]) -> String {
-    let mut out = String::new();
-    let mut index = 0usize;
-    while index < raw.len() {
-        if raw[index] == b'\\' && index + 1 < raw.len() {
-            match raw[index + 1] {
-                b'n' => out.push('\n'),
-                b't' => out.push('\t'),
-                other => out.push_str(&String::from_utf8_lossy(&[other])),
-            }
-            index += 2;
-            continue;
-        }
-        let start = index;
-        while index < raw.len() && raw[index] != b'\\' {
-            index += 1;
-        }
-        out.push_str(&String::from_utf8_lossy(&raw[start..index]));
-    }
-    out
-}
-
-fn parse_projection_blocks(bytes: &[u8]) -> Vec<ProjectionDecl> {
-    let mut projections = Vec::new();
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' => index = skip_lml_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if depth == 0 && keyword_at(bytes, index, "projection") {
-                    if let Some((projection, end)) = parse_projection_block(bytes, index) {
-                        projections.push(projection);
-                        index = end;
-                        continue;
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    projections
-}
-
-fn parse_projection_block(bytes: &[u8], start: usize) -> Option<(ProjectionDecl, usize)> {
-    let mut index = skip_lml_trivia(bytes, start + "projection".len());
-    let (name, next) = read_lml_identifier(bytes, index);
-    if name.is_empty() {
-        return None;
-    }
-    index = skip_lml_trivia(bytes, next);
-    if bytes.get(index) != Some(&b'{') {
-        return None;
-    }
-    let end = matching_lml_brace(bytes, index)?;
-    let body = &bytes[index + 1..end - 1];
-    let target = find_target_value(body)?;
-    Some((ProjectionDecl { name, target }, end))
-}
-
-/// The value of the `target` key of a projection block body.
-fn find_target_value(bytes: &[u8]) -> Option<String> {
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        if let Some(next) = skip_lml_comment(bytes, index) {
-            index = next;
-            continue;
-        }
-        match bytes[index] {
-            b'"' => index = skip_lml_string(bytes, index),
-            b'{' => {
-                depth += 1;
-                index += 1;
-            }
-            b'}' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-            }
-            _ => {
-                if depth == 0 && keyword_at(bytes, index, "target") {
-                    let mut cursor = skip_lml_trivia(bytes, index + "target".len());
-                    if bytes.get(cursor) == Some(&b':') {
-                        cursor = skip_lml_trivia(bytes, cursor + 1);
-                        if bytes.get(cursor) == Some(&b'"') {
-                            let end = skip_lml_string(bytes, cursor);
-                            let raw = std::str::from_utf8(&bytes[cursor + 1..end - 1]).ok()?;
-                            return Some(raw.to_string());
-                        }
-                        let (value, _) = read_lml_identifier(bytes, cursor);
-                        if !value.is_empty() {
-                            return Some(value);
-                        }
-                    }
-                }
-                index += 1;
-            }
-        }
-    }
-    None
-}
-
-/// The documentation a model's source declares, by declaration: classes,
-/// attributes, enums and enum values.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ModelDocumentation {
-    /// Class documentation by the class name as the model declares it.
-    pub classes: BTreeMap<String, Documentation>,
-    /// Attribute documentation by class name and attribute name.
-    pub attributes: BTreeMap<String, BTreeMap<String, Documentation>>,
-    /// Enum documentation by the enum name as the model declares it.
-    pub enums: BTreeMap<String, EnumDocumentation>,
-}
-
-/// The documentation of an enum: its own and that of its values.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EnumDocumentation {
-    /// The documentation of the enum declaration.
-    pub documentation: Documentation,
-    /// The value documentation by value name.
-    pub values: BTreeMap<String, Documentation>,
-}
-
-/// Collect the documentation a model's LML source declares: `///` doc
-/// comments preceding a class, enum, attribute or enum value declaration, and
-/// Core II annotations (`@deprecated: "1.1", replacement: …`) attached to
-/// them.
-///
-/// The LML runtime does not keep doc comments on the compiled model, so the
-/// engine reads them from the model source as it does for `profile`
-/// declarations. Like [`extract_profiles`], the function returns the source
-/// without the annotation lines (the runtime does not read `@…` annotations;
-/// each line is replaced by spaces of the same length so line and column
-/// positions and every diagnostic are kept) as `Some` when the source
-/// declares any annotation and `None` otherwise. The `///` comment lines are
-/// left untouched in the source the runtime loads: they are ordinary LML line
-/// comments.
-pub fn extract_documentation(source: &str) -> (ModelDocumentation, Option<String>) {
-    let (tokens, annotation_spans) = tokenize_model_documentation(source);
-    let mut documentation = ModelDocumentation::default();
-    let mut frames: Vec<DocFrame> = Vec::new();
-    let mut pending = DocumentationBuilder::default();
-    let mut pending_frame: Option<DocFrame> = None;
-    let mut newline_after_pending_frame = false;
-    let mut last_was_newline = false;
-    let mut index = 0usize;
-    while index < tokens.len() {
-        let token = &tokens[index];
-        let is_newline = matches!(token, DocToken::Newline);
-        if !is_newline {
-            if newline_after_pending_frame && !matches!(token, DocToken::LBrace) {
-                pending_frame = None;
-            }
-            newline_after_pending_frame = false;
-            if !matches!(token, DocToken::Doc(_)) && !matches!(token, DocToken::Annotation(_)) {
-                last_was_newline = false;
-            }
-        }
-        match token {
-            DocToken::Newline => {
-                if last_was_newline && !pending.is_empty() {
-                    pending = DocumentationBuilder::default();
-                }
-                last_was_newline = true;
-                if pending_frame.is_some() {
-                    newline_after_pending_frame = true;
-                }
-                index += 1;
-                continue;
-            }
-            DocToken::Doc(text) => {
-                last_was_newline = false;
-                pending.lines.push(text.clone());
-            }
-            DocToken::Annotation(raw) => {
-                last_was_newline = false;
-                if let Some(deprecation) = parse_deprecated_annotation(raw) {
-                    pending.deprecated = Some(deprecation);
-                }
-            }
-            DocToken::Word(word) => {
-                let frame = frames.last().cloned();
-                match word.as_str() {
-                    "class"
-                        if matches!(
-                            frame,
-                            None | Some(DocFrame::Container) | Some(DocFrame::Class(_))
-                        ) =>
-                    {
-                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
-                            let docs = pending.take();
-                            if !docs.is_empty() {
-                                documentation.classes.insert(name.clone(), docs);
-                            }
-                            pending_frame = Some(DocFrame::Class(name));
-                            index = next;
-                            continue;
-                        }
-                    }
-                    "enum"
-                        if matches!(
-                            frame,
-                            None | Some(DocFrame::Container) | Some(DocFrame::Class(_))
-                        ) =>
-                    {
-                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
-                            let docs = pending.take();
-                            if !docs.is_empty() {
-                                documentation
-                                    .enums
-                                    .entry(name.clone())
-                                    .or_default()
-                                    .documentation = docs;
-                            }
-                            pending_frame = Some(DocFrame::Enum(name));
-                            index = next;
-                            continue;
-                        }
-                    }
-                    "attribute" if matches!(frame, Some(DocFrame::Class(_))) => {
-                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
-                            let class = match &frame {
-                                Some(DocFrame::Class(class)) => class.clone(),
-                                _ => unreachable!("the guard checked the frame is a class"),
-                            };
-                            let docs = pending.take();
-                            if !docs.is_empty() {
-                                documentation
-                                    .attributes
-                                    .entry(class)
-                                    .or_default()
-                                    .insert(name, docs);
-                            }
-                            pending_frame = Some(DocFrame::Attribute);
-                            index = next;
-                            continue;
-                        }
-                    }
-                    "value" if matches!(frame, Some(DocFrame::Enum(_))) => {
-                        if let Some((name, next)) = read_declared_name(&tokens, index + 1) {
-                            let enum_name = match &frame {
-                                Some(DocFrame::Enum(enum_name)) => enum_name.clone(),
-                                _ => unreachable!("the guard checked the frame is an enum"),
-                            };
-                            let docs = pending.take();
-                            if !docs.is_empty() {
-                                documentation
-                                    .enums
-                                    .entry(enum_name)
-                                    .or_default()
-                                    .values
-                                    .insert(name, docs);
-                            }
-                            pending_frame = Some(DocFrame::Other);
-                            index = next;
-                            continue;
-                        }
-                    }
-                    "models" | "package" => {
-                        if !pending.is_empty() {
-                            pending = DocumentationBuilder::default();
-                        }
-                        pending_frame = Some(DocFrame::Container);
-                    }
-                    "profile" | "mapping" | "namespace" | "data_type" | "datatype"
-                    | "primitive" | "diagram" | "association" | "operation" | "constraint"
-                    | "definition" | "from_table" => {
-                        let ignored = !pending.is_empty();
-                        if ignored {
-                            pending = DocumentationBuilder::default();
-                        }
-                        if matches!(
-                            word.as_str(),
-                            "profile"
-                                | "mapping"
-                                | "namespace"
-                                | "data_type"
-                                | "datatype"
-                                | "primitive"
-                                | "diagram"
-                                | "association"
-                        ) {
-                            pending_frame = Some(DocFrame::Other);
-                        }
-                    }
-                    _ => match frame {
-                        Some(DocFrame::Class(class)) => {
-                            if next_is_colon(&tokens, index + 1) {
-                                let docs = pending.take();
-                                if !docs.is_empty() {
-                                    documentation
-                                        .attributes
-                                        .entry(class)
-                                        .or_default()
-                                        .insert(word.clone(), docs);
-                                }
-                                pending_frame = Some(DocFrame::Attribute);
-                            } else if !pending.is_empty() {
-                                pending = DocumentationBuilder::default();
-                            }
-                        }
-                        Some(DocFrame::Enum(enum_name)) => {
-                            if !is_enum_block_keyword(word) {
-                                let docs = pending.take();
-                                if !docs.is_empty() {
-                                    documentation
-                                        .enums
-                                        .entry(enum_name)
-                                        .or_default()
-                                        .values
-                                        .insert(word.clone(), docs);
-                                }
-                            } else if !pending.is_empty() {
-                                pending = DocumentationBuilder::default();
-                            }
-                        }
-                        _ => {
-                            if !pending.is_empty() {
-                                pending = DocumentationBuilder::default();
-                            }
-                        }
-                    },
-                }
-            }
-            DocToken::LBrace => {
-                frames.push(pending_frame.take().unwrap_or(DocFrame::Other));
-            }
-            DocToken::RBrace => {
-                frames.pop();
-                pending_frame = None;
-                if !pending.is_empty() {
-                    pending = DocumentationBuilder::default();
-                }
-            }
-            DocToken::Semi => {
-                pending_frame = None;
-            }
-            DocToken::Str | DocToken::Colon | DocToken::Comma | DocToken::Other => {}
-        }
-        index += 1;
-    }
-    if annotation_spans.is_empty() {
-        return (documentation, None);
-    }
-    let mut bytes = source.as_bytes().to_vec();
-    for (start, end) in annotation_spans {
-        for byte in &mut bytes[start..end] {
-            if *byte != b'\n' && *byte != b'\r' {
-                *byte = b' ';
-            }
-        }
-    }
-    let cleaned = String::from_utf8(bytes).ok();
-    (documentation, cleaned)
-}
-
-/// A declaration context of the documentation scanner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DocFrame {
-    /// A group of declarations (`models`, `package`).
-    Container,
-    /// A class body, by declared class name.
-    Class(String),
-    /// An enum body, by declared enum name.
-    Enum(String),
-    /// An attribute body: not scanned for declarations.
-    Attribute,
-    /// Any other block (`mapping`, `profile`, a value body, …).
-    Other,
-}
-
-/// The tokens of the documentation scanner.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DocToken {
-    Word(String),
-    Str,
-    Doc(String),
-    Annotation(String),
-    LBrace,
-    RBrace,
-    Colon,
-    Comma,
-    Semi,
-    Newline,
-    Other,
-}
-
-/// The accumulation of the `///` lines and `@deprecated` annotation that
-/// precede the next declaration.
-#[derive(Debug, Clone, Default)]
-struct DocumentationBuilder {
-    lines: Vec<String>,
-    deprecated: Option<Deprecation>,
-}
-
-impl DocumentationBuilder {
-    fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.deprecated.is_none()
-    }
-
-    fn take(&mut self) -> Documentation {
-        let lines = std::mem::take(&mut self.lines);
-        let deprecated = self.deprecated.take();
-        let text = lines.join("\n");
-        let text = text.trim();
-        Documentation {
-            description: (!text.is_empty()).then(|| text.to_string()),
-            deprecated,
-        }
-    }
-}
-
-/// Tokenize a model source for the documentation scanner, returning the
-/// tokens and the byte ranges of the `@…` annotation lines.
-fn tokenize_model_documentation(source: &str) -> (Vec<DocToken>, Vec<(usize, usize)>) {
-    let bytes = source.as_bytes();
-    let mut tokens = Vec::new();
-    let mut annotation_spans = Vec::new();
-    let mut index = 0usize;
-    let mut at_line_start = true;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        match byte {
-            b'\n' => {
-                tokens.push(DocToken::Newline);
-                at_line_start = true;
-                index += 1;
-            }
-            _ if byte.is_ascii_whitespace() => {
-                index += 1;
-            }
-            b'/' if bytes[index..].starts_with(b"///") && !bytes[index..].starts_with(b"////") => {
-                let start = index + 3;
-                let mut end = start;
-                while end < bytes.len() && bytes[end] != b'\n' {
-                    end += 1;
-                }
-                let raw = &source[start..end];
-                let raw = raw.strip_suffix('\r').unwrap_or(raw);
-                let text = raw.strip_prefix(' ').unwrap_or(raw);
-                tokens.push(DocToken::Doc(text.trim_end().to_string()));
-                at_line_start = false;
-                index = end;
-            }
-            b'/' if bytes[index..].starts_with(b"//") => {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                tokens.push(DocToken::Other);
-                at_line_start = false;
-            }
-            b'/' if bytes[index..].starts_with(b"/*") => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                index = (index + 2).min(bytes.len());
-                tokens.push(DocToken::Other);
-                at_line_start = false;
-            }
-            b'"' | b'\'' => {
-                let quote = byte;
-                index += 1;
-                while index < bytes.len() {
-                    if bytes[index] == b'\\' {
-                        index += 2;
-                        continue;
-                    }
-                    if bytes[index] == quote {
-                        index += 1;
-                        break;
-                    }
-                    index += 1;
-                }
-                tokens.push(DocToken::Str);
-                at_line_start = false;
-            }
-            b'@' if at_line_start => {
-                let start = index + 1;
-                let mut end = start;
-                while end < bytes.len() && bytes[end] != b'\n' {
-                    end += 1;
-                }
-                let raw = &source[start..end];
-                let raw = raw.strip_suffix('\r').unwrap_or(raw);
-                tokens.push(DocToken::Annotation(raw.to_string()));
-                annotation_spans.push((index, end));
-                at_line_start = false;
-                index = end;
-            }
-            b'{' => {
-                tokens.push(DocToken::LBrace);
-                at_line_start = false;
-                index += 1;
-            }
-            b'}' => {
-                tokens.push(DocToken::RBrace);
-                at_line_start = false;
-                index += 1;
-            }
-            b':' => {
-                tokens.push(DocToken::Colon);
-                at_line_start = false;
-                index += 1;
-            }
-            b',' => {
-                tokens.push(DocToken::Comma);
-                at_line_start = false;
-                index += 1;
-            }
-            b';' => {
-                tokens.push(DocToken::Semi);
-                at_line_start = false;
-                index += 1;
-            }
-            _ if byte.is_ascii_alphanumeric() || byte == b'_' => {
-                let start = index;
-                while index < bytes.len()
-                    && (bytes[index].is_ascii_alphanumeric()
-                        || matches!(bytes[index], b'_' | b'-' | b'.'))
-                {
-                    index += 1;
-                }
-                tokens.push(DocToken::Word(source[start..index].to_string()));
-                at_line_start = false;
-            }
-            _ => {
-                tokens.push(DocToken::Other);
-                at_line_start = false;
-                index += 1;
-            }
-        }
-    }
-    (tokens, annotation_spans)
-}
-
-/// The name declared after a declaration keyword (`class Foo`, `attribute
-/// bar`): the next word token, skipping newlines and trivia.
-fn read_declared_name(tokens: &[DocToken], mut index: usize) -> Option<(String, usize)> {
-    while index < tokens.len() {
-        match &tokens[index] {
-            DocToken::Word(name) => return Some((name.clone(), index + 1)),
-            DocToken::Newline | DocToken::Doc(_) | DocToken::Annotation(_) | DocToken::Other => {
-                index += 1
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// Whether the next non-newline token is a colon: the attribute shorthand
-/// `<name>: <Type>`.
-fn next_is_colon(tokens: &[DocToken], mut index: usize) -> bool {
-    while index < tokens.len() {
-        match &tokens[index] {
-            DocToken::Newline => index += 1,
-            DocToken::Colon => return true,
-            _ => return false,
-        }
-    }
-    false
-}
-
-/// Whether a word is a block keyword of an enum body and not a bare value.
-fn is_enum_block_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "definition"
-            | "class"
-            | "enum"
-            | "attribute"
-            | "mapping"
-            | "value"
-            | "from_table"
-            | "member_fields"
-    )
-}
-
-/// The deprecation a `@deprecated` annotation line declares. The annotation
-/// is `@deprecated`, `@deprecated: "1.1"`, or `@deprecated: "1.1",
-/// replacement: rice.limit` (Core II, *Model versioning and deprecation*).
-fn parse_deprecated_annotation(raw: &str) -> Option<Deprecation> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let name_end = trimmed
-        .find(|character: char| character == ':' || character.is_whitespace())
-        .unwrap_or(trimmed.len());
-    let name = trimmed[..name_end].trim();
-    if !name.eq_ignore_ascii_case("deprecated") {
-        return None;
-    }
-    let rest = trimmed[name_end..].trim_start();
-    let rest = rest.strip_prefix(':').map(str::trim_start).unwrap_or(rest);
-    if rest.is_empty() {
-        return Some(Deprecation::default());
-    }
-    let mut deprecation = Deprecation::default();
-    for (position, segment) in split_annotation_segments(rest).into_iter().enumerate() {
-        let segment = segment.trim();
-        if segment.is_empty() {
-            continue;
-        }
-        if let Some((key, value)) = split_annotation_key_value(segment) {
-            let value = unquote_annotation_value(value.trim());
-            match key.trim().to_ascii_lowercase().as_str() {
-                "version" | "since" => {
-                    if !value.is_empty() && deprecation.version.is_none() {
-                        deprecation.version = Some(value);
-                    }
-                }
-                "replacement" | "replaced-by" | "replaced_by" | "use" | "by"
-                    if !value.is_empty() =>
-                {
-                    deprecation.replacement = Some(value);
-                }
-                _ => {}
-            }
-        } else if position == 0 && deprecation.version.is_none() {
-            let value = unquote_annotation_value(segment);
-            if value.eq_ignore_ascii_case("false") {
-                return None;
-            }
-            if !value.is_empty() && !value.eq_ignore_ascii_case("true") {
-                deprecation.version = Some(value);
-            }
-        }
-    }
-    Some(deprecation)
-}
-
-/// Split an annotation's arguments on commas outside quotes.
-fn split_annotation_segments(text: &str) -> Vec<&str> {
-    let mut segments = Vec::new();
-    let mut start = 0usize;
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (index, character) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' if quote.is_some() => escaped = true,
-            '"' | '\'' => match quote {
-                Some(open) if open == character => quote = None,
-                None => quote = Some(character),
-                _ => {}
-            },
-            ',' if quote.is_none() => {
-                segments.push(&text[start..index]);
-                start = index + 1;
-            }
-            _ => {}
-        }
-    }
-    segments.push(&text[start..]);
-    segments
-}
-
-/// Split a `key: value` annotation argument outside quotes.
-fn split_annotation_key_value(text: &str) -> Option<(&str, &str)> {
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for (index, character) in text.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        match character {
-            '\\' if quote.is_some() => escaped = true,
-            '"' | '\'' => match quote {
-                Some(open) if open == character => quote = None,
-                None => quote = Some(character),
-                _ => {}
-            },
-            ':' if quote.is_none() => return Some((&text[..index], &text[index + 1..])),
-            _ => {}
-        }
-    }
-    None
-}
-
-/// Strip the matching quotes of an annotation value.
-fn unquote_annotation_value(value: &str) -> String {
-    let trimmed = value.trim();
-    for quote in ['"', '\''] {
-        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
-            let inner = &trimmed[1..trimmed.len() - 1];
-            let escaped = format!("\\{quote}");
-            let replacement = quote.to_string();
-            return inner.replace(&escaped, &replacement);
-        }
-    }
-    trimmed.to_string()
 }
 
 pub(crate) fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
@@ -2838,15 +1446,27 @@ mod tests {
 
     static NEXT: AtomicUsize = AtomicUsize::new(0);
 
-    /// A fresh temporary directory with `models/m.lml` written under it.
-    fn temp_model(lml: &str) -> (PathBuf, PathBuf) {
+    /// A fresh temporary directory with a model file name written under
+    /// `models/`.
+    fn temp_model_file(lml: &str, file: &str) -> (PathBuf, PathBuf) {
         let unique = NEXT.fetch_add(1, Ordering::SeqCst);
         let dir =
             std::env::temp_dir().join(format!("selagraph-lml-{}-{unique}", std::process::id()));
         let models = dir.join("models");
         std::fs::create_dir_all(&models).expect("the temp directory is created");
-        std::fs::write(models.join("m.lml"), lml).expect("the model file is written");
-        (dir, models.join("m.lml"))
+        std::fs::write(models.join(file), lml).expect("the model file is written");
+        (dir, models.join(file))
+    }
+
+    /// A fresh temporary directory with a plain LML schema at `models/m.lml`.
+    fn temp_model(lml: &str) -> (PathBuf, PathBuf) {
+        temp_model_file(lml, "m.lml")
+    }
+
+    /// A fresh temporary directory with a Selagraph model file at
+    /// `models/m.selm`.
+    fn temp_selm(lml: &str) -> (PathBuf, PathBuf) {
+        temp_model_file(lml, "m.selm")
     }
 
     const MODEL: &str = r#"lml "1.0"
@@ -2908,22 +1528,17 @@ models M {
     fn a_profile_declaration_names_its_projections_and_targets() {
         let source = "lml \"1.0\"\n\n// a model profile\nprofile math {\n  projection mathml { target: \"mathml\" }\n  projection svg {\n    target: \"svg\"\n  }\n}\n\nmodels Math {\n  class Formula { attribute body, String }\n}\n";
         let (profiles, stripped) = extract_profiles(source);
-        assert_eq!(
-            profiles,
-            vec![ProfileDecl {
-                name: "math".to_string(),
-                projections: vec![
-                    ProjectionDecl {
-                        name: "mathml".to_string(),
-                        target: "mathml".to_string(),
-                    },
-                    ProjectionDecl {
-                        name: "svg".to_string(),
-                        target: "svg".to_string(),
-                    },
-                ],
-            }]
-        );
+        assert_eq!(profiles.len(), 1);
+        let profile = &profiles[0];
+        assert_eq!(profile.name, "math");
+        assert_eq!(profile.span.line, 4);
+        assert!(profile.span.start < profile.span.end);
+        assert_eq!(profile.projections.len(), 2);
+        assert_eq!(profile.projections[0].name, "mathml");
+        assert_eq!(profile.projections[0].target, "mathml");
+        assert!(profile.projections[0].span.start < profile.projections[0].span.end);
+        assert_eq!(profile.projections[1].name, "svg");
+        assert_eq!(profile.projections[1].target, "svg");
         let stripped = stripped.expect("the profile block is removed from the source");
         assert!(!stripped.contains("projection"), "{stripped}");
         assert!(!stripped.contains("profile math"), "{stripped}");
@@ -2934,8 +1549,8 @@ models M {
     #[test]
     fn a_model_with_a_profile_loads_and_carries_its_projections() {
         let lml = "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n}\n\nmodels M {\n  class Sample {\n    attribute mass, String\n  }\n}\n";
-        let (dir, _) = temp_model(lml);
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\n}\n";
+        let (dir, _) = temp_selm(lml);
+        let source = "use m from \"models/m.selm\"\n\n{\ntype: m.sample\nmass: 2.5 µg\n}\n";
         let document = crate::parser::parse_with_base(source, Some(&dir))
             .expect("the document and its model import parse");
         let module = document
@@ -3050,8 +1665,8 @@ models M {
 
     #[test]
     fn doc_comments_load_into_the_vocabulary() {
-        let (dir, _) = temp_model(DOCUMENTED_MODEL);
-        let document = crate::parser::parse_with_base("use m from \"models/m.lml\"\n", Some(&dir))
+        let (dir, _) = temp_selm(DOCUMENTED_MODEL);
+        let document = crate::parser::parse_with_base("use m from \"models/m.selm\"\n", Some(&dir))
             .expect("the document and its model import parse");
         let requirement = document
             .vocabulary
@@ -3113,8 +1728,8 @@ models M {
 
     #[test]
     fn model_describe_and_json_schema_carry_documentation_and_deprecation() {
-        let (dir, _) = temp_model(DOCUMENTED_MODEL);
-        let document = crate::parser::parse_with_base("use m from \"models/m.lml\"\n", Some(&dir))
+        let (dir, _) = temp_selm(DOCUMENTED_MODEL);
+        let document = crate::parser::parse_with_base("use m from \"models/m.selm\"\n", Some(&dir))
             .expect("the document and its model import parse");
         let description =
             crate::eval::evaluate_expression(&document, "model.describe(\"m.requirement\")")
@@ -3823,7 +2438,10 @@ models M {
 
     const NESTED_MODEL: &str = r#"lml "1.0"
 
-namespace iso-standard prefix iso iri "https://www.selagraph.org/ns/iso-standard#"
+namespace iso_standard {
+  prefix iso
+  uri "https://www.selagraph.org/ns/iso-standard#"
+}
 
 models IsoStandard {
   class Section {
@@ -3856,10 +2474,10 @@ profile iso-standard {
 "#;
 
     #[test]
-    fn a_nested_class_path_and_the_one_line_namespace_load() {
-        let (dir, _) = temp_model(NESTED_MODEL);
+    fn a_nested_class_path_and_a_canonical_namespace_load() {
+        let (dir, _) = temp_selm(NESTED_MODEL);
         let source =
-            "use iso-standard from \"models/m.lml\"\n\n~~\ntype: iso-standard.section.scope\n";
+            "use iso-standard from \"models/m.selm\"\n\n~~\ntype: iso-standard.section.scope\n";
         let document = crate::parser::parse_with_base(source, Some(&dir))
             .expect("the document and its model import parse");
         let class = document
@@ -3873,11 +2491,11 @@ profile iso-standard {
             .module("iso-standard")
             .expect("the module is loaded");
         assert_eq!(
-            module.namespaces["iso-standard"].uri.as_deref(),
+            module.namespaces["iso_standard"].uri.as_deref(),
             Some("https://www.selagraph.org/ns/iso-standard#")
         );
         assert_eq!(
-            module.namespaces["iso-standard"].prefix.as_deref(),
+            module.namespaces["iso_standard"].prefix.as_deref(),
             Some("iso")
         );
         assert_eq!(module.profiles[0].projections[0].target, "html");
@@ -3886,8 +2504,8 @@ profile iso-standard {
 
     #[test]
     fn a_model_region_resolves_the_title_and_the_profile_class_binds_it() {
-        let (dir, _) = temp_model(NESTED_MODEL);
-        let source = "locale: \"fr\"\n\nuse iso-standard from \"models/m.lml\"\n\n~~\ntype: iso-standard.section.scope\n";
+        let (dir, _) = temp_selm(NESTED_MODEL);
+        let source = "locale: \"fr\"\n\nuse iso-standard from \"models/m.selm\"\n\n~~\ntype: iso-standard.section.scope\n";
         let document = crate::parser::parse_with_base(source, Some(&dir))
             .expect("the document and its model import parse");
         let scope = document
@@ -3905,7 +2523,7 @@ profile iso-standard {
             Some(&Value::Text("Domaine d'application".to_string()))
         );
         let literal = crate::parser::parse_with_base(
-            "use iso-standard from \"models/m.lml\"\n\n~~ Scope of test\ntype: iso-standard.section.scope\ntitle-from: iso-standard.scope.title\n",
+            "use iso-standard from \"models/m.selm\"\n\n~~ Scope of test\ntype: iso-standard.section.scope\ntitle-from: iso-standard.scope.title\n",
             Some(&dir),
         )
         .expect("the document parses");
@@ -3927,24 +2545,226 @@ profile iso-standard {
     }
 
     #[test]
-    fn a_hyphenated_namespace_declaration_loads() {
+    fn a_canonical_block_namespace_loads() {
         let (dir, _) = temp_model(
-            "lml \"1.0\"\n\nnamespace legal-annotation prefix legal-annotation iri \"https://example.org/ns/legal#\"\n\nmodels Legal {\n  class Entry {\n    attribute kind, String\n  }\n}\n",
+            "lml \"1.0\"\n\nnamespace legal_annotation {\n  prefix legal_annotation\n  uri \"https://example.org/ns/legal#\"\n}\n\nmodels Legal {\n  class Entry {\n    attribute kind, String\n  }\n}\n",
         );
         let source = "use legal from \"models/m.lml\"\n\n{\ntype: legal.entry\nkind: holding\n}\n";
         let document = crate::parser::parse_with_base(source, Some(&dir))
-            .expect("a hyphenated namespace loads");
+            .expect("a canonical block namespace loads");
         let module = document
             .vocabulary
             .module("legal")
             .expect("the module loads");
         assert_eq!(
-            module.namespaces["legal-annotation"].uri.as_deref(),
+            module.namespaces["legal_annotation"].uri.as_deref(),
             Some("https://example.org/ns/legal#")
         );
         assert_eq!(
-            module.namespaces["legal-annotation"].prefix.as_deref(),
-            Some("legal-annotation")
+            module.namespaces["legal_annotation"].prefix.as_deref(),
+            Some("legal_annotation")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const EXTENDED_MODEL: &str = r#"lml "1.0"
+
+namespace m {
+  prefix m
+  uri "https://example.org/ns/m#"
+}
+
+models M {
+  /// A sample of rice.
+  class Sample {
+    /// The mass of the sample.
+    attribute mass, String { cardinality 1 }
+  }
+}
+
+region m.scope {
+  title: {
+    en: "Scope"
+    fr: "Domaine d'application"
+  }
+}
+
+profile m {
+  projection html { target: "html" }
+  projection json { target: "json" }
+
+  class Sample {
+    role: section
+    content: {
+      requires: [title, statement]
+      allows: [note, table]
+      title: region(m.scope)
+    }
+  }
+
+  fn m.fn.percent(mass: quantity) -> quantity {
+    convert(mass * 100, to: "%")
+  }
+
+  surface asciimath {
+    parse: ...
+    render: ...
+  }
+
+  config {
+    section.refsig: { default: "Clause" }
+  }
+
+  meta {
+    language: string
+    revdate: date
+  }
+
+  shorthand strong: "**"
+}
+"#;
+
+    #[test]
+    fn an_imported_model_retains_its_original_source_and_reads_namespaces_from_the_runtime() {
+        let (dir, _) = temp_selm(EXTENDED_MODEL);
+        let document = crate::parser::parse_with_base("use m from \"models/m.selm\"\n", Some(&dir))
+            .expect("the document and its model import parse");
+        let module = document
+            .vocabulary
+            .module("m")
+            .expect("the module is loaded");
+        assert_eq!(module.original_source.as_deref(), Some(EXTENDED_MODEL));
+        assert_eq!(
+            module.namespaces["m"].uri.as_deref(),
+            Some("https://example.org/ns/m#")
+        );
+        assert_eq!(module.namespaces["m"].prefix.as_deref(), Some("m"));
+        let transfer = module.source.as_deref().expect("the LML transfer is kept");
+        let runtime = LmlRuntime::from_json(transfer).expect("the LML transfer text recompiles");
+        assert!(
+            runtime.model().namespaces.contains_key("m"),
+            "the LML transfer keeps the namespaces"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_imported_model_carries_every_document_profile_construct() {
+        let (dir, _) = temp_selm(EXTENDED_MODEL);
+        let document = crate::parser::parse_with_base("use m from \"models/m.selm\"\n", Some(&dir))
+            .expect("the document and its model import parse");
+        let module = document
+            .vocabulary
+            .module("m")
+            .expect("the module is loaded");
+        assert_eq!(module.profiles.len(), 1);
+        let profile = &module.profiles[0];
+        assert_eq!(profile.name, "m");
+        let targets: Vec<&str> = profile
+            .projections
+            .iter()
+            .map(|projection| projection.target.as_str())
+            .collect();
+        assert_eq!(targets, vec!["html", "json"]);
+        let class = &profile.classes[0];
+        assert_eq!(class.name, "Sample");
+        assert_eq!(
+            class.role.as_ref().map(|role| role.role.as_str()),
+            Some("section")
+        );
+        let content = class.content.as_ref().expect("the content model is kept");
+        let requires: Vec<&str> = content.requires.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(requires, vec!["title", "statement"]);
+        let allows: Vec<&str> = content.allows.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(allows, vec!["note", "table"]);
+        assert_eq!(
+            content.title.as_ref().map(|title| title.region.as_str()),
+            Some("m.scope")
+        );
+        let function = &profile.functions[0];
+        assert_eq!(function.name, "m.fn.percent");
+        assert_eq!(function.params[0].name, "mass");
+        assert_eq!(function.params[0].type_name.as_deref(), Some("quantity"));
+        assert_eq!(function.returns.as_deref(), Some("quantity"));
+        assert_eq!(function.body, "convert(mass * 100, to: \"%\")");
+        let surface = &profile.surfaces[0];
+        assert_eq!(surface.name, "asciimath");
+        assert_eq!(surface.members.len(), 2);
+        assert_eq!(
+            profile.config.as_ref().expect("config is kept").options[0]
+                .default
+                .as_deref(),
+            Some("Clause")
+        );
+        let meta = profile.meta.as_ref().expect("meta is kept");
+        assert_eq!(meta.slots[0].name, "language");
+        assert_eq!(meta.slots[1].type_name, "date");
+        assert_eq!(profile.shorthands[0].name, "strong");
+        assert_eq!(profile.shorthands[0].value, "**");
+        assert_eq!(module.regions["m.scope"].titles["en"], "Scope");
+        assert_eq!(module.class_title_regions["sample"], "m.scope");
+        assert_eq!(
+            module.classes["sample"].description.as_deref(),
+            Some("A sample of rice.")
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_malformed_model_extension_is_sg_model_004_not_sg_lex_001() {
+        let (dir, _) =
+            temp_selm("lml \"1.0\"\n\nprofile m {\n  projection html { target: \"html\" }\n");
+        let error = crate::parser::parse_with_base("use m from \"models/m.selm\"\n", Some(&dir))
+            .expect_err("the unterminated profile block is a diagnostic");
+        assert!(
+            error
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-Model-004"),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .iter()
+                .all(|diagnostic| diagnostic.code != "SG-Lex-001"),
+            "{error:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_unknown_profile_member_import_is_sg_model_005() {
+        let (dir, _) = temp_selm(
+            "lml \"1.0\"\n\nprofile m {\n  projection html { target: \"html\" }\n  bogus: value\n}\n",
+        );
+        let error = crate::parser::parse_with_base("use m from \"models/m.selm\"\n", Some(&dir))
+            .expect_err("the unknown profile member is a diagnostic");
+        assert!(
+            error
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-Model-005"),
+            "{error:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_extension_in_a_plain_lml_import_is_sg_model_004() {
+        let (dir, _) = temp_model(
+            "lml \"1.0\"\n\nprofile m {\n  projection html { target: \"html\" }\n}\n\nmodels M {\n  class Sample { attribute mass, String }\n}\n",
+        );
+        let error = crate::parser::parse_with_base("use m from \"models/m.lml\"\n", Some(&dir))
+            .expect_err("an extension in a plain .lml file is a diagnostic");
+        assert!(
+            error.iter().any(|diagnostic| {
+                diagnostic.code == "SG-Model-004" && diagnostic.message.contains(".selm")
+            }),
+            "{error:?}"
+        );
+        assert!(
+            error
+                .iter()
+                .all(|diagnostic| diagnostic.code != "SG-Lex-001"),
+            "{error:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -62,10 +62,15 @@ passes.
   `selagraph/grammar/` holds its source — `edition-4/` is the baseline carried
   from ceradoc-rs, `selagraph.parg` the edition-5 grammar and
   `selagraph.artifact.json` its sealed artifact.
-- **Model import** — `use <module> from "<path>.lml"` and the schema imports
-  (JSON Schema, XSD, RELAX NG) delegate to
-  [lutaml-rs](https://github.com/lutaml/lutaml-rs). No LML or schema parsing
-  logic lives here.
+- **Model import** — `use <module> from "<path>"` loads a model file: a
+  plain LutaML LML schema (`.lml`) or a Selagraph model file (`.selm`: LutaML
+  LML plus the Selagraph model extension). The LML layer is parsed by
+  [lutaml-rs](https://github.com/lutaml/lutaml-rs) — no hand-rolled LML parser
+  lives here. The Selagraph model extension (document-profile `profile`
+  blocks, `region` blocks, `///` documentation comments and `@since` /
+  `@deprecated` annotations) is parsed by `selagraph::model`, with a typed
+  AST, source spans and diagnostics (`SG-Model-004`, `SG-Model-005`). The
+  schema imports (JSON Schema, XSD, RELAX NG) delegate to lutaml-rs too.
 - **Evaluator** — expressions, paths and predicates, contexts, introspection,
   rules, assertions, limits; pure (Core II).
 - **Templates and views** — the typed model constructors of Extension 4 and the
