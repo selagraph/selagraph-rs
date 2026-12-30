@@ -448,6 +448,7 @@ fn lock_diagnostic(path: &Path, message: String) -> Diagnostic {
         slot: None,
         value: None,
         message,
+        span: None,
     }
 }
 
@@ -755,6 +756,7 @@ fn checksum_mismatch(module: &str, location: &str, expected: &str, actual: &str)
         message: format!(
             "the lockfile checksum for model `{module}` is `{expected}`, but `{location}` has checksum `{actual}`"
         ),
+        span: None,
     }
 }
 
@@ -785,6 +787,7 @@ fn registry_diagnostic(
         slot: None,
         value: Some(value),
         message,
+        span: None,
     }
 }
 

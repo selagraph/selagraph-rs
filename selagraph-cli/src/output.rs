@@ -3,8 +3,9 @@
 //! The commands and the MCP server emit the same JSON shapes: a diagnostic as
 //! `{file, code, path, slot, value, message, span}` ([`diagnostic_json`]), a
 //! model value as JSON ([`value_json`]), and a REPL result as text
-//! ([`render_result`]). The span is derived from the line and column a
-//! diagnostic message names (`line 3: …`, `line 3, column 4: …`), and is
+//! ([`render_result`]). The span is `{start, end, line, column}` from the
+//! diagnostic's source span; a diagnostic without one falls back to the line
+//! and column its message names (`line 3: …`, `line 3, column 4: …`), and is
 //! `null` where the message names none.
 
 use selagraph::core::{Diagnostic, Value};
@@ -101,9 +102,26 @@ pub fn diagnostic_span(message: &str) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(span))
 }
 
+/// The JSON object of a source span: `{start, end, line, column}`, the byte
+/// offsets and the one-based line and character column of the start.
+pub fn span_json(span: &selagraph::core::Span) -> serde_json::Value {
+    serde_json::json!({
+        "start": span.start,
+        "end": span.end,
+        "line": span.line,
+        "column": span.column,
+    })
+}
+
 /// The JSON object of one diagnostic: `{file, code, path, slot, value,
-/// message, span}`, every key present (a missing field is `null`).
+/// message, span}`, every key present (a missing field is `null`). The span
+/// is the diagnostic's source span, or the line and column its message names
+/// where it carries none.
 pub fn diagnostic_json(file: &str, diagnostic: &Diagnostic) -> serde_json::Value {
+    let span = match diagnostic.span {
+        Some(span) => span_json(&span),
+        None => diagnostic_span(&diagnostic.message).unwrap_or(serde_json::Value::Null),
+    };
     serde_json::json!({
         "file": file,
         "code": diagnostic.code,
@@ -111,7 +129,7 @@ pub fn diagnostic_json(file: &str, diagnostic: &Diagnostic) -> serde_json::Value
         "slot": diagnostic.slot,
         "value": diagnostic.value,
         "message": diagnostic.message,
-        "span": diagnostic_span(&diagnostic.message),
+        "span": span,
     })
 }
 
@@ -155,6 +173,7 @@ mod tests {
             slot: None,
             value: None,
             message: "line 1: a brace block is opened and not closed".to_string(),
+            span: None,
         };
         let json = diagnostic_json("a.sel", &diagnostic);
         assert_eq!(json["file"], "a.sel");
@@ -163,6 +182,23 @@ mod tests {
         assert!(json.get("slot").is_some_and(serde_json::Value::is_null));
         assert!(json.get("value").is_some_and(serde_json::Value::is_null));
         assert_eq!(json["span"], serde_json::json!({"line": 1}));
+    }
+
+    #[test]
+    fn a_diagnostic_span_is_the_source_span() {
+        let diagnostic = Diagnostic {
+            code: "SG-Lex-002".to_string(),
+            path: String::new(),
+            slot: None,
+            value: None,
+            message: "a brace block is opened and not closed".to_string(),
+            span: Some(selagraph::core::Span::new(4, 5, 2, 1)),
+        };
+        let json = diagnostic_json("a.sel", &diagnostic);
+        assert_eq!(
+            json["span"],
+            serde_json::json!({"start": 4, "end": 5, "line": 2, "column": 1})
+        );
     }
 
     #[test]

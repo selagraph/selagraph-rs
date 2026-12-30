@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map as JsonMap, Value as Json};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Value};
+use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
 
 /// The four resolution states of a review annotation (Extension 10, *Review
 /// annotation*).
@@ -131,6 +131,10 @@ pub fn diff(left: &Document, right: &Document) -> Result<Vec<Change>, Vec<Diagno
                 "a diff compares two graphs that share a root type: `{}` and `{}` differ",
                 left.root.type_value, right.root.type_value
             ),
+            span: left
+                .root
+                .type_span_or_span()
+                .or(right.root.type_span_or_span()),
         }]);
     }
     let mut differ = Differ {
@@ -1244,6 +1248,7 @@ fn apply_change(document: &mut Document, change: &Change) -> Result<(), Diagnost
                     None,
                     Some(type_value.clone()),
                     "the target path names no parent node",
+                    find_node(&document.root, "document", target).and_then(|node| node.span),
                 ));
             };
             if id.is_some() && find_node(&document.root, "document", target).is_some() {
@@ -1252,14 +1257,18 @@ fn apply_change(document: &mut Document, change: &Change) -> Result<(), Diagnost
                     None,
                     Some(type_value.clone()),
                     "a node already carries this target path",
+                    find_node(&document.root, "document", target).and_then(|node| node.span),
                 ));
             }
+            let parent_span =
+                find_node(&document.root, "document", &parent_path).and_then(|node| node.span);
             let Some(parent) = find_node_mut(&mut document.root, "document", &parent_path) else {
                 return Err(apply_error(
                     target,
                     None,
                     Some(type_value.clone()),
                     "the parent node of the added node does not exist",
+                    parent_span,
                 ));
             };
             let mut node = Node::new(type_value.clone());
@@ -1267,27 +1276,34 @@ fn apply_change(document: &mut Document, change: &Change) -> Result<(), Diagnost
             parent.content.push(Value::Node(Box::new(node)));
             Ok(())
         }
-        Change::NodeRemoved { target } => match remove_node_by_path(&mut document.root, target) {
-            Some(_) => Ok(()),
-            None => Err(apply_error(
-                target,
-                None,
-                None,
-                "the node to remove does not exist",
-            )),
-        },
+        Change::NodeRemoved { target } => {
+            let span = find_node(&document.root, "document", target).and_then(|node| node.span);
+            match remove_node_by_path(&mut document.root, target) {
+                Some(_) => Ok(()),
+                None => Err(apply_error(
+                    target,
+                    None,
+                    None,
+                    "the node to remove does not exist",
+                    span,
+                )),
+            }
+        }
         Change::SlotChanged {
             target,
             slot,
             from,
             to,
         } => {
+            let node_span =
+                find_node(&document.root, "document", target).and_then(|node| node.slot_span(slot));
             let Some(node) = find_node_mut(&mut document.root, "document", target) else {
                 return Err(apply_error(
                     target,
                     Some(slot.clone()),
                     None,
                     "the target node of the slot change does not exist",
+                    node_span,
                 ));
             };
             let current = node.slots.get(slot).cloned().unwrap_or(Value::Nil);
@@ -1301,6 +1317,7 @@ fn apply_change(document: &mut Document, change: &Change) -> Result<(), Diagnost
                         display_value(&current),
                         display_value(from)
                     ),
+                    node_span,
                 ));
             }
             if *to == Value::Nil {
@@ -1311,6 +1328,7 @@ fn apply_change(document: &mut Document, change: &Change) -> Result<(), Diagnost
             Ok(())
         }
         Change::ContentChanged { target } => {
+            let span = find_node(&document.root, "document", target).and_then(|node| node.span);
             if find_node(&document.root, "document", target).is_some() {
                 Ok(())
             } else {
@@ -1319,6 +1337,7 @@ fn apply_change(document: &mut Document, change: &Change) -> Result<(), Diagnost
                     None,
                     None,
                     "the target node of the content change does not exist",
+                    span,
                 ))
             }
         }
@@ -1330,6 +1349,7 @@ fn apply_error(
     slot: Option<String>,
     value: Option<String>,
     reason: &str,
+    span: Option<Span>,
 ) -> Diagnostic {
     Diagnostic {
         code: "SG-Diff-001".to_string(),
@@ -1337,6 +1357,7 @@ fn apply_error(
         slot,
         value,
         message: format!("the change set cannot be applied as a unit: {reason}"),
+        span,
     }
 }
 
@@ -1817,6 +1838,10 @@ pub struct ReviewAnnotation {
     pub state: Option<String>,
     /// The text of the annotation.
     pub text: Option<String>,
+    /// The source span of the annotation node.
+    pub span: Option<Span>,
+    /// The source span of its `state` slot or head.
+    pub state_span: Option<Span>,
 }
 
 /// Read every review annotation of the graph (Extension 10, *Review
@@ -1907,6 +1932,8 @@ fn read_review_annotation(node: &Node, path: String) -> ReviewAnnotation {
         target: slot_text(node, "target"),
         state: slot_text(node, "state"),
         text: slot_text(node, "text"),
+        span: node.span,
+        state_span: node.slot_span("state"),
     }
 }
 
@@ -2013,6 +2040,7 @@ pub fn validate_review_annotations(document: &Document) -> Vec<Diagnostic> {
                 message: format!(
                     "the review annotation's state `{state}` is not one of open, accepted, rejected, resolved"
                 ),
+                span: annotation.state_span.or(annotation.span),
             }),
             None => diagnostics.push(Diagnostic {
                 code: "SG-Diff-003".to_string(),
@@ -2020,6 +2048,7 @@ pub fn validate_review_annotations(document: &Document) -> Vec<Diagnostic> {
                 slot: Some("state".to_string()),
                 value: None,
                 message: "the review annotation has no state; it must be one of open, accepted, rejected, resolved".to_string(),
+                span: annotation.span,
             }),
         }
     }

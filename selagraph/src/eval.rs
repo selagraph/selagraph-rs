@@ -31,7 +31,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{Diagnostic, Document, Node, Span, Value};
 use expr::Context;
 
 pub mod expr;
@@ -39,6 +39,12 @@ pub mod templates;
 
 pub use expr::Limits;
 pub use expr::{TraceKind, TraceSink, TraceStep};
+
+/// The diagnostic with `span` attached where it carries none.
+fn located(mut diagnostic: Diagnostic, span: Option<Span>) -> Diagnostic {
+    diagnostic.set_span(span);
+    diagnostic
+}
 
 /// Evaluate a document over its own graph.
 ///
@@ -281,10 +287,19 @@ fn collect_interpolations_in_node_at(
     };
     for (slot, value) in &node.slots {
         let base = format!("{}.{}", node_context.path, slot);
-        collect_interpolations_in_value(value, &node_context, &base, values, errors);
+        let span = node.slot_span(slot);
+        collect_interpolations_in_value(value, &node_context, &base, values, errors, span);
     }
-    for value in &node.content {
-        collect_interpolations_in_value(value, &node_context, &node_context.path, values, errors);
+    for (index, value) in node.content.iter().enumerate() {
+        let span = node.content_span(index);
+        collect_interpolations_in_value(
+            value,
+            &node_context,
+            &node_context.path,
+            values,
+            errors,
+            span,
+        );
     }
 }
 
@@ -294,21 +309,22 @@ fn collect_interpolations_in_value(
     base: &str,
     values: &mut Vec<Value>,
     errors: &mut Vec<Diagnostic>,
+    span: Option<Span>,
 ) {
     match value {
-        Value::Text(text) => collect_text_interpolations(text, context, values, errors),
+        Value::Text(text) => collect_text_interpolations(text, context, values, errors, span),
         Value::Node(child) => {
             let path = crate::core::child_path(base, child);
             collect_interpolations_in_node_at(child, context, path, values, errors);
         }
         Value::List(items) => {
             for item in items {
-                collect_interpolations_in_value(item, context, base, values, errors);
+                collect_interpolations_in_value(item, context, base, values, errors, span);
             }
         }
         Value::Map(map) => {
             for item in map.values() {
-                collect_interpolations_in_value(item, context, base, values, errors);
+                collect_interpolations_in_value(item, context, base, values, errors, span);
             }
         }
         _ => {}
@@ -320,6 +336,7 @@ fn collect_text_interpolations(
     context: &Context<'_>,
     values: &mut Vec<Value>,
     errors: &mut Vec<Diagnostic>,
+    span: Option<Span>,
 ) {
     if !text.contains('{') {
         return;
@@ -343,6 +360,7 @@ fn collect_text_interpolations(
                 slot: None,
                 value: None,
                 message: "a brace span is opened and not closed".to_string(),
+                span,
             });
             return;
         };
@@ -351,7 +369,14 @@ fn collect_text_interpolations(
         if !trimmed.is_empty() && !trimmed.starts_with("type:") && !is_annotation_entry(trimmed) {
             match expr::parse(trimmed).and_then(|expression| expression.evaluate(context)) {
                 Ok(value) => values.push(value),
-                Err(diagnostic) => errors.push(diagnostic),
+                Err(diagnostic) => {
+                    let expression_span = span.and_then(|span| {
+                        let inner_start = index + 1;
+                        let leading = inner.chars().take_while(|c| c.is_whitespace()).count();
+                        span.subspan(text, inner_start + leading, trimmed.chars().count())
+                    });
+                    errors.push(located(diagnostic, expression_span.or(span)));
+                }
             }
         }
         index = end + 1;
@@ -379,6 +404,7 @@ fn context_for_traced(
             continue;
         };
         let label = format!("let {name} = {text}");
+        let span = binding.content_span(0).or(binding.slot_span("name"));
         match expr::parse(text).and_then(|expression| expression.evaluate(&context)) {
             Ok(value) => {
                 context.record(
@@ -390,6 +416,7 @@ fn context_for_traced(
                 context.bindings.insert(name.clone(), value);
             }
             Err(diagnostic) => {
+                let diagnostic = located(diagnostic, span);
                 context.record(TraceKind::Let, label, None, Some(diagnostic.clone()));
                 return Err(diagnostic);
             }
@@ -449,13 +476,15 @@ fn evaluate_node_at(
     let keys: Vec<String> = node.slots.keys().cloned().collect();
     for key in keys {
         let slot_base = format!("{}.{}", node_context.path, key);
+        let span = node.slot_span(&key);
         if let Some(value) = node.slots.get_mut(&key) {
-            evaluate_value(value, &node_context, &slot_base, Some(&key), errors);
+            evaluate_value(value, &node_context, &slot_base, Some(&key), errors, span);
         }
     }
     let type_value = node.type_value.clone();
     let content = std::mem::take(&mut node.content);
-    node.content = evaluate_content(&type_value, content, &node_context, errors);
+    let content_spans = node.content_spans.clone();
+    node.content = evaluate_content(&type_value, content, &content_spans, &node_context, errors);
 }
 
 /// Evaluate the content of a node of `type_value`: code, pseudocode,
@@ -464,17 +493,19 @@ fn evaluate_node_at(
 pub(super) fn evaluate_content(
     type_value: &str,
     content: Vec<Value>,
+    content_spans: &[Option<Span>],
     context: &Context<'_>,
     errors: &mut Vec<Diagnostic>,
 ) -> Vec<Value> {
     let literal_content = matches!(type_value, "code" | "verbatim" | "raw" | "pseudocode");
     let mut out = Vec::new();
-    for value in content {
+    for (index, value) in content.into_iter().enumerate() {
         if literal_content && matches!(value, Value::Text(_)) {
             out.push(value);
             continue;
         }
-        evaluate_content_value(value, context, errors, &mut out);
+        let span = content_spans.get(index).and_then(Option::as_ref);
+        evaluate_content_value(value, context, errors, &mut out, span);
     }
     out
 }
@@ -488,51 +519,127 @@ fn evaluate_content_value(
     context: &Context<'_>,
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
+    span: Option<&Span>,
 ) {
-    match &mut value {
-        Value::Node(child) if child.type_value == "for" => expand_for(child, context, errors, out),
-        Value::Node(child) if child.type_value == "repeat" => {
-            expand_repeat(child, context, errors, out)
-        }
-        Value::Node(child) if child.type_value == "if" => expand_if(child, context, errors, out),
-        Value::Node(child) if child.type_value == "rule" => {
-            expand_rule(child, context, errors, out)
-        }
-        Value::Text(text) if crate::message::is_message(text) => {
-            match crate::message::resolve(&Value::Text(text.clone()), &context.locale, context) {
-                Ok(resolved) => {
-                    if let Err(diagnostic) = context.produce(1) {
-                        errors.push(diagnostic);
+    if let Value::Text(text) = &mut value {
+        if !crate::message::is_message(text) {
+            match interpolate_values(text, context) {
+                Ok(values) => {
+                    if let Err(diagnostic) = context.produce(values.len()) {
+                        errors.push(located(diagnostic, span.copied()));
                         return;
                     }
-                    out.push(resolved);
+                    out.extend(values);
                 }
-                Err(mut diagnostic) => {
-                    if diagnostic.path.is_empty() {
-                        diagnostic.path = context.path.clone();
-                    }
-                    errors.push(diagnostic);
-                }
+                Err(diagnostic) => errors.push(located(diagnostic, span.copied())),
             }
+            return;
         }
-        Value::Text(text) => match interpolate_values(text, context) {
-            Ok(values) => {
-                if let Err(diagnostic) = context.produce(values.len()) {
-                    errors.push(diagnostic);
-                    return;
-                }
-                out.extend(values);
-            }
-            Err(diagnostic) => errors.push(diagnostic),
-        },
+    }
+    evaluate_other_content_value(value, context, errors, out, span);
+}
+
+/// Evaluate a content value that is not a plain interpolated text: a control
+/// node, a message, or another value evaluated in the node's scope.
+fn evaluate_other_content_value(
+    mut value: Value,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+    span: Option<&Span>,
+) {
+    match &mut value {
+        Value::Node(child)
+            if matches!(child.type_value.as_str(), "for" | "repeat" | "if" | "rule") =>
+        {
+            evaluate_control_node(&mut value, context, errors, out);
+        }
+        Value::Text(text) if crate::message::is_message(text) => {
+            evaluate_message_text(text, context, errors, out, span);
+        }
+        Value::Text(text) => evaluate_interpolated_text(text, context, errors, out, span),
         _ => {
-            evaluate_value(&mut value, context, &context.path, None, errors);
+            evaluate_value(
+                &mut value,
+                context,
+                &context.path,
+                None,
+                errors,
+                span.copied(),
+            );
             if let Err(diagnostic) = context.produce(1) {
-                errors.push(diagnostic);
+                errors.push(located(diagnostic, span.copied()));
                 return;
             }
             out.push(value);
         }
+    }
+}
+
+/// Evaluate a control node of content (`for`, `repeat`, `if` or `rule`).
+fn evaluate_control_node(
+    value: &mut Value,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+) {
+    let Value::Node(child) = value else {
+        return;
+    };
+    match child.type_value.as_str() {
+        "for" => expand_for(child, context, errors, out),
+        "repeat" => expand_repeat(child, context, errors, out),
+        "if" => expand_if(child, context, errors, out),
+        "rule" => expand_rule(child, context, errors, out),
+        _ => {}
+    }
+}
+
+/// Resolve a message text into the value it selects.
+fn evaluate_message_text(
+    text: &str,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+    span: Option<&Span>,
+) {
+    match crate::message::resolve(&Value::Text(text.to_string()), &context.locale, context) {
+        Ok(resolved) => {
+            if let Err(diagnostic) = context.produce(1) {
+                errors.push(located(diagnostic, span.copied()));
+                return;
+            }
+            out.push(resolved);
+        }
+        Err(mut diagnostic) => {
+            if diagnostic.path.is_empty() {
+                diagnostic.path = context.path.clone();
+            }
+            if let Some(span) = span {
+                diagnostic.span = Some(*span);
+            }
+            errors.push(diagnostic);
+        }
+    }
+}
+
+/// Interpolate a text into its segments, splicing a node result in place.
+fn evaluate_interpolated_text(
+    text: &str,
+    context: &Context<'_>,
+    errors: &mut Vec<Diagnostic>,
+    out: &mut Vec<Value>,
+    span: Option<&Span>,
+) {
+    match interpolate_values(text, context) {
+        Ok(values) => {
+            if let Err(diagnostic) = context.produce(values.len()) {
+                errors.push(located(diagnostic, span.copied()));
+                return;
+            }
+            out.extend(values);
+        }
+        Err(diagnostic) => errors.push(located(diagnostic, span.copied())),
     }
 }
 
@@ -555,6 +662,7 @@ fn resolve_message(
     base_path: &str,
     slot: Option<&str>,
     errors: &mut Vec<Diagnostic>,
+    span: Option<Span>,
 ) {
     match crate::message::resolve(value, &context.locale, context) {
         Ok(resolved) => *value = resolved,
@@ -562,6 +670,9 @@ fn resolve_message(
             diagnostic.path = base_path.to_string();
             if diagnostic.slot.is_none() {
                 diagnostic.slot = slot.map(str::to_string);
+            }
+            if span.is_some() {
+                diagnostic.span = span;
             }
             errors.push(diagnostic);
         }
@@ -574,6 +685,7 @@ fn evaluate_value(
     base_path: &str,
     slot: Option<&str>,
     errors: &mut Vec<Diagnostic>,
+    span: Option<Span>,
 ) {
     // A traced evaluation names the slot path in the steps of its expression
     // and interpolation, without changing the path a diagnostic names.
@@ -583,16 +695,17 @@ fn evaluate_value(
     });
     let context = traced_context.as_ref().unwrap_or(context);
     if is_message_value(value) {
-        resolve_message(value, context, base_path, slot, errors);
+        resolve_message(value, context, base_path, slot, errors, span);
         return;
     }
     match value {
         Value::Expression(text) => match expr::parse(text) {
             Ok(expression) => match expression.evaluate(context) {
                 Ok(result) => *value = result,
-                Err(diagnostic) => errors.push(diagnostic),
+                Err(diagnostic) => errors.push(located(diagnostic, span)),
             },
             Err(diagnostic) => {
+                let diagnostic = located(diagnostic, span);
                 context.record(
                     TraceKind::Expression,
                     format!("= {text}"),
@@ -605,6 +718,7 @@ fn evaluate_value(
         Value::Text(text) => match interpolate(text, context) {
             Ok(result) => *text = result,
             Err(diagnostic) => {
+                let diagnostic = located(diagnostic, span);
                 context.record(
                     TraceKind::Expression,
                     text.clone(),
@@ -616,12 +730,12 @@ fn evaluate_value(
         },
         Value::List(items) => {
             for item in items {
-                evaluate_value(item, context, base_path, slot, errors);
+                evaluate_value(item, context, base_path, slot, errors, span);
             }
         }
         Value::Map(map) => {
             for item in map.values_mut() {
-                evaluate_value(item, context, base_path, slot, errors);
+                evaluate_value(item, context, base_path, slot, errors, span);
             }
         }
         Value::Node(child) => {
@@ -657,6 +771,7 @@ fn loop_diagnostic(message: impl Into<String>) -> Diagnostic {
         slot: None,
         value: None,
         message: message.into(),
+        span: None,
     }
 }
 
@@ -667,8 +782,9 @@ fn push_body(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
 ) {
-    for value in &child.content {
-        evaluate_content_value(value.clone(), context, errors, out);
+    for (index, value) in child.content.iter().enumerate() {
+        let span = child.content_spans.get(index).and_then(Option::as_ref);
+        evaluate_content_value(value.clone(), context, errors, out, span);
     }
 }
 
@@ -680,23 +796,28 @@ fn expand_for(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
 ) {
+    let head_span = child.slot_span("head");
     let Some((variable, expression_text, modifiers)) = parse_for_head(head_of(child)) else {
-        errors.push(loop_diagnostic(
-            "a for loop is written `for name in expression`",
+        errors.push(located(
+            loop_diagnostic("a for loop is written `for name in expression`"),
+            head_span,
         ));
         return;
     };
     let mut items = match expr::parse(&expression_text).and_then(|e| e.evaluate(context)) {
         Ok(Value::List(items)) => items,
         Ok(other) => {
-            errors.push(loop_diagnostic(format!(
-                "a for loop walks a list, not {}",
-                expr::describe_value(&other)
-            )));
+            errors.push(located(
+                loop_diagnostic(format!(
+                    "a for loop walks a list, not {}",
+                    expr::describe_value(&other)
+                )),
+                head_span,
+            ));
             return;
         }
         Err(diagnostic) => {
-            errors.push(diagnostic);
+            errors.push(located(diagnostic, head_span));
             return;
         }
     };
@@ -732,23 +853,28 @@ fn expand_repeat(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
 ) {
+    let head_span = child.slot_span("head");
     let Some((count_text, name)) = parse_repeat_head(head_of(child)) else {
-        errors.push(loop_diagnostic(
-            "a repeat loop is written `repeat n as name`",
+        errors.push(located(
+            loop_diagnostic("a repeat loop is written `repeat n as name`"),
+            head_span,
         ));
         return;
     };
     let count = match expr::parse(&count_text).and_then(|e| e.evaluate(context)) {
         Ok(Value::Number(number)) if number >= 0.0 => number as usize,
         Ok(other) => {
-            errors.push(loop_diagnostic(format!(
-                "a repeat loop repeats a number, not {}",
-                expr::describe_value(&other)
-            )));
+            errors.push(located(
+                loop_diagnostic(format!(
+                    "a repeat loop repeats a number, not {}",
+                    expr::describe_value(&other)
+                )),
+                head_span,
+            ));
             return;
         }
         Err(diagnostic) => {
-            errors.push(diagnostic);
+            errors.push(located(diagnostic, head_span));
             return;
         }
     };
@@ -827,7 +953,7 @@ fn expand_rule_body(
     let start_values = out.len();
     let start_errors = errors.len();
     for value in body {
-        evaluate_content_value(value.clone(), &inner, errors, out);
+        evaluate_content_value(value.clone(), &inner, errors, out, None);
     }
     if errors.len() > start_errors {
         let diagnostic = errors[start_errors].clone();
@@ -891,8 +1017,12 @@ fn expand_if(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
 ) {
+    let head_span = child.slot_span("head");
     let Some(condition_text) = head_of(child).trim().strip_prefix("if") else {
-        errors.push(loop_diagnostic("an if block is written `if condition`"));
+        errors.push(located(
+            loop_diagnostic("an if block is written `if condition`"),
+            head_span,
+        ));
         return;
     };
     match expr::parse(condition_text.trim()).and_then(|e| e.evaluate(context)) {
@@ -907,8 +1037,9 @@ fn expand_if(
                 "a condition is not a boolean (got {})",
                 expr::describe_value(&other)
             ),
+            span: head_span,
         }),
-        Err(diagnostic) => errors.push(diagnostic),
+        Err(diagnostic) => errors.push(located(diagnostic, head_span)),
     }
 }
 
@@ -1029,6 +1160,7 @@ fn interpolate_values(text: &str, context: &Context<'_>) -> Result<Vec<Value>, D
                 slot: None,
                 value: None,
                 message: "a brace span is opened and not closed".to_string(),
+                span: None,
             });
         };
         let inner: String = chars[index + 1..end].iter().collect();
@@ -1192,6 +1324,7 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
         let Some(Value::Text(text)) = assertion.content.first() else {
             continue;
         };
+        let span = assertion.content_span(0);
         match expr::parse(text).and_then(|expression| expression.evaluate(context)) {
             Ok(Value::Boolean(true)) => {}
             Ok(Value::Boolean(false)) => errors.push(Diagnostic {
@@ -1200,6 +1333,7 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
                 slot: None,
                 value: None,
                 message: format!("the assertion is false: {text}"),
+                span,
             }),
             Ok(other) => errors.push(Diagnostic {
                 code: "SG-Eval-002".to_string(),
@@ -1207,8 +1341,9 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
                 slot: None,
                 value: None,
                 message: format!("the assertion is not a boolean: {text} evaluates to {other:?}"),
+                span,
             }),
-            Err(diagnostic) => errors.push(diagnostic),
+            Err(diagnostic) => errors.push(located(diagnostic, span)),
         }
     }
 }

@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{Diagnostic, Document, Node, Span, Value};
 
 /// Report the collection diagnostics of a document that uses `collection`.
 ///
@@ -40,6 +40,7 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                             "the member file `{file}` does not read to a document: {} is not a file",
                             path.display()
                         ),
+                        span: member.slot_span("file"),
                     }),
                     Err(error) => diagnostics.push(Diagnostic {
                         code: "SG-Collection-001".to_string(),
@@ -50,6 +51,7 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                             "the member file `{file}` does not exist: {}: {error}",
                             path.display()
                         ),
+                        span: member.slot_span("file"),
                     }),
                 }
             }
@@ -57,9 +59,14 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
     }
     let mut texts = Vec::new();
     collect_content_texts(&document.root, &mut texts);
-    for text in texts {
-        for (member, anchor) in cross_document_references(&text) {
+    for (text, base_span) in texts {
+        for (start, end, member, anchor) in cross_document_references_with_offsets(&text) {
             if !member_ids.iter().any(|id| id == &member) {
+                let span = base_span.and_then(|span| {
+                    let char_offset = text[..start].chars().count();
+                    let length = text[start..end].chars().count();
+                    span.subspan(&text, char_offset, length)
+                });
                 diagnostics.push(Diagnostic {
                     code: "SG-Collection-003".to_string(),
                     path: String::new(),
@@ -69,6 +76,7 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                         "the cross-document reference names the member `{member}`, \
                          which the collection does not declare"
                     ),
+                    span: span.or(base_span),
                 });
             }
         }
@@ -121,27 +129,31 @@ fn collect_typed_in_value<'a>(value: &'a Value, type_value: &str, out: &mut Vec<
     }
 }
 
-fn collect_content_texts(node: &Node, out: &mut Vec<String>) {
-    for value in &node.content {
-        collect_texts_in_value(value, out);
+fn collect_content_texts(node: &Node, out: &mut Vec<(String, Option<Span>)>) {
+    for (index, value) in node.content.iter().enumerate() {
+        collect_texts_in_value(value, node.content_span(index), out);
     }
-    for value in node.slots.values() {
-        collect_texts_in_value(value, out);
+    for (slot, value) in &node.slots {
+        collect_texts_in_value(value, node.slot_span(slot), out);
     }
 }
 
-fn collect_texts_in_value(value: &Value, out: &mut Vec<String>) {
+fn collect_texts_in_value(
+    value: &Value,
+    span: Option<Span>,
+    out: &mut Vec<(String, Option<Span>)>,
+) {
     match value {
-        Value::Text(text) => out.push(text.clone()),
+        Value::Text(text) => out.push((text.clone(), span)),
         Value::Node(child) => collect_content_texts(child, out),
         Value::List(items) => {
             for item in items {
-                collect_texts_in_value(item, out);
+                collect_texts_in_value(item, span, out);
             }
         }
         Value::Map(map) => {
             for item in map.values() {
-                collect_texts_in_value(item, out);
+                collect_texts_in_value(item, span, out);
             }
         }
         _ => {}
@@ -168,22 +180,32 @@ fn member_file_is_file(path: &Path) -> std::io::Result<bool> {
 
 /// The cross-document references of a text: `xref(#docid#anchor)` names the
 /// member `docid` and its anchor.
+#[cfg(test)]
 fn cross_document_references(text: &str) -> Vec<(String, String)> {
+    cross_document_references_with_offsets(text)
+        .into_iter()
+        .map(|(_, _, member, anchor)| (member, anchor))
+        .collect()
+}
+
+fn cross_document_references_with_offsets(text: &str) -> Vec<(usize, usize, String, String)> {
     let mut references = Vec::new();
-    let mut rest = text;
-    while let Some(index) = rest.find("xref(") {
-        rest = &rest[index + "xref(".len()..];
+    let mut cursor = 0usize;
+    while let Some(index) = text[cursor..].find("xref(") {
+        let start = cursor + index;
+        let rest = &text[start + "xref(".len()..];
         let Some(end) = rest.find(')') else {
             break;
         };
         let argument = rest[..end].trim();
-        rest = &rest[end + 1..];
+        let closing = start + "xref(".len() + end + 1;
+        cursor = closing;
         let argument = argument.trim_start_matches('#');
         if let Some((member, anchor)) = argument.split_once('#') {
             let member = member.trim();
             let anchor = anchor.trim();
             if !member.is_empty() && !anchor.is_empty() {
-                references.push((member.to_string(), anchor.to_string()));
+                references.push((start, closing, member.to_string(), anchor.to_string()));
             }
         }
     }

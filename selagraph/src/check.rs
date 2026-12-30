@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{child_path, node_path, Diagnostic, Document, Node, Value};
+use crate::core::{child_path, node_path, Diagnostic, Document, Node, Span, Value};
 use crate::eval::expr::{self, Argument, BinaryOperator, Expr, Pattern, UnaryOperator};
 use crate::eval::templates::{Parameter, Template, Templates};
 use crate::lml::{SlotSchema, Vocabulary};
@@ -208,6 +208,8 @@ struct Checker<'a> {
     document: &'a Document,
     templates: Templates,
     diagnostics: Vec<Diagnostic>,
+    /// The source span of the expression or value being checked.
+    current_span: Option<Span>,
 }
 
 impl<'a> Checker<'a> {
@@ -216,7 +218,19 @@ impl<'a> Checker<'a> {
             document,
             templates: Templates::from_document(document),
             diagnostics: Vec::new(),
+            current_span: None,
         }
+    }
+
+    /// Run `check` with the current span set to `span` where it is known.
+    fn with_span<T>(&mut self, span: Option<Span>, check: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = self.current_span;
+        if span.is_some() {
+            self.current_span = span;
+        }
+        let result = check(self);
+        self.current_span = previous;
+        result
     }
 
     fn vocabulary(&self) -> &'a Vocabulary {
@@ -237,6 +251,7 @@ impl<'a> Checker<'a> {
             slot,
             value,
             message,
+            span: self.current_span,
         });
     }
 
@@ -268,7 +283,8 @@ impl<'a> Checker<'a> {
             parent: None,
             path: path.to_string(),
         };
-        let checked = self.check_expression_text(text, &site, env, path);
+        let span = node.content_span(0).or(node.slot_span("name"));
+        let checked = self.check_expression_text(text, &site, env, path, span);
         env.insert(name.clone(), checked.ty, checked.closed);
     }
 
@@ -288,11 +304,17 @@ impl<'a> Checker<'a> {
                 parent: None,
                 path: path.clone(),
             };
-            for (_, value) in template.body_entries() {
-                self.walk_template_body_value(&value, &site, &env, &path);
+            for (key, value) in template.body_entries() {
+                let span = declaration
+                    .slot_spans
+                    .get(&key)
+                    .copied()
+                    .or(declaration.span);
+                self.walk_template_body_value(&value, &site, &env, &path, span);
             }
-            for value in &declaration.content {
-                self.walk_content_value(value, &site, &env, false);
+            for (index, value) in declaration.content.iter().enumerate() {
+                let span = declaration.content_span(index);
+                self.walk_content_value(value, &site, &env, false, span);
             }
         }
     }
@@ -300,14 +322,16 @@ impl<'a> Checker<'a> {
     fn walk_node<'n>(&mut self, node: &'n Node, site: &Site<'n>, env: &Env) {
         for (slot, value) in &node.slots {
             let slot_base = format!("{}.{}", site.path, slot);
-            self.walk_slot_value(value, site, env, &slot_base);
+            let span = node.slot_span(slot);
+            self.walk_slot_value(value, site, env, &slot_base, span);
         }
         let literal_content = matches!(
             node.type_value.as_str(),
             "code" | "verbatim" | "raw" | "pseudocode"
         );
-        for value in &node.content {
-            self.walk_content_value(value, site, env, literal_content);
+        for (index, value) in node.content.iter().enumerate() {
+            let span = node.content_span(index);
+            self.walk_content_value(value, site, env, literal_content, span);
         }
     }
 
@@ -319,22 +343,23 @@ impl<'a> Checker<'a> {
         site: &Site<'n>,
         env: &Env,
         slot_base: &str,
+        span: Option<Span>,
     ) {
         match value {
             Value::Expression(text) => {
-                self.check_expression_text(text, site, env, &site.path);
+                self.check_expression_text(text, site, env, &site.path, span);
             }
             Value::Text(text) => {
-                self.check_text_interpolations(text, site, env, &site.path);
+                self.check_text_interpolations(text, site, env, &site.path, span);
             }
             Value::List(items) => {
                 for item in items {
-                    self.walk_slot_value(item, site, env, slot_base);
+                    self.walk_slot_value(item, site, env, slot_base, span);
                 }
             }
             Value::Map(map) => {
                 for item in map.values() {
-                    self.walk_slot_value(item, site, env, slot_base);
+                    self.walk_slot_value(item, site, env, slot_base, span);
                 }
             }
             Value::Node(child) => {
@@ -359,24 +384,25 @@ impl<'a> Checker<'a> {
         site: &Site<'n>,
         env: &Env,
         literal: bool,
+        span: Option<Span>,
     ) {
         match value {
             Value::Text(text) => {
                 if !literal {
-                    self.check_text_interpolations(text, site, env, &site.path);
+                    self.check_text_interpolations(text, site, env, &site.path, span);
                 }
             }
             Value::Expression(text) => {
-                self.check_expression_text(text, site, env, &site.path);
+                self.check_expression_text(text, site, env, &site.path, span);
             }
             Value::List(items) => {
                 for item in items {
-                    self.walk_content_value(item, site, env, false);
+                    self.walk_content_value(item, site, env, false, span);
                 }
             }
             Value::Map(map) => {
                 for item in map.values() {
-                    self.walk_content_value(item, site, env, false);
+                    self.walk_content_value(item, site, env, false, span);
                 }
             }
             Value::Node(child) => self.walk_content_node(child, site, env),
@@ -397,15 +423,17 @@ impl<'a> Checker<'a> {
                     parent: None,
                     path: path.clone(),
                 };
-                self.check_expression_text(text, &assert_site, env, &path);
+                let span = child.content_span(0);
+                self.check_expression_text(text, &assert_site, env, &path, span);
             }
             "for" => self.check_for(child, site, env),
             "repeat" => self.check_repeat(child, site, env),
             "if" => self.check_if(child, site, env),
             "rule" => {
                 if !matches!(child.slots.get("invoke"), Some(Value::Boolean(true))) {
-                    for value in &child.content {
-                        self.walk_content_value(value, site, env, false);
+                    for (index, value) in child.content.iter().enumerate() {
+                        let span = child.content_span(index);
+                        self.walk_content_value(value, site, env, false, span);
                     }
                 }
             }
@@ -429,7 +457,9 @@ impl<'a> Checker<'a> {
             return;
         };
         let path = child_path(&site.path, child);
-        let checked = self.check_expression_text(&expression_text, site, env, &path);
+        let head_span = child.slot_span("head");
+        let span = subspan_in(head_span, head, &expression_text);
+        let checked = self.check_expression_text(&expression_text, site, env, &path, span);
         let element = match checked.ty {
             StaticType::List(element) => *element,
             _ => StaticType::Unknown,
@@ -437,8 +467,9 @@ impl<'a> Checker<'a> {
         let mut inner = env.clone();
         inner.insert(variable, element, None);
         inner.insert("loop", StaticType::Map, None);
-        for value in &child.content {
-            self.walk_content_value(value, site, &inner, false);
+        for (index, value) in child.content.iter().enumerate() {
+            let span = child.content_span(index);
+            self.walk_content_value(value, site, &inner, false, span);
         }
     }
 
@@ -450,14 +481,17 @@ impl<'a> Checker<'a> {
             return;
         };
         let path = child_path(&site.path, child);
-        let _ = self.check_expression_text(&count_text, site, env, &path);
+        let head_span = child.slot_span("head");
+        let span = subspan_in(head_span, head, &count_text);
+        let _ = self.check_expression_text(&count_text, site, env, &path, span);
         let mut inner = env.clone();
         inner.insert("loop", StaticType::Map, None);
         if !name.is_empty() {
             inner.insert(name, StaticType::Map, None);
         }
-        for value in &child.content {
-            self.walk_content_value(value, site, &inner, false);
+        for (index, value) in child.content.iter().enumerate() {
+            let span = child.content_span(index);
+            self.walk_content_value(value, site, &inner, false, span);
         }
     }
 
@@ -469,10 +503,13 @@ impl<'a> Checker<'a> {
             return;
         };
         let path = child_path(&site.path, child);
-        let checked = self.check_expression_text(condition_text.trim(), site, env, &path);
-        self.check_condition(&checked.ty, &path);
-        for value in &child.content {
-            self.walk_content_value(value, site, env, false);
+        let head_span = child.slot_span("head");
+        let span = subspan_in(head_span, head, condition_text.trim());
+        let checked = self.check_expression_text(condition_text.trim(), site, env, &path, span);
+        self.with_span(span, |checker| checker.check_condition(&checked.ty, &path));
+        for (index, value) in child.content.iter().enumerate() {
+            let span = child.content_span(index);
+            self.walk_content_value(value, site, env, false, span);
         }
     }
 
@@ -482,10 +519,11 @@ impl<'a> Checker<'a> {
         site: &Site<'n>,
         env: &Env,
         path: &str,
+        span: Option<Span>,
     ) {
         match value {
             Value::Expression(text) => {
-                self.check_expression_text(text, site, env, path);
+                self.check_expression_text(text, site, env, path, span);
             }
             Value::Text(text) => {
                 let trimmed = text.trim();
@@ -493,24 +531,33 @@ impl<'a> Checker<'a> {
                     return;
                 }
                 if let Ok(expression) = expr::parse(trimmed) {
-                    let _ = self.check_expression(&expression, site, env, path);
+                    self.with_span(span, |checker| {
+                        let _ = checker.check_expression(&expression, site, env, path);
+                    });
                 }
             }
             Value::List(items) => {
                 for item in items {
-                    self.walk_template_body_value(item, site, env, path);
+                    self.walk_template_body_value(item, site, env, path, span);
                 }
             }
             Value::Map(map) => {
                 for item in map.values() {
-                    self.walk_template_body_value(item, site, env, path);
+                    self.walk_template_body_value(item, site, env, path, span);
                 }
             }
             _ => {}
         }
     }
 
-    fn check_text_interpolations(&mut self, text: &str, site: &Site<'_>, env: &Env, path: &str) {
+    fn check_text_interpolations(
+        &mut self,
+        text: &str,
+        site: &Site<'_>,
+        env: &Env,
+        path: &str,
+        span: Option<Span>,
+    ) {
         if !text.contains('{') {
             return;
         }
@@ -533,7 +580,12 @@ impl<'a> Checker<'a> {
             let trimmed = inner.trim();
             if !trimmed.is_empty() && !trimmed.starts_with("type:") && !is_annotation_entry(trimmed)
             {
-                self.check_expression_text(trimmed, site, env, path);
+                let inner_start = index + 1;
+                let leading = inner.chars().take_while(|c| c.is_whitespace()).count();
+                let expression_span = span.and_then(|span| {
+                    span.subspan(text, inner_start + leading, trimmed.chars().count())
+                });
+                self.check_expression_text(trimmed, site, env, path, expression_span.or(span));
             }
             index = end + 1;
         }
@@ -547,11 +599,12 @@ impl<'a> Checker<'a> {
         site: &Site<'_>,
         env: &Env,
         path: &str,
+        span: Option<Span>,
     ) -> Checked {
-        match expr::parse(text) {
-            Ok(expression) => self.check_expression(&expression, site, env, path),
+        self.with_span(span, |checker| match expr::parse(text) {
+            Ok(expression) => checker.check_expression(&expression, site, env, path),
             Err(_) => Checked::unknown(),
-        }
+        })
     }
 
     fn check_expression(
@@ -1309,6 +1362,13 @@ impl<'a> Checker<'a> {
 
 // ---- type helpers ----
 
+fn subspan_in(span: Option<Span>, text: &str, needle: &str) -> Option<Span> {
+    let span = span?;
+    let byte = text.find(needle)?;
+    let char_offset = text[..byte].chars().count();
+    span.subspan(text, char_offset, needle.chars().count())
+}
+
 fn join_types(left: StaticType, right: StaticType) -> StaticType {
     if left == right {
         left
@@ -1871,6 +1931,12 @@ mass: 2.5 µg
             "{}",
             diagnostics[0].message
         );
+        assert_eq!(
+            diagnostics[0].span.map(|span| (span.line, span.column)),
+            Some((8, 3)),
+            "the span points at the interpolation expression: {:?}",
+            diagnostics[0]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1958,6 +2024,12 @@ type: iso-standard.section.scope
             diagnostics[0].message.contains("cannot apply"),
             "{}",
             diagnostics[0].message
+        );
+        assert_eq!(
+            diagnostics[0].span.map(|span| (span.line, span.column)),
+            Some((4, 10)),
+            "the span points at the offending expression: {:?}",
+            diagnostics[0]
         );
     }
 

@@ -28,7 +28,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::core::{Diagnostic, Value};
+use crate::core::{Diagnostic, Span, Value};
 use crate::eval::expr::{self, Context};
 
 /// A message expression (Extension 6, *Message formatting*).
@@ -268,6 +268,7 @@ fn missing_other(key: &str) -> Diagnostic {
         slot: Some("other".to_string()),
         value: Some(key.to_string()),
         message: format!("the message has no variant for `{key}` and no `other` variant"),
+        span: None,
     }
 }
 
@@ -315,6 +316,7 @@ fn evaluate_count(selector: &str, context: &Context<'_>) -> Result<f64, Diagnost
             slot: None,
             value: Some(text),
             message: format!("the count of `plural({selector})` is not a number"),
+            span: None,
         }),
         other => Err(Diagnostic {
             code: "SG-Type-011".to_string(),
@@ -325,6 +327,7 @@ fn evaluate_count(selector: &str, context: &Context<'_>) -> Result<f64, Diagnost
                 "the count of `plural({selector})` is a number, not {}",
                 expr::describe_value(&other)
             ),
+            span: None,
         }),
     }
 }
@@ -345,6 +348,7 @@ fn evaluate_key(selector: &str, context: &Context<'_>) -> Result<String, Diagnos
                 "the selector of `select({selector})` is a key, not {}",
                 expr::describe_value(&other)
             ),
+            span: None,
         }),
     }
 }
@@ -386,6 +390,7 @@ fn number_text(number: f64) -> String {
 
 /// The parser of a message expression.
 struct Parser {
+    text: String,
     chars: Vec<char>,
     position: usize,
 }
@@ -393,6 +398,7 @@ struct Parser {
 impl Parser {
     fn new(text: &str) -> Self {
         Parser {
+            text: text.to_string(),
             chars: text.chars().collect(),
             position: 0,
         }
@@ -419,12 +425,24 @@ impl Parser {
     }
 
     fn error(&self, code: &str, message: impl Into<String>) -> Diagnostic {
+        let start = self
+            .text
+            .char_indices()
+            .nth(self.position)
+            .map(|(index, _)| index)
+            .unwrap_or(self.text.len());
+        let end = self.text[start..]
+            .chars()
+            .next()
+            .map(|character| start + character.len_utf8())
+            .unwrap_or(start);
         Diagnostic {
             code: code.to_string(),
             path: String::new(),
             slot: None,
             value: None,
             message: message.into(),
+            span: Some(Span::from_offsets(&self.text, start, end)),
         }
     }
 
@@ -487,6 +505,7 @@ impl Parser {
                 slot: Some("other".to_string()),
                 value: None,
                 message: "a `plural` message requires the `other` variant".to_string(),
+                span: None,
             });
         }
         if is_plural {

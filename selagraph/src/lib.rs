@@ -46,6 +46,9 @@
 //! [selagraph/testsuite]: https://github.com/selagraph/testsuite
 
 #![deny(unsafe_code)]
+// A diagnostic carries its source span by value: it is the public diagnostic
+// shape every consumer reads, so its size is intentional.
+#![allow(clippy::result_large_err)]
 
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -75,7 +78,7 @@ pub mod vfs;
 
 pub use canonical::canonical;
 
-pub use core::{Diagnostic, Document, Node, Quantity, TypeValue, Value};
+pub use core::{Diagnostic, Document, Node, Quantity, Span, TypeValue, Value};
 pub use eval::templates::{Parameter, Template, Templates, View};
 pub use lml::Vocabulary;
 pub use parser::{ParseOptions, ParseOutput};

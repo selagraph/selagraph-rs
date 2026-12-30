@@ -346,6 +346,7 @@ fn load_source(arguments: &Map<String, Json>) -> Result<Source, ToolError> {
                         slot: None,
                         value: None,
                         message: error.to_string(),
+                        span: None,
                     }),
                 }),
             }

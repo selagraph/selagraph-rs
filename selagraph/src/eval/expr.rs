@@ -540,6 +540,7 @@ impl<'a> Context<'a> {
                 "the {kind} `{name}` recurses past the depth bound ({})",
                 self.limits.depth
             ),
+            span: None,
         }
     }
 
@@ -552,6 +553,7 @@ impl<'a> Context<'a> {
             message: format!(
                 "the evaluation budget `{budget}` is exceeded: reached {reached} of {limit}"
             ),
+            span: None,
         }
     }
 }
@@ -563,6 +565,7 @@ fn diagnostic(code: &str, message: impl Into<String>) -> Diagnostic {
         slot: None,
         value: None,
         message: message.into(),
+        span: None,
     }
 }
 

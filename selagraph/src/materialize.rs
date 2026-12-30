@@ -90,6 +90,7 @@ fn unknown_format(format: &str) -> Diagnostic {
             "the materialization format `{format}` resolves to no wire format of a model: {}",
             FORMATS.join(", ")
         ),
+        span: None,
     }
 }
 
@@ -311,12 +312,18 @@ fn lml_diagnostic(error: &LmlError, node: &Node, path: &str) -> Diagnostic {
     } else {
         "SG-Type-001"
     };
+    let slot = slot_from_message(&message);
+    let span = slot
+        .as_deref()
+        .and_then(|slot| node.slot_spans.get(slot).copied())
+        .or(node.type_span_or_span());
     Diagnostic {
         code: code.to_string(),
         path: path.to_string(),
-        slot: slot_from_message(&message),
+        slot,
         value: Some(node.type_value.clone()),
         message,
+        span,
     }
 }
 

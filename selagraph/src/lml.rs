@@ -2491,6 +2491,7 @@ pub(crate) fn import_diagnostic(code: &str, from: &str, message: String) -> Diag
         slot: None,
         value: Some(from.to_string()),
         message,
+        span: None,
     }
 }
 
@@ -2628,6 +2629,7 @@ fn validate_media_alt(node: &Node, path: &str, diagnostics: &mut Vec<Diagnostic>
             "the media node `{}` declares no alternative text",
             node.type_value
         ),
+        span: node.type_span_or_span(),
     });
 }
 
@@ -2650,6 +2652,7 @@ fn validate_node(
                         "the type value `{}` resolves to no class of the model `{module_name}`",
                         node.type_value
                     ),
+                    span: node.type_span_or_span(),
                 }),
                 Some(class) => validate_slots(node, path, class, vocabulary, diagnostics),
             }
@@ -2723,6 +2726,7 @@ fn validate_slots(
                     "`{}` is a required slot of `{}` and is not filled",
                     slot.name, class.type_value
                 ),
+                span: node.type_span_or_span(),
             });
             continue;
         }
@@ -2741,6 +2745,7 @@ fn validate_slots(
                                 "`{candidate}` is not a `{expected}`, the type of slot `{}` of `{}`",
                                 slot.name, class.type_value
                             ),
+                            span: node.slot_span(&slot.name),
                         });
                     }
                 }
@@ -2765,6 +2770,7 @@ fn validate_slots(
                         class.type_value,
                         slot.values.join(", ")
                     ),
+                    span: node.slot_span(&slot.name),
                 });
             }
         }
@@ -3534,6 +3540,11 @@ models M {
             .find(|diagnostic| diagnostic.code == "SG-Type-002")
             .unwrap_or_else(|| panic!("expected SG-Type-002, got {error:?}"));
         assert_eq!(diagnostic.slot.as_deref(), Some("statement"));
+        assert_eq!(
+            diagnostic.span.map(|span| (span.line, span.column)),
+            Some((4, 7)),
+            "the span points at the node's type value: {diagnostic:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3548,6 +3559,11 @@ models M {
             .unwrap_or_else(|| panic!("expected SG-Type-004, got {error:?}"));
         assert_eq!(diagnostic.slot.as_deref(), Some("obligation"));
         assert_eq!(diagnostic.value.as_deref(), Some("shall"));
+        assert_eq!(
+            diagnostic.span.map(|span| (span.line, span.column)),
+            Some((5, 13)),
+            "the span points at the offending slot value: {diagnostic:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
