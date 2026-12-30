@@ -396,7 +396,7 @@ models M {
             std::env::temp_dir().join(format!("selagraph-schema-{}-{unique}", std::process::id()));
         let models = dir.join("models");
         std::fs::create_dir_all(&models).expect("the temp directory is created");
-        std::fs::write(models.join("m.lml"), model).expect("the model file is written");
+        std::fs::write(models.join("m.selm"), model).expect("the model file is written");
         let document = crate::parser::parse_with_base(source, Some(&dir))
             .expect("the document and its model import parse");
         (dir, document)
@@ -427,7 +427,7 @@ models M {
     #[test]
     fn documentation_and_deprecation_flow_into_describe_and_json_schema() {
         let (dir, document) =
-            temp_document_with_model(DOCUMENTED_MODEL, "use m from \"models/m.lml\"\n");
+            temp_document_with_model(DOCUMENTED_MODEL, "use m from \"models/m.selm\"\n");
         let description = describe(&document.vocabulary, "m.requirement");
         assert_eq!(
             description.get("description").and_then(Json::as_str),
@@ -509,7 +509,7 @@ models M {
 
     #[test]
     fn a_class_projects_to_a_json_schema() {
-        let (dir, document) = temp_document("use m from \"models/m.lml\"\n");
+        let (dir, document) = temp_document("use m from \"models/m.selm\"\n");
         let schema = json_schema(&document.vocabulary, "m.requirement")
             .expect("the class resolves in the vocabulary");
         assert_eq!(
@@ -578,7 +578,7 @@ models M {
 
     #[test]
     fn a_class_description_carries_slots_details_mappings_and_class() {
-        let (dir, document) = temp_document("use m from \"models/m.lml\"\n");
+        let (dir, document) = temp_document("use m from \"models/m.selm\"\n");
         let description = describe(&document.vocabulary, "m.requirement");
         assert_eq!(
             description.get("type").and_then(Json::as_str),

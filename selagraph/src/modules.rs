@@ -278,6 +278,7 @@ fn rice_module() -> BuiltinModule {
             classes,
             enums: BTreeMap::new(),
             source: None,
+            original_source: None,
             profiles: Vec::new(),
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),

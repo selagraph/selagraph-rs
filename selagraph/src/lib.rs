@@ -18,6 +18,8 @@
 //! - [`cache`] — the vocabulary cache: imported model schemas loaded once and
 //!   reused while the document's imports and model files are unchanged.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
+//! - [`model`] — the Selagraph model file: the LML subset through lutaml-rs
+//!   plus the Selagraph model extension AST, diagnostics and spans.
 //! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
 //! - [`registry`] — the model registry and the lockfile (Extension 1, *The
 //!   model registry and the lockfile*).
@@ -78,6 +80,7 @@ pub mod lml;
 pub mod locales;
 pub mod materialize;
 pub mod message;
+pub mod model;
 pub mod modules;
 pub mod parser;
 pub mod projections;

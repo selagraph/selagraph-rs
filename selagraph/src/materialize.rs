@@ -97,7 +97,9 @@ fn unknown_format(format: &str) -> Diagnostic {
 }
 
 /// The executable model of every module loaded from a model file: the runtime
-/// rebuilt from the model's LML transfer text (`ModuleSchema::source`).
+/// rebuilt from the module's LML transfer (`ModuleSchema::source`, the
+/// compiled LML model). The complete original model-file text is retained
+/// losslessly in `ModuleSchema::original_source`.
 fn runtimes(document: &Document) -> BTreeMap<String, LmlRuntime> {
     let mut runtimes = BTreeMap::new();
     for (name, module) in &document.vocabulary.modules {

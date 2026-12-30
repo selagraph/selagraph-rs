@@ -33,6 +33,8 @@
   "SG-Model-001": "the model `{value}` does not resolve in the registry",
   "SG-Model-002": "the locked model `{value}` has a different checksum",
   "SG-Model-003": "the model `{value}` has no version that satisfies the constraint",
+  "SG-Model-004": "{detail}",
+  "SG-Model-005": "{detail}",
   "SG-Schema-001": "{detail}",
   "SG-Schema-002": "the schema `{value}` cannot be imported",
   "SG-Schema-003": "the data block names the schema `{value}`, which the document does not declare",
