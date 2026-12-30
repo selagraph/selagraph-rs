@@ -13,7 +13,7 @@
 #
 # The epilogue preserves any RUSTFLAGS already in the environment (CI sets
 # -D warnings) and appends -L native=$PREFIX/lib, which botan-sys's static
-# link probe needs, plus the path remap the release builds use.
+# link probe needs.
 
 $ErrorActionPreference = "Stop"
 $REPO_ROOT = $PWD
@@ -254,12 +254,14 @@ Set-StackEnv "RNP_LIB_DIR" "$Env:PREFIX/lib"
 # feature independently emits `cargo:rustc-link-lib=static=botan-3` and
 # needs the .lib on the link search path; RUSTFLAGS is the global mechanism
 # that applies to every rustc invocation, including dependency compilation.
-# Preserve any RUSTFLAGS the caller set (CI's -D warnings); RUSTFLAGS takes
-# precedence over config.toml rustflags, so carry the path remap forward too.
+# Preserve any RUSTFLAGS the caller set (CI's -D warnings). Do not add a
+# POSIX path remap here: cargo invoked from Git Bash (as the release action
+# does) lets MSYS translate `/usr/local/cargo=/cargo` into a `C:\Program
+# Files\...` path split at the space, which rustc rejects.
 $rustflags = $Env:RUSTFLAGS
 if (-not $rustflags) { $rustflags = "" }
 if ($rustflags -notmatch '-L\s+native=') {
-    $rustflags = ("$rustflags --remap-path-prefix=/usr/local/cargo=/cargo -L native=$Env:PREFIX/lib").Trim()
+    $rustflags = ("$rustflags -L native=$Env:PREFIX/lib").Trim()
 }
 # The static MSVC stack's system libraries. rnp-sys's non-vendored link path
 # emits only `dylib=rnp`; librnp's file-utils references SHGetFolderPathW
