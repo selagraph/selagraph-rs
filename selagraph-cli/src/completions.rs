@@ -94,6 +94,58 @@ const VERBS: &[Verb] = &[
         }],
     },
     Verb {
+        name: "protect",
+        description: "classify, protect, mute and sign a document (Extension 7)",
+        flags: &[
+            Flag {
+                name: "--target",
+                description: "projection target",
+            },
+            Flag {
+                name: "--out",
+                description: "output file of the protected document",
+            },
+            Flag {
+                name: "--holder",
+                description: "the active holder",
+            },
+            Flag {
+                name: "--capability",
+                description: "grant a capability to a holder (role=holder)",
+            },
+            Flag {
+                name: "--key",
+                description: "key material by name (name=material)",
+            },
+            Flag {
+                name: "--now",
+                description: "the evaluation instant",
+            },
+        ],
+    },
+    Verb {
+        name: "verify-chain",
+        description: "verify the chain anchors of a document",
+        flags: &[
+            Flag {
+                name: "--key",
+                description: "key material by name (name=material)",
+            },
+            Flag {
+                name: "--holder",
+                description: "the active holder",
+            },
+            Flag {
+                name: "--capability",
+                description: "grant a capability to a holder (role=holder)",
+            },
+            Flag {
+                name: "--now",
+                description: "the evaluation instant",
+            },
+        ],
+    },
+    Verb {
         name: "evaluate",
         description: "evaluate a document and print its graph",
         flags: &[],
@@ -101,18 +153,62 @@ const VERBS: &[Verb] = &[
     Verb {
         name: "materialize",
         description: "project a document through a model's mappings",
-        flags: &[Flag {
-            name: "--to",
-            description: "projection target",
-        }],
+        flags: &[
+            Flag {
+                name: "--to",
+                description: "projection target",
+            },
+            Flag {
+                name: "--view",
+                description: "materialization view: full, protected or sanitized",
+            },
+            Flag {
+                name: "--holder",
+                description: "the active holder",
+            },
+            Flag {
+                name: "--capability",
+                description: "grant a capability to a holder (role=holder)",
+            },
+            Flag {
+                name: "--key",
+                description: "key material by name (name=material)",
+            },
+            Flag {
+                name: "--now",
+                description: "the evaluation instant",
+            },
+        ],
     },
     Verb {
         name: "project",
         description: "project a document to a target on standard output",
-        flags: &[Flag {
-            name: "--target",
-            description: "projection target",
-        }],
+        flags: &[
+            Flag {
+                name: "--target",
+                description: "projection target",
+            },
+            Flag {
+                name: "--view",
+                description: "materialization view: full, protected or sanitized",
+            },
+            Flag {
+                name: "--holder",
+                description: "the active holder",
+            },
+            Flag {
+                name: "--capability",
+                description: "grant a capability to a holder (role=holder)",
+            },
+            Flag {
+                name: "--key",
+                description: "key material by name (name=material)",
+            },
+            Flag {
+                name: "--now",
+                description: "the evaluation instant",
+            },
+        ],
     },
     Verb {
         name: "render",
@@ -137,6 +233,26 @@ const VERBS: &[Verb] = &[
             Flag {
                 name: "--stream",
                 description: "write the projected nodes in graph order as they are produced",
+            },
+            Flag {
+                name: "--view",
+                description: "materialization view: full, protected or sanitized",
+            },
+            Flag {
+                name: "--holder",
+                description: "the active holder",
+            },
+            Flag {
+                name: "--capability",
+                description: "grant a capability to a holder (role=holder)",
+            },
+            Flag {
+                name: "--key",
+                description: "key material by name (name=material)",
+            },
+            Flag {
+                name: "--now",
+                description: "the evaluation instant",
             },
         ],
     },
