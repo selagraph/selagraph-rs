@@ -1,0 +1,2146 @@
+//! Rich PDF layout of the `pdf` projection (selagraph/selagraph#71).
+//!
+//! A document's `output { pdf { … } }` directive and the page-flow slots on
+//! its nodes drive the layout (Extension 3, *Page flow*, *Fonts*):
+//!
+//! ```text
+//! document {
+//!   title: "Rice — Specification"
+//!   output {
+//!     pdf {
+//!       page-size: a4
+//!       break-before { clause: page }
+//!       orientation { table: landscape }
+//!       keep { table: together }
+//!       font {
+//!         family: "Times"
+//!         role: body
+//!         size: 12pt
+//!       }
+//!     }
+//!   }
+//! }
+//! ```
+//!
+//! * **Page flow.** A node may declare `break: page` (or `break-before` /
+//!   `break-after`), `orientation: landscape` / `portrait` and `keep:
+//!   with-next` / `together`; the document's `output { pdf { … } }` directive
+//!   may declare the same by type pattern (`break-before { clause: page }`,
+//!   `orientation { table: landscape }`, `keep { table: together }`) and the
+//!   page size (`a4`, the default, or `letter`). A node whose orientation
+//!   differs from the open page starts a page of that orientation and the
+//!   next block of the other orientation starts a page back. Headings are
+//!   kept with the block that follows them and tables are kept together on
+//!   one page when they fit on one page.
+//! * **Running heads and page numbers.** Every page carries the document
+//!   title on the header (the root's `title` slot, a bibliographic item's
+//!   title, or the delegated title of the first section) and `page N of M` on
+//!   the footer. `header: <text>`, `footer: <text>` and `page-numbers:
+//!   false` override them; `$title`, `$page` and `$pages` expand in the
+//!   header and footer templates.
+//! * **Fonts.** A `font` rule chooses the `family` (`Helvetica`, `Times` or
+//!   `Courier`, mapped to the standard 14 PDF base fonts with their
+//!   bold/italic/oblique variants and embedded nowhere), `style`, `weight`,
+//!   `size` and `role` (`body`, `headings`, `code`). A family the font model
+//!   does not resolve is reported as `SG-IO-004` (R3) and the rule falls back
+//!   to the default face.
+//! * **Structure and determinism.** Section headings are written as PDF
+//!   outline (bookmark) objects nested by level and pointing at the heading's
+//!   page and vertical position; figure captions carry the figure's
+//!   alternative text; the content streams are in reading order. The file
+//!   carries a fixed creation date (`D:19700101000000Z`) and no generated
+//!   identifiers, so two runs produce byte-identical bytes.
+
+use crate::core::{Diagnostic, Document, Node, Value};
+
+use super::numbering;
+use super::{
+    flow_blocks, is_admonition_kind, is_code_kind, number_text, toc_flow_blocks, type_segment,
+    wrap_flow_text, FlowBlock, FlowContext, FlowKind, FlowOrientation, FlowProps,
+};
+
+// --- page geometry -----------------------------------------------------------
+
+const PDF_MARGIN: f64 = 50.0;
+const PDF_LINE_FACTOR: f64 = 1.35;
+const PDF_BODY_TOP: f64 = 60.0;
+const PDF_BODY_BOTTOM: f64 = 60.0;
+const PDF_HEADER_BASELINE_FROM_TOP: f64 = 36.0;
+const PDF_FOOTER_BASELINE: f64 = 30.0;
+const PDF_RUNNING_SIZE: f64 = 9.0;
+const PDF_CREATION_DATE: &str = "19700101000000Z";
+
+const A4_WIDTH: f64 = 595.0;
+const A4_HEIGHT: f64 = 842.0;
+const LETTER_WIDTH: f64 = 612.0;
+const LETTER_HEIGHT: f64 = 792.0;
+
+const DEFAULT_BODY_SIZE: f64 = 11.0;
+const DEFAULT_HEADING_SIZE: f64 = 20.0;
+const DEFAULT_CODE_SIZE: f64 = 9.0;
+
+// --- directive reading -------------------------------------------------------
+
+/// A value of the document's `output` directive, read from the graph or from
+/// the one-line spelling of a directive group. Groups keep their entries in
+/// order so repeated groups (`font { … } font { … }`) are not lost.
+#[derive(Debug, Clone, PartialEq)]
+enum PdfDir {
+    Bool(bool),
+    Text(String),
+    Group(Vec<(String, PdfDir)>),
+    List(Vec<PdfDir>),
+}
+
+impl PdfDir {
+    fn text(&self) -> Option<&str> {
+        match self {
+            PdfDir::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    fn bool(&self) -> Option<bool> {
+        match self {
+            PdfDir::Bool(flag) => Some(*flag),
+            _ => None,
+        }
+    }
+}
+
+fn last_entry<'a>(entries: &'a [(String, PdfDir)], name: &str) -> Option<&'a PdfDir> {
+    entries
+        .iter()
+        .rev()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+}
+
+/// The `output` directive of the document, where it declares one.
+fn output_value(root: &Node) -> Option<&Value> {
+    if let Some(value @ Value::Node(_)) = root.slots.get("output") {
+        return Some(value);
+    }
+    root.content
+        .iter()
+        .find(|value| matches!(value, Value::Node(child) if child.type_value == "output"))
+}
+
+/// The entries of the document's `output` directive in declaration order.
+fn output_entries(root: &Node) -> Vec<(String, PdfDir)> {
+    output_value(root).map(pdf_entries).unwrap_or_default()
+}
+
+fn pdf_entries(value: &Value) -> Vec<(String, PdfDir)> {
+    match value {
+        Value::Node(node) => node_entries(node),
+        Value::Map(map) => map_entries(map),
+        Value::Text(text) => parse_groups(text)
+            .into_iter()
+            .filter(|(_, fields)| !fields.is_empty())
+            .map(|(name, fields)| (name, PdfDir::Group(fields)))
+            .collect(),
+        Value::List(items) => items.iter().flat_map(pdf_entries).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn from_value(value: &Value) -> PdfDir {
+    match value {
+        Value::Boolean(flag) => PdfDir::Bool(*flag),
+        Value::Text(text) => {
+            let groups: Vec<_> = parse_groups(text)
+                .into_iter()
+                .filter(|(_, fields)| !fields.is_empty())
+                .collect();
+            if let [(_, fields)] = groups.as_slice() {
+                PdfDir::Group(fields.clone())
+            } else {
+                PdfDir::Text(text.clone())
+            }
+        }
+        Value::Number(number) => PdfDir::Text(number_text(*number)),
+        Value::Quantity(quantity) => PdfDir::Text(quantity.render()),
+        Value::Localized(map) => PdfDir::Text(map.values().next().cloned().unwrap_or_default()),
+        Value::List(items) => PdfDir::List(items.iter().map(from_value).collect()),
+        Value::Map(map) => PdfDir::Group(map_entries(map)),
+        Value::Node(node) => PdfDir::Group(node_entries(node)),
+        Value::Reference(reference) => PdfDir::Text(format!("#{reference}")),
+        Value::Expression(text) => PdfDir::Text(text.clone()),
+        Value::Nil => PdfDir::Text(String::new()),
+    }
+}
+
+fn map_entries(map: &std::collections::BTreeMap<String, Value>) -> Vec<(String, PdfDir)> {
+    let mut entries = Vec::new();
+    for (key, slot) in map {
+        push_slot_entries(&mut entries, key, slot);
+    }
+    entries
+}
+
+/// Push one slot of a directive node as entries: repeated group slots (a
+/// `font { … }` slot holding a list of nodes) stay one entry each, in order.
+fn push_slot_entries(entries: &mut Vec<(String, PdfDir)>, key: &str, slot: &Value) {
+    if let Some((name, fields)) = parse_flattened_slot(key, slot) {
+        entries.push((name, PdfDir::Group(fields)));
+        return;
+    }
+    match slot {
+        Value::Node(node) => {
+            entries.push((key.to_string(), group_from_node(key, node)));
+            return;
+        }
+        Value::List(items)
+            if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Node(_))) =>
+        {
+            for item in items {
+                if let Value::Node(node) = item {
+                    entries.push((key.to_string(), group_from_node(key, node)));
+                }
+            }
+            return;
+        }
+        _ => {}
+    }
+    entries.push((key.to_string(), from_value(slot)));
+}
+
+/// A group node read as a directive group. A group whose `type:` declaration
+/// gave the node another type value (`break-before { type: clause }`) carries
+/// that type value as its `match` pattern.
+fn group_from_node(key: &str, node: &Node) -> PdfDir {
+    let mut entries = node_entries(node);
+    if node.type_value != key && !node.type_value.is_empty() {
+        entries.push(("match".to_string(), PdfDir::Text(node.type_value.clone())));
+    }
+    PdfDir::Group(entries)
+}
+
+fn node_entries(node: &Node) -> Vec<(String, PdfDir)> {
+    let mut entries = Vec::new();
+    for (key, slot) in &node.slots {
+        if key == "head" {
+            continue;
+        }
+        push_slot_entries(&mut entries, key, slot);
+    }
+    for content in &node.content {
+        match content {
+            Value::Node(child) => {
+                let name = match child.slots.get("head") {
+                    Some(Value::Text(head)) => head
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or(head.as_str())
+                        .to_string(),
+                    _ => child.type_value.clone(),
+                };
+                entries.push((name, PdfDir::Group(node_entries(child))));
+            }
+            Value::Text(text) => {
+                for (name, fields) in parse_groups(text) {
+                    if !fields.is_empty() {
+                        entries.push((name, PdfDir::Group(fields)));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    entries
+}
+
+/// Reassemble a flattened one-line group slot (`"html { theme"` →
+/// `"dark, … }"`) and parse it.
+fn parse_flattened_slot(key: &str, value: &Value) -> Option<(String, Vec<(String, PdfDir)>)> {
+    if !key.contains('{') {
+        return None;
+    }
+    let value_text = match value {
+        Value::Text(text) => text.clone(),
+        Value::Boolean(flag) => flag.to_string(),
+        _ => return None,
+    };
+    let text = format!("{key}: {value_text}");
+    parse_groups(&text)
+        .into_iter()
+        .find(|(_, fields)| !fields.is_empty())
+}
+
+/// Parse every `name { … }` group in `text`, in order.
+fn parse_groups(text: &str) -> Vec<(String, Vec<(String, PdfDir)>)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut groups = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if !(chars[index].is_alphanumeric() || matches!(chars[index], '_' | '-')) {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < chars.len()
+            && (chars[index].is_alphanumeric() || matches!(chars[index], '_' | '-' | '.'))
+        {
+            index += 1;
+        }
+        let name: String = chars[start..index].iter().collect();
+        let mut cursor = index;
+        while cursor < chars.len() && chars[cursor].is_whitespace() {
+            cursor += 1;
+        }
+        if cursor >= chars.len() || chars[cursor] != '{' {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        let mut close = None;
+        let mut position = cursor;
+        while position < chars.len() {
+            let character = chars[position];
+            if let Some(active) = quote {
+                if character == active {
+                    quote = None;
+                }
+            } else {
+                match character {
+                    '"' | '\'' => quote = Some(character),
+                    '{' => depth += 1,
+                    '}' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close = Some(position);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            position += 1;
+        }
+        let Some(close) = close else {
+            break;
+        };
+        let body: String = chars[cursor + 1..close].iter().collect();
+        groups.push((name, parse_group_body(&body)));
+        index = close + 1;
+    }
+    groups
+}
+
+fn parse_group_body(body: &str) -> Vec<(String, PdfDir)> {
+    let mut entries = Vec::new();
+    for piece in split_top_level(body) {
+        let piece = piece.trim();
+        if piece.is_empty() {
+            continue;
+        }
+        let groups: Vec<_> = parse_groups(piece)
+            .into_iter()
+            .filter(|(_, fields)| !fields.is_empty())
+            .collect();
+        if !groups.is_empty() {
+            for (name, fields) in groups {
+                entries.push((name, PdfDir::Group(fields)));
+            }
+            continue;
+        }
+        if let Some((key, value)) = split_key_value(piece) {
+            entries.push((key.to_string(), parse_scalar(value)));
+        }
+    }
+    entries
+}
+
+/// Split a one-line directive body into fields at top-level commas and line
+/// breaks, respecting nested braces and quotes.
+fn split_top_level(text: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    for character in text.chars() {
+        if let Some(active) = quote {
+            current.push(character);
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            '{' => {
+                depth += 1;
+                current.push(character);
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' | '\n' if depth == 0 => pieces.push(std::mem::take(&mut current)),
+            _ => current.push(character),
+        }
+    }
+    pieces.push(current);
+    pieces
+}
+
+fn split_key_value(piece: &str) -> Option<(&str, &str)> {
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    for (index, character) in piece.char_indices() {
+        if let Some(active) = quote {
+            if character == active {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 => {
+                let key = piece[..index].trim();
+                if key.is_empty()
+                    || !key.chars().all(|character| {
+                        character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+                    })
+                {
+                    return None;
+                }
+                return Some((key, piece[index + 1..].trim()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_scalar(value: &str) -> PdfDir {
+    let value = value.trim();
+    match value {
+        "true" => PdfDir::Bool(true),
+        "false" => PdfDir::Bool(false),
+        quoted
+            if quoted.len() >= 2
+                && ((quoted.starts_with('"') && quoted.ends_with('"'))
+                    || (quoted.starts_with('\'') && quoted.ends_with('\''))) =>
+        {
+            PdfDir::Text(quoted[1..quoted.len() - 1].to_string())
+        }
+        other => PdfDir::Text(other.to_string()),
+    }
+}
+
+// --- fonts -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Helvetica,
+    Times,
+    Courier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FontFace {
+    family: Family,
+    bold: bool,
+    italic: bool,
+}
+
+impl FontFace {
+    fn base_font(self) -> &'static str {
+        match (self.family, self.bold, self.italic) {
+            (Family::Helvetica, false, false) => "Helvetica",
+            (Family::Helvetica, true, false) => "Helvetica-Bold",
+            (Family::Helvetica, false, true) => "Helvetica-Oblique",
+            (Family::Helvetica, true, true) => "Helvetica-BoldOblique",
+            (Family::Times, false, false) => "Times-Roman",
+            (Family::Times, true, false) => "Times-Bold",
+            (Family::Times, false, true) => "Times-Italic",
+            (Family::Times, true, true) => "Times-BoldItalic",
+            (Family::Courier, false, false) => "Courier",
+            (Family::Courier, true, false) => "Courier-Bold",
+            (Family::Courier, false, true) => "Courier-Oblique",
+            (Family::Courier, true, true) => "Courier-BoldOblique",
+        }
+    }
+
+    fn char_width(self) -> f64 {
+        match self.family {
+            Family::Courier => 0.6,
+            Family::Helvetica | Family::Times => 0.5,
+        }
+    }
+}
+
+/// Resolve a font family name against the font model: the standard families
+/// `Helvetica`, `Times` and `Courier` and their standard-14 variant names.
+/// Returns the family and, for a variant name, the style it implies.
+fn resolve_family(name: &str) -> Option<(Family, Option<(bool, bool)>)> {
+    let lower = name.trim().to_ascii_lowercase();
+    let resolved = match lower.as_str() {
+        "helvetica" | "sans" | "sans-serif" => (Family::Helvetica, None),
+        "helvetica-bold" => (Family::Helvetica, Some((true, false))),
+        "helvetica-oblique" | "helvetica-italic" => (Family::Helvetica, Some((false, true))),
+        "helvetica-boldoblique"
+        | "helvetica-bolditalic"
+        | "helvetica-bold-oblique"
+        | "helvetica-bold-italic" => (Family::Helvetica, Some((true, true))),
+        "times" | "serif" => (Family::Times, None),
+        "times-roman" | "times-new-roman" => (Family::Times, Some((false, false))),
+        "times-bold" => (Family::Times, Some((true, false))),
+        "times-italic" | "times-oblique" => (Family::Times, Some((false, true))),
+        "times-bolditalic" | "times-bold-italic" => (Family::Times, Some((true, true))),
+        "courier" | "mono" | "monospace" => (Family::Courier, None),
+        "courier-bold" => (Family::Courier, Some((true, false))),
+        "courier-oblique" | "courier-italic" => (Family::Courier, Some((false, true))),
+        "courier-boldoblique"
+        | "courier-bolditalic"
+        | "courier-bold-oblique"
+        | "courier-bold-italic" => (Family::Courier, Some((true, true))),
+        _ => return None,
+    };
+    Some(resolved)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum FontRole {
+    #[default]
+    Body,
+    Heading,
+    Code,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FontRule {
+    family: Option<String>,
+    role: FontRole,
+    style: Option<(bool, bool)>,
+    weight_bold: Option<bool>,
+    size: Option<f64>,
+}
+
+fn parse_font_rule(entries: &[(String, PdfDir)]) -> FontRule {
+    let mut rule = FontRule::default();
+    for (key, value) in entries {
+        match key.as_str() {
+            "family" => rule.family = value.text().map(|text| text.trim().to_string()),
+            "role" => {
+                if let Some(role) = value.text() {
+                    rule.role = match role.trim().to_ascii_lowercase().as_str() {
+                        "headings" | "heading" | "title" | "head" => FontRole::Heading,
+                        "code" | "mono" | "monospace" => FontRole::Code,
+                        _ => FontRole::Body,
+                    };
+                }
+            }
+            "style" => {
+                if let Some(style) = value.text() {
+                    rule.style = match style.trim().to_ascii_lowercase().as_str() {
+                        "normal" | "regular" => Some((false, false)),
+                        "bold" => Some((true, false)),
+                        "italic" | "oblique" => Some((false, true)),
+                        "bold-italic" | "bolditalic" | "bold-oblique" | "boldoblique" => {
+                            Some((true, true))
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            "weight" => {
+                if let Some(text) = value.text() {
+                    let lower = text.trim().to_ascii_lowercase();
+                    rule.weight_bold = match lower.as_str() {
+                        "bold" | "semibold" | "bolder" => Some(true),
+                        "normal" | "regular" | "light" => Some(false),
+                        other => other.parse::<f64>().ok().map(|weight| weight >= 600.0),
+                    };
+                }
+            }
+            "size" => {
+                if let Some(text) = value.text() {
+                    rule.size = parse_font_size(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    rule
+}
+
+fn parse_font_size(text: &str) -> Option<f64> {
+    let trimmed = text.trim().to_ascii_lowercase();
+    let number = trimmed
+        .strip_suffix("pt")
+        .or_else(|| trimmed.strip_suffix("px"))
+        .unwrap_or(&trimmed)
+        .trim();
+    let size: f64 = number.parse().ok()?;
+    if size.is_finite() && size > 0.0 {
+        Some(size)
+    } else {
+        None
+    }
+}
+
+fn unresolved_font_diagnostic(family: &str) -> Diagnostic {
+    Diagnostic {
+        code: "SG-IO-004".to_string(),
+        path: "document.output.pdf".to_string(),
+        slot: Some("family".to_string()),
+        value: Some(family.to_string()),
+        message: format!(
+            "the font family `{family}` does not resolve; the font model resolves Helvetica, Times and Courier"
+        ),
+    }
+}
+
+/// Report every unresolved font family of the document's output directives as
+/// `SG-IO-004` (Extension 3, *Fonts*; R3).
+pub(crate) fn validate_fonts(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    let entries = output_entries(&document.root);
+    let mut families = Vec::new();
+    collect_font_families(&entries, &mut families);
+    for family in families {
+        if resolve_family(&family).is_none() {
+            diagnostics.push(unresolved_font_diagnostic(&family));
+        }
+    }
+}
+
+fn collect_font_families(entries: &[(String, PdfDir)], families: &mut Vec<String>) {
+    for (name, value) in entries {
+        if name == "font" {
+            if let PdfDir::Group(fields) = value {
+                let rule = parse_font_rule(fields);
+                if let Some(family) = rule.family {
+                    families.push(family);
+                }
+            }
+        } else if let PdfDir::Group(fields) = value {
+            collect_font_families(fields, families);
+        }
+    }
+}
+
+// --- page-flow rules ---------------------------------------------------------
+
+/// The page-flow rules an `output { pdf { … } }` directive declares: the type
+/// patterns that break pages, set an orientation or keep nodes together.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlowRules {
+    break_before: Vec<String>,
+    break_after: Vec<String>,
+    landscape: Vec<String>,
+    portrait: Vec<String>,
+    keep_with_next: Vec<String>,
+    keep_together: Vec<String>,
+}
+
+impl FlowRules {
+    /// Whether a node's type matches any pattern of `patterns`.
+    fn matches_any(&self, patterns: &[String], node: &Node) -> bool {
+        patterns
+            .iter()
+            .any(|pattern| pattern_matches(pattern, node))
+    }
+
+    pub(crate) fn break_before_matches(&self, node: &Node) -> bool {
+        self.matches_any(&self.break_before, node)
+    }
+
+    pub(crate) fn break_after_matches(&self, node: &Node) -> bool {
+        self.matches_any(&self.break_after, node)
+    }
+
+    pub(crate) fn landscape_matches(&self, node: &Node) -> bool {
+        self.matches_any(&self.landscape, node)
+    }
+
+    pub(crate) fn portrait_matches(&self, node: &Node) -> bool {
+        self.matches_any(&self.portrait, node)
+    }
+
+    pub(crate) fn keep_with_next_matches(&self, node: &Node) -> bool {
+        self.matches_any(&self.keep_with_next, node)
+    }
+
+    pub(crate) fn keep_together_matches(&self, node: &Node) -> bool {
+        self.matches_any(&self.keep_together, node)
+    }
+}
+
+/// Whether a type pattern names a node: its full type value, its last
+/// segment, or a node category (`section`, `heading`, `table`, `figure`,
+/// `code`, `formula`, `list`, `admonition`, `raw`); `*` matches every node.
+pub(crate) fn pattern_matches(pattern: &str, node: &Node) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" {
+        return true;
+    }
+    let type_value = node.type_value.as_str();
+    if pattern == type_value {
+        return true;
+    }
+    let kind = type_segment(type_value);
+    if pattern == kind {
+        return true;
+    }
+    match pattern.to_ascii_lowercase().as_str() {
+        "section" | "heading" | "headings" => {
+            node.slots.contains_key("depth") || type_value.contains("section")
+        }
+        "table" => {
+            kind == "table"
+                || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
+        }
+        "figure" => kind == "figure",
+        "code" => is_code_kind(kind),
+        "formula" | "math" => kind == "formula" || kind == "math",
+        "list" => kind == "list",
+        "admonition" => is_admonition_kind(kind),
+        "raw" => kind == "raw",
+        _ => false,
+    }
+}
+
+fn pattern_list(value: &PdfDir) -> Vec<String> {
+    match value {
+        PdfDir::Bool(true) => vec!["*".to_string()],
+        PdfDir::Bool(false) => Vec::new(),
+        PdfDir::Text(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![text.to_string()]
+            }
+        }
+        PdfDir::List(items) => items.iter().flat_map(pattern_list).collect(),
+        PdfDir::Group(entries) => {
+            let mut patterns = Vec::new();
+            for (key, value) in entries {
+                match key.as_str() {
+                    "value" | "head" => {}
+                    "match" | "for" | "type" | "class" | "node" | "kind" => {
+                        let mut selected = pattern_list(value);
+                        patterns.append(&mut selected);
+                    }
+                    _ => {
+                        if matches!(value, PdfDir::Bool(false)) {
+                            continue;
+                        }
+                        patterns.push(key.clone());
+                    }
+                }
+            }
+            patterns
+        }
+    }
+}
+
+fn orientation_pair(value: &PdfDir, pairs: &mut Vec<(String, FlowOrientation)>) {
+    match value {
+        PdfDir::Text(text) => {
+            if let Some(orientation) = parse_orientation(text) {
+                pairs.push(("*".to_string(), orientation));
+            }
+        }
+        PdfDir::List(items) => {
+            for item in items {
+                orientation_pair(item, pairs);
+            }
+        }
+        PdfDir::Group(entries) => {
+            let mut match_patterns: Option<Vec<String>> = None;
+            let mut explicit_orientation: Option<FlowOrientation> = None;
+            if let Some(value) = last_entry(entries, "value").and_then(PdfDir::text) {
+                explicit_orientation = parse_orientation(value);
+            }
+            for key in ["match", "for", "type", "class", "node", "kind"] {
+                if let Some(value) = last_entry(entries, key) {
+                    match_patterns = Some(pattern_list(value));
+                }
+            }
+            for (key, value) in entries {
+                if matches!(
+                    key.as_str(),
+                    "value" | "head" | "match" | "for" | "type" | "class" | "node" | "kind"
+                ) {
+                    continue;
+                }
+                let orientation = value
+                    .text()
+                    .and_then(parse_orientation)
+                    .or(explicit_orientation);
+                if let Some(orientation) = orientation {
+                    pairs.push((key.clone(), orientation));
+                }
+            }
+            if let (Some(patterns), Some(orientation)) = (match_patterns, explicit_orientation) {
+                if !entries.iter().any(|(key, value)| {
+                    !matches!(
+                        key.as_str(),
+                        "value" | "head" | "match" | "for" | "type" | "class" | "node" | "kind"
+                    ) && value.text().and_then(parse_orientation).is_some()
+                }) {
+                    for pattern in patterns {
+                        pairs.push((pattern, orientation));
+                    }
+                }
+            }
+        }
+        PdfDir::Bool(_) => {}
+    }
+}
+
+fn parse_orientation(text: &str) -> Option<FlowOrientation> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "landscape" => Some(FlowOrientation::Landscape),
+        "portrait" => Some(FlowOrientation::Portrait),
+        _ => None,
+    }
+}
+
+fn keep_pairs(value: &PdfDir, rules: &mut FlowRules) {
+    match value {
+        PdfDir::Text(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "together" | "keep-together" => {
+                rules.keep_together.push("table".to_string());
+                rules.keep_together.push("figure".to_string());
+            }
+            "with-next" | "keep-with-next" => {
+                rules.keep_with_next.push("heading".to_string());
+            }
+            _ => {}
+        },
+        PdfDir::List(items) => {
+            for item in items {
+                keep_pairs(item, rules);
+            }
+        }
+        PdfDir::Group(entries) => {
+            let mut match_patterns: Option<Vec<String>> = None;
+            let mut explicit_keep: Option<String> = None;
+            if let Some(value) = last_entry(entries, "value").and_then(PdfDir::text) {
+                explicit_keep = Some(value.trim().to_ascii_lowercase());
+            }
+            for key in ["match", "for", "type", "class", "node", "kind"] {
+                if let Some(value) = last_entry(entries, key) {
+                    match_patterns = Some(pattern_list(value));
+                }
+            }
+            for (key, value) in entries {
+                if matches!(
+                    key.as_str(),
+                    "value" | "head" | "match" | "for" | "type" | "class" | "node" | "kind"
+                ) {
+                    continue;
+                }
+                if let Some(keep) = value.text() {
+                    apply_keep(key, keep, rules);
+                }
+            }
+            if let (Some(patterns), Some(keep)) = (match_patterns, explicit_keep) {
+                let has_explicit = entries.iter().any(|(key, value)| {
+                    !matches!(
+                        key.as_str(),
+                        "value" | "head" | "match" | "for" | "type" | "class" | "node" | "kind"
+                    ) && value.text().is_some()
+                });
+                if !has_explicit {
+                    for pattern in patterns {
+                        apply_keep(&pattern, &keep, rules);
+                    }
+                }
+            }
+        }
+        PdfDir::Bool(_) => {}
+    }
+}
+
+fn apply_keep(pattern: &str, keep: &str, rules: &mut FlowRules) {
+    match keep.trim().to_ascii_lowercase().as_str() {
+        "together" | "keep-together" | "avoid" => rules.keep_together.push(pattern.to_string()),
+        "with-next" | "keep-with-next" => rules.keep_with_next.push(pattern.to_string()),
+        _ => {}
+    }
+}
+
+fn read_flow_rules(entries: &[(String, PdfDir)]) -> FlowRules {
+    let mut rules = FlowRules::default();
+    for (name, value) in entries {
+        match name.as_str() {
+            "break-before" => rules.break_before.extend(pattern_list(value)),
+            "break-after" => rules.break_after.extend(pattern_list(value)),
+            "orientation" => {
+                let mut pairs = Vec::new();
+                orientation_pair(value, &mut pairs);
+                for (pattern, orientation) in pairs {
+                    match orientation {
+                        FlowOrientation::Landscape => rules.landscape.push(pattern),
+                        FlowOrientation::Portrait => rules.portrait.push(pattern),
+                    }
+                }
+            }
+            "keep" => keep_pairs(value, &mut rules),
+            _ => {}
+        }
+    }
+    rules
+}
+
+// --- document configuration --------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum HeaderSpec {
+    Auto,
+    Text(String),
+    None,
+}
+
+#[derive(Debug, Clone)]
+struct PdfConfig {
+    body: FontFace,
+    body_size: f64,
+    heading: FontFace,
+    heading_size: f64,
+    code: FontFace,
+    code_size: f64,
+    page_width: f64,
+    page_height: f64,
+    header: HeaderSpec,
+    footer: Option<String>,
+    page_numbers: bool,
+    rules: FlowRules,
+    document_title: String,
+}
+
+impl Default for PdfConfig {
+    fn default() -> Self {
+        PdfConfig {
+            body: FontFace {
+                family: Family::Helvetica,
+                bold: false,
+                italic: false,
+            },
+            body_size: DEFAULT_BODY_SIZE,
+            heading: FontFace {
+                family: Family::Helvetica,
+                bold: true,
+                italic: false,
+            },
+            heading_size: DEFAULT_HEADING_SIZE,
+            code: FontFace {
+                family: Family::Courier,
+                bold: false,
+                italic: false,
+            },
+            code_size: DEFAULT_CODE_SIZE,
+            page_width: A4_WIDTH,
+            page_height: A4_HEIGHT,
+            header: HeaderSpec::Auto,
+            footer: None,
+            page_numbers: true,
+            rules: FlowRules::default(),
+            document_title: String::new(),
+        }
+    }
+}
+
+impl PdfConfig {
+    fn heading_size(&self, level: usize) -> f64 {
+        let default = match level {
+            1 => 20.0,
+            2 => 17.0,
+            3 => 15.0,
+            4 => 13.0,
+            5 => 12.0,
+            _ => 11.5,
+        };
+        if (self.heading_size - DEFAULT_HEADING_SIZE).abs() < f64::EPSILON {
+            default
+        } else {
+            let scaled = default * (self.heading_size / DEFAULT_HEADING_SIZE);
+            (scaled * 100.0).round() / 100.0
+        }
+    }
+
+    fn dimensions(&self, orientation: FlowOrientation) -> (f64, f64) {
+        match orientation {
+            FlowOrientation::Portrait => (self.page_width, self.page_height),
+            FlowOrientation::Landscape => (self.page_height, self.page_width),
+        }
+    }
+
+    /// Expand a header or footer template: `$title`, `$page` and `$pages`
+    /// stand for the document title, the page number and the page count.
+    fn expand(template: &str, title: &str, page: usize, pages: usize) -> String {
+        template
+            .replace("$title", title)
+            .replace("$pages", &pages.to_string())
+            .replace("$page", &page.to_string())
+    }
+
+    fn header_text(&self, page: usize, pages: usize) -> String {
+        match &self.header {
+            HeaderSpec::Auto => self.document_title.clone(),
+            HeaderSpec::None => String::new(),
+            HeaderSpec::Text(template) => Self::expand(template, &self.document_title, page, pages),
+        }
+    }
+
+    fn footer_text(&self, page: usize, pages: usize) -> String {
+        if let Some(template) = &self.footer {
+            return Self::expand(template, &self.document_title, page, pages);
+        }
+        if self.page_numbers {
+            format!("page {page} of {pages}")
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// The `pdf` fields of the document's `output` directive.
+fn pdf_directive_entries(root: &Node) -> Vec<(String, PdfDir)> {
+    let mut entries = Vec::new();
+    for (name, value) in output_entries(root) {
+        if name == "pdf" {
+            if let PdfDir::Group(fields) = value {
+                entries.extend(fields);
+            }
+        }
+    }
+    entries
+}
+
+fn read_config(document: &Document) -> (PdfConfig, Vec<Diagnostic>) {
+    let root = &document.root;
+    let entries = pdf_directive_entries(root);
+    let mut config = PdfConfig::default();
+    let mut diagnostics = Vec::new();
+    config.document_title = document_title(root);
+    config.rules = read_flow_rules(&entries);
+    for (name, value) in &entries {
+        match name.as_str() {
+            "page-size" => {
+                if let Some(text) = value.text() {
+                    match text.trim().to_ascii_lowercase().as_str() {
+                        "letter" | "us-letter" => {
+                            config.page_width = LETTER_WIDTH;
+                            config.page_height = LETTER_HEIGHT;
+                        }
+                        "a4" | "iso-a4" => {
+                            config.page_width = A4_WIDTH;
+                            config.page_height = A4_HEIGHT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "header" => {
+                config.header = match value {
+                    PdfDir::Bool(false) => HeaderSpec::None,
+                    PdfDir::Text(text) => {
+                        let trimmed = text.trim();
+                        match trimmed.to_ascii_lowercase().as_str() {
+                            "" | "none" | "off" | "false" => HeaderSpec::None,
+                            "title" | "auto" => HeaderSpec::Auto,
+                            _ => HeaderSpec::Text(trimmed.to_string()),
+                        }
+                    }
+                    _ => config.header.clone(),
+                };
+            }
+            "footer" => {
+                config.footer = match value {
+                    PdfDir::Bool(false) => Some(String::new()),
+                    PdfDir::Text(text) => Some(text.trim().to_string()),
+                    _ => config.footer.clone(),
+                };
+            }
+            "page-numbers" => {
+                if let Some(flag) = value.bool() {
+                    config.page_numbers = flag;
+                }
+            }
+            "font" => {
+                if let PdfDir::Group(fields) = value {
+                    let rule = parse_font_rule(fields);
+                    if let Some(family) = &rule.family {
+                        if resolve_family(family).is_none() {
+                            diagnostics.push(unresolved_font_diagnostic(family));
+                            continue;
+                        }
+                    }
+                    apply_font_rule(&rule, &mut config);
+                }
+            }
+            _ => {}
+        }
+    }
+    (config, diagnostics)
+}
+
+fn apply_font_rule(rule: &FontRule, config: &mut PdfConfig) {
+    let default_bold = rule.role == FontRole::Heading;
+    let default_family = match rule.role {
+        FontRole::Body => config.body.family,
+        FontRole::Heading => config.heading.family,
+        FontRole::Code => config.code.family,
+    };
+    let mut family = default_family;
+    let mut implied = None;
+    if let Some(name) = &rule.family {
+        match resolve_family(name) {
+            Some((resolved, style)) => {
+                family = resolved;
+                implied = style;
+            }
+            None => return,
+        }
+    }
+    let mut bold = default_bold;
+    let mut italic = false;
+    if let Some((implied_bold, implied_italic)) = implied {
+        bold = implied_bold;
+        italic = implied_italic;
+    }
+    if let Some((style_bold, style_italic)) = rule.style {
+        bold = style_bold;
+        italic = style_italic;
+    }
+    if let Some(weight_bold) = rule.weight_bold {
+        bold = weight_bold;
+    }
+    let face = FontFace {
+        family,
+        bold,
+        italic,
+    };
+    match rule.role {
+        FontRole::Body => {
+            config.body = face;
+            if let Some(size) = rule.size {
+                config.body_size = size;
+            }
+        }
+        FontRole::Heading => {
+            config.heading = face;
+            if let Some(size) = rule.size {
+                config.heading_size = size;
+            }
+        }
+        FontRole::Code => {
+            config.code = face;
+            if let Some(size) = rule.size {
+                config.code_size = size;
+            }
+        }
+    }
+}
+
+/// The document title for the running header: the root's `title` slot, a
+/// bibliographic item's title, or the first section's (possibly delegated)
+/// title.
+fn document_title(root: &Node) -> String {
+    let locale = crate::parser::document_locale(root);
+    if let Some(title) = localized_text(root.slots.get("title"), &locale) {
+        return title;
+    }
+    let mut bibliographic = Vec::new();
+    collect_bibliographic_titles(root, &locale, &mut bibliographic);
+    if let Some(title) = bibliographic.into_iter().next() {
+        return title;
+    }
+    first_section_title(root).unwrap_or_default()
+}
+
+fn localized_text(value: Option<&Value>, locale: &str) -> Option<String> {
+    match value? {
+        Value::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Value::Localized(map) => select_locale(map, locale),
+        Value::Map(map) => {
+            let entries: Vec<(String, String)> = map
+                .iter()
+                .filter_map(|(tag, value)| match value {
+                    Value::Text(text) => Some((tag.clone(), text.clone())),
+                    _ => None,
+                })
+                .collect();
+            if entries.is_empty() {
+                None
+            } else {
+                let language = locale.split('-').next().unwrap_or(locale);
+                entries
+                    .iter()
+                    .find(|(tag, _)| tag == locale)
+                    .or_else(|| {
+                        entries
+                            .iter()
+                            .find(|(tag, _)| tag.split('-').next() == Some(language))
+                    })
+                    .or_else(|| entries.iter().find(|(tag, _)| tag == "en"))
+                    .map(|(_, text)| text.clone())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn select_locale(map: &std::collections::BTreeMap<String, String>, locale: &str) -> Option<String> {
+    let language = locale.split('-').next().unwrap_or(locale);
+    map.get(locale)
+        .or_else(|| {
+            map.iter()
+                .find(|(tag, _)| tag.split('-').next() == Some(language))
+                .map(|(_, text)| text)
+        })
+        .or_else(|| map.get("en"))
+        .or_else(|| map.values().next())
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| text.trim().to_string())
+}
+
+fn collect_bibliographic_titles(node: &Node, locale: &str, out: &mut Vec<String>) {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            let kind = type_segment(&child.type_value);
+            if (kind.contains("bibdata")
+                || kind.contains("bibliographic-item")
+                || kind == "standard")
+                && child.slots.contains_key("title")
+            {
+                if let Some(title) = localized_text(child.slots.get("title"), locale) {
+                    out.push(title);
+                    return;
+                }
+            }
+            collect_bibliographic_titles(child, locale, out);
+            if !out.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+fn first_section_title(node: &Node) -> Option<String> {
+    let locale = crate::parser::document_locale(node);
+    fn walk(node: &Node, locale: &str) -> Option<String> {
+        for value in &node.content {
+            if let Value::Node(child) = value {
+                if child.slots.contains_key("depth") {
+                    if let Some(title) = localized_text(child.slots.get("title"), locale) {
+                        return Some(title);
+                    }
+                }
+                if let Some(title) = walk(child, locale) {
+                    return Some(title);
+                }
+            }
+        }
+        None
+    }
+    walk(node, &locale)
+}
+
+// --- layout ------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfRole {
+    Body,
+    Heading,
+    Code,
+}
+
+impl PdfRole {
+    fn resource(self) -> &'static str {
+        match self {
+            PdfRole::Body => "F1",
+            PdfRole::Heading => "F2",
+            PdfRole::Code => "F3",
+        }
+    }
+}
+
+struct PdfLine {
+    role: PdfRole,
+    size: f64,
+    text: String,
+    space_before: f64,
+    outline: Option<(usize, String)>,
+}
+
+struct PdfBlock {
+    lines: Vec<PdfLine>,
+    props: FlowProps,
+}
+
+fn max_chars(width: f64, size: f64, factor: f64) -> usize {
+    ((width / (size * factor)).floor() as usize).max(1)
+}
+
+fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks {
+        let orientation = block.props.orientation.unwrap_or(FlowOrientation::Portrait);
+        let (width, _) = config.dimensions(orientation);
+        let content_width = (width - 2.0 * PDF_MARGIN).max(10.0);
+        let mut lines = Vec::new();
+        match &block.kind {
+            FlowKind::Heading {
+                level,
+                text,
+                outline,
+            } => {
+                let size = config.heading_size(*level);
+                let max = max_chars(content_width, size, config.heading.char_width());
+                let space_before = size * 0.5;
+                for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
+                    lines.push(PdfLine {
+                        role: PdfRole::Heading,
+                        size,
+                        text: line_text,
+                        space_before: if index == 0 { space_before } else { 0.0 },
+                        outline: if index == 0 && *outline {
+                            Some((*level, text.clone()))
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+            FlowKind::Paragraph(text) => {
+                let size = config.body_size;
+                let max = max_chars(content_width, size, config.body.char_width());
+                for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
+                    lines.push(PdfLine {
+                        role: PdfRole::Body,
+                        size,
+                        text: line_text,
+                        space_before: if index == 0 { 4.0 } else { 0.0 },
+                        outline: None,
+                    });
+                }
+            }
+            FlowKind::TableRow(cells) => {
+                let text = cells.join(" | ");
+                let size = config.body_size;
+                let max = max_chars(content_width, size, config.body.char_width());
+                for (index, line_text) in wrap_flow_text(&text, max).into_iter().enumerate() {
+                    lines.push(PdfLine {
+                        role: PdfRole::Body,
+                        size,
+                        text: line_text,
+                        space_before: if index == 0 { 2.0 } else { 0.0 },
+                        outline: None,
+                    });
+                }
+            }
+            FlowKind::Code(text) => {
+                let size = config.code_size;
+                let max = max_chars(content_width, size, config.code.char_width());
+                let mut first = true;
+                for source_line in text.split('\n') {
+                    let source_line = source_line.trim_end_matches('\r');
+                    let wrapped = if source_line.is_empty() {
+                        vec![String::new()]
+                    } else {
+                        wrap_flow_text(source_line, max)
+                    };
+                    for line_text in wrapped {
+                        lines.push(PdfLine {
+                            role: PdfRole::Code,
+                            size,
+                            text: line_text,
+                            space_before: if first { 4.0 } else { 0.0 },
+                            outline: None,
+                        });
+                        first = false;
+                    }
+                }
+            }
+        }
+        out.push(PdfBlock {
+            lines,
+            props: block.props.clone(),
+        });
+    }
+    out
+}
+
+struct PdfDraw {
+    role: PdfRole,
+    size: f64,
+    x: f64,
+    y: f64,
+    text: String,
+}
+
+struct PdfPage {
+    orientation: FlowOrientation,
+    draws: Vec<PdfDraw>,
+}
+
+#[derive(Debug, Clone)]
+struct OutlineEntry {
+    level: usize,
+    title: String,
+    page: usize,
+    y: f64,
+}
+
+struct Paginator<'a> {
+    config: &'a PdfConfig,
+    pages: Vec<PdfPage>,
+    cursor: f64,
+    fresh: bool,
+    pending_break: bool,
+    outline: Vec<OutlineEntry>,
+}
+
+impl<'a> Paginator<'a> {
+    fn new(config: &'a PdfConfig) -> Self {
+        Paginator {
+            config,
+            pages: Vec::new(),
+            cursor: 0.0,
+            fresh: true,
+            pending_break: false,
+            outline: Vec::new(),
+        }
+    }
+
+    fn top(&self, orientation: FlowOrientation) -> f64 {
+        let (_, height) = self.config.dimensions(orientation);
+        height - PDF_BODY_TOP
+    }
+
+    fn start_page(&mut self, orientation: FlowOrientation) {
+        self.pages.push(PdfPage {
+            orientation,
+            draws: Vec::new(),
+        });
+        self.cursor = self.top(orientation);
+        self.fresh = true;
+    }
+
+    fn ensure_page(&mut self, orientation: FlowOrientation) {
+        match self.pages.last() {
+            None => self.start_page(orientation),
+            Some(page) if page.orientation != orientation => {
+                if page.draws.is_empty() {
+                    let last = self.pages.last_mut().expect("the page exists");
+                    last.orientation = orientation;
+                    self.cursor = self.top(orientation);
+                    self.fresh = true;
+                } else {
+                    self.start_page(orientation);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn page_has_content(&self) -> bool {
+        self.pages.last().is_some_and(|page| !page.draws.is_empty())
+    }
+
+    fn remaining(&self) -> f64 {
+        self.cursor - PDF_BODY_BOTTOM
+    }
+
+    fn page_body(&self, orientation: FlowOrientation) -> f64 {
+        let (_, height) = self.config.dimensions(orientation);
+        height - PDF_BODY_TOP - PDF_BODY_BOTTOM
+    }
+}
+
+fn block_height(block: &PdfBlock, skip_first_gap: bool) -> f64 {
+    block
+        .lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let gap = if index == 0 && !skip_first_gap {
+                line.space_before
+            } else {
+                0.0
+            };
+            gap + line.size * PDF_LINE_FACTOR
+        })
+        .sum()
+}
+
+fn paginate(blocks: &[PdfBlock], config: &PdfConfig) -> (Vec<PdfPage>, Vec<OutlineEntry>) {
+    let mut paginator = Paginator::new(config);
+    for (index, block) in blocks.iter().enumerate() {
+        let orientation = block.props.orientation.unwrap_or(FlowOrientation::Portrait);
+        if paginator.pending_break {
+            paginator.pending_break = false;
+            if paginator.page_has_content() {
+                paginator.start_page(orientation);
+            } else {
+                paginator.ensure_page(orientation);
+            }
+        } else {
+            paginator.ensure_page(orientation);
+        }
+        if block.props.break_before && paginator.page_has_content() {
+            paginator.start_page(orientation);
+        }
+        if let Some(group) = block.props.group {
+            let is_start = index == 0 || blocks[index - 1].props.group != Some(group);
+            if is_start && paginator.page_has_content() {
+                let mut needed = 0.0;
+                for (offset, follower) in blocks[index..].iter().enumerate() {
+                    if follower.props.group != Some(group) {
+                        break;
+                    }
+                    needed += block_height(follower, offset == 0 && paginator.fresh);
+                }
+                if needed > paginator.remaining() && needed <= paginator.page_body(orientation) {
+                    paginator.start_page(orientation);
+                }
+            }
+        }
+        if block.props.keep_with_next && paginator.page_has_content() {
+            let mut needed = block_height(block, false);
+            let mut next_index = index + 1;
+            while next_index < blocks.len() {
+                let next = &blocks[next_index];
+                let next_orientation = next.props.orientation.unwrap_or(FlowOrientation::Portrait);
+                if next.props.break_before || next_orientation != orientation {
+                    break;
+                }
+                if let Some(group) = next.props.group {
+                    let mut cursor = next_index;
+                    while cursor < blocks.len() && blocks[cursor].props.group == Some(group) {
+                        needed += block_height(&blocks[cursor], false);
+                        cursor += 1;
+                    }
+                    break;
+                }
+                if next.props.keep_with_next {
+                    needed += block_height(next, false);
+                    next_index += 1;
+                } else {
+                    if let Some(line) = next.lines.first() {
+                        needed += line.space_before + line.size * PDF_LINE_FACTOR;
+                    }
+                    break;
+                }
+            }
+            if needed > paginator.remaining() && needed <= paginator.page_body(orientation) {
+                paginator.start_page(orientation);
+            }
+        }
+        for line in &block.lines {
+            let height = line.size * PDF_LINE_FACTOR;
+            if !paginator.fresh {
+                let gap = line.space_before;
+                if paginator.cursor - gap - height < PDF_BODY_BOTTOM {
+                    paginator.start_page(orientation);
+                }
+            }
+            let gap = if paginator.fresh {
+                0.0
+            } else {
+                line.space_before
+            };
+            let baseline = paginator.cursor - gap - line.size;
+            if let Some((level, title)) = &line.outline {
+                paginator.outline.push(OutlineEntry {
+                    level: *level,
+                    title: title.clone(),
+                    page: paginator.pages.len() - 1,
+                    y: baseline,
+                });
+            }
+            let page = paginator.pages.last_mut().expect("a page is open");
+            page.draws.push(PdfDraw {
+                role: line.role,
+                size: line.size,
+                x: PDF_MARGIN,
+                y: baseline,
+                text: line.text.clone(),
+            });
+            paginator.cursor = baseline - (height - line.size);
+            paginator.fresh = false;
+        }
+        if block.props.break_after {
+            paginator.pending_break = true;
+        }
+    }
+    if paginator.pages.is_empty() {
+        paginator.start_page(FlowOrientation::Portrait);
+    }
+    (paginator.pages, paginator.outline)
+}
+
+fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
+    let total = pages.len();
+    for (index, page) in pages.iter_mut().enumerate() {
+        let (width, height) = config.dimensions(page.orientation);
+        let number = index + 1;
+        let header = config.header_text(number, total);
+        if !header.is_empty() {
+            page.draws.push(PdfDraw {
+                role: PdfRole::Body,
+                size: PDF_RUNNING_SIZE,
+                x: PDF_MARGIN,
+                y: height - PDF_HEADER_BASELINE_FROM_TOP,
+                text: header,
+            });
+        }
+        let footer = config.footer_text(number, total);
+        if !footer.is_empty() {
+            let footer_width = footer.chars().count() as f64 * PDF_RUNNING_SIZE * 0.5;
+            let x = ((width - footer_width) / 2.0).max(PDF_MARGIN);
+            page.draws.push(PdfDraw {
+                role: PdfRole::Body,
+                size: PDF_RUNNING_SIZE,
+                x,
+                y: PDF_FOOTER_BASELINE,
+                text: footer,
+            });
+        }
+    }
+}
+
+// --- PDF writing -------------------------------------------------------------
+
+/// The content stream of one page: one text object per draw.
+fn content_stream(draws: &[PdfDraw]) -> String {
+    let mut out = String::new();
+    for draw in draws {
+        out.push_str("BT\n");
+        out.push_str(&format!(
+            "/{} {} Tf\n",
+            draw.role.resource(),
+            pdf_number(draw.size)
+        ));
+        out.push_str(&format!(
+            "1 0 0 1 {} {} Tm\n",
+            pdf_number(draw.x),
+            pdf_number(draw.y)
+        ));
+        out.push_str(&format!("({}) Tj\n", pdf_text(&draw.text)));
+        out.push_str("ET\n");
+    }
+    out
+}
+
+fn pdf_number(value: f64) -> String {
+    if value.fract() == 0.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+/// Escape a text run for a PDF literal string: `\`, `(` and `)` are escaped,
+/// printable ASCII is written as-is, code points 0x80–0xFF are octal escapes
+/// for the standard fonts' WinAnsi/Latin-1 encoding, and any other character
+/// is substituted with `?`.
+fn pdf_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            '\t' | '\n' | '\r' => out.push(' '),
+            ' '..='~' => out.push(character),
+            '\u{80}'..='\u{FF}' => out.push_str(&format!("\\{:03o}", character as u32)),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+struct OutlineNode {
+    entry: OutlineEntry,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+struct OutlineTree {
+    items: Vec<OutlineNode>,
+    roots: Vec<usize>,
+}
+
+fn build_outline_tree(entries: &[OutlineEntry]) -> OutlineTree {
+    let mut items: Vec<OutlineNode> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    for entry in entries {
+        while let Some((level, _)) = stack.last() {
+            if *level >= entry.level {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+        let parent = stack.last().map(|(_, item)| *item);
+        let index = items.len();
+        let previous = match parent {
+            Some(parent) => items[parent].children.last().copied(),
+            None => roots.last().copied(),
+        };
+        if let Some(previous) = previous {
+            items[previous].next = Some(index);
+        }
+        match parent {
+            Some(parent) => items[parent].children.push(index),
+            None => roots.push(index),
+        }
+        items.push(OutlineNode {
+            entry: entry.clone(),
+            parent,
+            children: Vec::new(),
+            prev: previous,
+            next: None,
+        });
+        stack.push((entry.level, index));
+    }
+    OutlineTree { items, roots }
+}
+
+fn subtree_count(tree: &OutlineTree, index: usize) -> usize {
+    let mut count = 0usize;
+    let mut stack: Vec<usize> = tree.items[index].children.clone();
+    while let Some(child) = stack.pop() {
+        count += 1;
+        stack.extend(tree.items[child].children.iter().copied());
+    }
+    count
+}
+
+fn outline_root_dict(tree: &OutlineTree, item_id: &dyn Fn(usize) -> usize) -> String {
+    match (tree.roots.first(), tree.roots.last()) {
+        (Some(first), Some(last)) => format!(
+            "<< /Type /Outlines /First {} 0 R /Last {} 0 R /Count {} >>",
+            item_id(*first),
+            item_id(*last),
+            tree.items.len()
+        ),
+        _ => "<< /Type /Outlines >>".to_string(),
+    }
+}
+
+fn outline_item_dict(
+    tree: &OutlineTree,
+    index: usize,
+    root_id: usize,
+    base_page_id: usize,
+    item_id: &dyn Fn(usize) -> usize,
+) -> String {
+    let node = &tree.items[index];
+    let parent_id = match node.parent {
+        Some(parent) => item_id(parent),
+        None => root_id,
+    };
+    let mut dict = format!(
+        "<< /Title ({}) /Parent {} 0 R",
+        pdf_text(&node.entry.title),
+        parent_id
+    );
+    if let Some(prev) = node.prev {
+        dict.push_str(&format!(" /Prev {} 0 R", item_id(prev)));
+    }
+    if let Some(next) = node.next {
+        dict.push_str(&format!(" /Next {} 0 R", item_id(next)));
+    }
+    if let (Some(first), Some(last)) = (node.children.first(), node.children.last()) {
+        dict.push_str(&format!(
+            " /First {} 0 R /Last {} 0 R /Count {}",
+            item_id(*first),
+            item_id(*last),
+            subtree_count(tree, index)
+        ));
+    }
+    let page_id = base_page_id + 2 * node.entry.page;
+    dict.push_str(&format!(
+        " /Dest [{} 0 R /XYZ 0 {} null] >>",
+        page_id,
+        pdf_number(node.entry.y)
+    ));
+    dict
+}
+
+fn write_pdf(config: &PdfConfig, pages: &[PdfPage], outline: &[OutlineEntry]) -> Vec<u8> {
+    let page_count = pages.len();
+    // Objects 1..=5 are the catalog, the page tree and the three font
+    // resources; then the pages with their content streams, the info object
+    // and the outline.
+    const BASE_PAGE_ID: usize = 6;
+    let info_id = BASE_PAGE_ID + 2 * page_count;
+    let tree = build_outline_tree(outline);
+    let outline_root_id = if tree.items.is_empty() {
+        None
+    } else {
+        Some(info_id + 1)
+    };
+    let item_id = |index: usize| outline_root_id.unwrap_or(0) + 1 + index;
+
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    // The catalog is patched once the outline root is known.
+    objects.push(Vec::new());
+    let kids = (0..page_count)
+        .map(|index| format!("{} 0 R", BASE_PAGE_ID + 2 * index))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
+    for face in [config.body, config.heading, config.code] {
+        objects.push(
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
+                face.base_font()
+            )
+            .into_bytes(),
+        );
+    }
+    for (index, page) in pages.iter().enumerate() {
+        let page_id = BASE_PAGE_ID + 2 * index;
+        debug_assert_eq!(objects.len(), page_id - 1);
+        let content_id = page_id + 1;
+        let (width, height) = config.dimensions(page.orientation);
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {content_id} 0 R >>",
+                pdf_number(width),
+                pdf_number(height)
+            )
+            .into_bytes(),
+        );
+        let stream = content_stream(&page.draws);
+        let bytes = stream.as_bytes();
+        let mut body = Vec::new();
+        body.extend_from_slice(format!("<< /Length {} >>\nstream\n", bytes.len()).as_bytes());
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\nendstream");
+        objects.push(body);
+    }
+    debug_assert_eq!(objects.len(), info_id - 1);
+    objects.push(
+        format!("<< /Producer (Selagraph) /CreationDate (D:{PDF_CREATION_DATE}) >>").into_bytes(),
+    );
+    if let Some(root_id) = outline_root_id {
+        debug_assert_eq!(objects.len(), root_id - 1);
+        objects.push(outline_root_dict(&tree, &item_id).into_bytes());
+        for index in 0..tree.items.len() {
+            objects.push(
+                outline_item_dict(&tree, index, root_id, BASE_PAGE_ID, &item_id).into_bytes(),
+            );
+        }
+    }
+    let catalog = match outline_root_id {
+        Some(root_id) => format!(
+            "<< /Type /Catalog /Pages 2 0 R /Outlines {root_id} 0 R /PageMode /UseOutlines >>"
+        ),
+        None => "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+    };
+    objects[0] = catalog.into_bytes();
+
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len() + 1);
+    offsets.push(0usize);
+    for (index, body) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_offset = out.len();
+    let size = objects.len() + 1;
+    out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {size} /Root 1 0 R /Info {info_id} 0 R >>\nstartxref\n{xref_offset}\n%%EOF"
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+// --- projection --------------------------------------------------------------
+
+/// Project a document's graph to a deterministic PDF document (see the module
+/// documentation for the layout, page flow, fonts and outline).
+pub(crate) fn to_pdf(document: &Document) -> Vec<u8> {
+    let presentation = numbering::presentation(document, "pdf");
+    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
+    let (config, _diagnostics) = read_config(document);
+    let mut blocks = Vec::new();
+    if presentation.toc {
+        toc_flow_blocks(&numbering, &mut blocks);
+    }
+    let mut context = FlowContext::new(&numbering, &config.rules);
+    flow_blocks(&document.root, &mut blocks, &mut context, None);
+    let layout = layout_blocks(&blocks, &config);
+    let (mut pages, outline) = paginate(&layout, &config);
+    add_running_heads(&config, &mut pages);
+    write_pdf(&config, &pages, &outline)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(source: &str) -> Document {
+        crate::eval::evaluate(&crate::parser::parse(source).expect("the document parses"))
+            .expect("the document evaluates")
+    }
+
+    fn page_count(pdf: &[u8]) -> usize {
+        String::from_utf8_lossy(pdf)
+            .matches("/Type /Page /Parent")
+            .count()
+    }
+
+    fn streams(pdf: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(pdf).into_owned();
+        let mut out = Vec::new();
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("stream\n") {
+            let after = &rest[start + "stream\n".len()..];
+            let Some(end) = after.find("\nendstream") else {
+                break;
+            };
+            out.push(after[..end].to_string());
+            rest = &after[end..];
+        }
+        out
+    }
+
+    fn sample_document() -> Document {
+        document(
+            "document {\n  title: \"Rice — Specification\"\n  output {\n    pdf {\n      page-size: a4\n      font {\n        family: \"Times\"\n        role: body\n        size: 12pt\n      }\n      font {\n        family: \"Helvetica\"\n        role: headings\n        style: italic\n        size: 18pt\n      }\n      font {\n        family: \"Courier\"\n        role: code\n        style: bold\n      }\n    }\n  }\n}\n\n~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nRice is a grain.\n\n~~~ Clause\ntype: iso-standard.section.clause\nid: clause-1\nbreak: page\n\n{\ntype: table\norientation: landscape\nheader-rows: 1\ntitle: Measured values\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\nAfter the table.\n",
+        )
+    }
+
+    #[test]
+    fn a_rich_pdf_has_page_flow_outline_running_heads_and_fonts() {
+        let doc = sample_document();
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(pdf.ends_with(b"%%EOF"));
+
+        // The forced break before the clause and the landscape table each
+        // start a page; the content after the table returns to portrait.
+        assert!(page_count(&pdf) >= 3, "pages: {}", page_count(&pdf));
+        assert!(
+            text.contains("/MediaBox [0 0 842 595]"),
+            "the landscape table has a landscape MediaBox: {text}"
+        );
+        assert!(
+            text.contains("/MediaBox [0 0 595 842]"),
+            "the portrait pages keep A4: {text}"
+        );
+
+        // The outline lists the section titles under an /Outlines tree.
+        assert!(text.contains("/Type /Outlines"), "{text}");
+        assert!(text.contains("/Title (Scope)"), "{text}");
+        assert!(text.contains("/Title (Clause)"), "{text}");
+        assert!(text.contains("/Dest ["), "{text}");
+        assert!(text.contains("/PageMode /UseOutlines"), "{text}");
+        // Running header carries the document title; the footer carries page
+        // numbers of the total page count.
+        assert!(text.contains("(Rice ? Specification) Tj"), "{text}");
+        assert!(
+            text.contains(&format!("(page 1 of {}) Tj", page_count(&pdf))),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "(page {} of {}) Tj",
+                page_count(&pdf),
+                page_count(&pdf)
+            )),
+            "{text}"
+        );
+
+        // The font rules apply: family, style and size reach the resources and
+        // the content streams.
+        assert!(text.contains("/BaseFont /Times-Roman"), "{text}");
+        assert!(text.contains("/BaseFont /Helvetica-Oblique"), "{text}");
+        assert!(text.contains("/BaseFont /Courier-Bold"), "{text}");
+        assert!(text.contains("/F1 12 Tf"), "{text}");
+        assert!(text.contains("/F2 18 Tf"), "{text}");
+
+        // Deterministic: the same document projects to the same bytes.
+        assert_eq!(to_pdf(&doc), pdf);
+    }
+
+    #[test]
+    fn an_unresolved_font_is_sg_io_004() {
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"No Such Font\"\n        role: body\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let error = crate::parser::parse(source).expect_err("the font does not resolve");
+        let diagnostic = error
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-IO-004")
+            .unwrap_or_else(|| panic!("expected SG-IO-004, got {error:?}"));
+        assert_eq!(diagnostic.slot.as_deref(), Some("family"));
+        assert_eq!(diagnostic.value.as_deref(), Some("No Such Font"));
+        assert!(diagnostic.message.contains("No Such Font"));
+
+        let recovered =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document parses with its diagnostic");
+        assert!(recovered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-IO-004"));
+        let pdf = to_pdf(&recovered.document);
+        assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn a_letter_page_size_is_honoured() {
+        let doc = document(
+            "document {\n  output {\n    pdf { page-size: letter }\n  }\n}\n\n~~ Scope\n\nBody.\n",
+        );
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 612 792]"), "{text}");
+        assert!(text.contains("(Scope) Tj"), "{text}");
+    }
+
+    #[test]
+    fn break_before_by_type_starts_a_page() {
+        let doc = document(
+            "document {\n  output {\n    pdf {\n      break-before { clause: page }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n\n~~~ Clause\ntype: iso-standard.section.clause\n\nMore.\n",
+        );
+        let pdf = to_pdf(&doc);
+        assert_eq!(page_count(&pdf), 2);
+        let pages = streams(&pdf);
+        assert!(pages[0].contains("(Body.) Tj"), "{pages:?}");
+        assert!(!pages[0].contains("(Clause) Tj"), "{pages:?}");
+        assert!(pages[1].contains("(Clause) Tj"), "{pages:?}");
+        assert!(pages[1].contains("(More.) Tj"), "{pages:?}");
+    }
+
+    #[test]
+    fn a_heading_is_kept_with_the_block_that_follows_it() {
+        let mut body = String::new();
+        for index in 0..36 {
+            body.push_str(&format!(
+                "Paragraph {index} with enough words to fill one line of the page.\n\n"
+            ));
+        }
+        let source = format!("~~ Scope\n\n{body}~~~ Clause\n\nFollows the heading.\n");
+        let doc = document(&source);
+        let pdf = to_pdf(&doc);
+        let pages = streams(&pdf);
+        let heading_page = pages
+            .iter()
+            .position(|stream| stream.contains("(Clause) Tj"))
+            .expect("the clause heading is rendered");
+        assert!(
+            pages[heading_page].contains("(Follows the heading.) Tj"),
+            "the heading is kept with the following paragraph: {pages:?}"
+        );
+    }
+
+    #[test]
+    fn figure_captions_carry_the_alternative_text() {
+        let doc = document(
+            "document {\n  output { numbering: true }\n}\n\n~~ Scope\n\n{\ntype: figure\nid: fig-1\ntitle: Measured\nalt: \"A bag of rice\"\n\n! grain.png\n}\n",
+        );
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(
+            text.contains("(Figure 1: Measured \\(A bag of rice\\)) Tj"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn orientation_by_type_makes_the_table_page_landscape() {
+        let doc = document(
+            "document {\n  output {\n    pdf {\n      orientation { table: landscape }\n    }\n  }\n}\n\n~~ Scope\n\nBefore.\n\n{\ntype: table\nheader-rows: 1\ntitle: Measured\n\n| A | B |\n| 1 | 2 |\n}\n\nAfter.\n",
+        );
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/MediaBox [0 0 842 595]"), "{text}");
+        assert_eq!(page_count(&pdf), 3);
+        let pages = streams(&pdf);
+        assert!(pages[0].contains("(Before.) Tj"), "{pages:?}");
+        assert!(pages[1].contains("(Measured) Tj"), "{pages:?}");
+        assert!(pages[1].contains("(A | B) Tj"), "{pages:?}");
+        assert!(pages[1].contains("(1 | 2) Tj"), "{pages:?}");
+        assert!(pages[2].contains("(After.) Tj"), "{pages:?}");
+    }
+
+    #[test]
+    fn break_after_by_type_starts_a_page() {
+        let doc = document(
+            "document {\n  output {\n    pdf {\n      break-after { clause: page }\n    }\n  }\n}\n\n~~ Scope\n\nStart.\n\n~~~ Clause\ntype: iso-standard.section.clause\n\nClause body.\n\n~~~ Next\ntype: iso-standard.section.clause\n\nNext body.\n",
+        );
+        let pdf = to_pdf(&doc);
+        assert_eq!(page_count(&pdf), 2);
+        let pages = streams(&pdf);
+        assert!(pages[0].contains("(Clause body.) Tj"), "{pages:?}");
+        assert!(!pages[0].contains("(Next body.) Tj"), "{pages:?}");
+        assert!(pages[1].contains("(Next body.) Tj"), "{pages:?}");
+    }
+
+    #[test]
+    fn a_table_is_kept_together_on_one_page() {
+        let mut paragraphs = String::new();
+        for index in 0..29 {
+            paragraphs.push_str(&format!(
+                "Paragraph {index} with enough words to fill one line of the page.\n\n"
+            ));
+        }
+        let mut table = String::from("{\ntype: table\nid: t1\ntitle: Values\n\n| K | V |\n");
+        for index in 0..12 {
+            table.push_str(&format!("| R{index} | {index} |\n"));
+        }
+        table.push_str("}\n");
+        let source = format!(
+            "document {{\n  output {{ numbering: true }}\n}}\n\n~~ Scope\n\n{paragraphs}{table}"
+        );
+        let doc = document(&source);
+        let pdf = to_pdf(&doc);
+        assert_eq!(page_count(&pdf), 2);
+        let pages = streams(&pdf);
+        let table_page = pages
+            .iter()
+            .position(|stream| stream.contains("(Table 1: Values) Tj"))
+            .expect("the table caption is rendered");
+        assert!(
+            pages[table_page].contains("(R0 | 0) Tj")
+                && pages[table_page].contains("(R11 | 11) Tj"),
+            "the table rows stay with the caption: {pages:?}"
+        );
+    }
+
+    #[test]
+    fn header_and_footer_templates_expand() {
+        let doc = document(
+            "document {\n  title: \"Report\"\n  output {\n    pdf {\n      header: \"$title — page $page\"\n      footer: \"$page/$pages\"\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n",
+        );
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("(Report ? page 1) Tj"), "{text}");
+        assert!(text.contains("(1/1) Tj"), "{text}");
+    }
+}

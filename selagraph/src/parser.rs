@@ -160,6 +160,7 @@ pub fn parse_recovering(
     resolve_titles(&mut document.root, &active, &locale);
     crate::lml::validate(&document, &mut diagnostics);
     crate::collection::validate(&document, options.base, &mut diagnostics);
+    crate::projections::validate_fonts(&document, &mut diagnostics);
     Ok(ParseOutput {
         document,
         diagnostics,
