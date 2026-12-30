@@ -3,7 +3,7 @@ resolver = "2"
 members = ["selagraph", "selagraph-ffi", "selagraph-cli"]
 
 [workspace.package]
-version = "0.0.13"
+version = "0.0.14"
 edition = "2021"
 rust-version = "1.86"
 authors = ["Ribose Inc. <open.source@ribose.com>"]

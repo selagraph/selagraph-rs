@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Incremental and streaming evaluation
+- Run the suite by R8 conformance class
+- Add the diff, merge and review verbs ([#103](https://github.com/selagraph/selagraph-rs/pull/103))
+
+### Other
+
+- Bump the conformance suite to 61 cases
+- Release v0.0.13
+
+### Added
+
 - Source maps for projections ([#100](https://github.com/selagraph/selagraph-rs/pull/100))
 - Localize diagnostics and make projections accessible
 - Precise source spans in diagnostics across the engine, CLI and LSP
