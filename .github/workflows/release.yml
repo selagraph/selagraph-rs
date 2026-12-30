@@ -30,6 +30,8 @@ jobs:
           fetch-depth: 0
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+      - name: Setup enprot native stack
+        uses: ./.github/actions/setup-enprot-stack
       - name: Exchange OIDC token for crates.io token
         if: github.ref == 'refs/heads/main'
         id: auth

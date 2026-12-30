@@ -11,7 +11,8 @@ This project follows the [Rust Code of Conduct](https://www.rust-lang.org/polici
 
 1. Clone the repository with its suite: `git clone --recurse-submodules https://github.com/selagraph/selagraph-rs.git`
 2. Create a branch: `git checkout -b my-feature`
-3. Build, test, lint, format:
+3. Install the native prerequisites (below)
+4. Build, test, lint, format:
 
 ```sh
 cargo build --workspace
@@ -22,6 +23,38 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 cargo bench --no-run                   # the benchmarks compile
 python3 testsuite/tools/validate.py   # the conformance suite is well-formed
 ```
+
+### Native prerequisites
+
+The security layer delegates cryptography to the native `enprot` crate,
+which links Botan 3 on every native target and — on Unix, through
+`vendored-rnp` — compiles librnp and its own Botan from source under
+`target/`. `cargo build` and `cargo test` on a native target need a C/C++
+toolchain, `cmake`, `python3`, `git`, `pkg-config` and Botan 3:
+
+- **Linux and macOS**: install a Botan 3 development package (`brew install
+  botan pkgconf` on macOS), or build the pinned minimal Botan into
+  `target/ci-stack` with the CI scripts:
+
+  ```sh
+  bash scripts/ci/prepare-botan-src.sh
+  bash scripts/ci/install-botan.sh
+  source target/ci-env.sh
+  ```
+
+  `prepare-botan-src.sh` sets `BOTAN_CONFIGURE_AMALGAMATION=1` and
+  `BOTAN_CONFIGURE_ENABLE_MODULES="$(cat scripts/ci/botan-modules)"` and
+  wraps `configure.py` with `--minimized-build`, so the first `vendored-rnp`
+  build takes a couple of minutes instead of tens of minutes (the script
+  records them in `target/ci-env.sh`).
+- **Windows**: run `pwsh scripts/ci/install-windows.ps1` (it builds the
+  static MSVC stack: Botan, json-c, zlib, bzip2, librnp) and load
+  `. .\target\ci-env.ps1`, which exports `RNP_INCLUDE_DIR`, `RNP_LIB_DIR`,
+  `PREFIX` and `RUSTFLAGS`.
+- **WebAssembly** targets exclude enprot and need no native stack.
+
+CI performs the same setup in `.github/actions/setup-enprot-stack` and
+caches it; see the README for the details.
 
 ## Benchmarks, fuzzing and property tests
 

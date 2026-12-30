@@ -1,0 +1,93 @@
+# Set up the native C stack enprot links, and cache it.
+#
+# The engine delegates its cryptography to enprot, which links Botan 3 on
+# every platform and librnp (built from source through rnp-src with the
+# vendored-rnp feature) on Unix. On Windows it links a prebuilt static MSVC
+# stack instead. Every job that compiles the workspace natively runs this
+# action first; the wasm jobs do not (enprot is excluded on wasm32).
+#
+# Unix: prepare-botan-src.sh unpacks the Botan pin rnp-src's botan-src
+# dependency compiles and wraps configure.py for a minimized amalgamated
+# build; install-botan.sh builds that same minimal Botan statically into
+# target/ci-stack for botan-sys's pkg-config probe. The two archives carry
+# one Botan version and module set, so either resolves every Botan symbol.
+# Windows: install-windows.ps1 builds the static MSVC stack (Botan, json-c,
+# zlib, bzip2, librnp) into target/ci-stack.
+#
+# Inputs:
+#   botan-version  Botan release for the Windows stack (default 3.7.0)
+#   musl           'true' to prepare the x86_64-unknown-linux-musl cross
+#                  toolchain (zig wrappers + CMake toolchain) and its static
+#                  Botan prefix
+
+name: Setup enprot native stack
+description: Build and cache Botan and librnp for enprot
+
+inputs:
+  botan-version:
+    description: Botan release for the Windows static stack
+    required: false
+    default: "3.7.0"
+  musl:
+    description: "'true' to target x86_64-unknown-linux-musl with zig"
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Cache Botan prefix (unix)
+      if: runner.os != 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: target/ci-stack
+        key: botan-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.musl }}-${{ hashFiles('scripts/ci/botan-modules', 'scripts/ci/install-botan.sh', 'scripts/ci/prepare-botan-src.sh', 'Cargo.lock') }}
+
+    - name: Cache rnp-src build artifacts (unix)
+      if: runner.os != 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: |
+          target/rnp-src-botan-cache
+          target/*/rnp-src-botan-cache
+          target/debug/build/rnp-sys-*/out
+          target/release/build/rnp-sys-*/out
+          target/llvm-cov-target/debug/build/rnp-sys-*/out
+          target/*/release/build/rnp-sys-*/out
+        key: rnp-src-${{ runner.os }}-${{ runner.arch }}-${{ inputs.musl }}-${{ hashFiles('Cargo.lock', 'scripts/ci/botan-modules', 'scripts/ci/prepare-botan-src.sh') }}
+
+    - name: Cache MSVC stack (windows)
+      if: runner.os == 'Windows'
+      uses: actions/cache@v4
+      with:
+        path: target/ci-stack
+        key: msvc-stack-${{ runner.arch }}-${{ inputs.botan-version }}-${{ hashFiles('scripts/ci/botan-modules', 'scripts/ci/install-windows.ps1') }}
+
+    - name: Prepare minimal Botan source (unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: bash scripts/ci/prepare-botan-src.sh
+
+    - name: Set up the musl cross toolchain (linux)
+      if: runner.os == 'Linux' && inputs.musl == 'true'
+      shell: bash
+      run: bash scripts/ci/setup-musl.sh
+
+    - name: Install cargo-zigbuild (linux, musl)
+      if: runner.os == 'Linux' && inputs.musl == 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-zigbuild
+
+    - name: Build Botan (unix)
+      if: runner.os != 'Windows'
+      shell: bash
+      run: bash scripts/ci/install-botan.sh
+
+    - name: Build the static MSVC stack (windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        BOTAN_VERSION: ${{ inputs.botan-version }}
+        GIT_REDIRECT_STDERR: "2>&1"
+      run: ./scripts/ci/install-windows.ps1

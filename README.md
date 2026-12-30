@@ -187,6 +187,49 @@ selagraph_string_free(result);
 
 ## Development
 
+### Native prerequisites (enprot)
+
+The security layer delegates cryptography to the native `enprot` crate. On
+every native target enprot links Botan 3, and on Unix its `vendored-rnp`
+feature compiles librnp (and its own Botan) from source through `rnp-src`.
+`cargo build` and `cargo test` therefore need a C/C++ toolchain, `cmake`,
+`python3`, `git` and `pkg-config`, plus the Botan stack:
+
+- **Linux and macOS** — `botan-sys` discovers Botan 3 through pkg-config
+  (`botan-3`): install a Botan 3 development package (`brew install botan
+  pkgconf` on macOS), or build the pinned minimal Botan the CI uses into
+  `target/ci-stack`:
+
+  ```sh
+  bash scripts/ci/prepare-botan-src.sh
+  bash scripts/ci/install-botan.sh
+  source target/ci-env.sh
+  ```
+
+  `vendored-rnp` builds librnp and its Botan automatically under `target/`.
+  For faster first builds set `BOTAN_CONFIGURE_AMALGAMATION=1` and
+  `BOTAN_CONFIGURE_ENABLE_MODULES="$(cat scripts/ci/botan-modules)"`;
+  `prepare-botan-src.sh` does this for you and wraps `configure.py` with
+  `--minimized-build` (the script exports it in `target/ci-env.sh`). Without
+  the minimized module list the full Botan build takes tens of minutes; with
+  it and amalgamation it takes a couple of minutes.
+- **Windows** — enprot's `vendored-rnp` is an MSYS2-gcc build and not ready
+  on MSVC, so Windows links a static MSVC stack. Build it (Botan, json-c,
+  zlib, bzip2, librnp) into `target/ci-stack` and load the environment with:
+
+  ```powershell
+  pwsh scripts/ci/install-windows.ps1
+  . .\target\ci-env.ps1
+  ```
+
+  It needs the Visual Studio Build Tools, Python and CMake.
+- **WebAssembly** (`wasm32-unknown-unknown`, `wasm32-wasip1`) excludes enprot
+  — no native stack is needed, and the cryptographic verbs report
+  `SG-Security-010`.
+
+CI runs the same setup through `.github/actions/setup-enprot-stack` and
+caches the result.
+
 ```sh
 cargo build --workspace
 cargo test --workspace

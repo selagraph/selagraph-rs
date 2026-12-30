@@ -17,8 +17,16 @@ serde_json = "1"
 serde_yaml_ng = "0.10"
 sha3 = "0.10"
 
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Unix builds librnp (and its Botan) from source through rnp-src's vendored
+# build; botan-sys finds a system Botan 3 through pkg-config (the CI native
+# stack installs one). Windows links the static MSVC stack of
+# scripts/ci/install-windows.ps1: vendored-rnp is an MSYS2-gcc build and not
+# ready on MSVC, so enprot resolves librnp from RNP_INCLUDE_DIR / RNP_LIB_DIR.
+[target.'cfg(all(not(target_arch = "wasm32"), not(windows)))'.dependencies]
 enprot = { version = "0.5.84", default-features = false, features = ["vendored-rnp"] }
+
+[target.'cfg(windows)'.dependencies]
+enprot = { version = "0.5.84", default-features = false }
 
 [dev-dependencies]
 # Property tests, fuzz smoke and benchmarks (selagraph/selagraph-rs#74). The

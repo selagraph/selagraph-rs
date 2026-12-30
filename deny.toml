@@ -24,6 +24,9 @@ allow = [
     "Unicode-DFS-2016",
     "Unicode-3.0",
     "CC0-1.0",
+    # webpki-roots (the Mozilla CA bundle), pulled at build time by
+    # rnp-src -> ureq when enprot's vendored librnp downloads its sources.
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 private = { ignore = true }
