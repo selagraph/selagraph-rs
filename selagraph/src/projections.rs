@@ -135,6 +135,21 @@
 //! captions carry the alternative text. A font family the font model does not
 //! resolve is reported as `SG-IO-004` (R3).
 //!
+//! # Streaming projections
+//!
+//! A projection may consume the graph as it is rendered (Core II,
+//! *Incremental and streaming evaluation*): [`project_stream`] returns the
+//! events of a projection in output order and [`stream_projection`] hands
+//! each event to a consumer as it is produced. A node of the graph is
+//! rendered into one [`StreamChunk`] carrying the node's path and source
+//! span; the [`text`] and [`html`] targets ([`STREAM_TARGETS`]) stream node
+//! by node in graph order and the remaining targets are buffered as one
+//! chunk. The events of a stream concatenate to exactly the bytes of
+//! [`project`].
+//!
+//! [`text`]: to_text
+//! [`html`]: to_html
+//!
 //! # Source maps
 //!
 //! [`project_with_map`] returns the projected bytes together with a
@@ -187,7 +202,14 @@ mod highlight;
 mod numbering;
 mod pdf;
 mod sourcemap;
+mod stream;
 mod theme;
+
+pub use stream::{
+    project_stream, project_stream_with_options, stream_projection, ProjectionStream, StreamChunk,
+    StreamEvent, STREAM_TARGETS,
+};
+use stream::{trim_events, StreamOut};
 
 /// Options of the HTML projection (selagraph/selagraph#72).
 ///
@@ -260,19 +282,24 @@ pub fn project_with_options(
         return Err(unknown_target(document, target));
     }
     let projected = apply_views(document, target)?;
-    let output = match target {
-        "json" => to_json(&projected).into_bytes(),
-        "yaml" => to_yaml(&projected).into_bytes(),
-        "xml" => to_xml(&projected).into_bytes(),
-        "csv" => to_csv(&projected).into_bytes(),
-        "text" => to_text(&projected).into_bytes(),
-        "jsonld" => to_jsonld(&projected).into_bytes(),
-        "html" => to_html_with_options(&projected, options.html).into_bytes(),
-        "pdf" => to_pdf(&projected),
-        "svg" => to_svg(&projected).into_bytes(),
+    Ok(serialize_target(&projected, target, options))
+}
+
+/// Serialize a document whose views were applied to a target: the bytes of
+/// the target's projection.
+fn serialize_target(document: &Document, target: &str, options: &ProjectOptions) -> Vec<u8> {
+    match target {
+        "json" => to_json(document).into_bytes(),
+        "yaml" => to_yaml(document).into_bytes(),
+        "xml" => to_xml(document).into_bytes(),
+        "csv" => to_csv(document).into_bytes(),
+        "text" => to_text(document).into_bytes(),
+        "jsonld" => to_jsonld(document).into_bytes(),
+        "html" => to_html_with_options(document, options.html).into_bytes(),
+        "pdf" => to_pdf(document),
+        "svg" => to_svg(document).into_bytes(),
         _ => unreachable!("the target was checked against TARGETS"),
-    };
-    Ok(output)
+    }
 }
 
 /// Project a document to a target together with its source map
@@ -966,7 +993,7 @@ pub fn to_csv(document: &Document) -> String {
 pub fn to_text(document: &Document) -> String {
     let presentation = numbering::presentation(document, "text");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
-    let mut out = String::new();
+    let mut out = StreamOut::buffered();
     if presentation.toc && !numbering.toc().is_empty() {
         out.push_str("table of contents:\n");
         for entry in numbering.toc() {
@@ -982,7 +1009,7 @@ pub fn to_text(document: &Document) -> String {
         map: None,
     }
     .write_node(&mut out, &document.root, 0, "document");
-    out
+    out.into_text()
 }
 
 /// Flatten a document's graph to a text report together with its source map:
@@ -993,7 +1020,7 @@ pub fn to_text(document: &Document) -> String {
 fn to_text_with_map(document: &Document) -> (String, SourceMap) {
     let presentation = numbering::presentation(document, "text");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
-    let mut out = String::new();
+    let mut out = StreamOut::buffered();
     if presentation.toc && !numbering.toc().is_empty() {
         out.push_str("table of contents:\n");
         for entry in numbering.toc() {
@@ -1012,9 +1039,9 @@ fn to_text_with_map(document: &Document) -> (String, SourceMap) {
     let map = render
         .map
         .take()
-        .map(|map| map.finish_text("text", &out))
+        .map(|map| map.finish_text("text", out.as_str()))
         .unwrap_or_else(|| SourceMap::new("text", Vec::new()));
-    (out, map)
+    (out.into_text(), map)
 }
 
 /// Project a document's graph to JSON-LD.
@@ -1402,7 +1429,10 @@ impl<'a> TextRender<'a> {
         }
     }
 
-    fn write_node(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
+    fn write_node(&mut self, out: &mut StreamOut, node: &Node, indent: usize, path: &str) {
+        // The node's lines are one chunk of a streaming projection: the
+        // node's own lines, then the chunks of its children.
+        out.begin_node(path, node.span.or(node.type_span));
         let pad = "  ".repeat(indent);
         let start = out.len();
         out.push_str(&format!("{pad}node {}\n", node.type_value));
@@ -1445,11 +1475,12 @@ impl<'a> TextRender<'a> {
                 self.write_value(out, value, indent + 2, path, span, parent_kind);
             }
         }
+        out.end_node();
     }
 
     fn write_value(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         value: &Value,
         indent: usize,
         path: &str,
@@ -1472,7 +1503,7 @@ impl<'a> TextRender<'a> {
                 out.push('\n');
                 self.push_text(kind, path, span, value_start, value_end);
                 if kind == "table-row" {
-                    self.write_table_cells(out, text, &resolved, path, span, value_start);
+                    self.write_table_cells(out.as_str(), text, &resolved, path, span, value_start);
                 }
             }
             Value::Number(number) => {
@@ -1815,18 +1846,46 @@ fn render_html(
     options: HtmlOptions,
     with_map: bool,
 ) -> (String, Option<MapBuilder>) {
+    let frame = html_frame(document, options);
+    let mut out = StreamOut::buffered_with(frame.preamble.clone());
+    let mut render = HtmlRender {
+        numbering: &frame.numbering,
+        highlight: frame.highlight,
+        map: with_map.then(MapBuilder::default),
+    };
+    render.write_html_node(
+        &mut out,
+        &document.root,
+        1,
+        "document",
+        &frame.document_locale,
+    );
+    out.push_str(&frame.closing);
+    (out.into_text(), render.map)
+}
+
+/// The frame of an HTML document: the numbering pass, the effective options,
+/// the bytes that precede the root node (doctype, head, table of contents
+/// and the opening `<main>`) and the bytes that follow it.
+struct HtmlFrame {
+    numbering: numbering::Numbering,
+    highlight: bool,
+    document_locale: String,
+    preamble: String,
+    closing: String,
+}
+
+/// Compute the frame of the HTML projection of a document. The frame is
+/// shared by the batch projection ([`render_html`]) and the streaming one.
+fn html_frame(document: &Document, options: HtmlOptions) -> HtmlFrame {
     let presentation = numbering::presentation(document, "html");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let effective = effective_html_options(document, &options);
-    let mut render = HtmlRender {
-        numbering: &numbering,
-        highlight: effective.highlight,
-        map: with_map.then(MapBuilder::default),
-    };
     let document_locale = crate::parser::document_locale(&document.root);
     let language = locale_attrs(&document_locale);
     let title = document_title(&document.root, &document_locale);
-    let mut out = String::from("<!DOCTYPE html>\n");
+    let mut out = StreamOut::buffered();
+    out.push_str("<!DOCTYPE html>\n");
     out.push_str(&format!("<html{language}>\n"));
     out.push_str("<head>\n<meta charset=\"utf-8\">\n");
     if let Some(css) = effective.theme.css() {
@@ -1842,15 +1901,24 @@ fn render_html(
     out.push_str(&html_escape(&title));
     out.push_str("</title>\n</head>\n<body>\n");
     if presentation.toc && !numbering.toc().is_empty() {
+        let render = HtmlRender {
+            numbering: &numbering,
+            highlight: effective.highlight,
+            map: None,
+        };
         render.write_html_toc(&mut out, &document_locale);
     }
     out.push_str(&format!(
         "<main aria-label=\"{}\"{language}>\n",
         html_escape(&title)
     ));
-    render.write_html_node(&mut out, &document.root, 1, "document", &document_locale);
-    out.push_str("</main>\n</body>\n</html>\n");
-    (out, render.map)
+    HtmlFrame {
+        numbering,
+        highlight: effective.highlight,
+        document_locale,
+        preamble: out.into_text(),
+        closing: "</main>\n</body>\n</html>\n".to_string(),
+    }
 }
 
 /// The options HTML is rendered with: the document's `output { html { … } }`
@@ -2060,12 +2128,16 @@ impl<'a> HtmlRender<'a> {
 
     fn write_html_node(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
         parent_locale: &str,
     ) {
+        // The element of a node surrounds its children: in a streaming
+        // projection its opening bytes are a chunk before them and its
+        // closing bytes a chunk after them, both under the node's path.
+        out.begin_node(path, node.span.or(node.type_span));
         let locale = match node.locale.as_deref() {
             Some(locale) => locale,
             None => parent_locale,
@@ -2097,13 +2169,14 @@ impl<'a> HtmlRender<'a> {
             let tag = if kind == "document" { "article" } else { "div" };
             self.write_html_generic(out, node, indent, tag, path, locale);
         }
+        out.end_node();
     }
 
     /// A cross-reference placeholder node: a link to the target labelled with
     /// its resolved reference text.
     fn write_html_xref(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2134,7 +2207,7 @@ impl<'a> HtmlRender<'a> {
 
     /// The table of contents at the start of the body: a `<nav>` holding a
     /// nested `<ol>` of links to the sections (selagraph/selagraph#70).
-    fn write_html_toc(&self, out: &mut String, locale: &str) {
+    fn write_html_toc(&self, out: &mut StreamOut, locale: &str) {
         let tree = toc_tree(self.numbering.toc());
         out.push_str("<nav class=\"toc\" aria-label=\"Table of contents\">\n");
         out.push_str(&format!(
@@ -2147,7 +2220,7 @@ impl<'a> HtmlRender<'a> {
 
     fn write_html_toc_list(
         &self,
-        out: &mut String,
+        out: &mut StreamOut,
         nodes: &[TocNode<'_>],
         indent: usize,
         locale: &str,
@@ -2178,7 +2251,7 @@ impl<'a> HtmlRender<'a> {
 
 /// A `raw` node: its content is passed through verbatim when its `target` is
 /// `html`, and not rendered otherwise.
-fn write_html_raw(out: &mut String, node: &Node) {
+fn write_html_raw(out: &mut StreamOut, node: &Node) {
     let target = match node.slots.get("target") {
         Some(Value::Text(target)) => target.trim(),
         _ => "",
@@ -2211,7 +2284,7 @@ fn section_heading_level(node: &Node) -> usize {
 impl<'a> HtmlRender<'a> {
     fn write_html_section(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2244,7 +2317,7 @@ impl<'a> HtmlRender<'a> {
 impl<'a> HtmlRender<'a> {
     fn write_html_table(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2343,7 +2416,7 @@ impl<'a> HtmlRender<'a> {
     #[allow(clippy::too_many_arguments)]
     fn write_html_row(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         cells: &[TableCell],
         row_span: Option<Span>,
         header: bool,
@@ -2379,7 +2452,7 @@ impl<'a> HtmlRender<'a> {
 impl<'a> HtmlRender<'a> {
     fn write_html_list(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2433,7 +2506,7 @@ fn is_code_kind(kind: &str) -> bool {
 impl<'a> HtmlRender<'a> {
     fn write_html_code(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2483,7 +2556,7 @@ fn is_admonition_kind(kind: &str) -> bool {
 impl<'a> HtmlRender<'a> {
     fn write_html_admonition(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2511,7 +2584,7 @@ impl<'a> HtmlRender<'a> {
 
     fn write_html_figure(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2579,7 +2652,7 @@ impl<'a> HtmlRender<'a> {
     /// `(n)` when numbering is on.
     fn write_html_formula(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2606,7 +2679,7 @@ impl<'a> HtmlRender<'a> {
 
     fn write_html_generic(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         tag: &str,
@@ -2631,7 +2704,7 @@ impl<'a> HtmlRender<'a> {
     /// definition list.
     fn write_html_slots(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         consumed: &[&str],
         indent: usize,
@@ -2661,7 +2734,7 @@ impl<'a> HtmlRender<'a> {
 
     fn write_html_content(
         &mut self,
-        out: &mut String,
+        out: &mut StreamOut,
         node: &Node,
         indent: usize,
         path: &str,
@@ -2747,7 +2820,7 @@ impl<'a> HtmlRender<'a> {
     /// `<ul>`, a map as `<dl>`, a localized value as one `<span lang="…">`
     /// per locale, a reference as a link labelled with its resolved
     /// reference text and a nested node as its own element.
-    fn write_html_value(&mut self, out: &mut String, value: &Value, path: &str, locale: &str) {
+    fn write_html_value(&mut self, out: &mut StreamOut, value: &Value, path: &str, locale: &str) {
         let attrs = locale_attrs(locale);
         match value {
             Value::Text(text) => out.push_str(&html_escape(text)),
@@ -2801,13 +2874,22 @@ impl<'a> HtmlRender<'a> {
             }
             Value::Node(node) => {
                 let child = child_path(path, node);
-                let mut buffer = String::new();
+                if out.is_streaming() {
+                    // A nested node is rendered on its own and trimmed as the
+                    // batch renderer trims it; its chunks keep their nodes.
+                    let events =
+                        nested_html_events(self.numbering, self.highlight, node, &child, locale);
+                    out.emit_events(events);
+                    return;
+                }
+                let mut buffer = StreamOut::buffered();
                 let mut nested = HtmlRender {
                     numbering: self.numbering,
                     highlight: self.highlight,
                     map: self.map.is_some().then(MapBuilder::default),
                 };
                 nested.write_html_node(&mut buffer, node, 0, &child, locale);
+                let buffer = buffer.into_text();
                 let trimmed = buffer.trim();
                 if trimmed.is_empty() {
                     return;
@@ -2821,6 +2903,31 @@ impl<'a> HtmlRender<'a> {
             }
         }
     }
+}
+
+/// Render a nested node on its own for an inline slot or list item as the
+/// events of a streaming projection, trimmed as the batch renderer trims the
+/// node's buffer.
+fn nested_html_events(
+    numbering: &numbering::Numbering,
+    highlight: bool,
+    node: &Node,
+    child: &str,
+    locale: &str,
+) -> Vec<StreamEvent> {
+    let mut events = Vec::new();
+    {
+        let mut collect = |event| events.push(event);
+        let mut buffer = StreamOut::streamed(&mut collect);
+        let mut nested = HtmlRender {
+            numbering,
+            highlight,
+            map: None,
+        };
+        nested.write_html_node(&mut buffer, node, 0, child, locale);
+        buffer.finish();
+    }
+    trim_events(events)
 }
 
 // --- Paged flow blocks (PDF and SVG) -----------------------------------------
