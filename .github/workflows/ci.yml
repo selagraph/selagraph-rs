@@ -248,7 +248,7 @@ jobs:
         rust: [stable]
         include:
           - os: ubuntu-22.04
-            rust: "1.86"
+            rust: "1.89"
             name: Test MSRV
           - os: ubuntu-22.04
             rust: beta

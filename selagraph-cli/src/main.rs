@@ -54,6 +54,8 @@ pub(crate) const VERBS: &[&str] = &[
     "diff",
     "merge",
     "review",
+    "protect",
+    "verify-chain",
     "evaluate",
     "materialize",
     "project",
@@ -100,6 +102,8 @@ fn main() -> ExitCode {
         Some("diff") => change::run_diff(&args[1..]),
         Some("merge") => change::run_merge(&args[1..]),
         Some("review") => change::run_review(&args[1..]),
+        Some("protect") => run_protect(&args[1..]),
+        Some("verify-chain") => run_verify_chain(&args[1..]),
         Some("evaluate") => run_evaluate(&args[1..]),
         Some("materialize") => run_materialize(&args[1..]),
         Some("project") => run_project(&args[1..]),
@@ -173,6 +177,114 @@ fn locale_option(args: &[String], index: usize) -> Result<Option<(String, usize)
     Ok(argument
         .strip_prefix("--locale=")
         .map(|tag| (tag.to_string(), 1)))
+}
+
+/// The security options of a document verb: the materialization view, the
+/// holder, its capabilities and keys, and the evaluation instant (Extension 7).
+#[derive(Clone)]
+struct SecurityCli {
+    view: Option<selagraph::security::View>,
+    options: selagraph::security::SecurityOptions,
+    explicit: bool,
+}
+
+impl Default for SecurityCli {
+    fn default() -> Self {
+        SecurityCli {
+            view: None,
+            options: selagraph::security::SecurityOptions::default(),
+            explicit: false,
+        }
+    }
+}
+
+enum SecurityFlag {
+    View(String),
+    Holder(String),
+    Capability(String),
+    Key(String),
+    Now(String),
+}
+
+/// A security option at `args[index]`: `--view`, `--holder`, `--capability
+/// <role=holder>`, `--key <name=material>` or `--now <instant>`, with either a
+/// separate value or `=value`. `None` when the argument is not one of them.
+fn parse_security_flag(args: &[String], index: usize) -> Option<Result<(SecurityFlag, usize), ()>> {
+    let argument = args.get(index)?.as_str();
+    let options: [(&str, fn(String) -> SecurityFlag); 5] = [
+        ("--view", SecurityFlag::View),
+        ("--holder", SecurityFlag::Holder),
+        ("--capability", SecurityFlag::Capability),
+        ("--key", SecurityFlag::Key),
+        ("--now", SecurityFlag::Now),
+    ];
+    for (flag, make) in options {
+        if argument == flag {
+            return Some(match args.get(index + 1) {
+                Some(value) => Ok((make(value.clone()), 2)),
+                None => Err(()),
+            });
+        }
+        if let Some(value) = argument.strip_prefix(&format!("{flag}=")) {
+            return Some(Ok((make(value.to_string()), 1)));
+        }
+    }
+    None
+}
+
+fn apply_security_flag(cli: &mut SecurityCli, flag: SecurityFlag) -> Result<(), String> {
+    cli.explicit = true;
+    match flag {
+        SecurityFlag::View(name) => match selagraph::security::View::parse(&name) {
+            Some(view) => {
+                cli.view = Some(view);
+                Ok(())
+            }
+            None => Err(format!(
+                "unknown view `{name}` (expected full, protected or sanitized)"
+            )),
+        },
+        SecurityFlag::Holder(name) => {
+            cli.options.holder = Some(name);
+            Ok(())
+        }
+        SecurityFlag::Capability(spec) => {
+            let (role, holder) = spec
+                .split_once('=')
+                .ok_or_else(|| format!("`--capability {spec}` needs <role>=<holder>"))?;
+            cli.options
+                .capabilities
+                .entry(role.to_string())
+                .or_default()
+                .push(holder.to_string());
+            Ok(())
+        }
+        SecurityFlag::Key(spec) => {
+            let (name, material) = spec
+                .split_once('=')
+                .ok_or_else(|| format!("`--key {spec}` needs <name>=<material>"))?;
+            cli.options
+                .keys
+                .insert(name.to_string(), material.to_string());
+            Ok(())
+        }
+        SecurityFlag::Now(instant) => {
+            cli.options.now = Some(instant);
+            Ok(())
+        }
+    }
+}
+
+/// Apply the security view the command line names, when it names one.
+fn apply_security_view(
+    document: &Document,
+    cli: &SecurityCli,
+) -> Result<Document, Vec<Diagnostic>> {
+    if !cli.explicit {
+        return Ok(document.clone());
+    }
+    let view = cli.view.unwrap_or(selagraph::security::View::Protected);
+    selagraph::security::materialize_view(document, view, &cli.options)
 }
 
 /// Format one diagnostic: the location header, the source line and a caret
@@ -777,6 +889,7 @@ fn run_materialize(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut locale: Option<String> = None;
+    let mut security = SecurityCli::default();
     let mut index = 0usize;
     while index < args.len() {
         match locale_option(args, index) {
@@ -787,6 +900,19 @@ fn run_materialize(args: &[String]) -> ExitCode {
             }
             Err(()) => return usage(USAGE),
             Ok(None) => {}
+        }
+        if let Some(parsed) = parse_security_flag(args, index) {
+            match parsed {
+                Ok((flag, consumed)) => {
+                    if let Err(error) = apply_security_flag(&mut security, flag) {
+                        eprintln!("selagraph materialize: {error}");
+                        return ExitCode::from(1);
+                    }
+                    index += consumed;
+                    continue;
+                }
+                Err(()) => return usage(USAGE),
+            }
         }
         let argument = args[index].as_str();
         if argument == "--to" {
@@ -829,6 +955,13 @@ fn run_materialize(args: &[String]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let evaluated = match apply_security_view(&evaluated, &security) {
+        Ok(viewed) => viewed,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
     match selagraph::projections::project(&evaluated, &target) {
         Ok(bytes) => {
             let mut stdout = std::io::stdout();
@@ -859,6 +992,7 @@ fn run_project(args: &[String]) -> ExitCode {
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut locale: Option<String> = None;
+    let mut security = SecurityCli::default();
     let mut index = 0usize;
     while index < args.len() {
         match locale_option(args, index) {
@@ -869,6 +1003,19 @@ fn run_project(args: &[String]) -> ExitCode {
             }
             Err(()) => return usage(USAGE),
             Ok(None) => {}
+        }
+        if let Some(parsed) = parse_security_flag(args, index) {
+            match parsed {
+                Ok((flag, consumed)) => {
+                    if let Err(error) = apply_security_flag(&mut security, flag) {
+                        eprintln!("selagraph project: {error}");
+                        return ExitCode::from(1);
+                    }
+                    index += consumed;
+                    continue;
+                }
+                Err(()) => return usage(USAGE),
+            }
         }
         let argument = args[index].as_str();
         if argument == "--target" || argument == "-t" {
@@ -906,6 +1053,13 @@ fn run_project(args: &[String]) -> ExitCode {
     let effective = diagnostic_locale(locale.as_deref(), Some(&document));
     let evaluated = match selagraph::eval::evaluate(&document) {
         Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    let evaluated = match apply_security_view(&evaluated, &security) {
+        Ok(viewed) => viewed,
         Err(diagnostics) => {
             print_errors_in(path, &diagnostics, &effective);
             return ExitCode::from(1);
@@ -966,6 +1120,7 @@ fn run_render(args: &[String]) -> ExitCode {
     let mut source_map = false;
     let mut stream = false;
     let mut locale: Option<String> = None;
+    let mut security = SecurityCli::default();
     let mut index = 0usize;
     while index < args.len() {
         match locale_option(args, index) {
@@ -976,6 +1131,19 @@ fn run_render(args: &[String]) -> ExitCode {
             }
             Err(()) => return usage(USAGE),
             Ok(None) => {}
+        }
+        if let Some(parsed) = parse_security_flag(args, index) {
+            match parsed {
+                Ok((flag, consumed)) => {
+                    if let Err(error) = apply_security_flag(&mut security, flag) {
+                        eprintln!("selagraph render: {error}");
+                        return ExitCode::from(1);
+                    }
+                    index += consumed;
+                    continue;
+                }
+                Err(()) => return usage(USAGE),
+            }
         }
         let argument = args[index].as_str();
         if argument == "--target" || argument == "-t" {
@@ -1067,6 +1235,7 @@ fn run_render(args: &[String]) -> ExitCode {
                 locale.as_deref(),
                 source_map,
                 stream,
+                &security,
             );
         });
     }
@@ -1078,6 +1247,7 @@ fn run_render(args: &[String]) -> ExitCode {
         locale.as_deref(),
         source_map,
         stream,
+        &security,
     )
 }
 
@@ -1171,6 +1341,7 @@ fn render_one(
     locale: Option<&str>,
     source_map: bool,
     stream: bool,
+    security: &SecurityCli,
 ) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
@@ -1182,6 +1353,13 @@ fn render_one(
     let effective = diagnostic_locale(locale, Some(&document));
     let evaluated = match selagraph::eval::evaluate(&document) {
         Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    let evaluated = match apply_security_view(&evaluated, security) {
+        Ok(viewed) => viewed,
         Err(diagnostics) => {
             print_errors_in(path, &diagnostics, &effective);
             return ExitCode::from(1);
@@ -1754,6 +1932,199 @@ models Sample {
 }
 ";
 
+/// Protect a document: classify, encrypt protected content, mute muted
+/// content into the declared store and sign its chain anchors (Extension 7).
+/// `selagraph protect [--locale <tag>] <file> [--target <target>] [--out
+/// <file>] [--holder <name>] [--capability <role=holder>]... [--key
+/// <name=material>]... [--now <instant>]`.
+fn run_protect(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph protect [--locale <tag>] <file> [--target <target>] [--out <file>] [--holder <name>] [--capability <role=holder>] [--key <name=material>] [--now <instant>]";
+    let mut file: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut locale: Option<String> = None;
+    let mut security = SecurityCli::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
+        if let Some(parsed) = parse_security_flag(args, index) {
+            match parsed {
+                Ok((flag, consumed)) => {
+                    if let Err(error) = apply_security_flag(&mut security, flag) {
+                        eprintln!("selagraph protect: {error}");
+                        return ExitCode::from(1);
+                    }
+                    index += consumed;
+                    continue;
+                }
+                Err(()) => return usage(USAGE),
+            }
+        }
+        let argument = args[index].as_str();
+        if argument == "--target" || argument == "-t" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            target = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--target=") {
+            target = Some(value.to_string());
+            index += 1;
+        } else if argument == "--out" || argument == "-o" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            out = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--out=") {
+            out = Some(value.to_string());
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else if file.is_none() {
+            file = Some(argument.to_string());
+            index += 1;
+        } else {
+            return usage(USAGE);
+        }
+    }
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let target = target.unwrap_or_else(|| "json".to_string());
+    let path = Path::new(&file);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
+            return ExitCode::from(1);
+        }
+    };
+    let effective = diagnostic_locale(locale.as_deref(), Some(&document));
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    let protected = match selagraph::security::protect(&evaluated, &security.options) {
+        Ok(protected) => protected,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    let bytes = match selagraph::projections::project(&protected.document, &target) {
+        Ok(bytes) => bytes,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    if let Some(out) = out {
+        if let Err(error) = fs::write(&out, &bytes) {
+            eprintln!("selagraph protect: {out}: {error}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::from(0);
+    }
+    let mut stdout = std::io::stdout();
+    if let Err(error) = stdout.write_all(&bytes) {
+        eprintln!("selagraph protect: {error}");
+        return ExitCode::from(1);
+    }
+    if !bytes.ends_with(b"\n") {
+        let _ = stdout.write_all(b"\n");
+    }
+    ExitCode::from(0)
+}
+
+/// Verify the chain anchors of a document:
+/// `selagraph verify-chain [--locale <tag>] <file> [--key <name=material>]...`.
+fn run_verify_chain(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph verify-chain [--locale <tag>] <file> [--key <name=material>] [--holder <name>] [--capability <role=holder>] [--now <instant>]";
+    let mut file: Option<String> = None;
+    let mut locale: Option<String> = None;
+    let mut security = SecurityCli::default();
+    let mut index = 0usize;
+    while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
+        if let Some(parsed) = parse_security_flag(args, index) {
+            match parsed {
+                Ok((flag, consumed)) => {
+                    if let Err(error) = apply_security_flag(&mut security, flag) {
+                        eprintln!("selagraph verify-chain: {error}");
+                        return ExitCode::from(1);
+                    }
+                    index += consumed;
+                    continue;
+                }
+                Err(()) => return usage(USAGE),
+            }
+        }
+        let argument = args[index].as_str();
+        if argument.starts_with("--") || file.is_some() {
+            return usage(USAGE);
+        }
+        file = Some(argument.to_string());
+        index += 1;
+    }
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
+            return ExitCode::from(1);
+        }
+    };
+    let effective = diagnostic_locale(locale.as_deref(), Some(&document));
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    match selagraph::security::verify_chain(&evaluated, &security.options) {
+        Ok(statuses) => {
+            for status in statuses {
+                println!(
+                    "{} {} ({}): {}",
+                    if status.ok { "ok" } else { "fail" },
+                    status.id,
+                    status.path,
+                    status.reason.unwrap_or_else(|| "verified".to_string())
+                );
+            }
+            ExitCode::from(0)
+        }
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            ExitCode::from(1)
+        }
+    }
+}
+
 /// Print the help of a verb: `selagraph help <verb>`.
 fn run_help(args: &[String]) -> ExitCode {
     match args {
@@ -1871,6 +2242,32 @@ error and exits 1.
   --format text    one line per annotation (the default)
   --format json    {reviews: [...]} as a JSON object
   --locale <tag>   localize diagnostic messages in <tag>
+"
+        }
+        "protect" => {
+            "\
+selagraph protect [--locale <tag>] <file> [--target <target>] [--out <file>]
+
+Evaluate a document and run the Extension 7 protection pipeline: classify the
+nodes, encrypt protected content, mute muted content into the content store and
+sign the chain anchors. Key material, capabilities and the evaluation instant
+are options.
+
+  --target, -t <target>  the projection target of the protected document (json)
+  --out, -o <file>       write the output to <file>
+  --holder <name>        the active holder
+  --capability <role>=<holder>  grant a capability to a holder (repeatable)
+  --key <name>=<material>       key material by name (repeatable)
+  --now <instant>        the evaluation instant (ISO date or RFC 3339)
+"
+        }
+        "verify-chain" => {
+            "\
+selagraph verify-chain [--locale <tag>] <file> [--key <name=material>]
+
+Verify the chain anchors of a document (Extension 7): parents, signer, payload
+hash, signature and monotonic timestamps. Every anchor is reported with its
+status; a failure is the diagnostic SG-Security-007.
 "
         }
         "evaluate" => {
@@ -2072,6 +2469,8 @@ fn print_help() {
     println!("  merge <base> <ours> <theirs> [--out <file>] [--format text|json] [--policy ours|theirs|both]");
     println!("                               three-way merge of two documents against a base");
     println!("  review <file> [--format text|json]  list the review annotations of a document");
+    println!("  protect [--locale <tag>] <file> [--target <t>] [--out <file>]  classify, protect, mute and sign a document (Extension 7)");
+    println!("  verify-chain [--locale <tag>] <file> [--key <name=material>]  verify the chain anchors of a document");
     println!("  evaluate [--locale <tag>] <file>  evaluate a document and print its graph");
     println!("  materialize [--locale <tag>] <file> --to <target>  project a document through a model's mappings");
     println!("  project [--locale <tag>] <file> --target <t>  project a document to a target on standard output");

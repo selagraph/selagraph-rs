@@ -499,6 +499,8 @@ fn output_projection_overrides(document: &Document, target: &str) -> BTreeMap<St
 /// projected by the view's default projection before the target serializes
 /// the graph.
 fn apply_views(document: &Document, target: &str) -> Result<Document, Vec<Diagnostic>> {
+    let secured = crate::security::default_view(document)?;
+    let document = &secured;
     let resolved = resolve_views(document, target)?;
     if resolved.is_empty() {
         return Ok(document.clone());

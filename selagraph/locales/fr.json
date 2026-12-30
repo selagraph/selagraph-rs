@@ -41,5 +41,16 @@
   "SG-Diff-001": "un ensemble de modifications ne peut pas être appliqué comme un tout",
   "SG-Diff-002": "un conflit de fusion n'est pas résolu",
   "SG-Diff-003": "l'état d'une annotation de revue n'est pas l'un de open, accepted, rejected, resolved",
-  "SG-Diff-004": "un diff compare deux graphes dont les types racine diffèrent"
+  "SG-Diff-004": "un diff compare deux graphes dont les types racine diffèrent",
+  "SG-Type-009": "un nœud déclare une classification inférieure à la classification effective de son parent",
+  "SG-Security-001": "une clé est utilisée avant sa déclaration",
+  "SG-Security-002": "le chiffrement déterministe n'est admis qu'avec un algorithme à IV synthétique",
+  "SG-Security-003": "l'adresse de contenu ne correspond pas au contenu détenu",
+  "SG-Security-004": "une déclassification temporisée est appliquée avant son instant",
+  "SG-Security-005": "l'algorithme n'est pas admis par l'Extension 7",
+  "SG-Security-006": "le détenteur ne possède pas une capacité requise par la vue ou une règle de politique",
+  "SG-Security-007": "l'ancre de chaîne ne se vérifie pas",
+  "SG-Security-009": "une déclaration de sécurité est incomplète ou invalide",
+  "SG-Security-010": "la protection cryptographique n'est pas disponible dans cette compilation",
+  "SG-Security-011": "une opération de protection a échoué ou aucune matière de clé n'est disponible"
 }
