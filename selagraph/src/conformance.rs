@@ -1420,7 +1420,7 @@ mod tests {
     #[test]
     fn the_conformance_classes_are_cumulative() {
         let cases = load_suite(&suite_root()).expect("the bundled suite loads");
-        assert_eq!(cases.len(), 59);
+        assert_eq!(cases.len(), 61);
         for case in &cases {
             let narrowest = class_of(case);
             for class in ConformanceClass::ALL {
@@ -1491,7 +1491,7 @@ mod tests {
             (ConformanceClass::Evaluator, 16),
             (ConformanceClass::Validator, 18),
             (ConformanceClass::Projector, 19),
-            (ConformanceClass::Engine, 59),
+            (ConformanceClass::Engine, 61),
         ];
         let mut previous = 0;
         for (class, count) in expected {
@@ -1519,7 +1519,7 @@ mod tests {
             run_suite(&root).expect("the suite runs"),
             "the engine class is every case of the suite"
         );
-        assert_eq!(engine.passed, 59);
+        assert_eq!(engine.passed, 61);
         assert_eq!(engine.failed, 0);
     }
 

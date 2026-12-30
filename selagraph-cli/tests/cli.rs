@@ -819,7 +819,7 @@ fn test_runs_the_conformance_suite_by_class() {
         ("evaluator", 16),
         ("validator", 18),
         ("projector", 19),
-        ("engine", 59),
+        ("engine", 61),
     ] {
         let output = run(&["test", "--conformance", directory, "--class", class]);
         assert_eq!(
