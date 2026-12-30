@@ -56,9 +56,9 @@ use crate::core::{Diagnostic, Document, Node, Span, Value};
 use super::numbering;
 use super::sourcemap::MapBuilder;
 use super::{
-    char_to_byte, find_char_offset, flow_blocks, is_admonition_kind, is_code_kind, number_text,
-    toc_flow_blocks, type_segment, wrap_flow_text, FlowBlock, FlowCell, FlowContext, FlowKind,
-    FlowOrientation, FlowProps, FlowSource, SourceMap,
+    char_to_byte, find_char_offset, flow_blocks, is_admonition_kind, is_code_kind, localized_text,
+    number_text, toc_flow_blocks, type_segment, wrap_flow_text, FlowBlock, FlowCell, FlowContext,
+    FlowKind, FlowOrientation, FlowProps, FlowSource, SourceMap,
 };
 
 // --- page geometry -----------------------------------------------------------
@@ -1168,52 +1168,6 @@ fn document_title(root: &Node) -> String {
     first_section_title(root).unwrap_or_default()
 }
 
-fn localized_text(value: Option<&Value>, locale: &str) -> Option<String> {
-    match value? {
-        Value::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
-        Value::Localized(map) => select_locale(map, locale),
-        Value::Map(map) => {
-            let entries: Vec<(String, String)> = map
-                .iter()
-                .filter_map(|(tag, value)| match value {
-                    Value::Text(text) => Some((tag.clone(), text.clone())),
-                    _ => None,
-                })
-                .collect();
-            if entries.is_empty() {
-                None
-            } else {
-                let language = locale.split('-').next().unwrap_or(locale);
-                entries
-                    .iter()
-                    .find(|(tag, _)| tag == locale)
-                    .or_else(|| {
-                        entries
-                            .iter()
-                            .find(|(tag, _)| tag.split('-').next() == Some(language))
-                    })
-                    .or_else(|| entries.iter().find(|(tag, _)| tag == "en"))
-                    .map(|(_, text)| text.clone())
-            }
-        }
-        _ => None,
-    }
-}
-
-fn select_locale(map: &std::collections::BTreeMap<String, String>, locale: &str) -> Option<String> {
-    let language = locale.split('-').next().unwrap_or(locale);
-    map.get(locale)
-        .or_else(|| {
-            map.iter()
-                .find(|(tag, _)| tag.split('-').next() == Some(language))
-                .map(|(_, text)| text)
-        })
-        .or_else(|| map.get("en"))
-        .or_else(|| map.values().next())
-        .filter(|text| !text.trim().is_empty())
-        .map(|text| text.trim().to_string())
-}
-
 fn collect_bibliographic_titles(node: &Node, locale: &str, out: &mut Vec<String>) {
     for value in &node.content {
         if let Value::Node(child) = value {
@@ -2074,7 +2028,8 @@ fn render_pdf(document: &Document, with_map: bool) -> (Vec<u8>, Option<MapBuilde
     if presentation.toc {
         toc_flow_blocks(&numbering, &mut blocks);
     }
-    let mut context = FlowContext::new(&numbering, &config.rules);
+    let locale = crate::parser::document_locale(&document.root);
+    let mut context = FlowContext::new(&numbering, &config.rules, locale);
     flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let layout = layout_blocks(&blocks, &config);
     let (mut pages, outline) = paginate(&layout, &config);

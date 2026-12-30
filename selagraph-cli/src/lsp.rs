@@ -5,6 +5,13 @@
 //! formatter and the same model imports. A diagnostic in the editor is a
 //! diagnostic of the engine.
 //!
+//! The messages of published diagnostics are localized: `initialize` reads a
+//! `locale` setting (`params.locale`, `params.initializationOptions.locale`
+//! or `params.settings.locale`) and `workspace/didChangeConfiguration`
+//! updates it; where the session sets no locale a document's own `locale`
+//! selects the catalogue (Extension 3, *Localization*). The diagnostic's
+//! code, range and source stay locale-neutral.
+//!
 //! The capabilities it serves:
 //!
 //! * `textDocument/didOpen` and `textDocument/didChange` publish the engine's
@@ -67,6 +74,7 @@ pub fn run() -> ExitCode {
         let id = value.get("id").cloned();
         match method {
             "initialize" => {
+                workspace.set_locale(request_locale(&value));
                 lsp_respond(
                     &mut writer,
                     id,
@@ -86,6 +94,21 @@ pub fn run() -> ExitCode {
                 );
             }
             "initialized" => {}
+            "workspace/didChangeConfiguration" => {
+                workspace.set_locale(request_setting_locale(&value));
+                let uris: Vec<String> = workspace.open.keys().cloned().collect();
+                for uri in uris {
+                    let Some((text, version)) = workspace
+                        .open
+                        .get(&uri)
+                        .map(|document| (document.text.clone(), document.version))
+                    else {
+                        continue;
+                    };
+                    workspace.update(&uri, text, version);
+                    publish_current(&mut writer, &mut workspace, &uri);
+                }
+            }
             "textDocument/didOpen" => {
                 if let (Some(uri), Some(text)) = (
                     request_uri(&value),
@@ -115,8 +138,10 @@ pub fn run() -> ExitCode {
                     workspace.close(uri);
                     // Clear the diagnostics with the engine's diagnostics of
                     // the empty document.
-                    let cleared =
-                        CachedDocument::build(DocumentKey::of("", document_base(uri)), "");
+                    let cleared = CachedDocument::build(
+                        DocumentKey::of_locale("", document_base(uri), workspace.locale.as_deref()),
+                        "",
+                    );
                     publish(&mut writer, uri, None, &cleared.diagnostics);
                 }
             }
@@ -228,6 +253,32 @@ fn request_uri(value: &serde_json::Value) -> Option<&str> {
         .and_then(serde_json::Value::as_str)
 }
 
+/// The diagnostic locale an `initialize` request selects: `params.locale`,
+/// `params.initializationOptions.locale` or `params.settings.locale`.
+fn request_locale(value: &serde_json::Value) -> Option<String> {
+    [
+        "/params/locale",
+        "/params/initializationOptions/locale",
+        "/params/settings/locale",
+    ]
+    .iter()
+    .find_map(|pointer| value.pointer(pointer).and_then(serde_json::Value::as_str))
+    .map(str::trim)
+    .filter(|locale| !locale.is_empty())
+    .map(str::to_string)
+}
+
+/// The diagnostic locale a `workspace/didChangeConfiguration` notification
+/// selects: `params.settings.locale`.
+fn request_setting_locale(value: &serde_json::Value) -> Option<String> {
+    value
+        .pointer("/params/settings/locale")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|locale| !locale.is_empty())
+        .map(str::to_string)
+}
+
 /// The version of the document a notification names.
 fn text_document_version(value: &serde_json::Value) -> Option<i64> {
     value
@@ -309,21 +360,23 @@ fn publish_current(writer: &mut impl Write, workspace: &mut Workspace, uri: &str
 
 // --- the document cache -----------------------------------------------------
 
-/// The cache key of a document: a hash of its text and the base directory of
-/// its model imports.
+/// The cache key of a document: a hash of its text, the base directory of
+/// its model imports and the diagnostic locale setting of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DocumentKey {
     hash: u64,
     length: usize,
     base: Option<PathBuf>,
+    locale: Option<String>,
 }
 
 impl DocumentKey {
-    fn of(text: &str, base: Option<PathBuf>) -> Self {
+    fn of_locale(text: &str, base: Option<PathBuf>, locale: Option<&str>) -> Self {
         Self {
             hash: content_hash(text),
             length: text.len(),
             base,
+            locale: locale.map(str::to_string),
         }
     }
 }
@@ -363,7 +416,9 @@ struct CachedDocument {
 }
 
 impl CachedDocument {
-    /// Parse a document once, computing its diagnostics and outline.
+    /// Parse a document once, computing its diagnostics and outline. The
+    /// diagnostics are localized in the session's `locale` setting, or in the
+    /// document's own locale where the session sets none.
     fn build(key: DocumentKey, text: &str) -> Self {
         let options = ParseOptions {
             base: key.base.as_deref(),
@@ -378,9 +433,18 @@ impl CachedDocument {
             }
             Err(diagnostics) => diagnostics.clone(),
         };
+        let locale = match &key.locale {
+            Some(locale) => locale.clone(),
+            None => match &parse {
+                Ok(output) => selagraph::parser::document_locale(&output.document.root),
+                Err(_) => "en".to_string(),
+            },
+        };
         let diagnostics = diagnostics
             .iter()
-            .map(|diagnostic| diagnostic_json(text, diagnostic))
+            .map(|diagnostic| {
+                diagnostic_json(text, &selagraph::locales::localize(&locale, diagnostic))
+            })
             .collect();
         Self {
             key,
@@ -529,10 +593,12 @@ struct OpenDocument {
     key: DocumentKey,
 }
 
-/// The open documents of a session and the cache of their parses.
+/// The open documents of a session, its diagnostic locale setting and the
+/// cache of their parses.
 struct Workspace {
     open: BTreeMap<String, OpenDocument>,
     cache: DocumentCache,
+    locale: Option<String>,
 }
 
 impl Workspace {
@@ -540,13 +606,20 @@ impl Workspace {
         Self {
             open: BTreeMap::new(),
             cache: DocumentCache::new(CACHE_CAPACITY),
+            locale: None,
         }
+    }
+
+    /// Set the diagnostic locale of the session (`None` follows each
+    /// document's own locale).
+    fn set_locale(&mut self, locale: Option<String>) {
+        self.locale = locale;
     }
 
     /// Store the text and version of a document, invalidating only this
     /// document's previous cache entry and building its new entry.
     fn update(&mut self, uri: &str, text: String, version: Option<i64>) {
-        let key = DocumentKey::of(&text, document_base(uri));
+        let key = DocumentKey::of_locale(&text, document_base(uri), self.locale.as_deref());
         if let Some(previous) = self.open.get(uri) {
             let old_key = previous.key.clone();
             let shared = self
@@ -1712,6 +1785,23 @@ mod tests {
     }
 
     #[test]
+    fn the_initialize_locale_setting_is_read_in_every_spelling() {
+        let options = serde_json::json!({
+            "params": {"initializationOptions": {"locale": "ja"}}
+        });
+        assert_eq!(request_locale(&options).as_deref(), Some("ja"));
+        let flat = serde_json::json!({"params": {"locale": "fr"}});
+        assert_eq!(request_locale(&flat).as_deref(), Some("fr"));
+        let settings = serde_json::json!({"params": {"settings": {"locale": "ar"}}});
+        assert_eq!(request_locale(&settings).as_deref(), Some("ar"));
+        assert_eq!(request_locale(&serde_json::json!({"params": {}})), None);
+        let changed = serde_json::json!({
+            "params": {"settings": {"locale": "ja"}}
+        });
+        assert_eq!(request_setting_locale(&changed).as_deref(), Some("ja"));
+    }
+
+    #[test]
     fn a_heading_depth_diagnostic_gets_a_quick_fix() {
         let value = serde_json::json!({
             "params": {"context": {"diagnostics": [{
@@ -1721,7 +1811,7 @@ mod tests {
         });
         let text = "~~~~~~~ Bad\n\nBody.\n";
         let mut entry = CachedDocument::build(
-            DocumentKey::of(text, document_base("file:///tmp/x.sel")),
+            DocumentKey::of_locale(text, document_base("file:///tmp/x.sel"), None),
             text,
         );
         let actions = code_actions("file:///tmp/x.sel", text, &mut entry, &value);
@@ -1823,9 +1913,9 @@ mod tests {
         let one = "~~ One\n\nBody.\n";
         let two = "~~ Two\n\nBody.\n";
         let three = "~~ Three\n\nBody.\n";
-        let key_one = DocumentKey::of(one, None);
-        let key_two = DocumentKey::of(two, None);
-        let key_three = DocumentKey::of(three, None);
+        let key_one = DocumentKey::of_locale(one, None, None);
+        let key_two = DocumentKey::of_locale(two, None, None);
+        let key_three = DocumentKey::of_locale(three, None, None);
         let _ = cache.get_or_insert(key_one.clone(), one);
         let _ = cache.get_or_insert(key_two.clone(), two);
         // Touch `one` so `two` is the least recently used.

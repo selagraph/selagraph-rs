@@ -18,7 +18,11 @@
 //!
 //! `check` also speaks `--format json` (one diagnostic JSON object per line)
 //! and `--format sarif` (a SARIF 2.1.0 document), watches with `--watch`, and
-//! `fmt` prints a unified diff with `--diff`.
+//! `fmt` prints a unified diff with `--diff`. The document verbs accept
+//! `--locale <tag>` to localize diagnostic messages in a shipped message
+//! catalogue (`en`, `ja`, `fr`); without it a document's own `locale` selects
+//! the catalogue, and `code`, `path`, `slot`, `value` and `span` stay
+//! locale-neutral (Extension 3, *Localization*).
 
 #![allow(clippy::result_large_err)]
 
@@ -112,19 +116,54 @@ fn main() -> ExitCode {
 /// directory.
 fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
     match fs::read_to_string(path) {
-        Err(error) => Err(vec![Diagnostic {
-            code: "SG-IO-001".to_string(),
-            path: path.display().to_string(),
-            slot: None,
-            value: None,
-            message: error.to_string(),
-            span: None,
-        }]),
+        Err(error) => Err(vec![io_diagnostic(path, &error)]),
         Ok(source) => match selagraph::parser::parse_with_base(&source, path.parent()) {
             Ok(document) => Ok((source, document)),
             Err(diagnostics) => Err(diagnostics),
         },
     }
+}
+
+/// The `SG-IO-001` diagnostic of a file that cannot be read.
+fn io_diagnostic(path: &Path, error: &std::io::Error) -> Diagnostic {
+    Diagnostic {
+        code: "SG-IO-001".to_string(),
+        path: path.display().to_string(),
+        slot: None,
+        value: None,
+        message: error.to_string(),
+        span: None,
+    }
+}
+
+/// The locale diagnostics are reported in: the explicit `--locale` option,
+/// else the locale of the document, else `en` (Extension 3, *Localization*).
+fn diagnostic_locale(explicit: Option<&str>, document: Option<&Document>) -> String {
+    if let Some(locale) = explicit {
+        return locale.to_string();
+    }
+    match document {
+        Some(document) => selagraph::parser::document_locale(&document.root),
+        None => "en".to_string(),
+    }
+}
+
+/// A `--locale <tag>` or `--locale=<tag>` option at `args[index]`: the tag and
+/// the number of arguments it consumes, or `Err(())` where `--locale` has no
+/// value.
+fn locale_option(args: &[String], index: usize) -> Result<Option<(String, usize)>, ()> {
+    let Some(argument) = args.get(index) else {
+        return Ok(None);
+    };
+    if argument == "--locale" {
+        return match args.get(index + 1) {
+            Some(tag) => Ok(Some((tag.clone(), 2))),
+            None => Err(()),
+        };
+    }
+    Ok(argument
+        .strip_prefix("--locale=")
+        .map(|tag| (tag.to_string(), 1)))
 }
 
 /// Format one diagnostic: the location header, the source line and a caret
@@ -193,10 +232,20 @@ fn underline_range(source: &str, line_start: usize, line_end: usize, span: Span)
     (span.column.saturating_sub(1), 1)
 }
 
+/// Print diagnostics on standard error in English (the catalogues' English
+/// templates, with the engine's detail where a template carries it).
 fn print_errors(file: &Path, diagnostics: &[Diagnostic]) {
+    print_errors_in(file, diagnostics, "en");
+}
+
+/// Print diagnostics on standard error, their messages localized in `locale`.
+fn print_errors_in(file: &Path, diagnostics: &[Diagnostic], locale: &str) {
     let source = fs::read_to_string(file).ok();
-    for diagnostic in diagnostics {
-        eprintln!("{}", format_diagnostic(file, source.as_deref(), diagnostic));
+    for diagnostic in selagraph::locales::localize_all(locale, diagnostics) {
+        eprintln!(
+            "{}",
+            format_diagnostic(file, source.as_deref(), &diagnostic)
+        );
     }
 }
 
@@ -224,21 +273,35 @@ impl CheckFormat {
 }
 
 /// Check documents against their loaded models and assertions:
-/// `selagraph check [--format text|json|sarif] [--watch] <file...>`.
+/// `selagraph check [--format text|json|sarif] [--locale <tag>] [--watch] <file...>`.
 ///
 /// Every diagnostic is printed with its stable code; the exit status is 0 when
 /// every document is clean and 1 when any diagnostic is reported. `--format
 /// json` prints one `{file, code, path, slot, value, message, span}` JSON
 /// object per diagnostic line; `--format sarif` prints a SARIF 2.1.0 document.
+/// `--locale <tag>` selects the message catalogue the `message` is localized
+/// in (the document's own `locale` otherwise; `en` where it declares none),
+/// keeping `code`, `path`, `slot`, `value` and `span` locale-neutral.
 /// `--watch` re-checks the files (and the `.sel` documents of a directory)
 /// whenever one changes, polling their modification times, until interrupted.
 fn run_check(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph check [--format text|json|sarif] [--watch] <file...>";
+    const USAGE: &str =
+        "selagraph check [--format text|json|sarif] [--locale <tag>] [--watch] <file...>";
     let mut format = CheckFormat::Text;
     let mut watch = false;
+    let mut locale: Option<String> = None;
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut index = 0usize;
     while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
         let argument = args[index].as_str();
         if argument == "--format" {
             let Some(value) = args.get(index + 1) else {
@@ -270,24 +333,25 @@ fn run_check(args: &[String]) -> ExitCode {
     }
     if watch {
         return watch_files(&paths, || {
-            check_once(&paths, format);
+            check_once(&paths, format, locale.as_deref());
         });
     }
-    if check_once(&paths, format) {
+    if check_once(&paths, format, locale.as_deref()) {
         ExitCode::from(1)
     } else {
         ExitCode::from(0)
     }
 }
 
-/// Check every document of `paths` and print its diagnostics in `format`;
-/// returns whether any diagnostic was reported.
-fn check_once(paths: &[PathBuf], format: CheckFormat) -> bool {
+/// Check every document of `paths` and print its diagnostics in `format`,
+/// localized in `locale` or the document's locale; returns whether any
+/// diagnostic was reported.
+fn check_once(paths: &[PathBuf], format: CheckFormat, locale: Option<&str>) -> bool {
     let mut failed = false;
     let documents = collect_documents(paths, &mut failed);
     let mut sarif_results: Vec<serde_json::Value> = Vec::new();
     for path in &documents {
-        let diagnostics = diagnostics_for(path);
+        let diagnostics = diagnostics_for(path, locale);
         if diagnostics.is_empty() {
             continue;
         }
@@ -323,19 +387,34 @@ fn check_once(paths: &[PathBuf], format: CheckFormat) -> bool {
 }
 
 /// The diagnostics of one document: the diagnostics that stop it from loading,
-/// else its static check diagnostics, else the diagnostics of evaluating it.
-fn diagnostics_for(path: &Path) -> Vec<Diagnostic> {
-    match load(path) {
-        Err(diagnostics) => diagnostics,
-        Ok((_, document)) => {
-            let static_diagnostics = selagraph::check::check(&document);
-            if !static_diagnostics.is_empty() {
-                return static_diagnostics;
+/// else its static check diagnostics, else the diagnostics of evaluating it,
+/// localized in `locale` (defaulting to the document's own locale).
+fn diagnostics_for(path: &Path, locale: Option<&str>) -> Vec<Diagnostic> {
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            let diagnostic = io_diagnostic(path, &error);
+            return selagraph::locales::localize_all(locale.unwrap_or("en"), &[diagnostic]);
+        }
+    };
+    let options = selagraph::ParseOptions {
+        base: path.parent(),
+        ..selagraph::ParseOptions::default()
+    };
+    match selagraph::parser::parse_recovering(&source, &options) {
+        Err(diagnostics) => selagraph::locales::localize_all(locale.unwrap_or("en"), &diagnostics),
+        Ok(output) => {
+            let effective = diagnostic_locale(locale, Some(&output.document));
+            let mut diagnostics = output.diagnostics;
+            if diagnostics.is_empty() {
+                diagnostics = selagraph::check::check(&output.document);
             }
-            match selagraph::eval::evaluate(&document) {
-                Ok(_) => Vec::new(),
-                Err(diagnostics) => diagnostics,
+            if diagnostics.is_empty() {
+                if let Err(evaluated) = selagraph::eval::evaluate(&output.document) {
+                    diagnostics = evaluated;
+                }
             }
+            selagraph::locales::localize_all(&effective, &diagnostics)
         }
     }
 }
@@ -589,21 +668,43 @@ fn collect_documents_in(directory: &Path, out: &mut Vec<PathBuf>, failed: &mut b
     }
 }
 
-/// Parse a document and print its model graph as JSON: `selagraph parse <file>`.
+/// Parse a document and print its model graph as JSON:
+/// `selagraph parse [--locale <tag>] <file>`.
 ///
 /// The graph is the model graph of Selagraph Core 0 as JSON (the shape the
 /// C ABI's `selagraph_parse_json` and the projection target `json` write); a
-/// document that does not parse prints its diagnostics on standard error and
-/// exits 1.
+/// document that does not parse prints its diagnostics — localized in
+/// `--locale` or the document's locale — on standard error and exits 1.
 fn run_parse(args: &[String]) -> ExitCode {
-    if args.len() != 1 || args[0].starts_with("--") {
-        return usage("selagraph parse <file>");
+    const USAGE: &str = "selagraph parse [--locale <tag>] <file>";
+    let mut locale: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
+        let argument = args[index].as_str();
+        if argument.starts_with("--") || file.is_some() {
+            return usage(USAGE);
+        }
+        file = Some(argument.to_string());
+        index += 1;
     }
-    let path = Path::new(&args[0]);
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
             return ExitCode::from(1);
         }
     };
@@ -612,39 +713,72 @@ fn run_parse(args: &[String]) -> ExitCode {
 }
 
 /// Evaluate a document and print its evaluated graph JSON:
-/// `selagraph evaluate <file>`.
+/// `selagraph evaluate [--locale <tag>] <file>`.
 fn run_evaluate(args: &[String]) -> ExitCode {
-    if args.len() != 1 {
-        return usage("selagraph evaluate <file>");
+    const USAGE: &str = "selagraph evaluate [--locale <tag>] <file>";
+    let mut locale: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
+        let argument = args[index].as_str();
+        if argument.starts_with("--") || file.is_some() {
+            return usage(USAGE);
+        }
+        file = Some(argument.to_string());
+        index += 1;
     }
-    let path = Path::new(&args[0]);
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
             return ExitCode::from(1);
         }
     };
+    let effective = diagnostic_locale(locale.as_deref(), Some(&document));
     match selagraph::eval::evaluate(&document) {
         Ok(evaluated) => {
             println!("{}", selagraph::projections::to_json(&evaluated));
             ExitCode::from(0)
         }
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, &effective);
             ExitCode::from(1)
         }
     }
 }
 
 /// Materialize a document through a projection target:
-/// `selagraph materialize <file> --to <target>` (or `<file> <target>`).
+/// `selagraph materialize [--locale <tag>] <file> --to <target>` (or
+/// `<file> <target>`).
 fn run_materialize(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph materialize <file> --to <target>";
+    const USAGE: &str = "selagraph materialize [--locale <tag>] <file> --to <target>";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
+    let mut locale: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
         let argument = args[index].as_str();
         if argument == "--to" {
             let Some(value) = args.get(index + 1) else {
@@ -674,14 +808,15 @@ fn run_materialize(args: &[String]) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
             return ExitCode::from(1);
         }
     };
+    let effective = diagnostic_locale(locale.as_deref(), Some(&document));
     let evaluated = match selagraph::eval::evaluate(&document) {
         Ok(evaluated) => evaluated,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, &effective);
             return ExitCode::from(1);
         }
     };
@@ -698,23 +833,34 @@ fn run_materialize(args: &[String]) -> ExitCode {
             ExitCode::from(0)
         }
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, &effective);
             ExitCode::from(1)
         }
     }
 }
 
 /// Project a document to a target and print the output:
-/// `selagraph project <file> --target <target>` (or `<file> <target>`).
+/// `selagraph project [--locale <tag>] <file> --target <target>` (or
+/// `<file> <target>`).
 ///
 /// The target names a projection of the engine (Extension 3), the same
 /// targets `render` serves; the projected bytes go to standard output.
 fn run_project(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph project <file> --target <target>";
+    const USAGE: &str = "selagraph project [--locale <tag>] <file> --target <target>";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
+    let mut locale: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
         let argument = args[index].as_str();
         if argument == "--target" || argument == "-t" {
             let Some(value) = args.get(index + 1) else {
@@ -744,14 +890,15 @@ fn run_project(args: &[String]) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
             return ExitCode::from(1);
         }
     };
+    let effective = diagnostic_locale(locale.as_deref(), Some(&document));
     let evaluated = match selagraph::eval::evaluate(&document) {
         Ok(evaluated) => evaluated,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, &effective);
             return ExitCode::from(1);
         }
     };
@@ -768,14 +915,15 @@ fn run_project(args: &[String]) -> ExitCode {
             ExitCode::from(0)
         }
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, &effective);
             ExitCode::from(1)
         }
     }
 }
 
-/// Render a document to a target: `selagraph render <file> --target <target>
-/// [--out <dir>] [--watch] [--theme <theme>] [--highlight] [--source-map]`.
+/// Render a document to a target: `selagraph render [--locale <tag>] <file>
+/// --target <target> [--out <dir>] [--watch] [--theme <theme>]
+/// [--highlight] [--source-map]`.
 ///
 /// The target names a projection of the engine (Extension 3). The rendered
 /// bytes go to stdout, or into `<dir>/<file stem>.<target extension>` where
@@ -791,9 +939,11 @@ fn run_project(args: &[String]) -> ExitCode {
 /// For the `html` target, `--theme` selects the embedded stylesheet
 /// (`default`, `light`, `dark`, `print`; `default` embeds none) and
 /// `--highlight` turns on syntax highlighting of code blocks; both override
-/// the document's `output { html { … } }` directive.
+/// the document's `output { html { … } }` directive. `--locale <tag>`
+/// selects the diagnostic message catalogue (the document's locale
+/// otherwise).
 fn run_render(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph render <file> --target <target> [--out <dir>] [--watch] [--theme <default|light|dark|print>] [--highlight] [--source-map]";
+    const USAGE: &str = "selagraph render [--locale <tag>] <file> --target <target> [--out <dir>] [--watch] [--theme <default|light|dark|print>] [--highlight] [--source-map]";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut out: Option<String> = None;
@@ -801,8 +951,18 @@ fn run_render(args: &[String]) -> ExitCode {
     let mut theme: Option<String> = None;
     let mut highlight = false;
     let mut source_map = false;
+    let mut locale: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
         let argument = args[index].as_str();
         if argument == "--target" || argument == "-t" {
             let Some(value) = args.get(index + 1) else {
@@ -878,33 +1038,50 @@ fn run_render(args: &[String]) -> ExitCode {
     }
     if watch {
         return watch_files(std::slice::from_ref(&path), || {
-            let _ = render_one(&path, &target, directory, &options, source_map);
+            let _ = render_one(
+                &path,
+                &target,
+                directory,
+                &options,
+                locale.as_deref(),
+                source_map,
+            );
         });
     }
-    render_one(&path, &target, directory, &options, source_map)
+    render_one(
+        &path,
+        &target,
+        directory,
+        &options,
+        locale.as_deref(),
+        source_map,
+    )
 }
 
-/// Render one document to `target`, to stdout or into `out`. With
-/// `source_map`, the projection's source map is written beside the output
-/// file as `<stem>.<extension>.map.json`.
+/// Render one document to `target`, to stdout or into `out`; diagnostics are
+/// localized in `locale` or the document's own locale. With `source_map`, the
+/// projection's source map is written beside the output file as
+/// `<stem>.<extension>.map.json`.
 fn render_one(
     path: &Path,
     target: &str,
     out: Option<&Path>,
     options: &selagraph::projections::ProjectOptions,
+    locale: Option<&str>,
     source_map: bool,
 ) -> ExitCode {
     let (_, document) = match load(path) {
         Ok(loaded) => loaded,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, locale.unwrap_or("en"));
             return ExitCode::from(1);
         }
     };
+    let effective = diagnostic_locale(locale, Some(&document));
     let evaluated = match selagraph::eval::evaluate(&document) {
         Ok(evaluated) => evaluated,
         Err(diagnostics) => {
-            print_errors(path, &diagnostics);
+            print_errors_in(path, &diagnostics, &effective);
             return ExitCode::from(1);
         }
     };
@@ -912,7 +1089,7 @@ fn render_one(
         match selagraph::projections::project_with_options_and_map(&evaluated, target, options) {
             Ok((bytes, map)) => (bytes, Some(map)),
             Err(diagnostics) => {
-                print_errors(path, &diagnostics);
+                print_errors_in(path, &diagnostics, &effective);
                 return ExitCode::from(1);
             }
         }
@@ -920,7 +1097,7 @@ fn render_one(
         match selagraph::projections::project_with_options(&evaluated, target, options) {
             Ok(bytes) => (bytes, None),
             Err(diagnostics) => {
-                print_errors(path, &diagnostics);
+                print_errors_in(path, &diagnostics, &effective);
                 return ExitCode::from(1);
             }
         }
@@ -1475,14 +1652,14 @@ fn verb_help(verb: &str) -> Option<&'static str> {
     Some(match verb {
         "parse" => {
             "\
-selagraph parse <file>
+selagraph parse [--locale <tag>] <file>
 
 Parse a document and print its model graph as JSON.
 "
         }
         "check" => {
             "\
-selagraph check [--format text|json|sarif] [--watch] <file...>
+selagraph check [--format text|json|sarif] [--locale <tag>] [--watch] <file...>
 
 Validate documents against their loaded models: parse, statically check and
 evaluate. Every diagnostic is printed with its stable code; the exit status
@@ -1492,6 +1669,8 @@ is 1 when any diagnostic is reported.
   --format json    one {file, code, path, slot, value, message, span} JSON
                    object per diagnostic line
   --format sarif   a SARIF 2.1.0 document
+  --locale <tag>   localize diagnostic messages in <tag> (en, ja, fr); the
+                   document's own locale is used otherwise
   --watch          re-check when the files change, polling modification times
 "
         }
@@ -1509,21 +1688,21 @@ file is printed in its canonical form.
         }
         "evaluate" => {
             "\
-selagraph evaluate <file>
+selagraph evaluate [--locale <tag>] <file>
 
 Evaluate a document and print the evaluated model graph as JSON.
 "
         }
         "materialize" => {
             "\
-selagraph materialize <file> --to <target>
+selagraph materialize [--locale <tag>] <file> --to <target>
 
 Evaluate a document and project it through a model's mappings to the target.
 "
         }
         "project" => {
             "\
-selagraph project <file> --target <target>
+selagraph project [--locale <tag>] <file> --target <target>
 
 Evaluate a document and print its projection to the target on standard output.
 The target names a projection of the engine (json, yaml, xml, csv, text,
@@ -1532,7 +1711,7 @@ jsonld, html, pdf, svg).
         }
         "render" => {
             "\
-selagraph render <file> --target <target> [--out <dir>] [--watch] [--theme <theme>] [--highlight] [--source-map]
+selagraph render [--locale <tag>] <file> --target <target> [--out <dir>] [--watch] [--theme <theme>] [--highlight] [--source-map]
 
 Evaluate a document and render it to a projection target. The output goes to
 stdout, or to <dir>/<stem>.<extension> where --out names a directory. Losses
@@ -1547,6 +1726,7 @@ of a lossy target are reported on standard error.
   --source-map           write <stem>.<extension>.map.json beside the output
                          (requires --out): the source map of the projection,
                          mapping output positions back to source spans
+  --locale <tag>         localize diagnostic messages in <tag>
 "
         }
         "matrix" => {
@@ -1693,16 +1873,16 @@ fn print_help() {
     println!("Usage: selagraph <verb> [args]");
     println!();
     println!("Document verbs:");
-    println!("  parse <file>                 print the parsed model graph as JSON");
-    println!("  check [--format text|json|sarif] [--watch] <file...>");
+    println!("  parse [--locale <tag>] <file>  print the parsed model graph as JSON");
+    println!("  check [--format text|json|sarif] [--locale <tag>] [--watch] <file...>");
     println!("                               validate documents against their loaded models");
     println!("  fmt [--check] [--diff] <file...>");
     println!("                               write a document in its canonical form");
-    println!("  evaluate <file>              evaluate a document and print its graph");
-    println!("  materialize <file> --to <target>  project a document through a model's mappings");
-    println!("  project <file> --target <t>  project a document to a target on standard output");
+    println!("  evaluate [--locale <tag>] <file>  evaluate a document and print its graph");
+    println!("  materialize [--locale <tag>] <file> --to <target>  project a document through a model's mappings");
+    println!("  project [--locale <tag>] <file> --target <t>  project a document to a target on standard output");
     println!(
-        "  render <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight] [--source-map]  render a document to a target"
+        "  render [--locale <tag>] <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight] [--source-map]  render a document to a target"
     );
     println!("  convert <file> --from <surface> [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, pandoc-json)");
     println!("  matrix <file>                print the projection matrix from the loaded models");

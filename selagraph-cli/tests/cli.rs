@@ -308,8 +308,14 @@ fn render_writes_the_html_target_into_the_out_directory() {
     let rendered =
         fs::read_to_string(out.join("render.html")).expect("the rendered file is written");
     assert!(rendered.starts_with("<!DOCTYPE html>\n"), "{rendered}");
-    assert!(rendered.contains("<h1>Scope</h1>"), "{rendered}");
-    assert!(rendered.contains("<p>Rice is a grain.</p>"), "{rendered}");
+    assert!(
+        rendered.contains("<h1 lang=\"en\">Scope</h1>"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("<p lang=\"en\">Rice is a grain.</p>"),
+        "{rendered}"
+    );
     assert!(rendered.contains("<span>ready</span>"), "{rendered}");
 }
 
@@ -531,22 +537,25 @@ fn render_resolves_numbering_xrefs_and_toc() {
     );
     let html = stdout(&html_output);
     assert!(html.contains("<nav class=\"toc\""), "{html}");
-    assert!(html.contains("<a href=\"#scope\">1 Scope</a>"), "{html}");
     assert!(
-        html.contains("<a href=\"#clause-1\">2 Clause</a>"),
-        "{html}"
-    );
-    assert!(html.contains("<h1>2 Clause</h1>"), "{html}");
-    assert!(
-        html.contains("<a class=\"xref\" href=\"#clause-1\">Clause 2</a>"),
+        html.contains("<a href=\"#scope\" lang=\"en\">1 Scope</a>"),
         "{html}"
     );
     assert!(
-        html.contains("<a class=\"xref\" href=\"#tab-1\">Table 1</a>"),
+        html.contains("<a href=\"#clause-1\" lang=\"en\">2 Clause</a>"),
+        "{html}"
+    );
+    assert!(html.contains("<h1 lang=\"en\">2 Clause</h1>"), "{html}");
+    assert!(
+        html.contains("<a class=\"xref\" href=\"#clause-1\" lang=\"en\">Clause 2</a>"),
         "{html}"
     );
     assert!(
-        html.contains("<caption>Table 1: Values</caption>"),
+        html.contains("<a class=\"xref\" href=\"#tab-1\" lang=\"en\">Table 1</a>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<caption lang=\"en\">Table 1: Values</caption>"),
         "{html}"
     );
 
@@ -2460,4 +2469,259 @@ fn lsp_publishes_exact_ranges_for_the_diagnostic_kinds() {
     drop(stdin);
     let status = child.wait().expect("the server exits");
     assert_eq!(status.code(), Some(0));
+}
+
+fn localized_diagnostic_json(output: &Output) -> serde_json::Value {
+    let text = stdout(output);
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| panic!("a diagnostic line is printed: {text}"));
+    serde_json::from_str(line).expect("the diagnostic line is JSON")
+}
+
+#[test]
+fn check_localizes_diagnostics_in_japanese_and_keeps_the_stable_fields() {
+    let japanese = TempDocument::new(
+        "check-locale-ja",
+        "locale: \"ja\"\n\nuse rice\n\n{\ntype: rice.sample\nid: s1\n}\n",
+    );
+    let english = TempDocument::new(
+        "check-locale-en",
+        "use rice\n\n{\ntype: rice.sample\nid: s1\n}\n",
+    );
+    let jp_path = japanese.path.to_str().unwrap();
+    let en_path = english.path.to_str().unwrap();
+
+    // The document's own locale selects the catalogue.
+    let jp = run(&["check", "--format", "json", jp_path]);
+    assert_eq!(jp.status.code(), Some(1), "{}", stderr(&jp));
+    let jp = localized_diagnostic_json(&jp);
+    assert_eq!(jp["code"], "SG-Type-002");
+    assert_eq!(jp["path"], "document.#s1");
+    assert_eq!(jp["slot"], "mass");
+    let jp_message = jp["message"].as_str().expect("a message");
+    assert!(jp_message.contains("必須スロット"), "{jp}");
+    assert!(jp_message.contains("mass"), "{jp}");
+
+    // The English diagnostic keeps its code, path and slot.
+    let en = run(&["check", "--format", "json", en_path]);
+    assert_eq!(en.status.code(), Some(1), "{}", stderr(&en));
+    let en = localized_diagnostic_json(&en);
+    assert_eq!(en["code"], jp["code"]);
+    assert_eq!(en["path"], jp["path"]);
+    assert_eq!(en["slot"], jp["slot"]);
+    assert_ne!(en["message"], jp["message"]);
+    let en_message = en["message"].as_str().expect("a message");
+    assert!(en_message.contains("required slot"), "{en}");
+    assert!(en_message.contains("mass"), "{en}");
+
+    // `--locale ja` localizes an English document.
+    let flagged = run(&["check", "--locale", "ja", "--format", "json", en_path]);
+    assert_eq!(flagged.status.code(), Some(1), "{}", stderr(&flagged));
+    let flagged = localized_diagnostic_json(&flagged);
+    assert_eq!(flagged["code"], en["code"]);
+    assert_eq!(flagged["path"], en["path"]);
+    assert_eq!(flagged["slot"], en["slot"]);
+    assert!(
+        flagged["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("必須スロット"),
+        "{flagged}"
+    );
+
+    // `--locale en` localizes a Japanese document back to English.
+    let overridden = run(&["check", "--locale=en", "--format", "json", jp_path]);
+    assert_eq!(overridden.status.code(), Some(1), "{}", stderr(&overridden));
+    let overridden = localized_diagnostic_json(&overridden);
+    assert_eq!(overridden["code"], jp["code"]);
+    assert_eq!(overridden["path"], jp["path"]);
+    assert!(
+        overridden["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("required slot"),
+        "{overridden}"
+    );
+
+    // The text format prints the localized message with the stable code.
+    let text = run(&["check", "--locale", "ja", en_path]);
+    assert_eq!(text.status.code(), Some(1), "{}", stderr(&text));
+    let printed = stdout(&text);
+    assert!(printed.contains("SG-Type-002"), "{printed}");
+    assert!(printed.contains("必須スロット"), "{printed}");
+}
+
+#[test]
+fn check_localizes_the_message_and_keeps_the_span_of_a_syntax_diagnostic() {
+    let broken = TempDocument::new("check-locale-lex", "{\ntype: note\n");
+    let path = broken.path.to_str().unwrap();
+
+    let jp = run(&["check", "--locale", "ja", "--format", "json", path]);
+    assert_eq!(jp.status.code(), Some(1), "{}", stderr(&jp));
+    let jp = localized_diagnostic_json(&jp);
+    assert_eq!(jp["code"], "SG-Lex-002");
+    assert_eq!(jp["span"]["line"], 1, "{jp}");
+    let jp_message = jp["message"].as_str().expect("a message");
+    assert!(jp_message.starts_with("line 1: "), "{jp}");
+    assert!(jp_message.contains("波括弧"), "{jp}");
+
+    let en = run(&["check", "--format", "json", path]);
+    let en = localized_diagnostic_json(&en);
+    assert_eq!(en["code"], jp["code"]);
+    assert_eq!(en["path"], jp["path"]);
+    assert_eq!(en["span"], jp["span"]);
+    let en_message = en["message"].as_str().expect("a message");
+    assert!(
+        en_message.starts_with("line 1: a brace block is opened and not closed"),
+        "{en}"
+    );
+
+    let sarif = run(&["check", "--locale", "ja", "--format", "sarif", path]);
+    assert_eq!(sarif.status.code(), Some(1), "{}", stderr(&sarif));
+    let document: serde_json::Value =
+        serde_json::from_str(&stdout(&sarif)).expect("the SARIF output is JSON");
+    let result = &document["runs"][0]["results"][0];
+    assert_eq!(result["ruleId"], "SG-Lex-002");
+    assert!(
+        result["message"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("波括弧"),
+        "{result}"
+    );
+    assert_eq!(
+        result["locations"][0]["physicalLocation"]["region"]["startLine"], 1,
+        "{result}"
+    );
+}
+
+#[test]
+fn evaluate_and_parse_accept_the_locale_flag() {
+    let broken = TempDocument::new("locale-verbs", "{\ntype: note\n");
+    let path = broken.path.to_str().unwrap();
+    for verb in ["parse", "evaluate"] {
+        let output = run(&[verb, "--locale", "ja", path]);
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let errors = stderr(&output);
+        assert!(errors.contains("SG-Lex-002"), "{errors}");
+        assert!(errors.contains("波括弧"), "{errors}");
+        assert!(errors.contains("line 1: "), "{errors}");
+    }
+}
+
+#[test]
+fn lsp_localizes_diagnostics_from_the_initialize_locale_setting() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"initializationOptions": {"locale": "ja"}}
+        }),
+    );
+    let response = lsp_read(&mut reader);
+    assert_eq!(response["id"], 1);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": "file:///tmp/selagraph-lsp-locale.sel", "languageId": "selagraph", "version": 1, "text": "{\ntype: note\n"}}
+        }),
+    );
+    let diagnostics = lsp_read(&mut reader);
+    assert_eq!(diagnostics["method"], "textDocument/publishDiagnostics");
+    let diagnostic = &diagnostics["params"]["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "SG-Lex-002");
+    let message = diagnostic["message"].as_str().expect("a message");
+    assert!(message.starts_with("line 1: "), "{diagnostic}");
+    assert!(message.contains("波括弧"), "{diagnostic}");
+    assert_eq!(
+        diagnostic["range"]["start"]["line"], 0,
+        "the span stays stable: {diagnostic}"
+    );
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    let _ = child.wait();
+}
+
+#[test]
+fn lsp_localizes_diagnostics_in_the_document_locale() {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let _ = lsp_read(&mut reader);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": "file:///tmp/selagraph-lsp-locale-doc.sel",
+                "languageId": "selagraph",
+                "version": 1,
+                "text": "locale: \"ja\"\n\nuse rice\n\n{\ntype: rice.sample\nid: s1\n}\n"
+            }}
+        }),
+    );
+    let diagnostics = lsp_read(&mut reader);
+    assert_eq!(diagnostics["method"], "textDocument/publishDiagnostics");
+    let diagnostic = &diagnostics["params"]["diagnostics"][0];
+    assert_eq!(diagnostic["code"], "SG-Type-002");
+    assert!(
+        diagnostic["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("必須スロット"),
+        "{diagnostic}"
+    );
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    let _ = child.wait();
 }

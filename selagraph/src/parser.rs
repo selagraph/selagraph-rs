@@ -218,7 +218,10 @@ fn collect_use_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
     }
 }
 
-pub(crate) fn document_locale(root: &Node) -> String {
+/// The locale a document selects: the `locale` of its root node, else the
+/// `locale` of its `meta` node, else `en` (Core I, *Locale and localized
+/// values*).
+pub fn document_locale(root: &Node) -> String {
     if let Some(locale) = &root.locale {
         return locale.clone();
     }
