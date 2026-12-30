@@ -22,8 +22,10 @@ use std::sync::RwLock;
 
 use serde_json::{json, Value as Json};
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::canonical;
 use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
-use crate::{canonical, eval, projections};
+use crate::{eval, projections};
 
 /// The classification levels, in ascending order (Extension 7, *Levels and
 /// scoping*).
@@ -1200,6 +1202,7 @@ fn collect_key_kdfs(root: &Node) -> BTreeMap<String, String> {
     kdfs
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn capability_grants(node: &Node) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     for (slot, value) in &node.slots {
@@ -1227,6 +1230,7 @@ fn capability_grants(node: &Node) -> Vec<(String, Vec<String>)> {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn collect_capabilities(
     document: &Document,
     options: &SecurityOptions,
@@ -1245,6 +1249,7 @@ fn collect_capabilities(
     grants
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn holder_capabilities(
     grants: &BTreeMap<String, Vec<String>>,
     holder: Option<&str>,
@@ -1424,6 +1429,7 @@ fn content_payload(content: &[Value]) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap_or_default()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn content_from_payload(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let json: Json = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     match json {
@@ -1478,6 +1484,7 @@ fn value_to_payload(value: &Value) -> Json {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn value_from_payload(json: &Json) -> Result<Value, String> {
     let object = json
         .as_object()
