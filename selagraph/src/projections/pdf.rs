@@ -1079,7 +1079,7 @@ fn read_config(document: &Document) -> (PdfConfig, Vec<Diagnostic>) {
                     let rule = parse_font_rule(fields);
                     if let Some(family) = &rule.family {
                         if resolve_family(family).is_none() {
-                            diagnostics.push(unresolved_font_diagnostic(family));
+                            diagnostics.push(unresolved_font_diagnostic(family, None));
                             continue;
                         }
                     }
