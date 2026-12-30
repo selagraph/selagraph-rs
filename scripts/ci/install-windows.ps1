@@ -43,7 +43,6 @@ if (-not $Env:PREFIX) {
     $Env:PREFIX = (Join-Path $PWD 'target/ci-stack').Replace('\', '/')
 }
 $WORKDIR = (Join-Path $PWD 'target/ci-stack-build').Replace('\', '/')
-New-Item -ItemType Directory -Force -Path $WORKDIR | Out-Null
 $Env:Path = "$Env:PREFIX/lib;$Env:Path"
 
 # Cached-install skip: when the workflow restores a warm target/ci-stack
@@ -59,6 +58,11 @@ $stackCacheHit = (Test-Path (Join-Path $Env:PREFIX "lib/botan-3.lib")) -and `
                  (Test-Path (Join-Path $Env:PREFIX "lib/rnp.lib")) -and $stampOk
 if (-not $stackCacheHit) {
 
+  # Start from a clean staging tree: the Swatinem target cache may have
+  # restored a half-built target/ci-stack-build from an earlier failed run
+  # (its cache-on-failure save), and git clone refuses a non-empty directory.
+  if (Test-Path -LiteralPath $WORKDIR) { Remove-Item -Recurse -Force -LiteralPath $WORKDIR }
+  New-Item -ItemType Directory -Force -Path $WORKDIR | Out-Null
   Set-Location -LiteralPath $WORKDIR
 
   # -------------------- 0. BZip2 (librnp find_package REQUIRED) --------------------
