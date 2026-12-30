@@ -20,6 +20,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.13
+
+### Added
+
+- Source maps for projections ([#100](https://github.com/selagraph/selagraph-rs/pull/100))
+- Localize diagnostics and make projections accessible
+- Precise source spans in diagnostics across the engine, CLI and LSP
+- Import AsciiDoc, Markdown and Pandoc JSON and add selagraph convert
+
+### Fixed
+
+- Carry spans on the interop diagnostics and convert output
+
+### Other
+
 - Release v0.0.11
 
 ### Added
