@@ -1048,7 +1048,7 @@ fn run_convert(args: &[String]) -> ExitCode {
             }
         };
         for diagnostic in &diagnostics {
-            eprintln!("{}", format_diagnostic(path, diagnostic));
+            eprintln!("{}", format_diagnostic(path, Some(&source), diagnostic));
         }
         match selagraph::interop::round_trip(&document, to_surface) {
             Ok(report) => {
@@ -1070,7 +1070,7 @@ fn run_convert(args: &[String]) -> ExitCode {
     match selagraph::interop::convert_with_base(&source, from_surface, to_surface, base) {
         Ok(output) => {
             for diagnostic in &output.diagnostics {
-                eprintln!("{}", format_diagnostic(path, diagnostic));
+                eprintln!("{}", format_diagnostic(path, Some(&source), diagnostic));
             }
             for loss in &output.losses {
                 eprintln!("loss: {}: {}", loss.path, loss.reason);

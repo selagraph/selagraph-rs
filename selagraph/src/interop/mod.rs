@@ -246,6 +246,7 @@ fn unsupported_target(target: &str) -> Vec<Diagnostic> {
         slot: None,
         value: Some(target.to_string()),
         message: format!("the surface `{target}` is an import surface: it has no projection"),
+        span: None,
     }]
 }
 
@@ -279,6 +280,7 @@ pub fn import_to_sel(source: &str, surface: Surface) -> Result<ConvertOutput, Ve
                 slot: None,
                 value: None,
                 message: format!("pandoc-json: {message}"),
+                span: None,
             }]),
         },
     }
