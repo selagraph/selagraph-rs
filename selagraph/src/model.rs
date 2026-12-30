@@ -7,8 +7,9 @@
 //!   attributes, mappings and the rest of the LutaML Model Language — parsed
 //!   by `lutaml-rs` through [`lutaml_rs::lml::LmlRuntime::from_lml`]; and
 //! * the **Selagraph model extension** — the document profile (`profile`
-//!   blocks with their projections, profile classes, functions, surfaces,
-//!   configuration, metadata and shorthands), the `region` blocks with their
+//!   blocks with their projections, profile classes, functions, templates,
+//!   views, assertions, surfaces, configuration, metadata and shorthands), the
+//!   `region` blocks with their
 //!   localized titles, `///` model documentation comments, and the `@since` /
 //!   `@deprecated` annotations — parsed by this module.
 //!
@@ -31,16 +32,18 @@
 //! The extension constructs are all parsed into a typed AST with source
 //! spans ([`ModelFile`], [`ModelExtension`], [`ProfileDecl`],
 //! [`ProfileClassDecl`], [`ContentModelDecl`], [`FunctionDecl`],
-//! [`SurfaceDecl`], [`ConfigDecl`], [`MetaDecl`], [`ShorthandDecl`],
-//! [`RegionDecl`], [`AnnotationDecl`] and [`DocCommentDecl`]).
+//! [`TemplateDecl`], [`ViewDecl`], [`AssertDecl`], [`SurfaceDecl`],
+//! [`ConfigDecl`], [`MetaDecl`], [`ShorthandDecl`], [`RegionDecl`],
+//! [`AnnotationDecl`] and [`DocCommentDecl`]).
 //!
 //! The engine applies the projection declarations (`profile` →
 //! `projection <name> { target: "…" }`, the projection matrix of R4), the
 //! region titles and the class title regions
 //! (`content: { title: region(<name>) }`) today. The role, content model
-//! (`requires`, `allows`), functions, surfaces, configuration, metadata and
-//! shorthand declarations are parsed, validated and retained in the AST (and
-//! carried on [`crate::lml::ModuleSchema`]), but are not yet applied by the
+//! (`requires`, `allows`), functions, templates, views, assertions, surfaces,
+//! configuration, metadata and shorthand declarations are parsed, validated
+//! and retained in the AST (and carried on [`crate::lml::ModuleSchema`]), but
+//! are not yet applied by the
 //! evaluator, validator or projector: this is a documented limitation, not a
 //! silent drop. Unknown members of a `profile` block or profile class block
 //! are `SG-Model-005`; malformed extension declarations are `SG-Model-004`.
@@ -220,6 +223,8 @@ impl Default for ContentModelDecl {
 pub struct ProfileClassDecl {
     /// The class name as declared (`Section.Scope`).
     pub name: String,
+    /// The parent class the declaration names after `<`, where declared.
+    pub parent: Option<String>,
     /// The span of the declaration.
     pub span: Span,
     /// The role of the class, where declared.
@@ -253,6 +258,50 @@ pub struct FunctionDecl {
     pub returns: Option<String>,
     /// The body text between the braces, trimmed.
     pub body: String,
+    /// The span of the declaration.
+    pub span: Span,
+    /// The documentation and annotations preceding the declaration.
+    pub documentation: Documentation,
+}
+
+/// A template declaration of a document profile:
+/// `template <name>(<params>) -> <type> { … }` (Extension 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateDecl {
+    /// The template name (`sample-entry`).
+    pub name: String,
+    /// The typed parameters in declaration order.
+    pub params: Vec<FunctionParam>,
+    /// The result type, where declared after `->`.
+    pub returns: Option<String>,
+    /// The body text between the braces, trimmed.
+    pub body: String,
+    /// The span of the declaration.
+    pub span: Span,
+    /// The documentation and annotations preceding the declaration.
+    pub documentation: Documentation,
+}
+
+/// A view declaration of a document profile:
+/// `view <type> { show: <projection> }` (Extension 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDecl {
+    /// The type value the view binds (`rice.sample`).
+    pub type_value: String,
+    /// The projection the view shows by default.
+    pub show: String,
+    /// The span of the declaration.
+    pub span: Span,
+    /// The documentation and annotations preceding the declaration.
+    pub documentation: Documentation,
+}
+
+/// An assertion declaration of a document profile: `assert: "<expression>"`
+/// (Extension 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssertDecl {
+    /// The expression text, unquoted when written as a string.
+    pub expression: String,
     /// The span of the declaration.
     pub span: Span,
     /// The documentation and annotations preceding the declaration.
@@ -356,6 +405,12 @@ pub struct ProfileDecl {
     pub classes: Vec<ProfileClassDecl>,
     /// The function declarations the profile declares.
     pub functions: Vec<FunctionDecl>,
+    /// The template declarations the profile declares.
+    pub templates: Vec<TemplateDecl>,
+    /// The view declarations the profile declares.
+    pub views: Vec<ViewDecl>,
+    /// The assertion declarations the profile declares.
+    pub assertions: Vec<AssertDecl>,
     /// The surface declarations the profile declares.
     pub surfaces: Vec<SurfaceDecl>,
     /// The configuration options the profile declares.
@@ -376,6 +431,9 @@ impl Default for ProfileDecl {
             projections: Vec::new(),
             classes: Vec::new(),
             functions: Vec::new(),
+            templates: Vec::new(),
+            views: Vec::new(),
+            assertions: Vec::new(),
             surfaces: Vec::new(),
             config: None,
             meta: None,
@@ -1087,6 +1145,15 @@ enum DocFrame {
     Other,
 }
 
+struct ParsedCallable {
+    name: String,
+    params: Vec<FunctionParam>,
+    returns: Option<String>,
+    body: String,
+    span: Span,
+    documentation: Documentation,
+}
+
 struct Parser<'a> {
     source: &'a str,
     tokens: Vec<Token>,
@@ -1451,6 +1518,14 @@ impl<'a> Parser<'a> {
             match token.kind.clone() {
                 TokenKind::Newline => {
                     if last_was_newline && !pending.is_empty() {
+                        if self.kind == ModelFileKind::Selm {
+                            if let Some(span) = pending.first_span() {
+                                self.malformed(
+                                    span,
+                                    "a documentation comment or annotation is not attached to a declaration",
+                                );
+                            }
+                        }
                         pending = DocumentationBuilder::default();
                     }
                     last_was_newline = true;
@@ -1808,6 +1883,27 @@ impl<'a> Parser<'a> {
                     }
                     index = next;
                 }
+                "template" => {
+                    let (member, next) = self.parse_template(index, end, docs);
+                    if let Some(member) = member {
+                        declaration.templates.push(member);
+                    }
+                    index = next;
+                }
+                "view" => {
+                    let (member, next) = self.parse_view(index, end, docs);
+                    if let Some(member) = member {
+                        declaration.views.push(member);
+                    }
+                    index = next;
+                }
+                "assert" => {
+                    let (member, next) = self.parse_assert(index, end, docs);
+                    if let Some(member) = member {
+                        declaration.assertions.push(member);
+                    }
+                    index = next;
+                }
                 "surface" => {
                     let (member, next) = self.parse_surface(index, end, docs);
                     if let Some(member) = member {
@@ -2003,6 +2099,25 @@ impl<'a> Parser<'a> {
         };
         index += 1;
         index = self.skip_newlines(index, end);
+        let mut parent = None;
+        if matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Other('<'))
+        ) {
+            index += 1;
+            index = self.skip_newlines(index, end);
+            let Some(parent_name) = self.word_at(index).map(str::to_string) else {
+                let span = self.span_at(index).unwrap_or(keyword_span);
+                self.malformed(
+                    span,
+                    format!("profile class `{name}` declares no parent after `<`"),
+                );
+                return (None, self.skip_member(index, end));
+            };
+            parent = Some(parent_name);
+            index += 1;
+            index = self.skip_newlines(index, end);
+        }
         if !matches!(
             self.tokens.get(index).map(|token| &token.kind),
             Some(TokenKind::LBrace)
@@ -2069,6 +2184,7 @@ impl<'a> Parser<'a> {
         (
             Some(ProfileClassDecl {
                 name,
+                parent,
                 span: Span::new(
                     keyword_span.start,
                     end_byte,
@@ -2482,11 +2598,49 @@ impl<'a> Parser<'a> {
         end: usize,
         docs: Documentation,
     ) -> (Option<FunctionDecl>, usize) {
+        let (callable, next) = self.parse_callable(start, end, docs, "fn", "function");
+        let declaration = callable.map(|callable| FunctionDecl {
+            name: callable.name,
+            params: callable.params,
+            returns: callable.returns,
+            body: callable.body,
+            span: callable.span,
+            documentation: callable.documentation,
+        });
+        (declaration, next)
+    }
+
+    fn parse_template(
+        &mut self,
+        start: usize,
+        end: usize,
+        docs: Documentation,
+    ) -> (Option<TemplateDecl>, usize) {
+        let (callable, next) = self.parse_callable(start, end, docs, "template", "template");
+        let declaration = callable.map(|callable| TemplateDecl {
+            name: callable.name,
+            params: callable.params,
+            returns: callable.returns,
+            body: callable.body,
+            span: callable.span,
+            documentation: callable.documentation,
+        });
+        (declaration, next)
+    }
+
+    fn parse_callable(
+        &mut self,
+        start: usize,
+        end: usize,
+        docs: Documentation,
+        keyword: &str,
+        noun: &str,
+    ) -> (Option<ParsedCallable>, usize) {
         let keyword_span = self.tokens[start].span;
         let mut index = self.skip_newlines(start + 1, end);
         let Some(name) = self.word_at(index).map(str::to_string) else {
             let span = self.span_at(index).unwrap_or(keyword_span);
-            self.malformed(span, "a `fn` declaration requires a name");
+            self.malformed(span, format!("a `{keyword}` declaration requires a name"));
             return (None, self.skip_member(start, end));
         };
         index += 1;
@@ -2497,7 +2651,7 @@ impl<'a> Parser<'a> {
             let span = self.span_at(index).unwrap_or(keyword_span);
             self.malformed(
                 span,
-                format!("function `{name}` must declare its parameters with `(`"),
+                format!("{noun} `{name}` must declare its parameters with `(`"),
             );
             return (None, self.skip_member(index, end));
         }
@@ -2556,7 +2710,7 @@ impl<'a> Parser<'a> {
                                 self.malformed(
                                     param_token.span,
                                     format!(
-                                        "parameter `{param_name}` of function `{name}` declares no type"
+                                        "parameter `{param_name}` of {noun} `{name}` declares no type"
                                     ),
                                 );
                             } else {
@@ -2567,7 +2721,7 @@ impl<'a> Parser<'a> {
                             self.malformed(
                                 param_token.span,
                                 format!(
-                                    "parameter `{param_name}` of function `{name}` declares no type"
+                                    "parameter `{param_name}` of {noun} `{name}` declares no type"
                                 ),
                             );
                         }
@@ -2585,7 +2739,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     let span = self.tokens[index].span;
-                    self.malformed(span, format!("invalid parameter in function `{name}`"));
+                    self.malformed(span, format!("invalid parameter in {noun} `{name}`"));
                     index += 1;
                 }
             }
@@ -2593,7 +2747,7 @@ impl<'a> Parser<'a> {
         if !closed {
             self.malformed(
                 open_paren_span,
-                format!("function `{name}` has an unterminated parameter list"),
+                format!("{noun} `{name}` has an unterminated parameter list"),
             );
             let next = if index < end {
                 self.skip_member(index, end)
@@ -2609,7 +2763,7 @@ impl<'a> Parser<'a> {
             let span = self.span_at(index).unwrap_or(keyword_span);
             self.malformed(
                 span,
-                format!("function `{name}` must declare its result type with `->`"),
+                format!("{noun} `{name}` must declare its result type with `->`"),
             );
             return (None, self.skip_member(index, end));
         }
@@ -2631,7 +2785,7 @@ impl<'a> Parser<'a> {
                 let span = self.tokens[index].span;
                 self.malformed(
                     span,
-                    format!("unbalanced quote in the result type of function `{name}`"),
+                    format!("unbalanced quote in the result type of {noun} `{name}`"),
                 );
                 return (None, self.skip_member(index, end));
             }
@@ -2641,7 +2795,7 @@ impl<'a> Parser<'a> {
             let span = self.span_at(index).unwrap_or(keyword_span);
             self.malformed(
                 span,
-                format!("function `{name}` declares no result type after `->`"),
+                format!("{noun} `{name}` declares no result type after `->`"),
             );
             return (None, self.skip_member(index, end));
         }
@@ -2657,7 +2811,7 @@ impl<'a> Parser<'a> {
             let span = self.span_at(index).unwrap_or(keyword_span);
             self.malformed(
                 span,
-                format!("function `{name}` must open its body with `{{`"),
+                format!("{noun} `{name}` must open its body with `{{`"),
             );
             return (None, self.skip_member(index, end));
         }
@@ -2680,13 +2834,13 @@ impl<'a> Parser<'a> {
                 let body = self.source[body_start..body_end].trim().to_string();
                 self.malformed(
                     keyword_span,
-                    format!("unterminated body of function `{name}`"),
+                    format!("unterminated body of {noun} `{name}`"),
                 );
                 (body_end, end, body)
             }
         };
         (
-            Some(FunctionDecl {
+            Some(ParsedCallable {
                 name,
                 params,
                 returns: Some(returns),
@@ -2700,6 +2854,255 @@ impl<'a> Parser<'a> {
                 documentation: docs,
             }),
             next,
+        )
+    }
+
+    fn parse_view(
+        &mut self,
+        start: usize,
+        end: usize,
+        docs: Documentation,
+    ) -> (Option<ViewDecl>, usize) {
+        let keyword_span = self.tokens[start].span;
+        let mut index = self.skip_newlines(start + 1, end);
+        let Some(type_value) = self.word_at(index).map(str::to_string) else {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(span, "a `view` declaration requires a type name");
+            return (None, self.skip_member(start, end));
+        };
+        index += 1;
+        index = self.skip_newlines(index, end);
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::LBrace)
+        ) {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(
+                span,
+                format!("`view {type_value}` must open a block with `{{`"),
+            );
+            return (None, self.skip_member(index, end));
+        }
+        let brace_index = index;
+        let (close_index, next, end_byte) = match self.matching_brace(brace_index, end) {
+            Some(close) => (close, close + 1, self.tokens[close].span.end),
+            None => {
+                self.malformed(
+                    keyword_span,
+                    format!("unterminated `view {type_value}` block"),
+                );
+                (end, end, self.block_end_byte(None, end))
+            }
+        };
+        let mut show = None;
+        let mut inner = brace_index + 1;
+        while inner < close_index {
+            self.consume_member_trivia(&mut inner, close_index);
+            if inner >= close_index {
+                break;
+            }
+            let token = self.tokens[inner].clone();
+            match &token.kind {
+                TokenKind::Word(key) if key == "show" => {
+                    let colon_index = self.skip_newlines(inner + 1, close_index);
+                    if !matches!(
+                        self.tokens.get(colon_index).map(|token| &token.kind),
+                        Some(TokenKind::Colon)
+                    ) {
+                        let span = self.span_at(colon_index).unwrap_or(token.span);
+                        self.malformed(
+                            span,
+                            format!(
+                                "invalid member line in `view {type_value}`: expected `show: <projection>`"
+                            ),
+                        );
+                        inner = self.skip_member(inner, close_index);
+                        continue;
+                    }
+                    let value_index = colon_index + 1;
+                    match self.tokens.get(value_index).map(|token| token.kind.clone()) {
+                        Some(TokenKind::Str {
+                            value,
+                            terminated: true,
+                        }) => {
+                            show = Some(value);
+                            inner = value_index + 1;
+                        }
+                        Some(TokenKind::Word(value)) => {
+                            show = Some(value);
+                            inner = value_index + 1;
+                        }
+                        Some(TokenKind::Str {
+                            terminated: false, ..
+                        }) => {
+                            self.malformed(
+                                self.tokens[value_index].span,
+                                format!("unbalanced quote in the `show` of `view {type_value}`"),
+                            );
+                            inner = self.skip_member(inner, close_index);
+                        }
+                        _ => {
+                            let span = self.span_at(value_index).unwrap_or(token.span);
+                            self.malformed(
+                                span,
+                                format!("`view {type_value}` declares no `show` projection"),
+                            );
+                            inner = self.skip_member(inner, close_index);
+                        }
+                    }
+                }
+                TokenKind::Word(key) => {
+                    self.unknown_member(token.span, key, &format!("the `view {type_value}` block"));
+                    inner = self.skip_member(inner, close_index);
+                }
+                _ => {
+                    self.malformed(
+                        token.span,
+                        format!("invalid member line in `view {type_value}`"),
+                    );
+                    inner = self.skip_member(inner, close_index);
+                }
+            }
+        }
+        let Some(show) = show else {
+            self.malformed(
+                keyword_span,
+                format!("`view {type_value}` declares no `show` projection"),
+            );
+            return (None, next);
+        };
+        (
+            Some(ViewDecl {
+                type_value,
+                show,
+                span: Span::new(
+                    keyword_span.start,
+                    end_byte,
+                    keyword_span.line,
+                    keyword_span.column,
+                ),
+                documentation: docs,
+            }),
+            next,
+        )
+    }
+
+    fn parse_assert(
+        &mut self,
+        start: usize,
+        end: usize,
+        docs: Documentation,
+    ) -> (Option<AssertDecl>, usize) {
+        let keyword_span = self.tokens[start].span;
+        let mut index = start + 1;
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Colon)
+        ) {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(
+                span,
+                "invalid member line in `profile`: expected `assert: \"<expression>\"`",
+            );
+            return (None, self.skip_member(start, end));
+        }
+        index += 1;
+        match self.tokens.get(index).map(|token| token.kind.clone()) {
+            Some(TokenKind::Str {
+                value,
+                terminated: true,
+            }) => {
+                let end_byte = self.tokens[index].span.end;
+                let span = Span::new(
+                    keyword_span.start,
+                    end_byte,
+                    keyword_span.line,
+                    keyword_span.column,
+                );
+                return (
+                    Some(AssertDecl {
+                        expression: value,
+                        span,
+                        documentation: docs,
+                    }),
+                    index + 1,
+                );
+            }
+            Some(TokenKind::Str {
+                terminated: false, ..
+            }) => {
+                self.malformed(
+                    self.tokens[index].span,
+                    "unbalanced quote in an `assert` expression",
+                );
+                return (None, self.skip_member(index, end));
+            }
+            Some(TokenKind::Word(value)) => {
+                let end_byte = self.tokens[index].span.end;
+                let span = Span::new(
+                    keyword_span.start,
+                    end_byte,
+                    keyword_span.line,
+                    keyword_span.column,
+                );
+                return (
+                    Some(AssertDecl {
+                        expression: value,
+                        span,
+                        documentation: docs,
+                    }),
+                    index + 1,
+                );
+            }
+            Some(TokenKind::Newline) | Some(TokenKind::Semicolon) | None => {
+                let span = self.span_at(index).unwrap_or(keyword_span);
+                self.malformed(span, "`assert` declares no expression");
+                return (None, self.skip_member(index, end));
+            }
+            _ => {}
+        }
+        let value_start = index;
+        let mut value_end = index;
+        while value_end < end
+            && !matches!(
+                self.tokens[value_end].kind,
+                TokenKind::Newline | TokenKind::Semicolon
+            )
+        {
+            value_end += 1;
+        }
+        if value_end == value_start {
+            let span = self.span_at(value_start).unwrap_or(keyword_span);
+            self.malformed(span, "`assert` declares no expression");
+            return (None, self.skip_member(index, end));
+        }
+        for token in &self.tokens[value_start..value_end] {
+            if matches!(
+                token.kind,
+                TokenKind::Str {
+                    terminated: false,
+                    ..
+                }
+            ) {
+                self.malformed(token.span, "unbalanced quote in an `assert` expression");
+                return (None, self.skip_member(index, end));
+            }
+        }
+        let start_byte = self.tokens[value_start].span.start;
+        let end_byte = self.tokens[value_end - 1].span.end;
+        let value = self.source[start_byte..end_byte].trim().to_string();
+        (
+            Some(AssertDecl {
+                expression: value,
+                span: Span::new(
+                    keyword_span.start,
+                    end_byte,
+                    keyword_span.line,
+                    keyword_span.column,
+                ),
+                documentation: docs,
+            }),
+            value_end,
         )
     }
 
@@ -3592,6 +3995,16 @@ profile rice {
     convert(m * 100, to: "%")
   }
 
+  template entry(s: Sample) -> Sample {
+    mass: s.mass
+  }
+
+  view Sample {
+    show: html
+  }
+
+  assert: "count(modules.loaded) > 0"
+
   surface asciimath {
     parse: ...
     render: ...
@@ -3685,6 +4098,27 @@ profile rice {
         assert_eq!(function.returns.as_deref(), Some("quantity"));
         assert_eq!(function.body, "convert(m * 100, to: \"%\")");
         assert!(function.span.start < function.span.end);
+
+        assert_eq!(profile.templates.len(), 1);
+        let template = &profile.templates[0];
+        assert_eq!(template.name, "entry");
+        assert_eq!(template.params.len(), 1);
+        assert_eq!(template.params[0].name, "s");
+        assert_eq!(template.params[0].type_name.as_deref(), Some("Sample"));
+        assert_eq!(template.returns.as_deref(), Some("Sample"));
+        assert_eq!(template.body, "mass: s.mass");
+        assert!(template.span.start < template.span.end);
+
+        assert_eq!(profile.views.len(), 1);
+        let view = &profile.views[0];
+        assert_eq!(view.type_value, "Sample");
+        assert_eq!(view.show, "html");
+        assert!(view.span.start < view.span.end);
+
+        assert_eq!(profile.assertions.len(), 1);
+        let assertion = &profile.assertions[0];
+        assert_eq!(assertion.expression, "count(modules.loaded) > 0");
+        assert!(assertion.span.start < assertion.span.end);
 
         assert_eq!(profile.surfaces.len(), 1);
         let surface = &profile.surfaces[0];
@@ -3838,6 +4272,10 @@ profile rice {
             "lml \"1.0\"\n\nprofile m {\n  class S {\n    role: \n  }\n}\n",
             "lml \"1.0\"\n\nprofile m {\n  projection p { target: \"html }\n}\n",
             "lml \"1.0\"\n\nprofile m {\n  projection p { }\n}\n",
+            "lml \"1.0\"\n\nprofile m {\n  view S { }\n}\n",
+            "lml \"1.0\"\n\nprofile m {\n  view S { show: \"html }\n}\n",
+            "lml \"1.0\"\n\nprofile m {\n  assert:\n}\n",
+            "lml \"1.0\"\n\nprofile m {\n  template t(x: q) -> { }\n}\n",
         ];
         for source in sources {
             let parsed = ModelFile::parse(source, ModelFileKind::Selm);
@@ -3901,6 +4339,7 @@ profile rice {
             "lml \"1.0\"\n\nprofile m {\n  class S {\n    colour: red\n  }\n}\n",
             "lml \"1.0\"\n\nprofile m {\n  class S {\n    content: {\n      produces: x\n    }\n  }\n}\n",
             "lml \"1.0\"\n\nprofile m {\n  projection p {\n    bogus: x\n  }\n}\n",
+            "lml \"1.0\"\n\nprofile m {\n  view S {\n    bogus: x\n  }\n}\n",
         ];
         for source in sources {
             let parsed = ModelFile::parse(source, ModelFileKind::Selm);
@@ -3973,8 +4412,11 @@ profile iso-standard {
         let source = r#"lml "1.0"
 
 profile rice {
-  class Section.Scope { role: section content: { requires: title allows: [statement, note] title: region(rice.scope.title) } }
+  class Section.Scope < Section { role: section content: { requires: title allows: [statement, note] title: region(rice.scope.title) } }
   fn rice.fn.identity(x: quantity) -> quantity { x }
+  template entry(s: rice.sample) -> rice.sample { s }
+  view rice.sample { show: html }
+  assert: ""
   shorthand strong: **
 }
 "#;
@@ -3983,6 +4425,7 @@ profile rice {
         let profile = &parsed.extension.profiles[0];
         let class = &profile.classes[0];
         assert_eq!(class.name, "Section.Scope");
+        assert_eq!(class.parent.as_deref(), Some("Section"));
         assert_eq!(
             class.role.as_ref().map(|role| role.role.as_str()),
             Some("section")
@@ -4008,21 +4451,29 @@ profile rice {
             parsed.document_profile().class_title_regions["section.scope"],
             "rice.scope.title"
         );
+        assert_eq!(profile.templates[0].body, "s");
+        assert_eq!(profile.views[0].show, "html");
+        assert_eq!(profile.assertions[0].expression, "");
         assert_eq!(profile.shorthands[0].name, "strong");
         assert_eq!(profile.shorthands[0].value, "**");
     }
 
     #[test]
     fn an_orphan_doc_comment_is_sg_model_004() {
-        let source = "lml \"1.0\"\n\nmodels M {\n  /// Floating documentation.\n}\n";
-        let parsed = ModelFile::parse(source, ModelFileKind::Selm);
-        assert!(
-            parsed
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == "SG-Model-004"),
-            "{:?}",
-            parsed.diagnostics
-        );
+        for source in [
+            "lml \"1.0\"\n\nmodels M {\n  /// Floating documentation.\n}\n",
+            "lml \"1.0\"\n\nmodels M {\n  /// Floating documentation.\n\n  class S { attribute a, String }\n}\n",
+            "lml \"1.0\"\n\n@since: \"1.0\"\n\nmodels M {\n  class S { attribute a, String }\n}\n",
+        ] {
+            let parsed = ModelFile::parse(source, ModelFileKind::Selm);
+            assert!(
+                parsed
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "SG-Model-004"),
+                "expected SG-Model-004 for {source:?}, got {:?}",
+                parsed.diagnostics
+            );
+        }
     }
 }

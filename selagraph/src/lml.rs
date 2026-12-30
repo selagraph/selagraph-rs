@@ -49,11 +49,11 @@ use crate::modules::Region;
 
 pub use crate::model::{
     extract_document_profile, extract_documentation, extract_profiles, AnnotationDecl,
-    AnnotationKind, ConfigDecl, ConfigOption, ContentEntry, ContentModelDecl, Deprecation,
-    DocCommentDecl, DocumentProfile, Documentation, EnumDocumentation, FunctionDecl, FunctionParam,
-    MetaDecl, MetaSlot, ModelDocumentation, ModelExtension, ModelFile, ModelFileKind,
-    ProfileClassDecl, ProfileDecl, ProjectionDecl, RegionDecl, RoleDecl, ShorthandDecl,
-    SurfaceDecl, SurfaceMember, TitleRegionDecl,
+    AnnotationKind, AssertDecl, ConfigDecl, ConfigOption, ContentEntry, ContentModelDecl,
+    Deprecation, DocCommentDecl, DocumentProfile, Documentation, EnumDocumentation, FunctionDecl,
+    FunctionParam, MetaDecl, MetaSlot, ModelDocumentation, ModelExtension, ModelFile,
+    ModelFileKind, ProfileClassDecl, ProfileDecl, ProjectionDecl, RegionDecl, RoleDecl,
+    ShorthandDecl, SurfaceDecl, SurfaceMember, TemplateDecl, TitleRegionDecl, ViewDecl,
 };
 
 /// A vocabulary: the model schemas loaded for a document, by module name.
@@ -88,11 +88,11 @@ pub struct ModuleSchema {
     pub original_source: Option<String>,
     /// The profile blocks the model declares, with their projections
     /// (Extension 3, *Declaring a projection* — the projection matrix is
-    /// generated from them, R4), profile classes, functions, surfaces,
-    /// configuration, metadata and shorthands (Extension 1, *The document
-    /// profile*). The engine applies the projections, the region titles and
-    /// the class title regions; the other constructs are parsed and retained
-    /// but not applied yet (see [`crate::model`]).
+    /// generated from them, R4), profile classes, functions, templates, views,
+    /// assertions, surfaces, configuration, metadata and shorthands (Extension
+    /// 1, *The document profile*). The engine applies the projections, the
+    /// region titles and the class title regions; the other constructs are
+    /// parsed and retained but not applied yet (see [`crate::model`]).
     pub profiles: Vec<ProfileDecl>,
     /// The regions the model declares: a localized title a heading or class
     /// delegates to (Extension 1, *Region*), by region name.
@@ -2606,6 +2606,16 @@ profile m {
     convert(mass * 100, to: "%")
   }
 
+  template entry(s: Sample) -> Sample {
+    mass: s.mass
+  }
+
+  view Sample {
+    show: html
+  }
+
+  assert: "count(modules.loaded) > 0"
+
   surface asciimath {
     parse: ...
     render: ...
@@ -2687,6 +2697,18 @@ profile m {
         assert_eq!(function.params[0].type_name.as_deref(), Some("quantity"));
         assert_eq!(function.returns.as_deref(), Some("quantity"));
         assert_eq!(function.body, "convert(mass * 100, to: \"%\")");
+        let template = &profile.templates[0];
+        assert_eq!(template.name, "entry");
+        assert_eq!(template.params[0].name, "s");
+        assert_eq!(template.params[0].type_name.as_deref(), Some("Sample"));
+        assert_eq!(template.returns.as_deref(), Some("Sample"));
+        assert_eq!(template.body, "mass: s.mass");
+        assert_eq!(profile.views[0].type_value, "Sample");
+        assert_eq!(profile.views[0].show, "html");
+        assert_eq!(
+            profile.assertions[0].expression,
+            "count(modules.loaded) > 0"
+        );
         let surface = &profile.surfaces[0];
         assert_eq!(surface.name, "asciimath");
         assert_eq!(surface.members.len(), 2);
