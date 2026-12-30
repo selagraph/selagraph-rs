@@ -1970,12 +1970,12 @@ mod tests {
     fn hover_shows_model_documentation_and_deprecation() {
         let dir = temp_model_dir("documentation");
         std::fs::write(
-            dir.join("models/m.lml"),
+            dir.join("models/m.selm"),
             "lml \"1.0\"\n\nmodels M {\n  /// A sample of rice.\n  class Sample {\n    /// The mass of the sample.\n    attribute mass, String { cardinality 1 }\n    /// A retired slot.\n    @deprecated: \"1.1\", replacement: mass\n    attribute moisture, String\n  }\n\n  /// The obligation.\n  enum Obligation {\n    /// Required.\n    value normative\n    /// Optional.\n    value informative\n  }\n}\n",
         )
         .expect("the model writes");
         let uri = format!("file://{}", dir.join("doc.sel").display());
-        let source = "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n";
+        let source = "use m from \"models/m.selm\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n";
         let mut workspace = Workspace::new();
         workspace.update(&uri, source.to_string(), Some(1));
         let (text, entry) = workspace.cached(&uri).expect("the document is open");

@@ -4712,12 +4712,12 @@ models rice {
         let models = dir.join("models");
         std::fs::create_dir_all(&models).expect("the temp directory is created");
         std::fs::write(
-            models.join("demo.lml"),
+            models.join("demo.selm"),
             "lml \"1.0\"\n\nprofile demo {\n  projection demo-card { target: \"html\" }\n  projection demo-json { target: \"json\" }\n}\n\nmodels Demo {\n  class Sample {\n    attribute mass, String\n  }\n}\n",
         )
         .expect("the model file is written");
         let document = crate::parser::parse_with_base(
-            "use demo from \"models/demo.lml\"\n\n~~ Scope\n\ntype: demo.sample\nmass: 2.5 µg\n",
+            "use demo from \"models/demo.selm\"\n\n~~ Scope\n\ntype: demo.sample\nmass: 2.5 µg\n",
             Some(&dir),
         )
         .expect("the document and its model import parse");

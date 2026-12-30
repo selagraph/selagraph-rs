@@ -300,7 +300,7 @@ pub unsafe extern "C" fn selagraph_test_files(files_json: *const c_char) -> *mut
 
 /// Install a virtual file map for targets without a filesystem (the wasm
 /// build): `files_json` is a JSON object mapping each path relative to the
-/// working root to the text of the file (`{"models/m.lml":"lml \"1.0\"…"}`).
+/// working root to the text of the file (`{"models/m.selm":"lml \"1.0\"…"}`).
 /// The files are what relative model imports, schemas and collection members
 /// resolve to; an empty object clears the map.
 ///
@@ -986,7 +986,7 @@ mod tests {
 
     const MODEL: &str = "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n  projection data { target: \"json\" }\n}\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n    attribute note, String { default: \"none\" }\n  }\n}\n";
     const MODEL_SOURCE: &str =
-        "use m from \"models/m.lml\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n";
+        "use m from \"models/m.selm\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n";
 
     #[test]
     fn the_installed_files_resolve_model_imports_matrix_describe_and_materialize() {
@@ -994,7 +994,7 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let files_json =
-            CString::new(serde_json::json!({ "models/m.lml": MODEL }).to_string()).unwrap();
+            CString::new(serde_json::json!({ "models/m.selm": MODEL }).to_string()).unwrap();
         // SAFETY: both are valid null-terminated strings; the results are freed.
         let installed = take(unsafe { selagraph_install_files(files_json.as_ptr()) });
         assert_eq!(installed, "{\"ok\":true,\"files\":1}");
