@@ -549,12 +549,16 @@ fn tool_matrix(arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> 
     let rows: Vec<Json> = selagraph::projections::matrix(&document)
         .into_iter()
         .map(|row| {
-            json!({
+            let mut entry = json!({
                 "type": row.type_value,
                 "model": row.model,
                 "projection": row.projection,
                 "target": row.target
-            })
+            });
+            if let Some(description) = row.description {
+                entry["description"] = Json::String(description);
+            }
+            entry
         })
         .collect();
     Ok(ToolOutcome {

@@ -144,6 +144,8 @@ fn slot(name: &str, type_name: &str, required: bool) -> SlotSchema {
         default: None,
         values: Vec::new(),
         pattern: None,
+        description: None,
+        deprecation: None,
     }
 }
 
@@ -159,6 +161,8 @@ fn class(name: &str, type_value: &str, slots: &[SlotSchema]) -> ClassSchema {
             .collect(),
         slot_order: slots.iter().map(|slot| slot.name.clone()).collect(),
         field_mappings: Vec::new(),
+        description: None,
+        deprecation: None,
     }
 }
 
@@ -272,6 +276,7 @@ fn rice_module() -> BuiltinModule {
             name: "rice".to_string(),
             namespaces: BTreeMap::new(),
             classes,
+            enums: BTreeMap::new(),
             source: None,
             profiles: Vec::new(),
             regions: BTreeMap::new(),

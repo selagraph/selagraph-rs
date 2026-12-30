@@ -2842,6 +2842,8 @@ pub struct MatrixRow {
     pub projection: String,
     /// The target the projection serves.
     pub target: String,
+    /// The documentation comment (`///`) of the class, where it carries one.
+    pub description: Option<String>,
 }
 
 /// Generate the projection matrix of a document from the projection
@@ -2862,19 +2864,16 @@ pub fn matrix(document: &Document) -> Vec<MatrixRow> {
         if projections.is_empty() {
             continue;
         }
-        let mut class_types: Vec<&str> = module
-            .classes
-            .values()
-            .map(|class| class.type_value.as_str())
-            .collect();
-        class_types.sort_unstable();
-        for type_value in class_types {
+        let mut classes: Vec<&ClassSchema> = module.classes.values().collect();
+        classes.sort_by(|left, right| left.type_value.cmp(&right.type_value));
+        for class in classes {
             for projection in &projections {
                 rows.push(MatrixRow {
-                    type_value: type_value.to_string(),
+                    type_value: class.type_value.clone(),
                     model: module.name.clone(),
                     projection: projection.name.clone(),
                     target: projection.target.clone(),
+                    description: class.description.clone(),
                 });
             }
         }

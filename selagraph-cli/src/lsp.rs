@@ -955,6 +955,19 @@ fn hover(text: &str, entry: &CachedDocument, line: usize, character: usize) -> s
     serde_json::Value::Null
 }
 
+/// The markdown note of a `@deprecated` annotation: the version at which the
+/// declaration is deprecated and the replacement it names, where declared.
+fn deprecation_note(deprecation: &selagraph::lml::Deprecation) -> String {
+    match (&deprecation.version, &deprecation.replacement) {
+        (Some(version), Some(replacement)) => {
+            format!("\n\nDeprecated since version {version} — use `{replacement}`.")
+        }
+        (Some(version), None) => format!("\n\nDeprecated since version {version}."),
+        (None, Some(replacement)) => format!("\n\nDeprecated — use `{replacement}`."),
+        (None, None) => "\n\nDeprecated.".to_string(),
+    }
+}
+
 fn hover_type(type_value: &str, vocabulary: Option<&Vocabulary>) -> serde_json::Value {
     let type_value = type_value.trim();
     match vocabulary.and_then(|vocabulary| vocabulary.class(type_value)) {
@@ -964,6 +977,12 @@ fn hover_type(type_value: &str, vocabulary: Option<&Vocabulary>) -> serde_json::
                 "**`{type_value}`** — class `{}` of model `{module}`",
                 class.name
             );
+            if let Some(description) = &class.description {
+                text.push_str(&format!("\n\n{description}"));
+            }
+            if let Some(deprecation) = &class.deprecation {
+                text.push_str(&deprecation_note(deprecation));
+            }
             if !class.slots.is_empty() {
                 text.push_str("\n\nSlots:");
                 let mut ordered: Vec<&str> = class.slot_order.iter().map(String::as_str).collect();
@@ -976,13 +995,49 @@ fn hover_type(type_value: &str, vocabulary: Option<&Vocabulary>) -> serde_json::
                     if let Some(slot) = class.slots.get(name) {
                         let slot_type = slot.type_name.as_deref().unwrap_or("…");
                         let required = if slot.required { " (required)" } else { "" };
-                        text.push_str(&format!("\n- `{}`: `{slot_type}`{required}", slot.name));
+                        let deprecated = if slot.deprecation.is_some() {
+                            " (deprecated)"
+                        } else {
+                            ""
+                        };
+                        text.push_str(&format!(
+                            "\n- `{}`: `{slot_type}`{required}{deprecated}",
+                            slot.name
+                        ));
                     }
                 }
             }
             hover_markdown(&text)
         }
         None => {
+            if let Some(enumeration) =
+                vocabulary.and_then(|vocabulary| vocabulary.enumeration(type_value))
+            {
+                let module = type_value.split('.').next().unwrap_or("");
+                let mut text = format!(
+                    "**`{type_value}`** — enum `{}` of model `{module}`",
+                    enumeration.name
+                );
+                if let Some(description) = &enumeration.description {
+                    text.push_str(&format!("\n\n{description}"));
+                }
+                if let Some(deprecation) = &enumeration.deprecation {
+                    text.push_str(&deprecation_note(deprecation));
+                }
+                if !enumeration.values.is_empty() {
+                    text.push_str("\n\nValues:");
+                    for value in &enumeration.values {
+                        text.push_str(&format!("\n- `{}`", value.name));
+                        if let Some(description) = &value.description {
+                            text.push_str(&format!(" — {description}"));
+                        }
+                        if value.deprecation.is_some() {
+                            text.push_str(" (deprecated)");
+                        }
+                    }
+                }
+                return hover_markdown(&text);
+            }
             let module = type_value
                 .split_once('.')
                 .map(|(module, _)| module)
@@ -1010,8 +1065,14 @@ fn hover_slot(
         (Some(type_value), Some(class)) => match class.slots.get(key) {
             Some(slot) => {
                 let slot_type = slot.type_name.as_deref().unwrap_or("…");
-                let mut text =
-                    format!("**`{key}`** — slot of `{type_value}`\n\nType: `{slot_type}`");
+                let mut text = format!("**`{key}`** — slot of `{type_value}`");
+                if let Some(description) = &slot.description {
+                    text.push_str(&format!("\n\n{description}"));
+                }
+                if let Some(deprecation) = &slot.deprecation {
+                    text.push_str(&deprecation_note(deprecation));
+                }
+                text.push_str(&format!("\n\nType: `{slot_type}`"));
                 if slot.required {
                     text.push_str(" · required");
                 }
@@ -1774,6 +1835,51 @@ mod tests {
         let (text, entry) = workspace.cached(broken_uri).expect("the document is open");
         assert!(entry.parsed().is_none());
         assert!(format_edit(text, entry).is_none());
+    }
+
+    #[test]
+    fn hover_shows_model_documentation_and_deprecation() {
+        let dir = temp_model_dir("documentation");
+        std::fs::write(
+            dir.join("models/m.lml"),
+            "lml \"1.0\"\n\nmodels M {\n  /// A sample of rice.\n  class Sample {\n    /// The mass of the sample.\n    attribute mass, String { cardinality 1 }\n    /// A retired slot.\n    @deprecated: \"1.1\", replacement: mass\n    attribute moisture, String\n  }\n\n  /// The obligation.\n  enum Obligation {\n    /// Required.\n    value normative\n    /// Optional.\n    value informative\n  }\n}\n",
+        )
+        .expect("the model writes");
+        let uri = format!("file://{}", dir.join("doc.sel").display());
+        let source = "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n";
+        let mut workspace = Workspace::new();
+        workspace.update(&uri, source.to_string(), Some(1));
+        let (text, entry) = workspace.cached(&uri).expect("the document is open");
+        let type_hover = hover(text, entry, 3, 8);
+        assert!(
+            type_hover["contents"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("A sample of rice."),
+            "{type_hover}"
+        );
+        let slot_hover = hover(text, entry, 6, 2);
+        assert!(
+            slot_hover["contents"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("The mass of the sample."),
+            "{slot_hover}"
+        );
+        let deprecated_hover = hover(text, entry, 7, 2);
+        let value = deprecated_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(value.contains("A retired slot."), "{deprecated_hover}");
+        assert!(
+            value.contains("Deprecated since version 1.1 — use `mass`."),
+            "{deprecated_hover}"
+        );
+        let vocabulary = entry.vocabulary().expect("the document parses");
+        let enum_hover = hover_type("m.obligation", Some(vocabulary));
+        let value = enum_hover["contents"]["value"].as_str().unwrap_or("");
+        assert!(value.contains("The obligation."), "{enum_hover}");
+        assert!(value.contains("Required."), "{enum_hover}");
+        assert!(value.contains("Optional."), "{enum_hover}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

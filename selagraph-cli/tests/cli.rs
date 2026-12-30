@@ -965,6 +965,138 @@ fn matrix_prints_the_projection_matrix_of_the_loaded_models() {
 }
 
 #[test]
+fn matrix_rows_carry_the_model_documentation() {
+    let document = TempDocument::new(
+        "matrix-doc",
+        "use m from \"models/m.lml\"\n\n~~ Scope\n\ntype: m.sample\nmass: 2.5 µg\n",
+    );
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    fs::write(
+        document.directory.join("models/m.lml"),
+        "lml \"1.0\"\n\nprofile m {\n  projection card { target: \"html\" }\n}\n\nmodels M {\n  /// A sample of rice.\n  class Sample {\n    /// The mass of the sample.\n    attribute mass, String\n  }\n}\n",
+    )
+    .expect("the model writes");
+    let output = run(&["matrix", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout(&output)).expect("the matrix is JSON");
+    assert_eq!(
+        value,
+        serde_json::json!([
+            {
+                "type": "m.sample",
+                "model": "m",
+                "projection": "card",
+                "target": "html",
+                "description": "A sample of rice."
+            }
+        ])
+    );
+}
+
+#[test]
+fn lsp_hover_shows_model_documentation_comments() {
+    use std::process::Stdio;
+    let document = TempDocument::new(
+        "lsp-hover-doc",
+        "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n",
+    );
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    fs::write(
+        document.directory.join("models/m.lml"),
+        "lml \"1.0\"\n\nmodels M {\n  /// A sample of rice.\n  class Sample {\n    /// The mass of the sample.\n    attribute mass, String { cardinality 1 }\n    /// A retired slot.\n    @deprecated: \"1.1\", replacement: mass\n    attribute moisture, String\n  }\n}\n",
+    )
+    .expect("the model writes");
+    let uri = format!("file://{}", document.path.display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let _ = lsp_read(&mut reader);
+    let source = fs::read_to_string(&document.path).expect("the document reads");
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "selagraph", "version": 1, "text": source}}
+        }),
+    );
+    let opened = lsp_read(&mut reader);
+    assert_eq!(opened["method"], "textDocument/publishDiagnostics");
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 3, "character": 8}}
+        }),
+    );
+    let hovered_type = lsp_read(&mut reader);
+    let text = hovered_type["result"]["contents"]["value"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("A sample of rice."), "{hovered_type}");
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 6, "character": 1}}
+        }),
+    );
+    let hovered_slot = lsp_read(&mut reader);
+    let text = hovered_slot["result"]["contents"]["value"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("The mass of the sample."), "{hovered_slot}");
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}, "position": {"line": 7, "character": 1}}
+        }),
+    );
+    let hovered_deprecated = lsp_read(&mut reader);
+    let text = hovered_deprecated["result"]["contents"]["value"]
+        .as_str()
+        .unwrap_or("");
+    assert!(text.contains("A retired slot."), "{hovered_deprecated}");
+    assert!(
+        text.contains("Deprecated since version 1.1 — use `mass`."),
+        "{hovered_deprecated}"
+    );
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "shutdown", "params": null}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    let _ = child.wait();
+}
+
+#[test]
 fn matrix_of_a_document_without_model_declarations_is_empty() {
     let document = TempDocument::new("matrix-empty", "~~ Scope\n\nBody.\n");
     let output = run(&["matrix", document.path.to_str().unwrap()]);

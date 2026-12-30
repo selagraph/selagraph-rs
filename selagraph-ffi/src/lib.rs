@@ -407,12 +407,16 @@ pub unsafe extern "C" fn selagraph_matrix(source: *const c_char) -> *mut c_char 
             let rows: Vec<serde_json::Value> = selagraph::projections::matrix(&document)
                 .into_iter()
                 .map(|row| {
-                    serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "type": row.type_value,
                         "model": row.model,
                         "projection": row.projection,
                         "target": row.target,
-                    })
+                    });
+                    if let Some(description) = row.description {
+                        entry["description"] = serde_json::Value::String(description);
+                    }
+                    entry
                 })
                 .collect();
             format!(
