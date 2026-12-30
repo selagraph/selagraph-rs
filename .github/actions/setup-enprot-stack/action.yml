@@ -36,12 +36,24 @@ inputs:
 runs:
   using: composite
   steps:
+    # The cache keys follow the C/C++ compiler: ubuntu-22.04 and
+    # ubuntu-latest share runner.os=Linux and runner.arch=X64 but ship
+    # different GCC releases, and a Botan object built with one image's
+    # headers does not link against the other image's libstdc++.
+    - name: Toolchain fingerprint (unix)
+      id: tc
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        cxx_version="$( (c++ --version 2>/dev/null || clang++ --version 2>/dev/null || g++ --version 2>/dev/null) | head -n 1)"
+        echo "fingerprint=$(printf '%s' "$cxx_version" | tr -c 'A-Za-z0-9.' '_')" >> "$GITHUB_OUTPUT"
+
     - name: Cache Botan prefix (unix)
       if: runner.os != 'Windows'
       uses: actions/cache@v4
       with:
         path: target/ci-stack
-        key: botan-static-${{ runner.os }}-${{ runner.arch }}-${{ inputs.musl }}-${{ hashFiles('scripts/ci/botan-modules', 'scripts/ci/install-botan.sh', 'scripts/ci/prepare-botan-src.sh', 'Cargo.lock') }}
+        key: botan-static-${{ runner.os }}-${{ runner.arch }}-${{ steps.tc.outputs.fingerprint }}-${{ inputs.musl }}-${{ hashFiles('scripts/ci/botan-modules', 'scripts/ci/install-botan.sh', 'scripts/ci/prepare-botan-src.sh', 'Cargo.lock') }}
 
     - name: Cache rnp-src build artifacts (unix)
       if: runner.os != 'Windows'
@@ -54,7 +66,7 @@ runs:
           target/release/build/rnp-sys-*/out
           target/llvm-cov-target/debug/build/rnp-sys-*/out
           target/*/release/build/rnp-sys-*/out
-        key: rnp-src-${{ runner.os }}-${{ runner.arch }}-${{ inputs.musl }}-${{ hashFiles('Cargo.lock', 'scripts/ci/botan-modules', 'scripts/ci/prepare-botan-src.sh') }}
+        key: rnp-src-${{ runner.os }}-${{ runner.arch }}-${{ steps.tc.outputs.fingerprint }}-${{ inputs.musl }}-${{ hashFiles('Cargo.lock', 'scripts/ci/botan-modules', 'scripts/ci/prepare-botan-src.sh') }}
 
     - name: Cache MSVC stack (windows)
       if: runner.os == 'Windows'
