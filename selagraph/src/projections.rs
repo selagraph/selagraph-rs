@@ -30,11 +30,13 @@
 //! a model that declares no namespace is bound under its module name.
 //!
 //! `pdf` and `svg` are presentation projections of the graph's text: [`to_pdf`]
-//! lays the graph out on A4 pages with the standard 14 PDF fonts and writes a
-//! deterministic PDF document (correct xref offsets, no timestamps), and
-//! [`to_svg`] writes a deterministic standalone SVG document with the graph's
-//! lines in document order. Both skip raw blocks and render headings,
-//! paragraphs, table rows and code in their presentation form.
+//! lays the graph out on paged sheets (A4 by default, Letter on request) with
+//! the standard 14 PDF fonts, page flow, running heads, page numbers, an
+//! outline of the section titles and a deterministic PDF document (correct
+//! xref offsets, fixed creation date), and [`to_svg`] writes a deterministic
+//! standalone SVG document with the graph's lines in document order. Both
+//! skip raw blocks and render headings, paragraphs, table rows and code in
+//! their presentation form.
 //!
 //! A schema's declared mapping is consulted where the vocabulary carries one:
 //! for `csv`, a class's key-value field mappings select the columns, their
@@ -117,6 +119,22 @@
 //! `output { html { theme: dark, highlight: true } }` directive sets the
 //! baseline; an explicit non-default option overrides it.
 //!
+//! # PDF layout
+//!
+//! The `pdf` projection is a paged projection governed by Extension 3's page
+//! flow and font directives (selagraph/selagraph#71). A document's
+//! `output { pdf { … } }` directive sets `page-size` (`a4` or `letter`),
+//! page-flow rules by type (`break-before { clause: page }`, `orientation {
+//! table: landscape }`, `keep { table: together }`), `font` rules (family,
+//! style, weight, size and role `body`/`headings`/`code`, mapped to the
+//! standard 14 PDF base fonts), and the running heads (`header`, `footer`,
+//! `page-numbers`). A node may also declare `break: page`, `orientation:
+//! landscape`/`portrait` and `keep: with-next`/`together` directly. Every
+//! page carries the document title on its header and `page N of M` on its
+//! footer; section titles become PDF outline (bookmark) objects; figure
+//! captions carry the alternative text. A font family the font model does not
+//! resolve is reported as `SG-IO-004` (R3).
+//!
 //! # Determinism, escaping and lossiness
 //!
 //! Every projection is a pure function of the graph, the target and the
@@ -151,6 +169,7 @@ pub use theme::Theme;
 
 mod highlight;
 mod numbering;
+mod pdf;
 mod theme;
 
 /// Options of the HTML projection (selagraph/selagraph#72).
@@ -1996,13 +2015,42 @@ impl<'a> HtmlRender<'a> {
     }
 }
 
-// --- PDF and SVG -------------------------------------------------------------
+// --- Paged flow blocks (PDF and SVG) -----------------------------------------
 
-/// A semantic block of the graph the page targets lay out: a heading, a
-/// paragraph, a table row or a code block.
-enum FlowBlock {
-    /// A section heading with its level (`depth - 1`).
-    Heading { level: usize, text: String },
+/// The orientation of a page in a paged projection (Extension 3, *Page
+/// flow*).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FlowOrientation {
+    Portrait,
+    Landscape,
+}
+
+/// The page-flow declarations a flow block carries (Extension 3, *Page
+/// flow*).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FlowProps {
+    /// Start a page before the block.
+    pub(crate) break_before: bool,
+    /// Start a page after the block.
+    pub(crate) break_after: bool,
+    /// The page orientation the block is laid out on.
+    pub(crate) orientation: Option<FlowOrientation>,
+    /// Keep the block with the block that follows it.
+    pub(crate) keep_with_next: bool,
+    /// Identifies the blocks of one kept-together group (a table and its
+    /// rows) kept on one page.
+    pub(crate) group: Option<usize>,
+}
+
+/// The kind of a flow block.
+pub(crate) enum FlowKind {
+    /// A section heading with its level (`depth - 1`); `outline` is false for
+    /// synthetic headings such as the table of contents.
+    Heading {
+        level: usize,
+        text: String,
+        outline: bool,
+    },
     /// A wrapped paragraph of text.
     Paragraph(String),
     /// The cells of a table row, joined for display.
@@ -2011,18 +2059,207 @@ enum FlowBlock {
     Code(String),
 }
 
+/// A semantic block of the graph the page targets lay out: a heading, a
+/// paragraph, a table row or a code block, with its page-flow declarations.
+pub(crate) struct FlowBlock {
+    pub(crate) kind: FlowKind,
+    pub(crate) props: FlowProps,
+}
+
 /// Extract the blocks of a node's graph in document order: headings,
 /// paragraphs, table rows and code blocks; raw blocks are skipped. A node the
 /// numbering pass numbered carries its number (`1.2 Title`, `Table 1 — …`),
 /// and a cross-reference resolves to its target's label.
-fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::Numbering) {
+///
+/// Every block carries the page-flow declarations the node and its ancestors
+/// make (Extension 3, *Page flow*): an orientation is inherited down the
+/// graph, a break applies to the node's first or last block, `keep` groups
+/// the node's blocks or keeps its heading with the next block.
+fn flow_blocks(
+    node: &Node,
+    blocks: &mut Vec<FlowBlock>,
+    context: &mut FlowContext<'_>,
+    inherited: Option<FlowOrientation>,
+) {
     let kind = type_segment(&node.type_value);
     if kind == "raw" {
         return;
     }
+    let start = blocks.len();
+    let orientation = node_orientation(node, inherited, context.rules);
+    let is_table = kind == "table"
+        || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table");
+    flow_node_body(node, kind, blocks, context, orientation);
+    apply_node_flow(node, blocks, start, context, is_table);
+}
+
+/// The flow context: the numbering pass and the document's page-flow rules.
+pub(crate) struct FlowContext<'a> {
+    pub(crate) numbering: &'a numbering::Numbering,
+    pub(crate) rules: &'a pdf::FlowRules,
+    next_group: usize,
+}
+
+impl<'a> FlowContext<'a> {
+    pub(crate) fn new(numbering: &'a numbering::Numbering, rules: &'a pdf::FlowRules) -> Self {
+        FlowContext {
+            numbering,
+            rules,
+            next_group: 0,
+        }
+    }
+
+    fn group(&mut self) -> usize {
+        let group = self.next_group;
+        self.next_group += 1;
+        group
+    }
+}
+
+fn push_flow(blocks: &mut Vec<FlowBlock>, kind: FlowKind, orientation: Option<FlowOrientation>) {
+    blocks.push(FlowBlock {
+        kind,
+        props: FlowProps {
+            orientation,
+            ..FlowProps::default()
+        },
+    });
+}
+
+fn flow_slot_text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
+    match node.slots.get(key) {
+        Some(Value::Text(text)) => Some(text.trim()),
+        _ => None,
+    }
+}
+
+fn node_orientation(
+    node: &Node,
+    inherited: Option<FlowOrientation>,
+    rules: &pdf::FlowRules,
+) -> Option<FlowOrientation> {
+    if let Some(text) = flow_slot_text(node, "orientation") {
+        match text.to_ascii_lowercase().as_str() {
+            "landscape" => return Some(FlowOrientation::Landscape),
+            "portrait" => return Some(FlowOrientation::Portrait),
+            _ => {}
+        }
+    }
+    if rules.landscape_matches(node) {
+        return Some(FlowOrientation::Landscape);
+    }
+    if rules.portrait_matches(node) {
+        return Some(FlowOrientation::Portrait);
+    }
+    inherited
+}
+
+fn node_break_before(node: &Node) -> bool {
+    if matches!(node.slots.get("break"), Some(Value::Boolean(true))) {
+        return true;
+    }
+    if let Some(text) = flow_slot_text(node, "break") {
+        if matches!(
+            text.to_ascii_lowercase().as_str(),
+            "page" | "always" | "before" | "page-before" | "column"
+        ) {
+            return true;
+        }
+    }
+    matches!(
+        flow_slot_text(node, "break-before")
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("page" | "always" | "before" | "column")
+    )
+}
+
+fn node_break_after(node: &Node) -> bool {
+    if let Some(text) = flow_slot_text(node, "break") {
+        if matches!(text.to_ascii_lowercase().as_str(), "after" | "page-after") {
+            return true;
+        }
+    }
+    matches!(
+        flow_slot_text(node, "break-after")
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("page" | "always" | "after" | "column")
+    )
+}
+
+fn node_keep(node: &Node) -> Option<String> {
+    match flow_slot_text(node, "keep") {
+        Some(text) => Some(text.to_ascii_lowercase()),
+        None => match node.slots.get("keep") {
+            Some(Value::Boolean(false)) => Some("none".to_string()),
+            Some(Value::Boolean(true)) => Some("together".to_string()),
+            _ => None,
+        },
+    }
+}
+
+/// Apply a node's page-flow declarations to the blocks it emitted.
+fn apply_node_flow(
+    node: &Node,
+    blocks: &mut [FlowBlock],
+    start: usize,
+    context: &mut FlowContext<'_>,
+    default_together: bool,
+) {
+    let end = blocks.len();
+    if start == end {
+        return;
+    }
+    let rules = context.rules;
+    let keep = node_keep(node);
+    let keep_none = matches!(keep.as_deref(), Some("none" | "split" | "auto" | "off"));
+    if node_break_before(node) || rules.break_before_matches(node) {
+        blocks[start].props.break_before = true;
+    }
+    if node_break_after(node) || rules.break_after_matches(node) {
+        blocks[end - 1].props.break_after = true;
+    }
+    let first_is_heading = matches!(blocks[start].kind, FlowKind::Heading { .. });
+    let keep_with_next = matches!(keep.as_deref(), Some("with-next" | "keep-with-next"))
+        || rules.keep_with_next_matches(node);
+    if keep_with_next {
+        if first_is_heading {
+            blocks[start].props.keep_with_next = true;
+        } else {
+            blocks[end - 1].props.keep_with_next = true;
+        }
+    }
+    if first_is_heading && !keep_none {
+        blocks[start].props.keep_with_next = true;
+    }
+    if keep_none {
+        blocks[start].props.keep_with_next = false;
+    }
+    let keep_together = matches!(
+        keep.as_deref(),
+        Some("together" | "keep-together" | "avoid")
+    ) || rules.keep_together_matches(node)
+        || (default_together && !keep_none);
+    if keep_together {
+        let group = context.group();
+        for block in &mut blocks[start..end] {
+            block.props.group = Some(group);
+        }
+    }
+}
+
+fn flow_node_body(
+    node: &Node,
+    kind: &str,
+    blocks: &mut Vec<FlowBlock>,
+    context: &mut FlowContext<'_>,
+    orientation: Option<FlowOrientation>,
+) {
+    let numbering = context.numbering;
     if let Some(xref) = numbering::xref_parts(node) {
         let label = numbering.reference_label(xref.target, xref.slot, xref.locality, xref.style);
-        blocks.push(FlowBlock::Paragraph(label));
+        push_flow(blocks, FlowKind::Paragraph(label), orientation);
         return;
     }
     if node.slots.contains_key("depth") {
@@ -2031,12 +2268,17 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
             _ => "",
         };
         if !title.is_empty() || numbering.number(node).is_some() {
-            blocks.push(FlowBlock::Heading {
-                level: section_heading_level(node),
-                text: numbering.heading_text(node, title),
-            });
+            push_flow(
+                blocks,
+                FlowKind::Heading {
+                    level: section_heading_level(node),
+                    text: numbering.heading_text(node, title),
+                    outline: true,
+                },
+                orientation,
+            );
         }
-        flow_value_blocks(&node.content, blocks, numbering);
+        flow_value_blocks(&node.content, blocks, context, orientation);
         return;
     }
     if kind == "table"
@@ -2048,13 +2290,15 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
         };
         match numbering.entry(node) {
             Some(entry) if entry.number.is_some() => {
-                blocks.push(FlowBlock::Paragraph(
-                    entry.caption("Table", title.as_deref()),
-                ));
+                push_flow(
+                    blocks,
+                    FlowKind::Paragraph(entry.caption("Table", title.as_deref())),
+                    orientation,
+                );
             }
             _ => {
                 if let Some(title) = title {
-                    blocks.push(FlowBlock::Paragraph(title));
+                    push_flow(blocks, FlowKind::Paragraph(title), orientation);
                 }
             }
         }
@@ -2063,14 +2307,14 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
                 Value::Text(text) => {
                     let cells = table_cells(text);
                     if !cells.is_empty() {
-                        blocks.push(FlowBlock::TableRow(cells));
+                        push_flow(blocks, FlowKind::TableRow(cells), orientation);
                     }
                 }
-                Value::Node(child) => flow_blocks(child, blocks, numbering),
+                Value::Node(child) => flow_blocks(child, blocks, context, orientation),
                 other => {
                     let text = value_inline(other);
                     if !text.trim().is_empty() {
-                        blocks.push(FlowBlock::Paragraph(text));
+                        push_flow(blocks, FlowKind::Paragraph(text), orientation);
                     }
                 }
             }
@@ -2088,8 +2332,25 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
                     Some(Value::Text(alt)) if !alt.trim().is_empty() => Some(alt.trim()),
                     _ => None,
                 };
-                blocks.push(FlowBlock::Paragraph(entry.caption("Figure", title.or(alt))));
-                flow_value_blocks(&node.content, blocks, numbering);
+                let caption = match (title, alt) {
+                    (Some(title), Some(alt)) if !title.eq_ignore_ascii_case(alt) => {
+                        format!("{title} ({alt})")
+                    }
+                    (Some(title), _) => title.to_string(),
+                    (None, Some(alt)) => alt.to_string(),
+                    (None, None) => String::new(),
+                };
+                let caption = if caption.is_empty() {
+                    None
+                } else {
+                    Some(caption.as_str())
+                };
+                push_flow(
+                    blocks,
+                    FlowKind::Paragraph(entry.caption("Figure", caption)),
+                    orientation,
+                );
+                flow_value_blocks(&node.content, blocks, context, orientation);
                 return;
             }
         }
@@ -2111,7 +2372,7 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
             } else {
                 format!("Formula {number}: {text}")
             };
-            blocks.push(FlowBlock::Paragraph(label));
+            push_flow(blocks, FlowKind::Paragraph(label), orientation);
             return;
         }
     }
@@ -2126,23 +2387,27 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
             .collect::<Vec<_>>()
             .join("\n");
         if !text.is_empty() {
-            blocks.push(FlowBlock::Code(text));
+            push_flow(blocks, FlowKind::Code(text), orientation);
         }
         return;
     }
     if kind == "list" {
         for value in &node.content {
             match value {
-                Value::Node(child) => flow_blocks(child, blocks, numbering),
+                Value::Node(child) => flow_blocks(child, blocks, context, orientation),
                 Value::Text(text) => {
                     if !text.trim().is_empty() {
-                        blocks.push(FlowBlock::Paragraph(format!("- {}", text.trim())));
+                        push_flow(
+                            blocks,
+                            FlowKind::Paragraph(format!("- {}", text.trim())),
+                            orientation,
+                        );
                     }
                 }
                 other => {
                     let text = value_inline(other);
                     if !text.trim().is_empty() {
-                        blocks.push(FlowBlock::Paragraph(text));
+                        push_flow(blocks, FlowKind::Paragraph(text), orientation);
                     }
                 }
             }
@@ -2152,50 +2417,56 @@ fn flow_blocks(node: &Node, blocks: &mut Vec<FlowBlock>, numbering: &numbering::
     if is_admonition_kind(kind) {
         if let Some(Value::Text(title)) = node.slots.get("title") {
             if !title.trim().is_empty() {
-                blocks.push(FlowBlock::Paragraph(title.trim().to_string()));
+                push_flow(
+                    blocks,
+                    FlowKind::Paragraph(title.trim().to_string()),
+                    orientation,
+                );
             }
         }
-        flow_value_blocks(&node.content, blocks, numbering);
+        flow_value_blocks(&node.content, blocks, context, orientation);
         return;
     }
-    flow_value_blocks(&node.content, blocks, numbering);
+    flow_value_blocks(&node.content, blocks, context, orientation);
 }
 
 fn flow_value_blocks(
     content: &[Value],
     blocks: &mut Vec<FlowBlock>,
-    numbering: &numbering::Numbering,
+    context: &mut FlowContext<'_>,
+    orientation: Option<FlowOrientation>,
 ) {
+    let numbering = context.numbering;
     for value in content {
         match value {
-            Value::Node(child) => flow_blocks(child, blocks, numbering),
+            Value::Node(child) => flow_blocks(child, blocks, context, orientation),
             Value::Text(text) => {
                 let text = numbering::resolve_inline_text(text, numbering);
                 if !text.trim().is_empty() {
-                    blocks.push(FlowBlock::Paragraph(text));
+                    push_flow(blocks, FlowKind::Paragraph(text), orientation);
                 }
             }
             Value::List(items) => {
                 if items.iter().all(|item| matches!(item, Value::Node(_))) {
-                    flow_value_blocks(items, blocks, numbering);
+                    flow_value_blocks(items, blocks, context, orientation);
                 } else {
                     let text = value_inline(value);
                     if !text.trim().is_empty() {
-                        blocks.push(FlowBlock::Paragraph(text));
+                        push_flow(blocks, FlowKind::Paragraph(text), orientation);
                     }
                 }
             }
             Value::Reference(reference) => {
                 let label = numbering.reference_label(reference, None, None, None);
                 if !label.trim().is_empty() {
-                    blocks.push(FlowBlock::Paragraph(label));
+                    push_flow(blocks, FlowKind::Paragraph(label), orientation);
                 }
             }
             Value::Nil => {}
             other => {
                 let text = value_inline(other);
                 if !text.trim().is_empty() {
-                    blocks.push(FlowBlock::Paragraph(text));
+                    push_flow(blocks, FlowKind::Paragraph(text), orientation);
                 }
             }
         }
@@ -2208,16 +2479,21 @@ fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>
     if numbering.toc().is_empty() {
         return;
     }
-    blocks.push(FlowBlock::Heading {
-        level: 1,
-        text: "Table of contents".to_string(),
-    });
+    push_flow(
+        blocks,
+        FlowKind::Heading {
+            level: 1,
+            text: "Table of contents".to_string(),
+            outline: false,
+        },
+        None,
+    );
     for entry in numbering.toc() {
-        blocks.push(FlowBlock::Paragraph(format!(
-            "{}{}",
-            "  ".repeat(entry.level),
-            entry.label
-        )));
+        push_flow(
+            blocks,
+            FlowKind::Paragraph(format!("{}{}", "  ".repeat(entry.level), entry.label)),
+            None,
+        );
     }
 }
 
@@ -2285,310 +2561,49 @@ fn wrap_flow_text(text: &str, max_chars: usize) -> Vec<String> {
 
 // --- PDF --------------------------------------------------------------------
 
-const PDF_PAGE_WIDTH: f64 = 595.0;
-const PDF_PAGE_HEIGHT: f64 = 842.0;
-const PDF_MARGIN: f64 = 50.0;
-const PDF_CONTENT_WIDTH: f64 = PDF_PAGE_WIDTH - 2.0 * PDF_MARGIN;
-const PDF_BODY_SIZE: f64 = 11.0;
-const PDF_LINE_FACTOR: f64 = 1.35;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PdfFont {
-    Regular,
-    Bold,
-    Mono,
-}
-
-impl PdfFont {
-    fn resource(self) -> &'static str {
-        match self {
-            PdfFont::Regular => "F1",
-            PdfFont::Bold => "F2",
-            PdfFont::Mono => "F3",
-        }
-    }
-
-    fn base_font(self) -> &'static str {
-        match self {
-            PdfFont::Regular => "Helvetica",
-            PdfFont::Bold => "Helvetica-Bold",
-            PdfFont::Mono => "Courier",
-        }
-    }
-
-    fn char_width(self) -> f64 {
-        match self {
-            PdfFont::Mono => 0.6,
-            PdfFont::Regular | PdfFont::Bold => 0.5,
-        }
-    }
-}
-
-struct PdfLine {
-    font: PdfFont,
-    size: f64,
-    text: String,
-    space_before: f64,
-}
-
-struct PdfDraw {
-    font: PdfFont,
-    size: f64,
-    y: f64,
-    text: String,
-}
-
-fn pdf_heading_size(level: usize) -> f64 {
-    match level {
-        1 => 20.0,
-        2 => 17.0,
-        3 => 15.0,
-        4 => 13.0,
-        5 => 12.0,
-        _ => 11.5,
-    }
-}
-
-fn pdf_max_chars(size: f64, factor: f64) -> usize {
-    ((PDF_CONTENT_WIDTH / (size * factor)).floor() as usize).max(1)
-}
-
-fn pdf_lines(blocks: &[FlowBlock]) -> Vec<PdfLine> {
-    let mut lines = Vec::new();
-    for block in blocks {
-        match block {
-            FlowBlock::Heading { level, text } => {
-                let size = pdf_heading_size(*level);
-                let max = pdf_max_chars(size, PdfFont::Bold.char_width());
-                let space_before = if lines.is_empty() { 0.0 } else { size * 0.5 };
-                for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
-                    lines.push(PdfLine {
-                        font: PdfFont::Bold,
-                        size,
-                        text: line_text,
-                        space_before: if index == 0 { space_before } else { 0.0 },
-                    });
-                }
-            }
-            FlowBlock::Paragraph(text) => {
-                let max = pdf_max_chars(PDF_BODY_SIZE, PdfFont::Regular.char_width());
-                let space_before = if lines.is_empty() { 0.0 } else { 4.0 };
-                for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
-                    lines.push(PdfLine {
-                        font: PdfFont::Regular,
-                        size: PDF_BODY_SIZE,
-                        text: line_text,
-                        space_before: if index == 0 { space_before } else { 0.0 },
-                    });
-                }
-            }
-            FlowBlock::TableRow(cells) => {
-                let text = cells.join(" | ");
-                let max = pdf_max_chars(PDF_BODY_SIZE, PdfFont::Regular.char_width());
-                let space_before = if lines.is_empty() { 0.0 } else { 2.0 };
-                for (index, line_text) in wrap_flow_text(&text, max).into_iter().enumerate() {
-                    lines.push(PdfLine {
-                        font: PdfFont::Regular,
-                        size: PDF_BODY_SIZE,
-                        text: line_text,
-                        space_before: if index == 0 { space_before } else { 0.0 },
-                    });
-                }
-            }
-            FlowBlock::Code(text) => {
-                let size = 9.0;
-                let max = pdf_max_chars(size, PdfFont::Mono.char_width());
-                let space_before = if lines.is_empty() { 0.0 } else { 4.0 };
-                let mut first = true;
-                for source_line in text.split('\n') {
-                    let source_line = source_line.trim_end_matches('\r');
-                    let wrapped = if source_line.is_empty() {
-                        vec![String::new()]
-                    } else {
-                        wrap_flow_text(source_line, max)
-                    };
-                    for line_text in wrapped {
-                        lines.push(PdfLine {
-                            font: PdfFont::Mono,
-                            size,
-                            text: line_text,
-                            space_before: if first { space_before } else { 0.0 },
-                        });
-                        first = false;
-                    }
-                }
-            }
-        }
-    }
-    lines
-}
-
-fn pdf_paginate(lines: &[PdfLine]) -> Vec<Vec<PdfDraw>> {
-    let top = PDF_PAGE_HEIGHT - PDF_MARGIN;
-    let bottom = PDF_MARGIN;
-    let mut pages: Vec<Vec<PdfDraw>> = Vec::new();
-    let mut current: Vec<PdfDraw> = Vec::new();
-    let mut cursor = top;
-    let mut fresh = true;
-    for line in lines {
-        let height = line.size * PDF_LINE_FACTOR;
-        if !fresh {
-            let gap = line.space_before;
-            if cursor - gap - height < bottom {
-                pages.push(std::mem::take(&mut current));
-                cursor = top;
-                fresh = true;
-            }
-        }
-        let gap = if fresh { 0.0 } else { line.space_before };
-        let baseline = cursor - gap - line.size;
-        current.push(PdfDraw {
-            font: line.font,
-            size: line.size,
-            y: baseline,
-            text: line.text.clone(),
-        });
-        cursor = baseline - (height - line.size);
-        fresh = false;
-    }
-    if !current.is_empty() || pages.is_empty() {
-        pages.push(current);
-    }
-    pages
-}
-
-/// The content stream of one page: one text object per line.
-fn pdf_content_stream(draws: &[PdfDraw]) -> String {
-    let mut out = String::new();
-    for draw in draws {
-        out.push_str("BT\n");
-        out.push_str(&format!(
-            "/{} {} Tf\n",
-            draw.font.resource(),
-            pdf_number(draw.size)
-        ));
-        out.push_str(&format!(
-            "1 0 0 1 {} {} Tm\n",
-            pdf_number(PDF_MARGIN),
-            pdf_number(draw.y)
-        ));
-        out.push_str(&format!("({}) Tj\n", pdf_text(&draw.text)));
-        out.push_str("ET\n");
-    }
-    out
-}
-
-fn pdf_number(value: f64) -> String {
-    if value.fract() == 0.0 {
-        format!("{}", value as i64)
-    } else {
-        format!("{value:.2}")
-    }
-}
-
-/// Escape a text run for a PDF literal string: `\`, `(` and `)` are escaped,
-/// printable ASCII is written as-is, code points 0x80–0xFF are octal escapes
-/// for the standard fonts' WinAnsi/Latin-1 encoding, and any other character
-/// is substituted with `?`.
-fn pdf_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            '\t' | '\n' | '\r' => out.push(' '),
-            ' '..='~' => out.push(character),
-            '\u{80}'..='\u{FF}' => out.push_str(&format!("\\{:03o}", character as u32)),
-            _ => out.push('?'),
-        }
-    }
-    out
+/// Report the unresolved font families of the document's output directives
+/// as `SG-IO-004` (Extension 3, *Fonts*; R3).
+pub(crate) fn validate_fonts(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    pdf::validate_fonts(document, diagnostics);
 }
 
 /// Project a document's graph to a deterministic PDF document.
 ///
-/// The graph is laid out on A4 pages (595 × 842 pt) with the standard 14 PDF
-/// fonts: Helvetica for body text, Helvetica-Bold for headings (sized by the
-/// heading level, the section depth less one) and Courier for code. Paragraphs
-/// wrap to the page width, table rows are their cells joined by ` | `, and
-/// raw blocks are skipped. A line that would overflow the page starts a new
-/// page. Where the document numbers its sections, figures, tables and
-/// formulas, their numbers prefix headings and captions and cross-references
-/// resolve to their labels; where the document's `output` directive sets
-/// `toc: true`, a table of contents listing the numbered titles starts the
-/// document. The output has no timestamps: the same graph produces
+/// The graph is laid out on A4 pages (595 x 842 pt, or Letter 612 x 792 pt
+/// when the document's `output { pdf { page-size: letter } }` directive asks
+/// for it) with the standard 14 PDF fonts: Helvetica for body text,
+/// Helvetica-Bold for headings (sized by the heading level, the section depth
+/// less one) and Courier for code. Paragraphs wrap to the page width, table
+/// rows are their cells joined by ` | `, and raw blocks are skipped.
+///
+/// The `output { pdf { … } }` directive and the page-flow slots of the nodes
+/// drive the laid-out pages (Extension 3, *Page flow*, *Fonts*): `break` /
+/// `break-before` / `break-after` start pages, `orientation:
+/// landscape`/`portrait` orients a node's pages, `keep: with-next` /
+/// `together` keeps headings with the following block and tables together,
+/// `font` rules choose the family, style, weight, size and role of the body,
+/// headings and code, and `header` / `footer` / `page-numbers` configure the
+/// running heads. Every page carries the document title on its header and
+/// `page N of M` on its footer. Section headings are written as PDF outline
+/// (bookmark) objects nested by level and pointing at the heading's page and
+/// position; figure captions carry the figure's alternative text. An
+/// unresolved font is reported as `SG-IO-004` and the rule falls back to the
+/// default face.
+///
+/// Where the document numbers its sections, figures, tables and formulas,
+/// their numbers prefix headings and captions and cross-references resolve to
+/// their labels; where the document's `output` directive sets `toc: true`, a
+/// table of contents listing the numbered titles starts the document. The
+/// output has no timestamps and no generated identifiers — the creation date
+/// is fixed at `D:19700101000000Z` — so the same graph produces
 /// byte-identical bytes.
 ///
-/// The file is `%PDF-1.4`: the catalog, the page tree, the three font objects,
-/// one page and one content stream per page, a cross-reference table with the
-/// exact byte offset of every object, the trailer and `%%EOF`.
+/// The file is `%PDF-1.4`: the catalog, the page tree, the three font
+/// resources, one page and one content stream per page, the info object, the
+/// outline objects, a cross-reference table with the exact byte offset of
+/// every object, the trailer and `%%EOF`.
 pub fn to_pdf(document: &Document) -> Vec<u8> {
-    let presentation = numbering::presentation(document, "pdf");
-    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
-    let mut blocks = Vec::new();
-    if presentation.toc {
-        toc_flow_blocks(&numbering, &mut blocks);
-    }
-    flow_blocks(&document.root, &mut blocks, &numbering);
-    let lines = pdf_lines(&blocks);
-    let pages = pdf_paginate(&lines);
-    let page_count = pages.len();
-    let mut objects: Vec<Vec<u8>> = Vec::new();
-    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
-    let kids = (0..page_count)
-        .map(|index| format!("{} 0 R", 6 + 2 * index))
-        .collect::<Vec<_>>()
-        .join(" ");
-    objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
-    for font in [PdfFont::Regular, PdfFont::Bold, PdfFont::Mono] {
-        objects.push(
-            format!(
-                "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
-                font.base_font()
-            )
-            .into_bytes(),
-        );
-    }
-    for draws in &pages {
-        let content_id = objects.len() + 2;
-        objects.push(
-            format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {content_id} 0 R >>",
-                PDF_PAGE_WIDTH as i64, PDF_PAGE_HEIGHT as i64
-            )
-            .into_bytes(),
-        );
-        let stream = pdf_content_stream(draws);
-        let bytes = stream.as_bytes();
-        let mut body = Vec::new();
-        body.extend_from_slice(format!("<< /Length {} >>\nstream\n", bytes.len()).as_bytes());
-        body.extend_from_slice(bytes);
-        body.extend_from_slice(b"\nendstream");
-        objects.push(body);
-    }
-    let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n");
-    let mut offsets = Vec::with_capacity(objects.len() + 1);
-    offsets.push(0usize);
-    for (index, body) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
-        out.extend_from_slice(body);
-        out.extend_from_slice(b"\nendobj\n");
-    }
-    let xref_offset = out.len();
-    let size = objects.len() + 1;
-    out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
-    out.extend_from_slice(b"0000000000 65535 f \n");
-    for offset in offsets.iter().skip(1) {
-        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(
-        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF")
-            .as_bytes(),
-    );
-    out
+    pdf::to_pdf(document)
 }
 
 // --- SVG --------------------------------------------------------------------
@@ -2607,12 +2622,12 @@ enum SvgKind {
 fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
     let mut lines = Vec::new();
     for block in blocks {
-        match block {
-            FlowBlock::Heading { level, text } => lines.push(SvgLine {
+        match &block.kind {
+            FlowKind::Heading { level, text, .. } => lines.push(SvgLine {
                 text: text.clone(),
                 kind: SvgKind::Heading(*level),
             }),
-            FlowBlock::Paragraph(text) => {
+            FlowKind::Paragraph(text) => {
                 for line in wrap_flow_text(text, 96) {
                     lines.push(SvgLine {
                         text: line,
@@ -2620,7 +2635,7 @@ fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
                     });
                 }
             }
-            FlowBlock::TableRow(cells) => {
+            FlowKind::TableRow(cells) => {
                 let text = cells.join(" | ");
                 for line in wrap_flow_text(&text, 96) {
                     lines.push(SvgLine {
@@ -2629,7 +2644,7 @@ fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
                     });
                 }
             }
-            FlowBlock::Code(text) => {
+            FlowKind::Code(text) => {
                 for source_line in text.split('\n') {
                     let source_line = source_line.trim_end_matches('\r');
                     let wrapped = if source_line.is_empty() {
@@ -2672,7 +2687,9 @@ pub fn to_svg(document: &Document) -> String {
     if presentation.toc {
         toc_flow_blocks(&numbering, &mut blocks);
     }
-    flow_blocks(&document.root, &mut blocks, &numbering);
+    let rules = pdf::FlowRules::default();
+    let mut context = FlowContext::new(&numbering, &rules);
+    flow_blocks(&document.root, &mut blocks, &mut context, None);
     let lines = svg_lines(&blocks);
     let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
     let mut out = format!(
