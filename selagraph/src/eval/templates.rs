@@ -339,6 +339,19 @@ fn call_template_inner(
         return Err(context.depth_exceeded("template", &template.name));
     }
     context.tick()?;
+    let bindings = bind_template_arguments(template, arguments, values, context, block)?;
+    evaluate_template_body(template, bindings, context)
+}
+
+/// Bind the call's arguments to the template's parameters and check them:
+/// the arity, the parameter types and the body slots.
+fn bind_template_arguments(
+    template: &Template,
+    arguments: &[Argument],
+    values: &[Value],
+    context: &Context<'_>,
+    block: Option<&str>,
+) -> Result<BTreeMap<String, Value>, Diagnostic> {
     let mut bindings = bind_parameters(template, arguments, values, context)?;
     if let Some(block) = block {
         match template
@@ -362,6 +375,7 @@ fn call_template_inner(
                         "the template `{}` declares no block parameter",
                         template.name
                     ),
+                    span: template.declaration.span,
                 })
             }
         }
@@ -372,6 +386,16 @@ fn call_template_inner(
         }
     }
     check_body_slots(template, context)?;
+    Ok(bindings)
+}
+
+/// Evaluate a template body in the scope of its bound parameters and build
+/// the result node (or list of nodes).
+fn evaluate_template_body(
+    template: &Template,
+    bindings: BTreeMap<String, Value>,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
     let mut inner = context.clone();
     for (name, value) in bindings {
         inner.bindings.insert(name, value);
@@ -384,7 +408,13 @@ fn call_template_inner(
     }
     let mut errors = Vec::new();
     let content = template.declaration.content.clone();
-    result.content = evaluate_content(&result.type_value, content, &inner, &mut errors);
+    result.content = evaluate_content(
+        &result.type_value,
+        content,
+        &template.declaration.content_spans,
+        &inner,
+        &mut errors,
+    );
     if let Some(diagnostic) = errors.into_iter().next() {
         return Err(diagnostic);
     }
@@ -439,6 +469,7 @@ fn bind_parameters(
                 parameters.len(),
                 values.len()
             ),
+            span: template.declaration.span,
         });
     }
     let mut bindings = BTreeMap::new();
@@ -459,6 +490,7 @@ fn bind_parameters(
                             "the template `{}` has no parameter `{name}`",
                             template.name
                         ),
+                        span: template.declaration.span,
                     });
                 }
                 bindings.insert(name.clone(), value.clone());
@@ -481,6 +513,7 @@ fn bind_parameters(
                             parameters.len(),
                             values.len()
                         ),
+                        span: template.declaration.span,
                     });
                 }
                 bindings.insert(parameters[positional].name.clone(), value.clone());
@@ -506,6 +539,12 @@ fn bind_parameters(
                     "the template `{}` is missing the parameter `{}`",
                     template.name, parameter.name
                 ),
+                span: template
+                    .declaration
+                    .slot_spans
+                    .get(&parameter.name)
+                    .copied()
+                    .or(template.declaration.span),
             });
         }
     }
@@ -558,6 +597,7 @@ fn type_error(
             "the parameter `{}` of the template `{}` requires `{required}`, got {found}",
             parameter.name, template.name
         ),
+        span: template.declaration.span,
     }
 }
 
@@ -648,6 +688,12 @@ fn check_body_slots(template: &Template, context: &Context<'_>) -> Result<(), Di
                     "the template `{}` fills `{key}`, which is not a slot of `{}`",
                     template.name, template.result_type
                 ),
+                span: template
+                    .declaration
+                    .slot_spans
+                    .get(&key)
+                    .copied()
+                    .or(template.declaration.span),
             });
         }
     }

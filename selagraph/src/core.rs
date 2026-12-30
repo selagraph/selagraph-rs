@@ -68,6 +68,86 @@ fn render_number(number: f64) -> String {
     }
 }
 
+/// A source span: the byte offsets of a construct in the document source and
+/// the one-based line and column of its start (the column counts Unicode
+/// scalar values, as the parser's diagnostics do).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    /// The byte offset of the first byte of the span.
+    pub start: usize,
+    /// The byte offset one past the last byte of the span.
+    pub end: usize,
+    /// The one-based line of the start of the span.
+    pub line: usize,
+    /// The one-based column of the start of the span, in characters.
+    pub column: usize,
+}
+
+impl Span {
+    /// A span of the byte range `start..end` at `line` and `column`.
+    pub fn new(start: usize, end: usize, line: usize, column: usize) -> Self {
+        Span {
+            start,
+            end: end.max(start),
+            line: line.max(1),
+            column: column.max(1),
+        }
+    }
+
+    /// The span of the byte range `start..end` of `source`, with its one-based
+    /// line and character column computed from the text.
+    pub fn from_offsets(source: &str, start: usize, end: usize) -> Self {
+        let start = floor_boundary(source, start.min(source.len()));
+        let end = floor_boundary(source, end.max(start).min(source.len()));
+        let before = &source[..start];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        Span::new(start, end, line, column)
+    }
+
+    /// The span of the substring of `text` that starts `char_offset`
+    /// characters into it and is `char_length` characters long, where `self`
+    /// is `text`'s span. Returns `None` where the offsets are outside `text`.
+    pub fn subspan(self, text: &str, char_offset: usize, char_length: usize) -> Option<Span> {
+        let byte_start = text
+            .char_indices()
+            .nth(char_offset)
+            .map(|(index, _)| index)
+            .or_else(|| (char_offset == text.chars().count()).then_some(text.len()))?;
+        let byte_end = if char_length == 0 {
+            byte_start
+        } else {
+            text.char_indices()
+                .nth(char_offset + char_length)
+                .map(|(index, _)| index)
+                .unwrap_or(text.len())
+        };
+        let prefix = &text[..byte_start];
+        let newlines = prefix.matches('\n').count();
+        let (line, column) = if newlines == 0 {
+            (self.line, self.column + prefix.chars().count())
+        } else {
+            (
+                self.line + newlines,
+                prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1,
+            )
+        };
+        Some(Span::new(
+            self.start + byte_start,
+            self.start + byte_end,
+            line,
+            column,
+        ))
+    }
+}
+
+fn floor_boundary(source: &str, mut index: usize) -> usize {
+    while index > 0 && !source.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 /// A value of a slot (Extension 6, *Types and values*).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -100,7 +180,12 @@ pub enum Value {
 
 /// A node of the graph: a typed model instance carrying its slots and its
 /// content.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// The source metadata — the span of the construct, the span of its `type:`
+/// value, the span of each slot value and the span of each content value —
+/// records where the node was written. It is not part of the graph: node
+/// equality ignores it.
+#[derive(Debug, Clone)]
 pub struct Node {
     /// The type value of the node.
     pub type_value: TypeValue,
@@ -112,6 +197,24 @@ pub struct Node {
     pub slots: BTreeMap<String, Value>,
     /// The content of the node, in graph order.
     pub content: Vec<Value>,
+    /// The source span of the node's construct, where it came from source.
+    pub span: Option<Span>,
+    /// The source span of the node's `type:` value, where it declares one.
+    pub type_span: Option<Span>,
+    /// The source span of each slot value, by slot name.
+    pub slot_spans: BTreeMap<String, Span>,
+    /// The source span of each content value, in content order.
+    pub content_spans: Vec<Option<Span>>,
+}
+
+impl PartialEq for Node {
+    fn eq(&self, other: &Self) -> bool {
+        self.type_value == other.type_value
+            && self.id == other.id
+            && self.locale == other.locale
+            && self.slots == other.slots
+            && self.content == other.content
+    }
 }
 
 impl Node {
@@ -123,7 +226,32 @@ impl Node {
             locale: None,
             slots: BTreeMap::new(),
             content: Vec::new(),
+            span: None,
+            type_span: None,
+            slot_spans: BTreeMap::new(),
+            content_spans: Vec::new(),
         }
+    }
+
+    /// The span of the node's construct, falling back to the `type:` value
+    /// where the construct carries none.
+    pub fn type_span_or_span(&self) -> Option<Span> {
+        self.type_span.or(self.span)
+    }
+
+    /// The span of a slot's value, falling back to the node's span.
+    pub fn slot_span(&self, slot: &str) -> Option<Span> {
+        self.slot_spans.get(slot).copied().or(self.span)
+    }
+
+    /// The span of the `index`th content value, falling back to the node's
+    /// span.
+    pub fn content_span(&self, index: usize) -> Option<Span> {
+        self.content_spans
+            .get(index)
+            .copied()
+            .flatten()
+            .or(self.span)
     }
 }
 
@@ -192,7 +320,8 @@ pub struct Document {
 }
 
 /// A diagnostic: a stable code, the path of the node, the slot and the value
-/// it names, and a message (R3, *Diagnostics catalogue*).
+/// it names, a message (R3, *Diagnostics catalogue*) and, where the source is
+/// known, the span of the offending text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diagnostic {
     /// The stable code of the diagnostic.
@@ -205,6 +334,38 @@ pub struct Diagnostic {
     pub value: Option<String>,
     /// The message.
     pub message: String,
+    /// The source span the diagnostic points at, where it carries one.
+    pub span: Option<Span>,
+}
+
+impl Diagnostic {
+    /// A diagnostic of `code` and `message` with no path, slot, value or
+    /// span.
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Diagnostic {
+            code: code.into(),
+            path: String::new(),
+            slot: None,
+            value: None,
+            message: message.into(),
+            span: None,
+        }
+    }
+
+    /// The same diagnostic carrying `span` where it carries none.
+    pub fn with_span(mut self, span: Option<Span>) -> Self {
+        if self.span.is_none() {
+            self.span = span;
+        }
+        self
+    }
+
+    /// Set the span of the diagnostic where it carries none.
+    pub fn set_span(&mut self, span: Option<Span>) {
+        if self.span.is_none() {
+            self.span = span;
+        }
+    }
 }
 
 /// Compare two graphs by graph equality and name every difference (Core II,

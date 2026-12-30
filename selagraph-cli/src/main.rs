@@ -20,6 +20,8 @@
 //! and `--format sarif` (a SARIF 2.1.0 document), watches with `--watch`, and
 //! `fmt` prints a unified diff with `--diff`.
 
+#![allow(clippy::result_large_err)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
@@ -35,7 +37,7 @@ mod mcp;
 mod output;
 mod repl;
 
-use selagraph::core::{Diagnostic, Document};
+use selagraph::core::{Diagnostic, Document, Span};
 
 /// The verbs of the toolchain.
 pub(crate) const VERBS: &[&str] = &[
@@ -116,6 +118,7 @@ fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
             slot: None,
             value: None,
             message: error.to_string(),
+            span: None,
         }]),
         Ok(source) => match selagraph::parser::parse_with_base(&source, path.parent()) {
             Ok(document) => Ok((source, document)),
@@ -124,18 +127,76 @@ fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
     }
 }
 
-fn format_diagnostic(file: &Path, diagnostic: &Diagnostic) -> String {
-    format!(
-        "{}: {}: {}",
+/// Format one diagnostic: the location header, the source line and a caret
+/// underline over the span of the offending text. A diagnostic without a
+/// span, or a source that cannot be read, renders the bare header.
+fn format_diagnostic(file: &Path, source: Option<&str>, diagnostic: &Diagnostic) -> String {
+    let (Some(source), Some(span)) = (source, diagnostic.span) else {
+        return format!(
+            "{}: {}: {}",
+            file.display(),
+            diagnostic.code,
+            diagnostic.message
+        );
+    };
+    let header = format!(
+        "{}:{}:{}: {}: {}",
         file.display(),
+        span.line,
+        span.column,
         diagnostic.code,
         diagnostic.message
-    )
+    );
+    let Some((line_start, line_end)) = line_bounds(source, span.line) else {
+        return header;
+    };
+    let line_text = &source[line_start..line_end];
+    let (start_char, length) = underline_range(source, line_start, line_end, span);
+    let prefix: String = line_text
+        .chars()
+        .take(start_char)
+        .map(|character| if character == '\t' { '\t' } else { ' ' })
+        .collect();
+    let carets = "^".repeat(length.max(1));
+    let number = span.line.to_string();
+    let gutter = " ".repeat(number.len());
+    format!("{header}\n{gutter} |\n{number} | {line_text}\n{gutter} | {prefix}{carets}")
+}
+
+/// The byte range of the zero-based line `line - 1` of `source`, without its
+/// line ending.
+fn line_bounds(source: &str, line: usize) -> Option<(usize, usize)> {
+    let mut start = 0usize;
+    for (index, chunk) in source.split_inclusive('\n').enumerate() {
+        let end = start + chunk.trim_end_matches(['\n', '\r']).len();
+        if index + 1 == line {
+            return Some((start, end));
+        }
+        start += chunk.len();
+    }
+    if line == source.lines().count() + 1 && start == source.len() {
+        return Some((start, start));
+    }
+    None
+}
+
+/// The character column of the span start and the character width of the
+/// span on its line, clamped to the line.
+fn underline_range(source: &str, line_start: usize, line_end: usize, span: Span) -> (usize, usize) {
+    if span.start >= line_start && span.end <= line_end + 1 {
+        let start = span.start.min(line_end).max(line_start);
+        let end = span.end.min(line_end).max(start);
+        let start_char = source[line_start..start].chars().count();
+        let end_char = source[line_start..end].chars().count();
+        return (start_char, end_char.saturating_sub(start_char).max(1));
+    }
+    (span.column.saturating_sub(1), 1)
 }
 
 fn print_errors(file: &Path, diagnostics: &[Diagnostic]) {
+    let source = fs::read_to_string(file).ok();
     for diagnostic in diagnostics {
-        eprintln!("{}", format_diagnostic(file, diagnostic));
+        eprintln!("{}", format_diagnostic(file, source.as_deref(), diagnostic));
     }
 }
 
@@ -231,10 +292,11 @@ fn check_once(paths: &[PathBuf], format: CheckFormat) -> bool {
             continue;
         }
         failed = true;
+        let source = fs::read_to_string(path).ok();
         match format {
             CheckFormat::Text => {
                 for diagnostic in &diagnostics {
-                    println!("{}", format_diagnostic(path, diagnostic));
+                    println!("{}", format_diagnostic(path, source.as_deref(), diagnostic));
                 }
             }
             CheckFormat::Json => {
@@ -248,7 +310,7 @@ fn check_once(paths: &[PathBuf], format: CheckFormat) -> bool {
             }
             CheckFormat::Sarif => {
                 for diagnostic in &diagnostics {
-                    sarif_results.push(sarif_result(path, diagnostic));
+                    sarif_results.push(sarif_result(path, source.as_deref(), diagnostic));
                 }
             }
         }
@@ -281,23 +343,31 @@ fn diagnostics_for(path: &Path) -> Vec<Diagnostic> {
 /// One diagnostic as a SARIF 2.1.0 result: the code is the rule, the message
 /// the text, the file the artifact and the line and column of the message its
 /// region.
-fn sarif_result(path: &Path, diagnostic: &Diagnostic) -> serde_json::Value {
+fn sarif_result(path: &Path, source: Option<&str>, diagnostic: &Diagnostic) -> serde_json::Value {
     let mut physical = serde_json::Map::new();
     physical.insert(
         "artifactLocation".to_string(),
         serde_json::json!({"uri": path.display().to_string()}),
     );
-    if let Some(span) = output::diagnostic_span(&diagnostic.message) {
-        let mut region = serde_json::Map::new();
+    let mut region = serde_json::Map::new();
+    if let Some(span) = diagnostic.span {
+        region.insert("startLine".to_string(), serde_json::json!(span.line));
+        region.insert("startColumn".to_string(), serde_json::json!(span.column));
+        if let Some(source) = source {
+            let (end_line, end_column) = offset_line_column(source, span.end);
+            region.insert("endLine".to_string(), serde_json::json!(end_line));
+            region.insert("endColumn".to_string(), serde_json::json!(end_column));
+        }
+    } else if let Some(span) = output::diagnostic_span(&diagnostic.message) {
         if let Some(line) = span.get("line") {
             region.insert("startLine".to_string(), line.clone());
         }
         if let Some(column) = span.get("column") {
             region.insert("startColumn".to_string(), column.clone());
         }
-        if !region.is_empty() {
-            physical.insert("region".to_string(), serde_json::Value::Object(region));
-        }
+    }
+    if !region.is_empty() {
+        physical.insert("region".to_string(), serde_json::Value::Object(region));
     }
     serde_json::json!({
         "ruleId": diagnostic.code,
@@ -305,6 +375,18 @@ fn sarif_result(path: &Path, diagnostic: &Diagnostic) -> serde_json::Value {
         "message": {"text": diagnostic.message},
         "locations": [{"physicalLocation": serde_json::Value::Object(physical)}]
     })
+}
+
+/// The one-based line and character column of a byte offset of `source`.
+fn offset_line_column(source: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(source.len());
+    while offset > 0 && !source.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &source[..offset];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+    (line, column)
 }
 
 fn sarif_document(results: &[serde_json::Value]) -> String {

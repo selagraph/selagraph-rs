@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{Diagnostic, Document, Node, Span, Value};
 use crate::parser::ParseOptions;
 use xml::Element;
 
@@ -80,53 +80,104 @@ fn read_data_block(
     if trimmed.is_empty() {
         return;
     }
+    let raw_span = data_content_span(node).or(node.span);
     match format {
         "json" => match serde_json::from_str::<Json>(trimmed) {
             Ok(data) => {
                 apply_json(node, &data);
                 node.content.clear();
-                validate_schema(node, SchemaData::Json(&data), options, diagnostics);
+                validate_schema(
+                    node,
+                    SchemaData::Json(&data),
+                    options,
+                    diagnostics,
+                    trimmed,
+                    raw_span,
+                );
             }
-            Err(error) => diagnostics.push(data_diagnostic(format!(
-                "the JSON data block does not read: {error}"
-            ))),
+            Err(error) => diagnostics.push(data_diagnostic(
+                format!("the JSON data block does not read: {error}"),
+                raw_span,
+            )),
         },
         "yaml" => match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed) {
             Ok(yaml) => match serde_json::to_value(&yaml) {
                 Ok(data) => {
                     apply_json(node, &data);
                     node.content.clear();
-                    validate_schema(node, SchemaData::Json(&data), options, diagnostics);
+                    validate_schema(
+                        node,
+                        SchemaData::Json(&data),
+                        options,
+                        diagnostics,
+                        trimmed,
+                        raw_span,
+                    );
                 }
-                Err(error) => diagnostics.push(data_diagnostic(format!(
-                    "the YAML data block does not convert: {error}"
-                ))),
+                Err(error) => diagnostics.push(data_diagnostic(
+                    format!("the YAML data block does not convert: {error}"),
+                    raw_span,
+                )),
             },
-            Err(error) => diagnostics.push(data_diagnostic(format!(
-                "the YAML data block does not read: {error}"
-            ))),
+            Err(error) => diagnostics.push(data_diagnostic(
+                format!("the YAML data block does not read: {error}"),
+                raw_span,
+            )),
         },
         "xml" => match xml::parse(trimmed) {
             Ok(element) => {
                 apply_xml(node, &element);
                 node.content.clear();
-                validate_schema(node, SchemaData::Xml(&element), options, diagnostics);
+                validate_schema(
+                    node,
+                    SchemaData::Xml(&element),
+                    options,
+                    diagnostics,
+                    trimmed,
+                    raw_span,
+                );
             }
-            Err(error) => diagnostics.push(data_diagnostic(format!(
-                "the XML data block does not read: {error}"
-            ))),
+            Err(error) => diagnostics.push(data_diagnostic(
+                format!("the XML data block does not read: {error}"),
+                raw_span,
+            )),
         },
         _ => {}
     }
 }
 
-fn data_diagnostic(message: String) -> Diagnostic {
+/// The span of the raw text content of a data block: from its first to its
+/// last text content value.
+fn data_content_span(node: &Node) -> Option<Span> {
+    let mut first = None;
+    let mut last = None;
+    for (index, value) in node.content.iter().enumerate() {
+        if matches!(value, Value::Text(_)) {
+            if let Some(span) = node.content_spans.get(index).copied().flatten() {
+                first.get_or_insert(span);
+                last = Some(span);
+            }
+        }
+    }
+    match (first, last) {
+        (Some(first), Some(last)) => Some(Span::new(
+            first.start,
+            last.end.max(first.end),
+            first.line,
+            first.column,
+        )),
+        _ => None,
+    }
+}
+
+fn data_diagnostic(message: String, span: Option<Span>) -> Diagnostic {
     Diagnostic {
         code: "SG-Lex-001".to_string(),
         path: String::new(),
         slot: None,
         value: None,
         message,
+        span,
     }
 }
 
@@ -206,6 +257,8 @@ fn validate_schema(
     data: SchemaData<'_>,
     options: &ParseOptions<'_>,
     diagnostics: &mut Vec<Diagnostic>,
+    raw_text: &str,
+    raw_span: Option<Span>,
 ) {
     let Some(Value::Text(schema)) = node.slots.get("schema") else {
         return;
@@ -214,6 +267,7 @@ fn validate_schema(
     if schema.is_empty() {
         return;
     }
+    let schema_span = node.slot_span("schema");
     if !is_declared_schema(schema, options.schemas) {
         diagnostics.push(Diagnostic {
             code: "SG-Schema-003".to_string(),
@@ -223,6 +277,7 @@ fn validate_schema(
             message: format!(
                 "the data block names the schema `{schema}`, which the document does not declare"
             ),
+            span: schema_span,
         });
         return;
     }
@@ -235,6 +290,7 @@ fn validate_schema(
             message: format!(
                 "the schema `{schema}` cannot be imported: no base directory is given"
             ),
+            span: schema_span,
         });
         return;
     };
@@ -254,6 +310,7 @@ fn validate_schema(
                     "the schema `{schema}` cannot be imported: {}: {error}",
                     path.display()
                 ),
+                span: schema_span,
             });
             return;
         }
@@ -276,12 +333,16 @@ fn validate_schema(
     match violations {
         Ok(violations) => {
             for violation in violations {
+                let span = locate_violation(raw_text, raw_span, violation.value.as_deref())
+                    .or(raw_span)
+                    .or(node.span);
                 diagnostics.push(Diagnostic {
                     code: "SG-Schema-001".to_string(),
                     path: String::new(),
                     slot: violation.slot,
                     value: violation.value,
                     message: violation.message,
+                    span,
                 });
             }
         }
@@ -291,8 +352,20 @@ fn validate_schema(
             slot: Some("schema".to_string()),
             value: Some(schema.to_string()),
             message,
+            span: schema_span,
         }),
     }
+}
+
+/// The span of a violating value within the raw text of a data block: the
+/// first occurrence of the value, or of the slot name where the value is not
+/// stated.
+fn locate_violation(raw: &str, span: Option<Span>, value: Option<&str>) -> Option<Span> {
+    let span = span?;
+    let needle = value.filter(|value| !value.is_empty())?;
+    let byte = raw.find(needle)?;
+    let char_offset = raw[..byte].chars().count();
+    span.subspan(raw, char_offset, needle.chars().count())
 }
 
 fn is_declared_schema(schema: &str, declared: &[String]) -> bool {
@@ -325,6 +398,42 @@ mod tests {
         assert!(is_declared_schema("schemas/sample.schema.json", &declared));
         assert!(!is_declared_schema("schemas/other.schema.json", &declared));
         assert!(!is_declared_schema("schemas/sample.schema.json", &[]));
+    }
+
+    #[test]
+    fn a_schema_violation_carries_the_span_of_the_offending_value() {
+        let dir = std::env::temp_dir().join(format!(
+            "selagraph-data-span-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("the temp directory creates");
+        std::fs::write(
+            dir.join("sample.schema.json"),
+            r#"{"type":"object","properties":{"mass":{"type":"string"}}}"#,
+        )
+        .expect("the schema writes");
+        let source = "{\ntype: demo.sample\nformat: json\nschema: \"sample.schema.json\"\n\n{ \"mass\": 15 }\n}\n";
+        let schemas = vec!["sample.schema.json".to_string()];
+        let options = crate::parser::ParseOptions {
+            base: Some(&dir),
+            modules: &[],
+            schemas: &schemas,
+        };
+        let output =
+            crate::parser::parse_recovering(source, &options).expect("the document recovers");
+        let diagnostic = output
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Schema-001")
+            .unwrap_or_else(|| panic!("expected SG-Schema-001, got {:?}", output.diagnostics));
+        let span = diagnostic.span.expect("the violation carries a span");
+        assert_eq!(&source[span.start..span.end], "15", "{diagnostic:?}");
+        assert_eq!((span.line, span.column), (6, 11));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

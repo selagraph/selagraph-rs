@@ -308,6 +308,7 @@ fn resolve_views(
                 message: format!(
                     "the view of `{type_value}` names `{show}`, which resolves to no template and no projection target"
                 ),
+                span: None,
             }),
         }
     }
@@ -324,6 +325,7 @@ fn resolve_views(
                 message: format!(
                     "the output directive names `{show}` for `{type_value}`, which resolves to no template and no projection target"
                 ),
+                span: None,
             }),
         }
     }
@@ -581,6 +583,7 @@ pub(crate) fn unknown_target_diagnostic(document: &Document, target: &str) -> Di
             "the target `{target}` resolves to no projection of `{}`",
             document.root.type_value
         ),
+        span: None,
     }
 }
 

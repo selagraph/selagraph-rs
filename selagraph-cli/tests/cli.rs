@@ -1835,6 +1835,11 @@ fn check_watch_rechecks_when_a_document_changes() {
     let mut line = String::new();
     reader.read_line(&mut line).expect("the first check prints");
     assert!(line.contains("SG-Lex-002"), "{line}");
+    // Drain the source line and caret underline of the first diagnostic.
+    for _ in 0..3 {
+        let mut rest = String::new();
+        reader.read_line(&mut rest).expect("the snippet prints");
+    }
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(
         &path,
@@ -2157,4 +2162,190 @@ puts 1
     assert!(text.contains("<<scope>>"), "{text}");
     assert!(text.contains("[source,ruby]"), "{text}");
     assert!(text.contains("puts 1"), "{text}");
+}
+
+// --- precise source spans ---------------------------------------------------
+
+const SPAN_MODEL: &str = r#"lml "1.0"
+
+models M {
+  class Sample {
+    attribute mass, String { cardinality 1 }
+    attribute kind, String { values { general, special } }
+  }
+}
+"#;
+
+fn write_span_model(document: &TempDocument) {
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    fs::write(document.directory.join("models/m.lml"), SPAN_MODEL).expect("the model writes");
+}
+
+fn check_diagnostics_json(path: &std::path::Path) -> Vec<serde_json::Value> {
+    let output = run(&["check", "--format", "json", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    stdout(&output)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).expect("the diagnostic line is JSON"))
+        .collect()
+}
+
+#[test]
+fn check_prints_source_snippets_and_structured_spans() {
+    let syntax = TempDocument::new("span-syntax", "{\ntype: note\n");
+    let text = stdout(&run(&["check", syntax.path.to_str().unwrap()]));
+    assert!(text.contains("span-syntax.sel:1:1: SG-Lex-002"), "{text}");
+    assert!(text.contains("1 | {"), "{text}");
+    assert!(text.lines().any(|line| line.contains("| ^")), "{text}");
+    let diagnostics = check_diagnostics_json(&syntax.path);
+    assert_eq!(diagnostics[0]["code"], "SG-Lex-002");
+    assert_eq!(
+        diagnostics[0]["span"],
+        serde_json::json!({"start": 0, "end": 1, "line": 1, "column": 1}),
+        "{diagnostics:?}"
+    );
+
+    let missing = TempDocument::new(
+        "span-missing",
+        "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n",
+    );
+    write_span_model(&missing);
+    let diagnostics = check_diagnostics_json(&missing.path);
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "SG-Type-002")
+        .unwrap_or_else(|| panic!("expected SG-Type-002, got {diagnostics:?}"));
+    let span = &diagnostic["span"];
+    assert_eq!(span["line"], 4, "{diagnostic}");
+    assert_eq!(span["column"], 7, "{diagnostic}");
+    let start = span["start"].as_u64().unwrap() as usize;
+    let end = span["end"].as_u64().unwrap() as usize;
+    let source = fs::read_to_string(&missing.path).unwrap();
+    assert_eq!(&source[start..end], "m.sample");
+    let text = stdout(&run(&["check", missing.path.to_str().unwrap()]));
+    assert!(text.contains("4 | type: m.sample"), "{text}");
+    assert!(text.contains("^^^^^^^^"), "{text}");
+
+    let constraint = TempDocument::new(
+        "span-constraint",
+        "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\nkind: other\n",
+    );
+    write_span_model(&constraint);
+    let diagnostics = check_diagnostics_json(&constraint.path);
+    let diagnostic = diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic["code"] == "SG-Type-004")
+        .unwrap_or_else(|| panic!("expected SG-Type-004, got {diagnostics:?}"));
+    let span = &diagnostic["span"];
+    let start = span["start"].as_u64().unwrap() as usize;
+    let end = span["end"].as_u64().unwrap() as usize;
+    let source = fs::read_to_string(&constraint.path).unwrap();
+    assert_eq!(&source[start..end], "other", "{diagnostic}");
+    assert_eq!(span["line"], 6, "{diagnostic}");
+
+    let static_check = TempDocument::new(
+        "span-static",
+        "~~ Scope\ntype: iso-standard.section.scope\n\nValue: = 1 + \"a\"\n",
+    );
+    let diagnostics = check_diagnostics_json(&static_check.path);
+    assert_eq!(diagnostics[0]["code"], "SG-Type-001");
+    let span = &diagnostics[0]["span"];
+    let start = span["start"].as_u64().unwrap() as usize;
+    let end = span["end"].as_u64().unwrap() as usize;
+    let source = fs::read_to_string(&static_check.path).unwrap();
+    assert_eq!(&source[start..end], "1 + \"a\"", "{diagnostics:?}");
+    assert_eq!(span["line"], 4, "{diagnostics:?}");
+    assert_eq!(span["column"], 10, "{diagnostics:?}");
+    let text = stdout(&run(&["check", static_check.path.to_str().unwrap()]));
+    assert!(text.contains("4 | Value: = 1 + \"a\""), "{text}");
+    assert!(text.lines().any(|line| line.contains("^^^^^^^")), "{text}");
+}
+
+#[test]
+fn lsp_publishes_exact_ranges_for_the_diagnostic_kinds() {
+    use std::process::Stdio;
+    let document = TempDocument::new("lsp-spans", "x\n");
+    write_span_model(&document);
+    let uri = format!("file://{}", document.path.display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let _ = lsp_read(&mut reader);
+
+    for (offset, (source, code, start, end)) in [
+        (
+            "{\ntype: note\n",
+            "SG-Lex-002",
+            serde_json::json!({"line": 0, "character": 0}),
+            serde_json::json!({"line": 0, "character": 1}),
+        ),
+        (
+            "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n",
+            "SG-Type-002",
+            serde_json::json!({"line": 3, "character": 6}),
+            serde_json::json!({"line": 3, "character": 14}),
+        ),
+        (
+            "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\nkind: other\n",
+            "SG-Type-004",
+            serde_json::json!({"line": 5, "character": 6}),
+            serde_json::json!({"line": 5, "character": 11}),
+        ),
+        (
+            "~~ Scope\ntype: iso-standard.section.scope\n\nValue: = 1 + \"a\"\n",
+            "SG-Type-001",
+            serde_json::json!({"line": 3, "character": 9}),
+            serde_json::json!({"line": 3, "character": 16}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = offset as i64 + 1;
+        lsp_send(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": {"textDocument": {"uri": uri, "languageId": "selagraph", "version": version, "text": source}}
+            }),
+        );
+        let published = lsp_read(&mut reader);
+        assert_eq!(published["method"], "textDocument/publishDiagnostics");
+        let diagnostics = published["params"]["diagnostics"]
+            .as_array()
+            .expect("diagnostics are an array");
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic["code"] == code)
+            .unwrap_or_else(|| panic!("expected {code} for {source:?}, got {published}"));
+        assert_eq!(diagnostic["range"]["start"], start, "{code}: {diagnostic}");
+        assert_eq!(diagnostic["range"]["end"], end, "{code}: {diagnostic}");
+    }
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown", "params": null}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the server exits");
+    assert_eq!(status.code(), Some(0));
 }

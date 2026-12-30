@@ -41,7 +41,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use selagraph::core::{Diagnostic, Document, Node, Value};
+use selagraph::core::{Diagnostic, Document, Node, Span, Value};
 use selagraph::lml::Vocabulary;
 use selagraph::parser::{ParseOptions, ParseOutput};
 
@@ -423,15 +423,44 @@ impl CachedDocument {
     }
 }
 
-/// The LSP diagnostics entry of one engine diagnostic.
+/// The LSP diagnostics entry of one engine diagnostic: its exact source
+/// span, or the whole document where the diagnostic carries no span.
 fn diagnostic_json(text: &str, diagnostic: &Diagnostic) -> serde_json::Value {
+    let range = match diagnostic.span {
+        Some(span) => span_to_range(text, span),
+        None => document_range(text),
+    };
     serde_json::json!({
-        "range": diagnostic_range(text, &diagnostic.message),
+        "range": range,
         "severity": 1,
         "code": diagnostic.code,
         "source": "selagraph",
         "message": diagnostic.message
     })
+}
+
+/// The LSP range of a source span: byte offsets converted to zero-based
+/// lines and UTF-16 code unit columns.
+fn span_to_range(text: &str, span: Span) -> serde_json::Value {
+    let (start_line, start_character) = offset_position(text, span.start);
+    let (end_line, end_character) = offset_position(text, span.end);
+    serde_json::json!({
+        "start": {"line": start_line, "character": start_character},
+        "end": {"line": end_line, "character": end_character}
+    })
+}
+
+/// The zero-based line and UTF-16 code unit character of a byte offset.
+fn offset_position(text: &str, offset: usize) -> (usize, usize) {
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.matches('\n').count();
+    let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let character = text[line_start..offset].encode_utf16().count();
+    (line, character)
 }
 
 /// The counters of the document cache.
@@ -559,31 +588,6 @@ impl Workspace {
         let (_, entry) = self.cached(uri)?;
         Some((version, entry.diagnostics.as_slice()))
     }
-}
-
-/// The range of a diagnostic: its line where the message names one
-/// (`line 3: …`, `line 3, column 4: …`), the whole document otherwise.
-fn diagnostic_range(text: &str, message: &str) -> serde_json::Value {
-    if let Some(line) = message_line(message) {
-        let line = line.saturating_sub(1);
-        if line < text.lines().count() {
-            return line_range(text, line);
-        }
-    }
-    document_range(text)
-}
-
-/// The one-based line a diagnostic message starts with, where it names one.
-fn message_line(message: &str) -> Option<usize> {
-    let rest = message.strip_prefix("line ")?;
-    let digits: String = rest
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    if digits.is_empty() {
-        return None;
-    }
-    digits.parse().ok()
 }
 
 /// The formatting edit of a document: the canonical form of the engine
@@ -1562,11 +1566,7 @@ fn code_actions(
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         if code == "SG-Lex-008" {
-            let line = diagnostic
-                .pointer("/range/start/line")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0) as usize;
-            if let Some(action) = heading_depth_action(uri, text, line, diagnostic) {
+            if let Some(action) = heading_depth_action(uri, text, diagnostic) {
                 actions.push(action);
             }
         }
@@ -1590,9 +1590,48 @@ fn code_actions(
 fn heading_depth_action(
     uri: &str,
     text: &str,
-    hint: usize,
     diagnostic: &serde_json::Value,
 ) -> Option<serde_json::Value> {
+    // Use the diagnostic's own span for the edit where it names a single-line
+    // run of tildes in the source.
+    let start_line = diagnostic
+        .pointer("/range/start/line")
+        .and_then(serde_json::Value::as_u64)
+        .map(|line| line as usize);
+    let end_line = diagnostic
+        .pointer("/range/end/line")
+        .and_then(serde_json::Value::as_u64)
+        .map(|line| line as usize);
+    let start_character = diagnostic
+        .pointer("/range/start/character")
+        .and_then(serde_json::Value::as_u64)
+        .map(|character| character as usize);
+    let end_character = diagnostic
+        .pointer("/range/end/character")
+        .and_then(serde_json::Value::as_u64)
+        .map(|character| character as usize);
+    if let (Some(line), Some(end_line), Some(start), Some(end)) =
+        (start_line, end_line, start_character, end_character)
+    {
+        if line == end_line && end > start {
+            let line_string = line_at(text, line);
+            let characters: Vec<char> = line_string.chars().collect();
+            if end <= characters.len()
+                && characters[start..end]
+                    .iter()
+                    .all(|character| *character == '~')
+            {
+                let replacement = if end - start > 6 { "~~~~~~" } else { "~~" };
+                return Some(serde_json::json!({
+                    "title": "Use a heading depth of two to six tildes",
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostic],
+                    "edit": workspace_edit(uri, vec![edit(line, start, end, replacement)])
+                }));
+            }
+        }
+    }
+    let hint = start_line.unwrap_or(0);
     let (line, start, tildes) = bad_heading(text, hint)?;
     let replacement = if tildes > 6 { "~~~~~~" } else { "~~" };
     Some(serde_json::json!({
