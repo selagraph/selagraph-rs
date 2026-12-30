@@ -868,13 +868,9 @@ pub(crate) fn xref_value(
     if let Some(style) = style {
         slots.insert("style".to_string(), Value::Text(style.to_string()));
     }
-    Value::Node(Box::new(Node {
-        type_value: "xref".to_string(),
-        id: None,
-        locale: None,
-        slots,
-        content: Vec::new(),
-    }))
+    let mut node = Node::new("xref");
+    node.slots = slots;
+    Value::Node(Box::new(node))
 }
 
 /// A piece of an inline text: literal text, or a cross-reference resolved to
