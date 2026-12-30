@@ -56,6 +56,17 @@ jobs:
         uses: ./.github/actions/setup-enprot-stack
         with:
           musl: ${{ matrix.target == 'x86_64-unknown-linux-musl' }}
+      # Releases cut before this workflow change carry the POSIX path remap in
+      # scripts/ci/install-windows.ps1; Git Bash's MSYS conversion turns it
+      # into a split Windows path and rustc rejects it. Strip it so a
+      # dispatched rebuild of an older tag succeeds with the current workflow.
+      - name: Normalize RUSTFLAGS (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $flags = $Env:RUSTFLAGS
+          if ($flags) { $flags = ($flags -replace '--remap-path-prefix=/usr/local/cargo=/cargo', '').Trim() }
+          "RUSTFLAGS=$flags" | Out-File -Append -Encoding ascii $Env:GITHUB_ENV
       - name: Build and upload
         uses: taiki-e/upload-rust-binary-action@v1
         with:
