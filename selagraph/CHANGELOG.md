@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rich PDF layout with page flow, running heads, fonts and outline
+- Load the model library's namespaces, regions and class paths
+
+### Other
+
+- Bump the conformance suite to the model library cases
+- Release v0.0.11
+
+### Added
+
 - Browser bundle of the engine and the WASI CLI
 - Add document numbering, cross-reference resolution, TOC and HTML themes
 - Benchmarks, fuzzing and property tests with a CI guard ([#85](https://github.com/selagraph/selagraph-rs/pull/85))
