@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Apply the document-profile declarations in the engine ([#119](https://github.com/selagraph/selagraph-rs/pull/119))
 
+### Other
+
+- Release v0.0.16 ([#116](https://github.com/selagraph/selagraph-rs/pull/116))
+
+### Added
+
+- Apply the document-profile declarations in the engine ([#119](https://github.com/selagraph/selagraph-rs/pull/119))
+
 ### Added
 
 - The protection pipeline delegating cryptography to enprot ([#113](https://github.com/selagraph/selagraph-rs/pull/113))
