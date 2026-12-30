@@ -551,6 +551,7 @@ fn validate_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_value(
     value: &Value,
     base: &str,
@@ -1148,7 +1149,7 @@ fn node_children(value: &Value) -> Vec<&Node> {
 
 fn collect_slot_nodes(root: &Node, key: &str) -> Vec<(String, Node)> {
     let mut out = Vec::new();
-    walk_node(&root, "document", &mut |node, path| {
+    walk_node(root, "document", &mut |node, path| {
         for child in slot_nodes(node, key) {
             out.push((path.to_string(), child.clone()));
         }
@@ -2559,7 +2560,7 @@ mod native {
         if prot_spec(&node).is_some() {
             protect_node_content(&mut node, path, options, key_kdfs, diagnostics);
             if prot_spec(&node)
-                .map(|spec| protected_payload_flag(spec))
+                .map(protected_payload_flag)
                 .unwrap_or(false)
             {
                 protected.push(path.to_string());
@@ -3181,34 +3182,30 @@ mod native {
                     }
                 }
             }
-            match (signature, stored_payload) {
-                (Ok((_sig_alg, sig_bytes)), Ok(payload)) => {
-                    if let Ok(fp) = KeyFp::from_pem(&public_pem) {
-                        let signer_id = SignerId::new(alg, fp);
-                        let mut anchor = Anchor::builder(signer_id, payload)
-                            .with_parents(parent_hashes)
-                            .build();
-                        if let Some(timestamp) = child.slots.get("timestamp").and_then(text_value) {
-                            anchor.timestamp = Some(timestamp.to_string());
-                        }
-                        anchor.mutations = "selagraph".to_string();
-                        if let Ok(hash) = anchor.id() {
-                            hashes.insert(id.clone(), hash);
-                        }
-                        let signed = enprot::ledger::SignedAnchor {
-                            anchor,
-                            signature: sig_bytes,
-                            co_signatures: Vec::new(),
-                        };
-                        if !public_pem.is_empty() {
-                            if let Err(error) = enprot::ledger::verify_anchor(&signed, &public_pem)
-                            {
-                                failures.push(format!("the signature does not verify: {error}"));
-                            }
+            if let (Ok((_sig_alg, sig_bytes)), Ok(payload)) = (signature, stored_payload) {
+                if let Ok(fp) = KeyFp::from_pem(&public_pem) {
+                    let signer_id = SignerId::new(alg, fp);
+                    let mut anchor = Anchor::builder(signer_id, payload)
+                        .with_parents(parent_hashes)
+                        .build();
+                    if let Some(timestamp) = child.slots.get("timestamp").and_then(text_value) {
+                        anchor.timestamp = Some(timestamp.to_string());
+                    }
+                    anchor.mutations = "selagraph".to_string();
+                    if let Ok(hash) = anchor.id() {
+                        hashes.insert(id.clone(), hash);
+                    }
+                    let signed = enprot::ledger::SignedAnchor {
+                        anchor,
+                        signature: sig_bytes,
+                        co_signatures: Vec::new(),
+                    };
+                    if !public_pem.is_empty() {
+                        if let Err(error) = enprot::ledger::verify_anchor(&signed, &public_pem) {
+                            failures.push(format!("the signature does not verify: {error}"));
                         }
                     }
                 }
-                _ => {}
             }
             if let Some(timestamp) = child
                 .slots

@@ -181,22 +181,15 @@ fn locale_option(args: &[String], index: usize) -> Result<Option<(String, usize)
 
 /// The security options of a document verb: the materialization view, the
 /// holder, its capabilities and keys, and the evaluation instant (Extension 7).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SecurityCli {
     view: Option<selagraph::security::View>,
     options: selagraph::security::SecurityOptions,
     explicit: bool,
 }
 
-impl Default for SecurityCli {
-    fn default() -> Self {
-        SecurityCli {
-            view: None,
-            options: selagraph::security::SecurityOptions::default(),
-            explicit: false,
-        }
-    }
-}
+/// A long flag name and the constructor of the security option it sets.
+type SecurityFlagSpec = (&'static str, fn(String) -> SecurityFlag);
 
 enum SecurityFlag {
     View(String),
@@ -211,7 +204,7 @@ enum SecurityFlag {
 /// separate value or `=value`. `None` when the argument is not one of them.
 fn parse_security_flag(args: &[String], index: usize) -> Option<Result<(SecurityFlag, usize), ()>> {
     let argument = args.get(index)?.as_str();
-    let options: [(&str, fn(String) -> SecurityFlag); 5] = [
+    let options: [SecurityFlagSpec; 5] = [
         ("--view", SecurityFlag::View),
         ("--holder", SecurityFlag::Holder),
         ("--capability", SecurityFlag::Capability),
