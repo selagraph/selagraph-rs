@@ -15,6 +15,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.14
+- Bump the conformance suite to 61 cases
+- Release v0.0.13
+
+### Added
+
+- Incremental and streaming evaluation
+- Run the suite by R8 conformance class
+- Add the diff, merge and review verbs ([#103](https://github.com/selagraph/selagraph-rs/pull/103))
+
+### Other
+
 - Bump the conformance suite to 61 cases
 - Release v0.0.13
 
