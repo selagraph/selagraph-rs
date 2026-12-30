@@ -1333,6 +1333,16 @@ impl<'a> Parser<'a> {
         (self.tokens.len(), self.source.len())
     }
 
+    fn at_line_start(&self, byte_offset: usize) -> bool {
+        let line_start = self.source[..byte_offset]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        self.source[line_start..byte_offset]
+            .chars()
+            .all(char::is_whitespace)
+    }
+
     fn scan_top_level(&mut self) {
         let mut depth = 0usize;
         let mut index = 0usize;
@@ -1347,7 +1357,11 @@ impl<'a> Parser<'a> {
                     depth = depth.saturating_sub(1);
                     index += 1;
                 }
-                TokenKind::Word(word) if depth == 0 && word == "profile" => {
+                TokenKind::Word(word)
+                    if depth == 0
+                        && word == "profile"
+                        && self.at_line_start(self.tokens[index].span.start) =>
+                {
                     self.has_document_profile = true;
                     let keyword_span = self.tokens[index].span;
                     if self.kind == ModelFileKind::Lml {
@@ -1370,7 +1384,11 @@ impl<'a> Parser<'a> {
                         index = next;
                     }
                 }
-                TokenKind::Word(word) if depth == 0 && word == "region" => {
+                TokenKind::Word(word)
+                    if depth == 0
+                        && word == "region"
+                        && self.at_line_start(self.tokens[index].span.start) =>
+                {
                     self.has_document_profile = true;
                     let keyword_span = self.tokens[index].span;
                     if self.kind == ModelFileKind::Lml {
@@ -3940,6 +3958,14 @@ profile iso-standard {
             parsed.document_profile().class_title_regions["section.scope"],
             "iso-standard.scope"
         );
+    }
+
+    #[test]
+    fn a_model_or_namespace_named_profile_is_not_an_extension_block() {
+        let source = "lml \"1.0\"\n\nnamespace profile {\n  prefix p\n  uri \"https://example.org/ns/p#\"\n}\n\nmodels region {\n  class Sample { attribute mass, String }\n}\n";
+        let parsed = ModelFile::parse(source, ModelFileKind::Lml);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.lml, source);
     }
 
     #[test]
