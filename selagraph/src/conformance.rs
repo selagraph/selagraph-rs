@@ -1096,7 +1096,10 @@ mod tests {
             if path.is_dir() {
                 collect_suite_files(root, &path, out);
             } else if path.extension().is_some_and(|extension| {
-                matches!(extension.to_str(), Some("yaml" | "json" | "xsd"))
+                matches!(
+                    extension.to_str(),
+                    Some("yaml" | "yml" | "json" | "xsd" | "lml" | "selm")
+                )
             }) {
                 let relative = path
                     .strip_prefix(root)
