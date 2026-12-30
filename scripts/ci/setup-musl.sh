@@ -100,6 +100,7 @@ echo "setup-musl: zig $(zig version) targeting $ZIG_TARGET"
   echo "export BOTAN_CONFIGURE_CC_BIN=\"$TOOLS/ci-cxx\""
   echo "export BOTAN_CONFIGURE_AR_COMMAND=ar"
   echo "export RNP_CMAKE_TOOLCHAIN=\"$TOOLS/toolchain.cmake\""
+  echo "export PKG_CONFIG_ALLOW_CROSS=1"
 } >> "$repo_root/target/ci-env.sh"
 
 if [ -n "${GITHUB_ENV:-}" ]; then
@@ -112,5 +113,8 @@ if [ -n "${GITHUB_ENV:-}" ]; then
     echo "BOTAN_CONFIGURE_CC_BIN=$TOOLS/ci-cxx"
     echo "BOTAN_CONFIGURE_AR_COMMAND=ar"
     echo "RNP_CMAKE_TOOLCHAIN=$TOOLS/toolchain.cmake"
+    # botan-sys probes the cross-built botan-3.pc with pkg-config; the
+    # pkg-config crate refuses a cross lookup unless this is set.
+    echo "PKG_CONFIG_ALLOW_CROSS=1"
   } >> "$GITHUB_ENV"
 fi
