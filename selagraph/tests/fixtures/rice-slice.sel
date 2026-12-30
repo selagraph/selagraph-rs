@@ -1,0 +1,75 @@
+use iso-standard
+
+title: "Rice slice"
+type: iso-standard.document
+
+meta {
+  locale: "en"
+  docnumber: "17301"
+}
+
+~~
+type: iso-standard.section.foreword
+title-from: iso-standard.foreword
+
+This document was prepared by Technical Committee ISO/TC 34.
+
+~~
+type: iso-standard.section.scope
+id: scope
+title-from: iso-standard.scope
+
+This document specifies minimum requirements and test methods for rice
+(_Oryza sativa L._).
+
+~~ Specifications
+type: iso-standard.section.clause
+id: clause4
+
+Kernels of rice shall be sound, clean and free from foreign odours.
+
+The mass fraction of moisture, determined in accordance with { xref(#iso712) },
+shall not be greater than 15 %.{ type: footnote | Formerly denoted as 15 % (m/m). }
+
+The defect tolerance is given in { xref(#table1, locality: "table 1") } and
+{ type: math.formula, surface: asciimath | t_90 } is the gelatinization time.
+
+{
+type: admonition
+kind: note
+
+Lower mass fractions of moisture are sometimes needed for certain destinations.
+}
+
+{
+type: table
+id: table1
+title: Maximum permissible mass fraction of defects
+header-rows: 2
+
+| Defect | Maximum permissible mass fraction | | |
+| Extraneous matter: organic { type: footnote | Organic extraneous matter includes foreign seeds. } | 1,0 | 0,5 | 1,0 |
+| HDK | 2,0 { type: footnote, id: defectsmass | Determined after milling. } | 2,0 | 2,0 { type: footnote, reuse: defectsmass | } |
+}
+
+{
+type: relaton.bibliographic-item
+id: iso712
+title: Cereals and cereal products — Determination of moisture content
+}
+
+{
+type: code
+id: samplecode
+title: Sample Code
+surface: ruby
+
+puts "Hello, world."
+}
+
+{
+type: figure
+path: "rice_images/rice_image1.png"
+alt: "Split-it-right sample divider"
+title: Split-it-right sample divider
+}

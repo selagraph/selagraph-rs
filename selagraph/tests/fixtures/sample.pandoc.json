@@ -1,0 +1,32 @@
+{
+  "pandoc-api-version": [1, 23],
+  "meta": {
+    "title": {"t": "MetaInlines", "c": [{"t": "Str", "c": "Sample pandoc document"}]}
+  },
+  "blocks": [
+    {"t": "Header", "c": [2, [{"t": "Str", "c": "Scope"}], ["scope", [], []]]},
+    {"t": "Para", "c": [
+      {"t": "Str", "c": "This"},
+      {"t": "Space"},
+      {"t": "Strong", "c": [{"t": "Str", "c": "strong"}]},
+      {"t": "Space"},
+      {"t": "Str", "c": "text"},
+      {"t": "Space"},
+      {"t": "Link", "c": [["", [], []], [{"t": "Str", "c": "ISO"}], ["https://www.iso.org", ""]]}
+    ]},
+    {"t": "BulletList", "c": [
+      [{"t": "Plain", "c": [{"t": "Str", "c": "one"}]}],
+      [{"t": "Plain", "c": [{"t": "Str", "c": "two"}]}]
+    ]},
+    {"t": "CodeBlock", "c": [["sample", ["ruby"], []], "puts \"Hello, world.\""]},
+    {"t": "BlockQuote", "c": [{"t": "Para", "c": [{"t": "Str", "c": "A quoted statement."}]}]},
+    {"t": "Table", "c": [
+      ["table1", [], []],
+      [null, [{"t": "Plain", "c": [{"t": "Str", "c": "Maximum"}]}]],
+      [[0, {"t": "AlignDefault"}, 0]],
+      [["", [], []], [[["", [], []], {"t": "AlignDefault"}, 1, 1, [{"t": "Plain", "c": [{"t": "Str", "c": "Defect"}]}]]]],
+      [[["", [], []], 0, [], 1, [[["", [], []], {"t": "AlignDefault"}, 1, 1, [{"t": "Plain", "c": [{"t": "Str", "c": "Extraneous"}]}]]]]],
+      [["", [], []], []]
+    ]}
+  ]
+}

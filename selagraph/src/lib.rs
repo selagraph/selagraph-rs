@@ -62,6 +62,7 @@ pub mod eval;
 pub mod fmt;
 pub mod grammar;
 pub mod inline;
+pub mod interop;
 pub mod lml;
 pub mod materialize;
 pub mod message;
