@@ -12,7 +12,10 @@
 
 [workspace]
 git_release_enable = true
-dependencies_update = true
+# The lockfile stays at the versions that build on the MSRV (rust-version in
+# Cargo.toml); a dependency update that needs a newer rustc is made on purpose,
+# together with the MSRV decision, never as a side effect of a release.
+dependencies_update = false
 
 [changelog]
 body = """
