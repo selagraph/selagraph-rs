@@ -414,6 +414,7 @@ fn evaluate_template_body(
         &template.declaration.content_spans,
         &inner,
         &mut errors,
+        None,
     );
     if let Some(diagnostic) = errors.into_iter().next() {
         return Err(diagnostic);

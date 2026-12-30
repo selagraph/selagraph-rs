@@ -268,6 +268,98 @@ fn render_prints_the_target_to_stdout() {
 }
 
 #[test]
+fn render_stream_writes_the_batch_projection_bytes() {
+    // The streamed chunks are the nodes of the graph in graph order; their
+    // concatenation is the output of the batch projection (Core II,
+    // *Incremental and streaming evaluation*).
+    let document = TempDocument::new(
+        "render-stream",
+        "~~ Scope\ntype: iso-standard.section.scope\n\nRice is a grain.\n\n* First item\n* Second item\n\n~~ Terms\ntype: iso-standard.section.terms\n\nA term.\n",
+    );
+    let path = document.path.to_str().unwrap();
+    for target in ["text", "html", "json"] {
+        let batch = run(&["render", path, "--target", target]);
+        let streamed = run(&["render", path, "--target", target, "--stream"]);
+        assert_eq!(
+            streamed.status.code(),
+            Some(0),
+            "{target}: {}",
+            stderr(&streamed)
+        );
+        assert_eq!(stdout(&batch), stdout(&streamed), "{target}");
+        assert!(
+            stdout(&streamed).contains("iso-standard.section.terms"),
+            "{target}"
+        );
+    }
+    let html = stdout(&run(&["render", path, "--target", "html", "--stream"]));
+    assert!(html.starts_with("<!DOCTYPE html>\n"), "{html}");
+    assert!(html.ends_with("</main>\n</body>\n</html>\n"), "{html}");
+}
+
+#[test]
+fn render_stream_writes_the_target_into_the_out_directory() {
+    let document = TempDocument::new(
+        "render-stream-out",
+        "~~ Scope\ntype: iso-standard.section.scope\n\nRice is a grain.\n",
+    );
+    let path = document.path.to_str().unwrap();
+    let batch_out = document.directory.join("batch");
+    let stream_out = document.directory.join("stream");
+    let batch = run(&[
+        "render",
+        path,
+        "--target",
+        "html",
+        "--out",
+        batch_out.to_str().unwrap(),
+    ]);
+    let streamed = run(&[
+        "render",
+        path,
+        "--target",
+        "html",
+        "--out",
+        stream_out.to_str().unwrap(),
+        "--stream",
+    ]);
+    assert_eq!(batch.status.code(), Some(0), "{}", stderr(&batch));
+    assert_eq!(streamed.status.code(), Some(0), "{}", stderr(&streamed));
+    assert!(
+        stdout(&streamed).contains("render-stream-out.html"),
+        "{}",
+        stdout(&streamed)
+    );
+    let batch_html = fs::read_to_string(batch_out.join("render-stream-out.html"))
+        .expect("the batch output is written");
+    let stream_html = fs::read_to_string(stream_out.join("render-stream-out.html"))
+        .expect("the streamed output is written");
+    assert_eq!(batch_html, stream_html);
+}
+
+#[test]
+fn render_stream_cannot_be_combined_with_the_source_map() {
+    let document = TempDocument::new("render-stream-map", "~~ Scope\n");
+    let out = document.directory.join("out");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--out",
+        out.to_str().unwrap(),
+        "--stream",
+        "--source-map",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("--stream cannot be combined with --source-map"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn render_reports_an_unknown_target() {
     let document = TempDocument::new("render", "~~ Scope\ntype: iso-standard.section.scope\n");
     let output = run(&[

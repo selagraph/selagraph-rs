@@ -28,7 +28,10 @@
 //!   and review annotations (Extension 10).
 //! - [`check`] — static checking of expressions and template calls against the
 //!   resolved vocabulary (Core II, *Static checking*).
-//! - [`eval`] — evaluates the graph: expressions, templates, rules, assertions.
+//! - [`eval`] — evaluates the graph: expressions, templates, rules,
+//!   assertions; incrementally through [`eval::IncrementalEvaluator`], which
+//!   caches each node under the tuple of its inputs (Core II, *Incremental and
+//!   streaming evaluation*).
 //! - [`message`] — message formatting: `plural` and `select` variants
 //!   resolved by the locale of the node (Extension 6, *Message formatting*).
 //! - [`locales`] — the shipped diagnostic message catalogues: localized
@@ -36,7 +39,8 @@
 //!   command line's `--locale` or the language server's `locale` setting
 //!   (Extension 3, *Localization*).
 //! - [`projections`] — projects and flattens the graph (including the `pdf`
-//!   and `svg` presentation targets).
+//!   and `svg` presentation targets); streams the `text` and `html` targets
+//!   node by node in graph order ([`projections::project_stream`]).
 //! - [`mod@canonical`] — the deterministic canonical serialization of the graph
 //!   (Core II, *Canonical serialization of the graph*).
 //! - [`schema`] — machine-readable model descriptions and their JSON Schema

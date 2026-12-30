@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use super::incremental::Dependency;
 use super::templates::{self, Templates};
 use crate::core::{child_path, node_path, Diagnostic, Document, Node, Quantity, Value};
 
@@ -265,7 +266,7 @@ impl Limits {
 
 /// The budget counters of one evaluation, shared by every frame of its
 /// context stack.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Usage {
     /// The steps accounted.
     pub steps: usize,
@@ -273,6 +274,25 @@ pub struct Usage {
     pub iterations: usize,
     /// The content values produced.
     pub output: usize,
+}
+
+impl Usage {
+    /// The usage accumulated between `before` and this usage.
+    pub(crate) fn delta_since(&self, before: &Usage) -> Usage {
+        Usage {
+            steps: self.steps.saturating_sub(before.steps),
+            iterations: self.iterations.saturating_sub(before.iterations),
+            output: self.output.saturating_sub(before.output),
+        }
+    }
+}
+
+impl std::ops::AddAssign for Usage {
+    fn add_assign(&mut self, other: Usage) {
+        self.steps += other.steps;
+        self.iterations += other.iterations;
+        self.output += other.output;
+    }
 }
 
 fn collect_nodes_of_type<'a>(node: &'a Node, type_value: &str, out: &mut Vec<&'a Node>) {
@@ -402,6 +422,12 @@ pub struct Context<'a> {
     /// The path a recorded trace step names where it differs from `path`: the
     /// slot path while a slot's expression or interpolation is evaluated.
     pub trace_path: Option<String>,
+    /// The evaluation cache of an incremental evaluation, where one is
+    /// attached (Core II, *Incremental and streaming evaluation*); `None` for
+    /// a plain evaluation. Every document input an expression reads is
+    /// recorded on it, so the evaluation of a node is cached under the tuple
+    /// of the inputs it actually read.
+    pub(crate) incremental: Option<super::incremental::RunRef>,
 }
 
 impl<'a> Context<'a> {
@@ -422,6 +448,7 @@ impl<'a> Context<'a> {
             usage: Rc::new(RefCell::new(Usage::default())),
             trace: None,
             trace_path: None,
+            incremental: None,
         }
     }
 
@@ -468,6 +495,8 @@ impl<'a> Context<'a> {
     pub fn with_this(&self, this: Value) -> Self {
         let path = match &this {
             Value::Node(node) => {
+                // The path of a node is its place in the document.
+                self.depend(super::incremental::Dependency::Document);
                 node_path(&self.document.root, node).unwrap_or_else(|| self.path.clone())
             }
             _ => self.path.clone(),
@@ -490,7 +519,29 @@ impl<'a> Context<'a> {
             usage: Rc::clone(&self.usage),
             trace: self.trace.clone(),
             trace_path: self.trace_path.clone(),
+            incremental: self.incremental.clone(),
         }
+    }
+
+    /// Record that the evaluation reads `dependency`, a document input
+    /// outside the node in scope: a `let` binding, a rule, a template, a
+    /// referenced node, the document root, its sections, modules or types
+    /// (Core II, *Incremental and streaming evaluation*). A plain evaluation
+    /// records nothing.
+    pub(crate) fn depend(&self, dependency: super::incremental::Dependency) {
+        let Some(incremental) = &self.incremental else {
+            return;
+        };
+        super::incremental::record(self, incremental, dependency, None);
+    }
+
+    /// Record `dependency` with the value the evaluation read (`dependency`
+    /// is one whose value is computed where it is read).
+    pub(crate) fn depend_on(&self, dependency: super::incremental::Dependency, value: &Value) {
+        let Some(incremental) = &self.incremental else {
+            return;
+        };
+        super::incremental::record(self, incremental, dependency, Some(value));
     }
 
     /// Account one evaluation step; `SG-Eval-001` when the step budget is
@@ -1533,17 +1584,17 @@ impl Expr {
                 block,
             } => {
                 if let Expr::Name(name) = callee.as_ref() {
-                    if name == "project"
-                        && block.is_none()
-                        && context.templates.template("project").is_none()
-                    {
-                        return evaluate_project(args, context);
+                    if name == "project" && block.is_none() {
+                        context.depend(Dependency::Template("project".to_string()));
+                        if context.templates.template("project").is_none() {
+                            return evaluate_project(args, context);
+                        }
                     }
-                    if name == "xref"
-                        && block.is_none()
-                        && context.templates.template("xref").is_none()
-                    {
-                        return evaluate_xref(args, context);
+                    if name == "xref" && block.is_none() {
+                        context.depend(Dependency::Template("xref".to_string()));
+                        if context.templates.template("xref").is_none() {
+                            return evaluate_xref(args, context);
+                        }
                     }
                     let has_lambda = args
                         .iter()
@@ -1571,6 +1622,7 @@ impl Expr {
                 }
                 match callee.as_ref() {
                     Expr::Name(name) => {
+                        context.depend(Dependency::Template(name.clone()));
                         if let Some(template) = context.templates.template(name) {
                             templates::call_template(
                                 template,
@@ -1909,6 +1961,7 @@ fn not_a_number(value: &Value) -> Diagnostic {
 /// Resolve a reference `#id` to the node carrying the identifier (Core I,
 /// *References*); a reference that names no node is `SG-Ref-001`.
 fn resolve_reference(reference: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
+    context.depend(Dependency::Reference(reference.to_string()));
     match find_node_by_id(&context.document.root, reference) {
         Some(node) => Ok(Value::Node(Box::new(node.clone()))),
         None => Err(diagnostic(
@@ -1947,12 +2000,30 @@ fn find_node_in_value<'a>(value: &'a Value, id: &str) -> Option<&'a Node> {
 fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> {
     match name {
         "this" | "self" => Ok(context.this.clone().unwrap_or(Value::Nil)),
-        "root" | "doc" => Ok(Value::Node(Box::new(context.document.root.clone()))),
-        "parent" => Ok(context.parent.clone().unwrap_or(Value::Nil)),
-        "sections" => Ok(sections_of(context.document)),
-        "modules" => Ok(modules_value(context.document)),
-        "types" => Ok(types_value(context.document)),
+        "root" | "doc" => {
+            context.depend(Dependency::Root);
+            Ok(Value::Node(Box::new(context.document.root.clone())))
+        }
+        "parent" => {
+            context.depend(Dependency::Parent);
+            Ok(context.parent.clone().unwrap_or(Value::Nil))
+        }
+        "sections" => {
+            context.depend(Dependency::Sections);
+            Ok(sections_of(context.document))
+        }
+        "modules" => {
+            context.depend(Dependency::Modules);
+            Ok(modules_value(context.document))
+        }
+        "types" => {
+            context.depend(Dependency::Types);
+            Ok(types_value(context.document))
+        }
         _ => {
+            // A binding shadows the slots of the node in scope: the lookup
+            // is an input whether or not a binding answers it.
+            context.depend(Dependency::Binding(name.to_string()));
             if let Some(value) = context.bindings.get(name) {
                 return Ok(value.clone());
             }
@@ -2011,7 +2082,7 @@ pub fn sections_of_node(node: &Node) -> Value {
     Value::List(out)
 }
 
-fn modules_value(document: &Document) -> Value {
+pub(super) fn modules_value(document: &Document) -> Value {
     let mut loaded: Vec<Value> = Vec::new();
     collect_use_modules(&document.root, &mut loaded);
     let mut map = BTreeMap::new();
@@ -2037,7 +2108,7 @@ fn collect_use_modules(node: &Node, out: &mut Vec<Value>) {
     }
 }
 
-fn types_value(document: &Document) -> Value {
+pub(super) fn types_value(document: &Document) -> Value {
     let mut map = BTreeMap::new();
     map.insert(
         "available".to_string(),
@@ -2078,7 +2149,9 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
             "model.describe takes a type value",
         ));
     };
-    Ok(crate::eval::describe(context.document, type_value))
+    let description = crate::eval::describe(context.document, type_value);
+    context.depend_on(Dependency::Describe(type_value.clone()), &description);
+    Ok(description)
 }
 
 /// Evaluate the builtin `xref(#id[, locality: …, style: …])`: the
@@ -2111,6 +2184,7 @@ fn evaluate_xref(arguments: &[Argument], context: &Context<'_>) -> Result<Value,
             _ => return Err(diagnostic("SG-Eval-005", "xref takes a reference `#id`")),
         },
     };
+    context.depend(Dependency::Reference(target.clone()));
     if find_node_by_id(&context.document.root, &target).is_none() {
         return Err(diagnostic(
             "SG-Ref-001",
@@ -2256,6 +2330,8 @@ fn step(value: &Value, name: &str, context: &Context<'_>) -> Result<Value, Diagn
                     {
                         return Ok(Value::Text(context.path.clone()));
                     }
+                    // The path of another node is its place in the document.
+                    context.depend(Dependency::Document);
                     Ok(node_path(&context.document.root, node)
                         .map(Value::Text)
                         .unwrap_or(Value::Nil))
@@ -2713,7 +2789,11 @@ fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<V
         }
         ("exists", [Value::List(items)]) => Ok(Value::Boolean(!items.is_empty())),
         ("empty", [Value::List(items)]) => Ok(Value::Boolean(items.is_empty())),
-        ("backrefs", [Value::Node(node)]) => Ok(backrefs(node, context)),
+        ("backrefs", [Value::Node(node)]) => {
+            // The back-references of a node are read off the whole document.
+            context.depend(Dependency::Document);
+            Ok(backrefs(node, context))
+        }
         ("backrefs", _) => Err(set_error("backrefs", "a node")),
         (other, _) => Err(diagnostic(
             "SG-Unresolved-010",

@@ -26,6 +26,19 @@
 //! exceeded budget is `SG-Eval-001`, and a rule or a template recursing past
 //! the depth bound is `SG-Eval-003`.
 //!
+//! # Incremental evaluation
+//!
+//! Evaluation is incremental (Core II, *Incremental and streaming
+//! evaluation*): [`IncrementalEvaluator`] keeps the evaluation of every node
+//! of the graph under the tuple of its inputs `(document, modules, inputs,
+//! options, path)` and, on a later evaluation, re-evaluates only the nodes
+//! whose tuple changed and the nodes that depend on them — through `let`
+//! bindings, rules, templates, references or the document globals. An
+//! unchanged node is reused with its values and its diagnostics, so the
+//! result is exactly the result of [`evaluate`]; [`IncrementalStats`] counts
+//! the hits, the misses, the re-evaluated nodes and the dropped entries. See
+//! [`incremental`].
+//!
 //! The evaluator is tracked in selagraph/selagraph#18.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,10 +48,14 @@ use crate::core::{Diagnostic, Document, Node, Span, Value};
 use expr::Context;
 
 pub mod expr;
+pub mod incremental;
 pub mod templates;
 
 pub use expr::Limits;
 pub use expr::{TraceKind, TraceSink, TraceStep};
+pub use incremental::{Evaluation, IncrementalEvaluator, IncrementalStats};
+
+use incremental::RunRef;
 
 /// The diagnostic with `span` attached where it carries none.
 fn located(mut diagnostic: Diagnostic, span: Option<Span>) -> Diagnostic {
@@ -87,14 +104,42 @@ fn evaluate_traced_with_limits(
     limits: &Limits,
     trace: Option<TraceSink>,
 ) -> (Result<Document, Vec<Diagnostic>>, Vec<TraceStep>) {
+    evaluate_inner(document, limits, trace, None)
+}
+
+/// Evaluate a document incrementally over the run `incremental` (Core II,
+/// *Incremental and streaming evaluation*): every node is looked up under the
+/// tuple of its evaluation inputs and re-evaluated only where the tuple
+/// changed or depends on a changed input; the result is exactly the result of
+/// [`evaluate_with_limits`].
+pub(crate) fn evaluate_incrementally(
+    document: &Document,
+    limits: &Limits,
+    incremental: &RunRef,
+) -> Result<Document, Vec<Diagnostic>> {
+    let (result, _) = evaluate_inner(document, limits, None, Some(incremental));
+    result
+}
+
+fn evaluate_inner(
+    document: &Document,
+    limits: &Limits,
+    trace: Option<TraceSink>,
+    incremental: Option<&RunRef>,
+) -> (Result<Document, Vec<Diagnostic>>, Vec<TraceStep>) {
     let limits = Limits::for_document_over(document, *limits);
-    let context = match context_for_traced(document, limits, trace.clone()) {
+    let context = match context_for_traced(document, limits, trace.clone(), incremental) {
         Ok(context) => context,
         Err(diagnostic) => {
+            if let Some(incremental) = incremental {
+                // A failing `let` binding aborts the evaluation before the
+                // nodes: no cached node is invalidated by the abort.
+                incremental.borrow_mut().abort();
+            }
             return (
                 Err(vec![diagnostic]),
                 trace.map(|s| s.borrow().clone()).unwrap_or_default(),
-            )
+            );
         }
     };
     // The root node becomes `this` in `evaluate_node`, with no parent.
@@ -143,6 +188,7 @@ pub fn evaluate_expression_traced(
         document,
         Limits::for_document(document),
         Some(trace.clone()),
+        None,
     ) {
         Err(diagnostic) => Err(vec![diagnostic]),
         Ok(context) => match expr::parse(expression) {
@@ -227,7 +273,7 @@ pub fn available_types(document: &Document) -> Vec<String> {
 /// values are returned as evaluated, before rendering into the surrounding
 /// text.
 pub fn interpolation_values(document: &Document) -> Result<Vec<Value>, Vec<Diagnostic>> {
-    let context = context_for_traced(document, Limits::for_document(document), None)
+    let context = context_for_traced(document, Limits::for_document(document), None, None)
         .map_err(|diagnostic| vec![diagnostic])?;
     let context = Context {
         this: None,
@@ -284,6 +330,7 @@ fn collect_interpolations_in_node_at(
         usage: Rc::clone(&context.usage),
         trace: context.trace.clone(),
         trace_path: context.trace_path.clone(),
+        incremental: context.incremental.clone(),
     };
     for (slot, value) in &node.slots {
         let base = format!("{}.{}", node_context.path, slot);
@@ -386,17 +433,44 @@ fn collect_text_interpolations(
 /// The evaluation context of a document: the document root in scope and its
 /// `let` bindings, evaluated in document order. Where `trace` is attached,
 /// each binding is recorded with the value it takes.
-fn context_for_traced(
-    document: &Document,
+///
+/// Where an incremental evaluation `run` is attached, each binding is looked
+/// up under its own input tuple and reused where that tuple is unchanged;
+/// `let` bindings outside the root node's content are also visited, with the
+/// location that keys them.
+fn context_for_traced<'a>(
+    document: &'a Document,
     limits: Limits,
     trace: Option<TraceSink>,
-) -> Result<Context<'_>, Diagnostic> {
+    incremental: Option<&RunRef>,
+) -> Result<Context<'a>, Diagnostic> {
     let mut context = Context::new(document);
     context.limits = limits;
     context.trace = trace;
-    let mut let_nodes = Vec::new();
-    collect_typed(&document.root, "let", &mut let_nodes);
-    for binding in let_nodes {
+    context.incremental = incremental.cloned();
+    let mut let_nodes: Vec<(&Node, Option<String>, Option<String>)> = Vec::new();
+    if incremental.is_some() {
+        collect_let_sites(&document.root, "document", "document", &mut let_nodes);
+    } else {
+        let mut found = Vec::new();
+        collect_typed(&document.root, "let", &mut found);
+        let_nodes.extend(found.into_iter().map(|node| (node, None, None)));
+    }
+    if let Some(run) = incremental {
+        let locations: BTreeSet<String> = let_nodes
+            .iter()
+            .filter_map(|(_, location, _)| location.clone())
+            .collect();
+        let names: BTreeSet<String> = let_nodes
+            .iter()
+            .filter_map(|(binding, _, _)| match binding.slots.get("name") {
+                Some(Value::Text(name)) => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        run.borrow_mut().begin(locations, names);
+    }
+    for (binding, location, path) in let_nodes {
         let Some(Value::Text(name)) = binding.slots.get("name") else {
             continue;
         };
@@ -405,7 +479,14 @@ fn context_for_traced(
         };
         let label = format!("let {name} = {text}");
         let span = binding.content_span(0).or(binding.slot_span("name"));
-        match expr::parse(text).and_then(|expression| expression.evaluate(&context)) {
+        let text = text.clone();
+        let result = match (incremental, &location, &path) {
+            (Some(run), Some(location), Some(path)) => {
+                evaluate_let_incrementally(run, location, path, binding, &text, &context)
+            }
+            _ => expr::parse(&text).and_then(|expression| expression.evaluate(&context)),
+        };
+        match result {
             Ok(value) => {
                 context.record(
                     TraceKind::Let,
@@ -422,7 +503,69 @@ fn context_for_traced(
             }
         }
     }
+    if let Some(run) = incremental {
+        // The `let` bindings are the document inputs every node sees.
+        run.borrow_mut().set_base(context.bindings.clone());
+    }
     Ok(context)
+}
+
+/// Collect the `let` nodes of a document in document order with the location
+/// and path of each: a location keys the binding's evaluation in an
+/// incremental run.
+fn collect_let_sites<'a>(
+    node: &'a Node,
+    location: &str,
+    path: &str,
+    out: &mut Vec<(&'a Node, Option<String>, Option<String>)>,
+) {
+    for (index, value) in node.content.iter().enumerate() {
+        if let Value::Node(child) = value {
+            let child_location = format!("{location}/content:{index}");
+            let child_path = crate::core::child_path(path, child);
+            if child.type_value == "let" {
+                out.push((
+                    child,
+                    Some(child_location.clone()),
+                    Some(child_path.clone()),
+                ));
+            }
+            collect_let_sites(child, &child_location, &child_path, out);
+        }
+    }
+}
+
+/// Evaluate one `let` binding under the incremental run: the cached value is
+/// reused where the binding's input tuple is unchanged, and the evaluation is
+/// otherwise performed with a fresh dependency frame.
+fn evaluate_let_incrementally(
+    run: &RunRef,
+    location: &str,
+    path: &str,
+    binding: &Node,
+    text: &str,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    // The borrow of the run ends before the binding is evaluated: evaluation
+    // records its dependencies in the run.
+    let lookup = run
+        .borrow_mut()
+        .lookup_let(location, path, binding, context);
+    match lookup {
+        incremental::LetLookup::Reuse { value, usage } => {
+            *context.usage.borrow_mut() += usage;
+            value
+        }
+        incremental::LetLookup::Evaluate => {
+            let before = context.usage.borrow().clone();
+            run.borrow_mut().push_frame(true);
+            let result = expr::parse(text).and_then(|expression| expression.evaluate(context));
+            let usage = context.usage.borrow().delta_since(&before);
+            run.borrow_mut()
+                .store_let(location, path, binding, context, &result, usage);
+            result
+        }
+    }
 }
 
 /// Evaluate the expression values and interpolations of a node and its
@@ -439,18 +582,77 @@ fn evaluate_node(node: &mut Node, context: &Context<'_>, errors: &mut Vec<Diagno
     } else {
         crate::core::child_path(&context.path, node)
     };
-    evaluate_node_at(node, context, path, errors);
+    evaluate_node_at(node, context, path, Some("document"), errors);
 }
 
+/// Evaluate one node of the graph. `location` is the node's structural place
+/// in the document (`document/content:2/slot:title`), which keys an
+/// incremental evaluation; `None` for a node produced while evaluating (a
+/// loop iteration, a rule or template body).
 fn evaluate_node_at(
     node: &mut Node,
     context: &Context<'_>,
     path: String,
+    location: Option<&str>,
     errors: &mut Vec<Diagnostic>,
 ) {
     if matches!(node.type_value.as_str(), "template" | "view") {
         return;
     }
+    let Some(incremental) = context.incremental.clone() else {
+        evaluate_node_body(node, context, &path, location, errors);
+        return;
+    };
+    // The node is cached under the tuple of its evaluation inputs (Core II,
+    // *Incremental and streaming evaluation*): reuse its cached evaluation
+    // where the tuple is unchanged, and re-evaluate it otherwise.
+    let raw = location.map(|location| incremental.borrow_mut().node_inputs(node, location));
+    // The node's `parent` is the node this context puts in scope as `this`.
+    let lookup = incremental.borrow_mut().lookup_node(
+        location,
+        &path,
+        node,
+        &raw,
+        context,
+        context.this.as_ref(),
+    );
+    match lookup {
+        incremental::NodeLookup::Reuse {
+            node: evaluated,
+            diagnostics,
+            usage,
+        } => {
+            *node = *evaluated;
+            errors.extend(diagnostics);
+            *context.usage.borrow_mut() += usage;
+        }
+        incremental::NodeLookup::Evaluate => {
+            let errors_from = errors.len();
+            let before = context.usage.borrow().clone();
+            incremental.borrow_mut().push_frame(location.is_some());
+            evaluate_node_body(node, context, &path, location, errors);
+            let usage = context.usage.borrow().delta_since(&before);
+            incremental.borrow_mut().store_node(
+                location,
+                &path,
+                raw,
+                node,
+                context,
+                &errors[errors_from..],
+                usage,
+            );
+        }
+    }
+}
+
+/// Evaluate the slots and the content of one node in the scope of the node.
+fn evaluate_node_body(
+    node: &mut Node,
+    context: &Context<'_>,
+    path: &str,
+    location: Option<&str>,
+    errors: &mut Vec<Diagnostic>,
+) {
     // This node is in scope: `this` is the node and `parent` is the node the
     // context named before it; `path` is the node's path from the root. The
     // locale of the node, where it declares one, is the locale in scope for
@@ -459,7 +661,7 @@ fn evaluate_node_at(
         document: context.document,
         this: Some(Value::Node(Box::new(node.clone()))),
         parent: context.this.clone(),
-        path,
+        path: path.to_string(),
         locale: node
             .locale
             .clone()
@@ -472,19 +674,36 @@ fn evaluate_node_at(
         usage: Rc::clone(&context.usage),
         trace: context.trace.clone(),
         trace_path: None,
+        incremental: context.incremental.clone(),
     };
     let keys: Vec<String> = node.slots.keys().cloned().collect();
     for key in keys {
         let slot_base = format!("{}.{}", node_context.path, key);
         let span = node.slot_span(&key);
+        let slot_location = location.map(|location| format!("{location}/slot:{key}"));
         if let Some(value) = node.slots.get_mut(&key) {
-            evaluate_value(value, &node_context, &slot_base, Some(&key), errors, span);
+            evaluate_value(
+                value,
+                &node_context,
+                &slot_base,
+                Some(&key),
+                errors,
+                span,
+                slot_location.as_deref(),
+            );
         }
     }
     let type_value = node.type_value.clone();
     let content = std::mem::take(&mut node.content);
     let content_spans = node.content_spans.clone();
-    node.content = evaluate_content(&type_value, content, &content_spans, &node_context, errors);
+    node.content = evaluate_content(
+        &type_value,
+        content,
+        &content_spans,
+        &node_context,
+        errors,
+        location,
+    );
 }
 
 /// Evaluate the content of a node of `type_value`: code, pseudocode,
@@ -496,6 +715,7 @@ pub(super) fn evaluate_content(
     content_spans: &[Option<Span>],
     context: &Context<'_>,
     errors: &mut Vec<Diagnostic>,
+    location: Option<&str>,
 ) -> Vec<Value> {
     let literal_content = matches!(type_value, "code" | "verbatim" | "raw" | "pseudocode");
     let mut out = Vec::new();
@@ -505,7 +725,15 @@ pub(super) fn evaluate_content(
             continue;
         }
         let span = content_spans.get(index).and_then(Option::as_ref);
-        evaluate_content_value(value, context, errors, &mut out, span);
+        let child_location = location.map(|location| format!("{location}/content:{index}"));
+        evaluate_content_value(
+            value,
+            context,
+            errors,
+            &mut out,
+            span,
+            child_location.as_deref(),
+        );
     }
     out
 }
@@ -520,6 +748,7 @@ fn evaluate_content_value(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
     span: Option<&Span>,
+    location: Option<&str>,
 ) {
     if let Value::Text(text) = &mut value {
         if !crate::message::is_message(text) {
@@ -536,7 +765,7 @@ fn evaluate_content_value(
             return;
         }
     }
-    evaluate_other_content_value(value, context, errors, out, span);
+    evaluate_other_content_value(value, context, errors, out, span, location);
 }
 
 /// Evaluate a content value that is not a plain interpolated text: a control
@@ -547,6 +776,7 @@ fn evaluate_other_content_value(
     errors: &mut Vec<Diagnostic>,
     out: &mut Vec<Value>,
     span: Option<&Span>,
+    location: Option<&str>,
 ) {
     match &mut value {
         Value::Node(child)
@@ -566,6 +796,7 @@ fn evaluate_other_content_value(
                 None,
                 errors,
                 span.copied(),
+                location,
             );
             if let Err(diagnostic) = context.produce(1) {
                 errors.push(located(diagnostic, span.copied()));
@@ -679,6 +910,7 @@ fn resolve_message(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_value(
     value: &mut Value,
     context: &Context<'_>,
@@ -686,6 +918,7 @@ fn evaluate_value(
     slot: Option<&str>,
     errors: &mut Vec<Diagnostic>,
     span: Option<Span>,
+    location: Option<&str>,
 ) {
     // A traced evaluation names the slot path in the steps of its expression
     // and interpolation, without changing the path a diagnostic names.
@@ -729,18 +962,36 @@ fn evaluate_value(
             }
         },
         Value::List(items) => {
-            for item in items {
-                evaluate_value(item, context, base_path, slot, errors, span);
+            for (index, item) in items.iter_mut().enumerate() {
+                let item_location = location.map(|location| format!("{location}[{index}]"));
+                evaluate_value(
+                    item,
+                    context,
+                    base_path,
+                    slot,
+                    errors,
+                    span,
+                    item_location.as_deref(),
+                );
             }
         }
         Value::Map(map) => {
-            for item in map.values_mut() {
-                evaluate_value(item, context, base_path, slot, errors, span);
+            for (key, item) in map.iter_mut() {
+                let item_location = location.map(|location| format!("{location}.{key}"));
+                evaluate_value(
+                    item,
+                    context,
+                    base_path,
+                    slot,
+                    errors,
+                    span,
+                    item_location.as_deref(),
+                );
             }
         }
         Value::Node(child) => {
             let path = crate::core::child_path(base_path, child);
-            evaluate_node_at(child, context, path, errors);
+            evaluate_node_at(child, context, path, location, errors);
         }
         _ => {}
     }
@@ -784,7 +1035,7 @@ fn push_body(
 ) {
     for (index, value) in child.content.iter().enumerate() {
         let span = child.content_spans.get(index).and_then(Option::as_ref);
-        evaluate_content_value(value.clone(), context, errors, out, span);
+        evaluate_content_value(value.clone(), context, errors, out, span, None);
     }
 }
 
@@ -908,6 +1159,8 @@ fn expand_rule(
 ) {
     let name = crate::parser::rule_name(head_of(child)).unwrap_or_default();
     if is_rule_invocation(child) {
+        // A rule invocation reads the declaration it names.
+        context.depend(incremental::Dependency::Rule(name.clone()));
         match context.rules.get(&name) {
             Some(declaration) => {
                 expand_rule_body(&name, &declaration.content, context, errors, out)
@@ -953,7 +1206,7 @@ fn expand_rule_body(
     let start_values = out.len();
     let start_errors = errors.len();
     for value in body {
-        evaluate_content_value(value.clone(), &inner, errors, out, None);
+        evaluate_content_value(value.clone(), &inner, errors, out, None, None);
     }
     if errors.len() > start_errors {
         let diagnostic = errors[start_errors].clone();

@@ -94,6 +94,10 @@ const VERBS: &[Verb] = &[
                 name: "--source-map",
                 description: "write the projection source map beside the output",
             },
+            Flag {
+                name: "--stream",
+                description: "write the projected nodes in graph order as they are produced",
+            },
         ],
     },
     Verb {
