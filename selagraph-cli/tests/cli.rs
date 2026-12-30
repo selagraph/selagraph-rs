@@ -314,6 +314,118 @@ fn render_writes_the_html_target_into_the_out_directory() {
 }
 
 #[test]
+fn render_source_map_writes_a_deterministic_map_beside_the_output() {
+    let source = "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nRice is a grain.\n\n{\ntype: table\nheader-rows: 1\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n";
+    let document = TempDocument::new("render", source);
+    for (target, extension) in [("html", "html"), ("text", "txt"), ("svg", "svg")] {
+        let out = document.directory.join(format!("out-{target}"));
+        let output = run(&[
+            "render",
+            document.path.to_str().unwrap(),
+            "--target",
+            target,
+            "--out",
+            out.to_str().unwrap(),
+            "--source-map",
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{target}: {}",
+            stderr(&output)
+        );
+        let rendered = fs::read_to_string(out.join(format!("render.{extension}")))
+            .expect("the rendered file is written");
+        let map_text = fs::read_to_string(out.join(format!("render.{extension}.map.json")))
+            .expect("the source map is written beside the output");
+        let map: serde_json::Value = serde_json::from_str(&map_text).expect("the map is JSON");
+        assert_eq!(map["target"], *target);
+        let entries = map["entries"].as_array().expect("the map has entries");
+        assert!(!entries.is_empty(), "{target}: the map has entries");
+        for entry in entries {
+            let span = &entry["source"]["span"];
+            let start = span["start"].as_u64().expect("a span start") as usize;
+            let end = span["end"].as_u64().expect("a span end") as usize;
+            assert!(start < end && end <= source.len(), "{target}: {entry}");
+            assert!(source.is_char_boundary(start) && source.is_char_boundary(end));
+            assert!(
+                entry["source"]["path"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("document")),
+                "{target}: {entry}"
+            );
+            assert!(entry["type"].is_string(), "{target}: {entry}");
+            assert!(entry["output"]["line"].is_u64(), "{target}: {entry}");
+            assert!(entry["output"]["column"].is_u64(), "{target}: {entry}");
+            assert!(entry["output"]["length"].is_u64(), "{target}: {entry}");
+        }
+        let span_text = |entry: &serde_json::Value| {
+            let span = &entry["source"]["span"];
+            let start = span["start"].as_u64().unwrap() as usize;
+            let end = span["end"].as_u64().unwrap() as usize;
+            source[start..end].to_string()
+        };
+        let heading = entries
+            .iter()
+            .find(|entry| entry["type"] == "heading")
+            .expect("the heading is mapped");
+        assert_eq!(span_text(heading), "~~ Scope", "{target}");
+        let cell = entries
+            .iter()
+            .find(|entry| entry["type"] == "table-cell")
+            .expect("the table cell is mapped");
+        assert_eq!(span_text(cell), "Sample", "{target}");
+        assert!(rendered.contains("Sample"), "{target}");
+
+        // A second run produces byte-identical output and map.
+        let again = document.directory.join(format!("again-{target}"));
+        let second = run(&[
+            "render",
+            document.path.to_str().unwrap(),
+            "--target",
+            target,
+            "--out",
+            again.to_str().unwrap(),
+            "--source-map",
+        ]);
+        assert_eq!(
+            second.status.code(),
+            Some(0),
+            "{target}: {}",
+            stderr(&second)
+        );
+        assert_eq!(
+            fs::read_to_string(again.join(format!("render.{extension}.map.json"))).unwrap(),
+            map_text,
+            "{target}: the map is deterministic"
+        );
+        assert_eq!(
+            fs::read_to_string(again.join(format!("render.{extension}"))).unwrap(),
+            rendered,
+            "{target}: the output is deterministic"
+        );
+    }
+}
+
+#[test]
+fn render_source_map_requires_an_out_directory() {
+    let document = TempDocument::new("render", "~~ Scope\n");
+    let output = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--source-map",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("--source-map requires --out"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn render_reports_the_loss_of_a_lossy_target() {
     let document = TempDocument::new(
         "render",

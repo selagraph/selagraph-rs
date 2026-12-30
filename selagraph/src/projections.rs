@@ -135,6 +135,17 @@
 //! captions carry the alternative text. A font family the font model does not
 //! resolve is reported as `SG-IO-004` (R3).
 //!
+//! # Source maps
+//!
+//! [`project_with_map`] returns the projected bytes together with a
+//! [`SourceMap`] (selagraph/selagraph#67): the `html`, `text`, `pdf`, `svg`
+//! and `json` targets map every rendered node — heading, paragraph, table
+//! cell, code block, list item, figure, … — back to the source node path and
+//! [`Span`] it came from. A `pdf` entry names a page and a byte offset in the
+//! page's content stream; the text targets name a line, a character column
+//! and a length. The map does not change the projected bytes — they are the
+//! bytes [`project`] returns — and the map is deterministic.
+//!
 //! # Determinism, escaping and lossiness
 //!
 //! Every projection is a pure function of the graph, the target and the
@@ -156,7 +167,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{Diagnostic, Document, Node, Value};
+use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
 use crate::eval::expr::Context;
 use crate::eval::templates::{call_template, Parameter, Template, Templates};
 use crate::lml::{
@@ -165,11 +176,17 @@ use crate::lml::{
 use serde_json::{Map as JsonMap, Value as Json};
 
 pub use crate::canonical::canonical;
+pub use sourcemap::{OutputPosition, SourceMap, SourceMapEntry, SourceRef};
 pub use theme::Theme;
+
+use sourcemap::{
+    char_to_byte, classify_node, content_kind, table_cells_with_spans, MapBuilder, TableCell,
+};
 
 mod highlight;
 mod numbering;
 mod pdf;
+mod sourcemap;
 mod theme;
 
 /// Options of the HTML projection (selagraph/selagraph#72).
@@ -256,6 +273,77 @@ pub fn project_with_options(
         _ => unreachable!("the target was checked against TARGETS"),
     };
     Ok(output)
+}
+
+/// Project a document to a target together with its source map
+/// (selagraph/selagraph#67): the bytes of [`project`] and a [`SourceMap`]
+/// mapping the rendered output positions back to the source graph.
+///
+/// The map covers the `html`, `text`, `pdf`, `svg` and `json` targets: one
+/// entry per rendered node — heading, paragraph, table cell, code block, list
+/// item, figure, … — naming the output range (`line`, `column`, `length` in
+/// characters, plus `page` and `offset` for `pdf`) and the source node path
+/// and span. The remaining targets carry no map and return an empty one. The
+/// projected bytes are the same bytes [`project`] returns, and the map is
+/// deterministic: the same graph and target produce the same bytes and the
+/// same map.
+pub fn project_with_map(
+    document: &Document,
+    target: &str,
+) -> Result<(Vec<u8>, SourceMap), Vec<Diagnostic>> {
+    project_with_options_and_map(document, target, &ProjectOptions::default())
+}
+
+/// Project a document to a target with explicit projection options, together
+/// with its source map.
+///
+/// As [`project_with_map`], with the options of each target ([`HtmlOptions`]);
+/// the projected bytes are the same bytes [`project_with_options`] returns.
+pub fn project_with_options_and_map(
+    document: &Document,
+    target: &str,
+    options: &ProjectOptions,
+) -> Result<(Vec<u8>, SourceMap), Vec<Diagnostic>> {
+    if !TARGETS.contains(&target) {
+        return Err(unknown_target(document, target));
+    }
+    let projected = apply_views(document, target)?;
+    match target {
+        "json" => {
+            let (text, map) = to_json_with_map(&projected);
+            Ok((text.into_bytes(), map))
+        }
+        "yaml" => Ok((
+            to_yaml(&projected).into_bytes(),
+            SourceMap::new(target, Vec::new()),
+        )),
+        "xml" => Ok((
+            to_xml(&projected).into_bytes(),
+            SourceMap::new(target, Vec::new()),
+        )),
+        "csv" => Ok((
+            to_csv(&projected).into_bytes(),
+            SourceMap::new(target, Vec::new()),
+        )),
+        "text" => {
+            let (text, map) = to_text_with_map(&projected);
+            Ok((text.into_bytes(), map))
+        }
+        "jsonld" => Ok((
+            to_jsonld(&projected).into_bytes(),
+            SourceMap::new(target, Vec::new()),
+        )),
+        "html" => {
+            let (text, map) = to_html_with_options_and_map(&projected, options.html);
+            Ok((text.into_bytes(), map))
+        }
+        "pdf" => Ok(pdf::to_pdf_with_map(&projected)),
+        "svg" => {
+            let (text, map) = to_svg_with_map(&projected);
+            Ok((text.into_bytes(), map))
+        }
+        _ => unreachable!("the target was checked against TARGETS"),
+    }
 }
 
 /// The placeholder value a cross-reference (`{ xref(#id) }` or a reference
@@ -596,6 +684,172 @@ pub fn to_json(document: &Document) -> String {
     serde_json::to_string(&node_json(&document.root)).unwrap_or_else(|_| "{}".to_string())
 }
 
+/// Serialize a document's graph to JSON together with its source map: every
+/// node of the graph is mapped to the JSON text of its object, and every
+/// content text value (a paragraph, list item or table row, and each cell of
+/// a table row) to the JSON string that carries it. The output is byte for
+/// byte the output of [`to_json`].
+fn to_json_with_map(document: &Document) -> (String, SourceMap) {
+    let mut out = String::new();
+    let mut map = MapBuilder::default();
+    write_json_node(&mut out, &document.root, "document", &mut map);
+    let map = map.finish_text("json", &out);
+    (out, map)
+}
+
+/// Write the JSON text of a node — the same text `serde_json` writes for
+/// [`node_json`] — recording the source map entries of the node and its
+/// content. The members are written in the order `node_json` inserts them
+/// (`type`, `id`, `locale`, `slots`, `content`) so the serialization matches
+/// `serde_json`'s map order.
+fn write_json_node(out: &mut String, node: &Node, path: &str, map: &mut MapBuilder) {
+    let kind = classify_node(node);
+    let slot = map.open_text(kind, path, node.span, out.len());
+    out.push_str("{\"type\":");
+    write_json_string(out, &node.type_value);
+    if let Some(id) = &node.id {
+        out.push_str(",\"id\":");
+        write_json_string(out, id);
+    }
+    if let Some(locale) = &node.locale {
+        out.push_str(",\"locale\":");
+        write_json_string(out, locale);
+    }
+    out.push_str(",\"slots\":{");
+    for (index, (key, value)) in node.slots.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write_json_string(out, key);
+        out.push(':');
+        let slot_path = format!("{path}.{key}");
+        let span = node.slot_spans.get(key).copied();
+        write_json_value(out, value, &slot_path, span, "slot", map);
+    }
+    out.push_str("},\"content\":[");
+    for (index, value) in node.content.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        let span = node.content_spans.get(index).copied().flatten();
+        write_json_value(out, value, path, span, kind, map);
+    }
+    out.push_str("]}");
+    map.close_text(slot, out.len());
+}
+
+/// Write the JSON text of a value — the same text `serde_json` writes for
+/// [`value_json`] — recording its source map entries. `parent_kind` is the
+/// kind of the enclosing node, or `slot` for a slot value.
+fn write_json_value(
+    out: &mut String,
+    value: &Value,
+    path: &str,
+    span: Option<Span>,
+    parent_kind: &str,
+    map: &mut MapBuilder,
+) {
+    match value {
+        Value::Text(text) => {
+            let kind = if parent_kind == "slot" {
+                "slot"
+            } else {
+                content_kind(parent_kind)
+            };
+            let start = out.len();
+            write_json_string(out, text);
+            let end = out.len();
+            map.push_text(kind, path, span, start, end);
+            if kind == "table-row" {
+                write_json_table_cells(out, text, path, span, start, map);
+            }
+        }
+        Value::Number(number) => out.push_str(&number_text(*number)),
+        Value::Quantity(quantity) => write_json_string(out, &quantity.render()),
+        Value::Boolean(boolean) => out.push_str(if *boolean { "true" } else { "false" }),
+        Value::Nil => out.push_str("null"),
+        Value::Localized(localized) => {
+            out.push('{');
+            for (index, (locale, text)) in localized.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(out, locale);
+                out.push(':');
+                write_json_string(out, text);
+            }
+            out.push('}');
+        }
+        Value::List(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_value(out, item, path, None, parent_kind, map);
+            }
+            out.push(']');
+        }
+        Value::Map(entries) => {
+            out.push('{');
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_json_string(out, key);
+                out.push(':');
+                write_json_value(out, item, path, None, parent_kind, map);
+            }
+            out.push('}');
+        }
+        Value::Reference(id) => write_json_string(out, &format!("#{id}")),
+        Value::Expression(text) => write_json_string(out, &format!("= {text}")),
+        Value::Node(node) => {
+            let child = child_path(path, node);
+            write_json_node(out, node, &child, map);
+        }
+    }
+}
+
+/// Record the source map entries of the cells of a table row written as a
+/// JSON string literal starting at byte `literal_start` of the output.
+fn write_json_table_cells(
+    _out: &str,
+    text: &str,
+    path: &str,
+    row_span: Option<Span>,
+    literal_start: usize,
+    map: &mut MapBuilder,
+) {
+    for cell in table_cells_with_spans(text, row_span) {
+        let (Some(cell_span), true) = (cell.span, cell.char_len > 0) else {
+            continue;
+        };
+        let start_byte = char_to_byte(text, cell.char_offset);
+        let end_byte = char_to_byte(text, cell.char_offset + cell.char_len);
+        let prefix = escaped_json_inner(&text[..start_byte]);
+        let cell_text = escaped_json_inner(&text[start_byte..end_byte]);
+        let cell_start = literal_start + 1 + prefix.len();
+        let cell_end = cell_start + cell_text.len();
+        map.push_text("table-cell", path, Some(cell_span), cell_start, cell_end);
+    }
+}
+
+/// The escaped content of a JSON string literal: the text `serde_json` writes
+/// between the quotes.
+fn escaped_json_inner(text: &str) -> String {
+    let quoted = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string());
+    quoted[1..quoted.len().saturating_sub(1)].to_string()
+}
+
+/// Write a JSON string literal the way `serde_json` writes it.
+fn write_json_string(out: &mut String, text: &str) {
+    match serde_json::to_string(text) {
+        Ok(quoted) => out.push_str(&quoted),
+        Err(_) => out.push_str("\"\""),
+    }
+}
+
 /// Serialize a document's graph to YAML: the same typed graph object as
 /// [`to_json`], through `serde_yaml_ng`.
 ///
@@ -723,8 +977,44 @@ pub fn to_text(document: &Document) -> String {
             ));
         }
     }
-    write_text_node(&mut out, &document.root, 0, &numbering);
+    TextRender {
+        numbering: &numbering,
+        map: None,
+    }
+    .write_node(&mut out, &document.root, 0, "document");
     out
+}
+
+/// Flatten a document's graph to a text report together with its source map:
+/// every node block header, every content text line (a paragraph, list item,
+/// table row, code line, …) and every table cell of a row is mapped to the
+/// node or content span it came from. The output is byte for byte the output
+/// of [`to_text`].
+fn to_text_with_map(document: &Document) -> (String, SourceMap) {
+    let presentation = numbering::presentation(document, "text");
+    let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
+    let mut out = String::new();
+    if presentation.toc && !numbering.toc().is_empty() {
+        out.push_str("table of contents:\n");
+        for entry in numbering.toc() {
+            out.push_str(&format!(
+                "{}{}\n",
+                "  ".repeat(entry.level + 1),
+                entry.label
+            ));
+        }
+    }
+    let mut render = TextRender {
+        numbering: &numbering,
+        map: Some(MapBuilder::default()),
+    };
+    render.write_node(&mut out, &document.root, 0, "document");
+    let map = render
+        .map
+        .take()
+        .map(|map| map.finish_text("text", &out))
+        .unwrap_or_else(|| SourceMap::new("text", Vec::new()));
+    (out, map)
 }
 
 /// Project a document's graph to JSON-LD.
@@ -1091,85 +1381,204 @@ fn csv_field(text: &str) -> String {
 
 // --- text -------------------------------------------------------------------
 
-fn write_text_node(out: &mut String, node: &Node, indent: usize, numbering: &numbering::Numbering) {
-    let pad = "  ".repeat(indent);
-    out.push_str(&format!("{pad}node {}\n", node.type_value));
-    if let Some(id) = &node.id {
-        out.push_str(&format!("{pad}  id: {id}\n"));
-    }
-    if let Some(locale) = &node.locale {
-        out.push_str(&format!("{pad}  locale: {locale}\n"));
-    }
-    if let Some(number) = numbering.number(node) {
-        out.push_str(&format!("{pad}  number: {number}\n"));
-    }
-    if !node.slots.is_empty() {
-        out.push_str(&format!("{pad}  slots:\n"));
-        for (key, value) in &node.slots {
-            out.push_str(&format!("{pad}    {key}: {}\n", value_inline(value)));
+/// The text writer's state: the numbering pass and, when a source map is
+/// requested, the map being recorded.
+struct TextRender<'a> {
+    numbering: &'a numbering::Numbering,
+    map: Option<MapBuilder>,
+}
+
+impl<'a> TextRender<'a> {
+    fn push_text(
+        &mut self,
+        kind: &'static str,
+        path: &str,
+        span: Option<Span>,
+        start: usize,
+        end: usize,
+    ) {
+        if let Some(map) = &mut self.map {
+            map.push_text(kind, path, span, start, end);
         }
     }
-    if !node.content.is_empty() {
-        out.push_str(&format!("{pad}  content:\n"));
-        for value in &node.content {
-            write_text_value(out, value, indent + 2, numbering);
+
+    fn write_node(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
+        let pad = "  ".repeat(indent);
+        let start = out.len();
+        out.push_str(&format!("{pad}node {}\n", node.type_value));
+        self.push_text(
+            classify_node(node),
+            path,
+            node.span.or(node.type_span),
+            start,
+            out.len(),
+        );
+        if let Some(id) = &node.id {
+            out.push_str(&format!("{pad}  id: {id}\n"));
+        }
+        if let Some(locale) = &node.locale {
+            out.push_str(&format!("{pad}  locale: {locale}\n"));
+        }
+        if let Some(number) = self.numbering.number(node) {
+            out.push_str(&format!("{pad}  number: {number}\n"));
+        }
+        if !node.slots.is_empty() {
+            out.push_str(&format!("{pad}  slots:\n"));
+            for (key, value) in &node.slots {
+                let start = out.len();
+                out.push_str(&format!("{pad}    {key}: {}\n", value_inline(value)));
+                let slot_path = format!("{path}.{key}");
+                self.push_text(
+                    "slot",
+                    &slot_path,
+                    node.slot_spans.get(key).copied(),
+                    start,
+                    out.len(),
+                );
+            }
+        }
+        if !node.content.is_empty() {
+            out.push_str(&format!("{pad}  content:\n"));
+            let parent_kind = classify_node(node);
+            for (index, value) in node.content.iter().enumerate() {
+                let span = node.content_spans.get(index).copied().flatten();
+                self.write_value(out, value, indent + 2, path, span, parent_kind);
+            }
+        }
+    }
+
+    fn write_value(
+        &mut self,
+        out: &mut String,
+        value: &Value,
+        indent: usize,
+        path: &str,
+        span: Option<Span>,
+        parent_kind: &str,
+    ) {
+        let pad = "  ".repeat(indent);
+        let kind = if parent_kind == "slot" {
+            "slot"
+        } else {
+            content_kind(parent_kind)
+        };
+        match value {
+            Value::Text(text) => {
+                let resolved = numbering::resolve_inline_text(text, self.numbering);
+                out.push_str(&format!("{pad}text: "));
+                let value_start = out.len();
+                out.push_str(&resolved);
+                let value_end = out.len();
+                out.push('\n');
+                self.push_text(kind, path, span, value_start, value_end);
+                if kind == "table-row" {
+                    self.write_table_cells(out, text, &resolved, path, span, value_start);
+                }
+            }
+            Value::Number(number) => {
+                out.push_str(&format!("{pad}number: {}\n", number_text(*number)));
+            }
+            Value::Quantity(quantity) => {
+                out.push_str(&format!("{pad}quantity: {}\n", quantity.render()));
+            }
+            Value::Boolean(boolean) => out.push_str(&format!("{pad}boolean: {boolean}\n")),
+            Value::Nil => out.push_str(&format!("{pad}nil\n")),
+            Value::Localized(map) => {
+                out.push_str(&format!("{pad}localized:\n"));
+                for (locale, text) in map {
+                    out.push_str(&format!("{pad}  {locale}: {text}\n"));
+                }
+            }
+            Value::List(items) => {
+                out.push_str(&format!("{pad}list:\n"));
+                for item in items {
+                    self.write_value(out, item, indent + 1, path, None, parent_kind);
+                }
+            }
+            Value::Map(map) => {
+                out.push_str(&format!("{pad}map:\n"));
+                for (key, value) in map {
+                    out.push_str(&format!("{pad}  {key}: {}\n", value_inline(value)));
+                }
+            }
+            Value::Reference(reference) => {
+                let label = self.numbering.reference_label(reference, None, None, None);
+                let start = out.len();
+                out.push_str(&format!("{pad}reference: {label}\n"));
+                self.push_text("reference", path, span, start, out.len());
+            }
+            Value::Expression(text) => out.push_str(&format!("{pad}expression: = {text}\n")),
+            Value::Node(node) => {
+                let child = child_path(path, node);
+                if let Some(xref) = numbering::xref_parts(node) {
+                    let label = self.numbering.reference_label(
+                        xref.target,
+                        xref.slot,
+                        xref.locality,
+                        xref.style,
+                    );
+                    let start = out.len();
+                    out.push_str(&format!("{pad}reference: {label}\n"));
+                    self.push_text(
+                        "reference",
+                        &child,
+                        node.span.or(node.type_span),
+                        start,
+                        out.len(),
+                    );
+                } else {
+                    self.write_node(out, node, indent, &child);
+                }
+            }
+        }
+    }
+
+    /// Record the cell entries of a table row line: each cell's character
+    /// range in the rendered row text maps to the cell's source span.
+    fn write_table_cells(
+        &mut self,
+        out: &str,
+        text: &str,
+        resolved: &str,
+        path: &str,
+        row_span: Option<Span>,
+        value_start: usize,
+    ) {
+        let mut cursor = 0usize;
+        for cell in table_cells_with_spans(text, row_span) {
+            if cell.char_len == 0 {
+                continue;
+            }
+            let Some(cell_span) = cell.span else {
+                continue;
+            };
+            let offset = if resolved == text {
+                Some(cell.char_offset)
+            } else {
+                find_char_offset(resolved, &cell.text, cursor)
+            };
+            let Some(offset) = offset else {
+                continue;
+            };
+            cursor = offset + cell.char_len;
+            let start = value_start + char_to_byte(resolved, offset);
+            let end = start + cell.text.len();
+            if end > out.len() {
+                continue;
+            }
+            if let Some(map) = &mut self.map {
+                map.push_text("table-cell", path, Some(cell_span), start, end);
+            }
         }
     }
 }
 
-fn write_text_value(
-    out: &mut String,
-    value: &Value,
-    indent: usize,
-    numbering: &numbering::Numbering,
-) {
-    let pad = "  ".repeat(indent);
-    match value {
-        Value::Text(text) => {
-            let resolved = numbering::resolve_inline_text(text, numbering);
-            out.push_str(&format!("{pad}text: {resolved}\n"));
-        }
-        Value::Number(number) => {
-            out.push_str(&format!("{pad}number: {}\n", number_text(*number)));
-        }
-        Value::Quantity(quantity) => {
-            out.push_str(&format!("{pad}quantity: {}\n", quantity.render()));
-        }
-        Value::Boolean(boolean) => out.push_str(&format!("{pad}boolean: {boolean}\n")),
-        Value::Nil => out.push_str(&format!("{pad}nil\n")),
-        Value::Localized(map) => {
-            out.push_str(&format!("{pad}localized:\n"));
-            for (locale, text) in map {
-                out.push_str(&format!("{pad}  {locale}: {text}\n"));
-            }
-        }
-        Value::List(items) => {
-            out.push_str(&format!("{pad}list:\n"));
-            for item in items {
-                write_text_value(out, item, indent + 1, numbering);
-            }
-        }
-        Value::Map(map) => {
-            out.push_str(&format!("{pad}map:\n"));
-            for (key, value) in map {
-                out.push_str(&format!("{pad}  {key}: {}\n", value_inline(value)));
-            }
-        }
-        Value::Reference(reference) => {
-            let label = numbering.reference_label(reference, None, None, None);
-            out.push_str(&format!("{pad}reference: {label}\n"));
-        }
-        Value::Expression(text) => out.push_str(&format!("{pad}expression: = {text}\n")),
-        Value::Node(node) => {
-            if let Some(xref) = numbering::xref_parts(node) {
-                let label =
-                    numbering.reference_label(xref.target, xref.slot, xref.locality, xref.style);
-                out.push_str(&format!("{pad}reference: {label}\n"));
-            } else {
-                write_text_node(out, node, indent, numbering);
-            }
-        }
-    }
+/// The character offset of `needle` in `haystack`, searching from character
+/// `from` on.
+fn find_char_offset(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let start_byte = char_to_byte(haystack, from);
+    let byte = haystack[start_byte..].find(needle)? + start_byte;
+    Some(haystack[..byte].chars().count())
 }
 
 // --- JSON-LD ----------------------------------------------------------------
@@ -1363,13 +1772,40 @@ pub fn to_html(document: &Document) -> String {
 /// rest of the projection is [`to_html`]: numbering, cross-references and the
 /// table of contents come from the document's `output` directive.
 pub fn to_html_with_options(document: &Document, options: impl Into<HtmlOptions>) -> String {
-    let options = options.into();
+    render_html(document, options.into(), false).0
+}
+
+/// Project a document's graph to HTML with explicit options together with its
+/// source map: every rendered element — heading (section), paragraph, table,
+/// table row, table cell, list, list item, code block, admonition, figure,
+/// formula and generic node — is mapped to the source node, content value or
+/// table cell it came from. The output is byte for byte the output of
+/// [`to_html_with_options`].
+fn to_html_with_options_and_map(
+    document: &Document,
+    options: impl Into<HtmlOptions>,
+) -> (String, SourceMap) {
+    let (html, map) = render_html(document, options.into(), true);
+    let map = map
+        .map(|map| map.finish_text("html", &html))
+        .unwrap_or_else(|| SourceMap::new("html", Vec::new()));
+    (html, map)
+}
+
+/// Render a document's graph to HTML, collecting its source map when
+/// `with_map` is set.
+fn render_html(
+    document: &Document,
+    options: HtmlOptions,
+    with_map: bool,
+) -> (String, Option<MapBuilder>) {
     let presentation = numbering::presentation(document, "html");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let effective = effective_html_options(document, &options);
-    let render = HtmlRender {
+    let mut render = HtmlRender {
         numbering: &numbering,
         highlight: effective.highlight,
+        map: with_map.then(MapBuilder::default),
     };
     let mut out = String::from("<!DOCTYPE html>\n");
     out.push_str("<html");
@@ -1392,9 +1828,9 @@ pub fn to_html_with_options(document: &Document, options: impl Into<HtmlOptions>
     if presentation.toc && !numbering.toc().is_empty() {
         render.write_html_toc(&mut out);
     }
-    render.write_html_node(&mut out, &document.root, 0);
+    render.write_html_node(&mut out, &document.root, 0, "document");
     out.push_str("</body>\n</html>\n");
-    out
+    (out, render.map)
 }
 
 /// The options HTML is rendered with: the document's `output { html { … } }`
@@ -1412,10 +1848,45 @@ fn effective_html_options(document: &Document, options: &HtmlOptions) -> HtmlOpt
 }
 
 /// The HTML writer's state: the numbering pass, explicitly computed before
-/// rendering, and whether code blocks are highlighted.
+/// rendering, whether code blocks are highlighted and, when a source map is
+/// requested, the map being recorded.
 struct HtmlRender<'a> {
     numbering: &'a numbering::Numbering,
     highlight: bool,
+    map: Option<MapBuilder>,
+}
+
+impl<'a> HtmlRender<'a> {
+    fn push_text(
+        &mut self,
+        kind: &'static str,
+        path: &str,
+        span: Option<Span>,
+        start: usize,
+        end: usize,
+    ) {
+        if let Some(map) = &mut self.map {
+            map.push_text(kind, path, span, start, end);
+        }
+    }
+
+    fn open_text(
+        &mut self,
+        kind: &'static str,
+        path: &str,
+        span: Option<Span>,
+        start: usize,
+    ) -> Option<usize> {
+        self.map
+            .as_mut()
+            .and_then(|map| map.open_text(kind, path, span, start))
+    }
+
+    fn close_text(&mut self, slot: Option<usize>, end: usize) {
+        if let Some(map) = &mut self.map {
+            map.close_text(slot, end);
+        }
+    }
 }
 
 struct TocNode<'a> {
@@ -1510,37 +1981,39 @@ impl<'a> HtmlRender<'a> {
         attrs
     }
 
-    fn write_html_node(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_node(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let kind = type_segment(&node.type_value);
         if kind == "raw" {
+            let start = out.len();
             write_html_raw(out, node);
+            self.push_text("raw", path, node.span.or(node.type_span), start, out.len());
         } else if kind == "xref" {
-            self.write_html_xref(out, node, indent);
+            self.write_html_xref(out, node, indent, path);
         } else if node.slots.contains_key("depth") {
-            self.write_html_section(out, node, indent);
+            self.write_html_section(out, node, indent, path);
         } else if kind == "table"
             || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
         {
-            self.write_html_table(out, node, indent);
+            self.write_html_table(out, node, indent, path);
         } else if kind == "list" {
-            self.write_html_list(out, node, indent);
+            self.write_html_list(out, node, indent, path);
         } else if is_code_kind(kind) {
-            self.write_html_code(out, node, indent);
+            self.write_html_code(out, node, indent, path);
         } else if is_admonition_kind(kind) {
-            self.write_html_admonition(out, node, indent);
+            self.write_html_admonition(out, node, indent, path);
         } else if kind == "figure" {
-            self.write_html_figure(out, node, indent);
+            self.write_html_figure(out, node, indent, path);
         } else if kind == "formula" {
-            self.write_html_formula(out, node, indent);
+            self.write_html_formula(out, node, indent, path);
         } else {
             let tag = if kind == "document" { "article" } else { "div" };
-            self.write_html_generic(out, node, indent, tag);
+            self.write_html_generic(out, node, indent, tag, path);
         }
     }
 
     /// A cross-reference placeholder node: a link to the target labelled with
     /// its resolved reference text.
-    fn write_html_xref(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_xref(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let Some(xref) = numbering::xref_parts(node) else {
             return;
         };
@@ -1548,11 +2021,19 @@ impl<'a> HtmlRender<'a> {
             self.numbering
                 .reference_label(xref.target, xref.slot, xref.locality, xref.style);
         let pad = "  ".repeat(indent);
+        let start = out.len();
         out.push_str(&format!(
             "{pad}<a class=\"xref\" href=\"#{}\">{}</a>\n",
             html_escape(xref.target),
             html_escape(&label)
         ));
+        self.push_text(
+            "reference",
+            path,
+            node.span.or(node.type_span),
+            start,
+            out.len(),
+        );
     }
 
     /// The table of contents at the start of the body: a `<nav>` holding a
@@ -1622,8 +2103,9 @@ fn section_heading_level(node: &Node) -> usize {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_section(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_section(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
+        let slot = self.open_text("heading", path, node.span.or(node.type_span), out.len());
         out.push_str(&format!("{pad}<section{}>\n", self.html_attrs(node)));
         let title = match node.slots.get("title") {
             Some(Value::Text(title)) => title.as_str(),
@@ -1638,15 +2120,16 @@ impl<'a> HtmlRender<'a> {
                 html_escape(&text)
             ));
         }
-        self.write_html_slots(out, node, &["title", "depth"], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &["title", "depth"], indent + 1, path);
+        self.write_html_content(out, node, indent + 1, path);
         out.push_str(&format!("{pad}</section>\n"));
+        self.close_text(slot, out.len());
     }
 
-    fn write_html_table(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_table(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
         let inner = "  ".repeat(indent + 1);
-        let cell = "  ".repeat(indent + 3);
+        let slot = self.open_text("table", path, node.span.or(node.type_span), out.len());
         out.push_str(&format!("{pad}<table{}>\n", self.html_attrs(node)));
         let title = match node.slots.get("title") {
             Some(Value::Text(title)) if !title.is_empty() => Some(title.as_str()),
@@ -1666,79 +2149,107 @@ impl<'a> HtmlRender<'a> {
             Some(Value::Number(number)) => number.max(0.0) as usize,
             _ => 1,
         };
-        let rows: Vec<Vec<String>> = node
+        let rows: Vec<(Vec<TableCell>, Option<Span>)> = node
             .content
             .iter()
-            .filter_map(|value| match value {
-                Value::Text(text) => Some(table_cells(text)),
+            .enumerate()
+            .filter_map(|(index, value)| match value {
+                Value::Text(text) => {
+                    let row_span = node.content_spans.get(index).copied().flatten();
+                    let cells = table_cells_with_spans(text, row_span);
+                    (!cells.is_empty()).then_some((cells, row_span))
+                }
                 _ => None,
             })
-            .filter(|cells| !cells.is_empty())
             .collect();
         let header_count = header_rows.min(rows.len());
         if header_count > 0 {
             out.push_str(&format!("{inner}<thead>\n"));
-            for row in &rows[..header_count] {
-                out.push_str(&format!("{inner}  <tr>\n"));
-                for text in row {
-                    out.push_str(&format!(
-                        "{cell}<th scope=\"col\">{}</th>\n",
-                        html_escape(text)
-                    ));
-                }
-                out.push_str(&format!("{inner}  </tr>\n"));
+            for (cells, row_span) in &rows[..header_count] {
+                self.write_html_row(out, cells, *row_span, true, indent, path);
             }
             out.push_str(&format!("{inner}</thead>\n"));
         }
         if rows.len() > header_count {
             out.push_str(&format!("{inner}<tbody>\n"));
-            for row in &rows[header_count..] {
-                out.push_str(&format!("{inner}  <tr>\n"));
-                for text in row {
-                    out.push_str(&format!("{cell}<td>{}</td>\n", html_escape(text)));
-                }
-                out.push_str(&format!("{inner}  </tr>\n"));
+            for (cells, row_span) in &rows[header_count..] {
+                self.write_html_row(out, cells, *row_span, false, indent, path);
             }
             out.push_str(&format!("{inner}</tbody>\n"));
         }
         out.push_str(&format!("{pad}</table>\n"));
-        self.write_html_slots(out, node, &["title", "header-rows", "format"], indent);
+        self.close_text(slot, out.len());
+        self.write_html_slots(out, node, &["title", "header-rows", "format"], indent, path);
     }
-}
 
-/// The cells of a table row text: `|`-separated, trimmed, with the trailing
-/// separator dropped (`Sample | Moisture |` → `["Sample", "Moisture"]`).
-fn table_cells(text: &str) -> Vec<String> {
-    let mut cells: Vec<String> = text
-        .split('|')
-        .map(|cell| cell.trim().to_string())
-        .collect();
-    while cells.last().is_some_and(|cell| cell.is_empty()) {
-        cells.pop();
+    /// One table row: a `<tr>` of `<th>` cells when `header` is set, `<td>`
+    /// cells otherwise.
+    fn write_html_row(
+        &mut self,
+        out: &mut String,
+        cells: &[TableCell],
+        row_span: Option<Span>,
+        header: bool,
+        indent: usize,
+        path: &str,
+    ) {
+        let inner = "  ".repeat(indent + 1);
+        let cell_pad = "  ".repeat(indent + 3);
+        let row_slot = self.open_text("table-row", path, row_span, out.len());
+        out.push_str(&format!("{inner}  <tr>\n"));
+        for cell in cells {
+            let start = out.len();
+            if header {
+                out.push_str(&format!(
+                    "{cell_pad}<th scope=\"col\">{}</th>\n",
+                    html_escape(&cell.text)
+                ));
+            } else {
+                out.push_str(&format!("{cell_pad}<td>{}</td>\n", html_escape(&cell.text)));
+            }
+            self.push_text("table-cell", path, cell.span.or(row_span), start, out.len());
+        }
+        out.push_str(&format!("{inner}  </tr>\n"));
+        self.close_text(row_slot, out.len());
     }
-    cells
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_list(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_list(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
         let ordered = matches!(node.slots.get("ordered"), Some(Value::Boolean(true)));
         let tag = if ordered { "ol" } else { "ul" };
+        let slot = self.open_text("list", path, node.span.or(node.type_span), out.len());
         out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node)));
-        for value in &node.content {
+        for (index, value) in node.content.iter().enumerate() {
+            let span = node
+                .content_spans
+                .get(index)
+                .copied()
+                .flatten()
+                .or(node.span);
             match value {
                 Value::Node(child) => {
+                    let child_path = child_path(path, child);
+                    let item =
+                        self.open_text("list-item", &child_path, child.span.or(span), out.len());
                     out.push_str(&format!("{pad}  <li>\n"));
-                    self.write_html_node(out, child, indent + 2);
+                    self.write_html_node(out, child, indent + 2, &child_path);
                     out.push_str(&format!("{pad}  </li>\n"));
+                    self.close_text(item, out.len());
                 }
                 other => {
-                    out.push_str(&format!("{pad}  <li>{}</li>\n", self.html_value(other)));
+                    let start = out.len();
+                    out.push_str(&format!("{pad}  <li>"));
+                    self.write_html_value(out, other, path);
+                    out.push_str("</li>\n");
+                    self.push_text("list-item", path, span, start, out.len());
                 }
             }
         }
         out.push_str(&format!("{pad}</{tag}>\n"));
-        self.write_html_slots(out, node, &["ordered"], indent);
+        self.close_text(slot, out.len());
+        self.write_html_slots(out, node, &["ordered"], indent, path);
     }
 }
 
@@ -1750,7 +2261,7 @@ fn is_code_kind(kind: &str) -> bool {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_code(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_code(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
         let mut attrs = self.html_attrs(node);
         for (key, value) in &node.slots {
@@ -1779,7 +2290,9 @@ impl<'a> HtmlRender<'a> {
         } else {
             html_escape(&text)
         };
+        let start = out.len();
         out.push_str(&format!("{pad}<pre{attrs}><code>{inner}</code></pre>\n"));
+        self.push_text("code", path, node.span.or(node.type_span), start, out.len());
     }
 }
 
@@ -1791,9 +2304,10 @@ fn is_admonition_kind(kind: &str) -> bool {
 }
 
 impl<'a> HtmlRender<'a> {
-    fn write_html_admonition(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_admonition(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
         let kind = type_segment(&node.type_value);
+        let slot = self.open_text("admonition", path, node.span.or(node.type_span), out.len());
         out.push_str(&format!(
             "{pad}<aside class=\"admonition {kind}\"{}>\n",
             self.html_attrs(node)
@@ -1806,13 +2320,15 @@ impl<'a> HtmlRender<'a> {
                 ));
             }
         }
-        self.write_html_slots(out, node, &["title"], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &["title"], indent + 1, path);
+        self.write_html_content(out, node, indent + 1, path);
         out.push_str(&format!("{pad}</aside>\n"));
+        self.close_text(slot, out.len());
     }
 
-    fn write_html_figure(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_figure(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
+        let slot = self.open_text("figure", path, node.span.or(node.type_span), out.len());
         let alt = match node.slots.get("alt") {
             Some(Value::Text(text)) => text.clone(),
             _ => String::new(),
@@ -1855,19 +2371,22 @@ impl<'a> HtmlRender<'a> {
                 html_escape(&caption)
             ));
         }
-        self.write_html_slots(out, node, &["alt", "path", "title"], indent + 1);
+        self.write_html_slots(out, node, &["alt", "path", "title"], indent + 1, path);
         for value in &node.content {
             if let Value::Node(child) = value {
-                self.write_html_node(out, child, indent + 1);
+                let child_path = child_path(path, child);
+                self.write_html_node(out, child, indent + 1, &child_path);
             }
         }
         out.push_str(&format!("{pad}</figure>\n"));
+        self.close_text(slot, out.len());
     }
 
     /// A formula node: a `<div class="formula">` carrying its number as
     /// `(n)` when numbering is on.
-    fn write_html_formula(&self, out: &mut String, node: &Node, indent: usize) {
+    fn write_html_formula(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
+        let slot = self.open_text("formula", path, node.span.or(node.type_span), out.len());
         out.push_str(&format!(
             "{pad}<div class=\"formula\"{}>\n",
             self.html_attrs(node)
@@ -1878,22 +2397,44 @@ impl<'a> HtmlRender<'a> {
                 html_escape(number)
             ));
         }
-        self.write_html_slots(out, node, &[], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &[], indent + 1, path);
+        self.write_html_content(out, node, indent + 1, path);
         out.push_str(&format!("{pad}</div>\n"));
+        self.close_text(slot, out.len());
     }
 
-    fn write_html_generic(&self, out: &mut String, node: &Node, indent: usize, tag: &str) {
+    fn write_html_generic(
+        &mut self,
+        out: &mut String,
+        node: &Node,
+        indent: usize,
+        tag: &str,
+        path: &str,
+    ) {
         let pad = "  ".repeat(indent);
+        let slot = self.open_text(
+            classify_node(node),
+            path,
+            node.span.or(node.type_span),
+            out.len(),
+        );
         out.push_str(&format!("{pad}<{tag}{}>\n", self.html_attrs(node)));
-        self.write_html_slots(out, node, &[], indent + 1);
-        self.write_html_content(out, &node.content, indent + 1);
+        self.write_html_slots(out, node, &[], indent + 1, path);
+        self.write_html_content(out, node, indent + 1, path);
         out.push_str(&format!("{pad}</{tag}>\n"));
+        self.close_text(slot, out.len());
     }
 
     /// The slots of a node the surrounding element did not consume, as a
     /// definition list.
-    fn write_html_slots(&self, out: &mut String, node: &Node, consumed: &[&str], indent: usize) {
+    fn write_html_slots(
+        &mut self,
+        out: &mut String,
+        node: &Node,
+        consumed: &[&str],
+        indent: usize,
+        path: &str,
+    ) {
         let remaining: Vec<(&String, &Value)> = node
             .slots
             .iter()
@@ -1906,21 +2447,36 @@ impl<'a> HtmlRender<'a> {
         out.push_str(&format!("{pad}<dl class=\"slots\">\n"));
         for (key, value) in remaining {
             out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
-            out.push_str(&format!("{pad}  <dd>{}</dd>\n", self.html_value(value)));
+            let slot_path = format!("{path}.{key}");
+            out.push_str(&format!("{pad}  <dd>"));
+            self.write_html_value(out, value, &slot_path);
+            out.push_str("</dd>\n");
         }
         out.push_str(&format!("{pad}</dl>\n"));
     }
 
-    fn write_html_content(&self, out: &mut String, content: &[Value], indent: usize) {
+    fn write_html_content(&mut self, out: &mut String, node: &Node, indent: usize, path: &str) {
         let pad = "  ".repeat(indent);
-        for value in content {
+        let parent_kind = classify_node(node);
+        for (index, value) in node.content.iter().enumerate() {
+            let span = node
+                .content_spans
+                .get(index)
+                .copied()
+                .flatten()
+                .or(node.span);
             match value {
-                Value::Node(node) => self.write_html_node(out, node, indent),
+                Value::Node(child) => {
+                    let child_path = child_path(path, child);
+                    self.write_html_node(out, child, indent, &child_path);
+                }
                 Value::Text(text) => {
+                    let start = out.len();
                     let parts = numbering::inline_parts(text, self.numbering);
                     if parts.len() == 1 {
                         if let numbering::InlinePart::Text(text) = &parts[0] {
                             out.push_str(&format!("{pad}<p>{}</p>\n", html_escape(text)));
+                            self.push_text(content_kind(parent_kind), path, span, start, out.len());
                             continue;
                         }
                     }
@@ -1938,81 +2494,117 @@ impl<'a> HtmlRender<'a> {
                         }
                     }
                     out.push_str("</p>\n");
+                    self.push_text(content_kind(parent_kind), path, span, start, out.len());
                 }
                 Value::List(items) => {
+                    let start = out.len();
                     out.push_str(&format!("{pad}<ul>\n"));
                     for item in items {
-                        out.push_str(&format!("{pad}  <li>{}</li>\n", self.html_value(item)));
+                        out.push_str(&format!("{pad}  <li>"));
+                        self.write_html_value(out, item, path);
+                        out.push_str("</li>\n");
                     }
                     out.push_str(&format!("{pad}</ul>\n"));
+                    self.push_text("list", path, span, start, out.len());
                 }
                 Value::Map(map) => {
+                    let start = out.len();
                     out.push_str(&format!("{pad}<dl>\n"));
                     for (key, value) in map {
                         out.push_str(&format!("{pad}  <dt>{}</dt>\n", html_escape(key)));
-                        out.push_str(&format!("{pad}  <dd>{}</dd>\n", self.html_value(value)));
+                        out.push_str(&format!("{pad}  <dd>"));
+                        self.write_html_value(out, value, path);
+                        out.push_str("</dd>\n");
                     }
                     out.push_str(&format!("{pad}</dl>\n"));
+                    self.push_text("map", path, span, start, out.len());
                 }
                 Value::Nil => {}
-                other => out.push_str(&format!("{pad}<p>{}</p>\n", self.html_value(other))),
+                other => {
+                    let start = out.len();
+                    out.push_str(&format!("{pad}<p>"));
+                    self.write_html_value(out, other, path);
+                    out.push_str("</p>\n");
+                    self.push_text(content_kind(parent_kind), path, span, start, out.len());
+                }
             }
         }
     }
 
-    /// A slot or content value as HTML text: escaped scalars, a list as
+    /// Write a slot or content value as HTML text: escaped scalars, a list as
     /// `<ul>`, a map as `<dl>`, a localized value as one `<span lang="…">`
     /// per locale, a reference as a link labelled with its resolved
     /// reference text and a nested node as its own element.
-    fn html_value(&self, value: &Value) -> String {
+    fn write_html_value(&mut self, out: &mut String, value: &Value, path: &str) {
         match value {
-            Value::Text(text) => html_escape(text),
-            Value::Number(number) => html_escape(&number_text(*number)),
-            Value::Quantity(quantity) => html_escape(&quantity.render()),
-            Value::Boolean(boolean) => boolean.to_string(),
-            Value::Nil => String::new(),
-            Value::Localized(map) => map
-                .iter()
-                .map(|(locale, text)| {
-                    format!(
+            Value::Text(text) => out.push_str(&html_escape(text)),
+            Value::Number(number) => out.push_str(&html_escape(&number_text(*number))),
+            Value::Quantity(quantity) => out.push_str(&html_escape(&quantity.render())),
+            Value::Boolean(boolean) => out.push_str(if *boolean { "true" } else { "false" }),
+            Value::Nil => {}
+            Value::Localized(map) => {
+                let mut first = true;
+                for (locale, text) in map {
+                    if !first {
+                        out.push(' ');
+                    }
+                    first = false;
+                    out.push_str(&format!(
                         "<span lang=\"{}\">{}</span>",
                         html_escape(locale),
                         html_escape(text)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" "),
-            Value::List(items) => format!(
-                "<ul>{}</ul>",
-                items
-                    .iter()
-                    .map(|item| format!("<li>{}</li>", self.html_value(item)))
-                    .collect::<String>()
-            ),
-            Value::Map(map) => format!(
-                "<dl>{}</dl>",
-                map.iter()
-                    .map(|(key, value)| format!(
-                        "<dt>{}</dt><dd>{}</dd>",
-                        html_escape(key),
-                        self.html_value(value)
-                    ))
-                    .collect::<String>()
-            ),
+                    ));
+                }
+            }
+            Value::List(items) => {
+                out.push_str("<ul>");
+                for item in items {
+                    out.push_str("<li>");
+                    self.write_html_value(out, item, path);
+                    out.push_str("</li>");
+                }
+                out.push_str("</ul>");
+            }
+            Value::Map(map) => {
+                out.push_str("<dl>");
+                for (key, item) in map {
+                    out.push_str(&format!("<dt>{}</dt><dd>", html_escape(key)));
+                    self.write_html_value(out, item, path);
+                    out.push_str("</dd>");
+                }
+                out.push_str("</dl>");
+            }
             Value::Reference(reference) => {
                 let href = reference.split('.').next().unwrap_or(reference);
                 let label = self.numbering.reference_label(reference, None, None, None);
-                format!(
+                out.push_str(&format!(
                     "<a class=\"xref\" href=\"#{}\">{}</a>",
                     html_escape(href),
                     html_escape(&label)
-                )
+                ));
             }
-            Value::Expression(text) => format!("<code>= {}</code>", html_escape(text)),
+            Value::Expression(text) => {
+                out.push_str(&format!("<code>= {}</code>", html_escape(text)));
+            }
             Value::Node(node) => {
+                let child = child_path(path, node);
                 let mut buffer = String::new();
-                self.write_html_node(&mut buffer, node, 0);
-                buffer.trim().to_string()
+                let mut nested = HtmlRender {
+                    numbering: self.numbering,
+                    highlight: self.highlight,
+                    map: self.map.is_some().then(MapBuilder::default),
+                };
+                nested.write_html_node(&mut buffer, node, 0, &child);
+                let trimmed = buffer.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let leading = buffer.len() - buffer.trim_start().len();
+                let shift = out.len() as isize - leading as isize;
+                out.push_str(trimmed);
+                if let (Some(map), Some(nested_map)) = (&mut self.map, nested.map) {
+                    map.append_shifted(nested_map, shift, out.len());
+                }
             }
         }
     }
@@ -2045,6 +2637,22 @@ pub(crate) struct FlowProps {
     pub(crate) group: Option<usize>,
 }
 
+/// A cell of a table row in a paged projection: its text and its source span.
+#[derive(Debug, Clone)]
+pub(crate) struct FlowCell {
+    pub(crate) text: String,
+    pub(crate) span: Option<Span>,
+}
+
+/// The source of a flow block: the kind of the rendered node, the node path
+/// and the source span (for a source map).
+#[derive(Debug, Clone)]
+pub(crate) struct FlowSource {
+    pub(crate) kind: &'static str,
+    pub(crate) path: String,
+    pub(crate) span: Option<Span>,
+}
+
 /// The kind of a flow block.
 pub(crate) enum FlowKind {
     /// A section heading with its level (`depth - 1`); `outline` is false for
@@ -2057,7 +2665,7 @@ pub(crate) enum FlowKind {
     /// A wrapped paragraph of text.
     Paragraph(String),
     /// The cells of a table row, joined for display.
-    TableRow(Vec<String>),
+    TableRow(Vec<FlowCell>),
     /// A code-like block, its lines separated by newlines.
     Code(String),
 }
@@ -2067,6 +2675,7 @@ pub(crate) enum FlowKind {
 pub(crate) struct FlowBlock {
     pub(crate) kind: FlowKind,
     pub(crate) props: FlowProps,
+    pub(crate) source: Option<FlowSource>,
 }
 
 /// Extract the blocks of a node's graph in document order: headings,
@@ -2083,6 +2692,7 @@ fn flow_blocks(
     blocks: &mut Vec<FlowBlock>,
     context: &mut FlowContext<'_>,
     inherited: Option<FlowOrientation>,
+    path: &str,
 ) {
     let kind = type_segment(&node.type_value);
     if kind == "raw" {
@@ -2092,7 +2702,7 @@ fn flow_blocks(
     let orientation = node_orientation(node, inherited, context.rules);
     let is_table = kind == "table"
         || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table");
-    flow_node_body(node, kind, blocks, context, orientation);
+    flow_node_body(node, kind, blocks, context, orientation, path);
     apply_node_flow(node, blocks, start, context, is_table);
 }
 
@@ -2119,14 +2729,39 @@ impl<'a> FlowContext<'a> {
     }
 }
 
-fn push_flow(blocks: &mut Vec<FlowBlock>, kind: FlowKind, orientation: Option<FlowOrientation>) {
+fn push_flow(
+    blocks: &mut Vec<FlowBlock>,
+    kind: FlowKind,
+    orientation: Option<FlowOrientation>,
+    source: Option<FlowSource>,
+) {
     blocks.push(FlowBlock {
         kind,
         props: FlowProps {
             orientation,
             ..FlowProps::default()
         },
+        source,
     });
+}
+
+/// The source of a flow block emitted for a node: the kind of the rendered
+/// node, the node path and its source span.
+fn node_source(node: &Node, kind: &'static str, path: &str) -> Option<FlowSource> {
+    Some(FlowSource {
+        kind,
+        path: path.to_string(),
+        span: node.span.or(node.type_span),
+    })
+}
+
+/// The source of a flow block emitted for a content value.
+fn content_source(kind: &'static str, path: &str, span: Option<Span>) -> Option<FlowSource> {
+    Some(FlowSource {
+        kind,
+        path: path.to_string(),
+        span,
+    })
 }
 
 fn flow_slot_text<'a>(node: &'a Node, key: &str) -> Option<&'a str> {
@@ -2258,11 +2893,14 @@ fn flow_node_body(
     blocks: &mut Vec<FlowBlock>,
     context: &mut FlowContext<'_>,
     orientation: Option<FlowOrientation>,
+    path: &str,
 ) {
     let numbering = context.numbering;
+    let node_kind = classify_node(node);
+    let source = node_source(node, node_kind, path);
     if let Some(xref) = numbering::xref_parts(node) {
         let label = numbering.reference_label(xref.target, xref.slot, xref.locality, xref.style);
-        push_flow(blocks, FlowKind::Paragraph(label), orientation);
+        push_flow(blocks, FlowKind::Paragraph(label), orientation, source);
         return;
     }
     if node.slots.contains_key("depth") {
@@ -2279,9 +2917,10 @@ fn flow_node_body(
                     outline: true,
                 },
                 orientation,
+                source.clone(),
             );
         }
-        flow_value_blocks(&node.content, blocks, context, orientation);
+        flow_value_blocks(node, blocks, context, orientation, path);
         return;
     }
     if kind == "table"
@@ -2297,27 +2936,49 @@ fn flow_node_body(
                     blocks,
                     FlowKind::Paragraph(entry.caption("Table", title.as_deref())),
                     orientation,
+                    source,
                 );
             }
             _ => {
                 if let Some(title) = title {
-                    push_flow(blocks, FlowKind::Paragraph(title), orientation);
+                    push_flow(blocks, FlowKind::Paragraph(title), orientation, source);
                 }
             }
         }
-        for value in &node.content {
+        for (index, value) in node.content.iter().enumerate() {
+            let span = node.content_spans.get(index).copied().flatten();
             match value {
                 Value::Text(text) => {
-                    let cells = table_cells(text);
+                    let cells = table_cells_with_spans(text, span);
                     if !cells.is_empty() {
-                        push_flow(blocks, FlowKind::TableRow(cells), orientation);
+                        let cells: Vec<FlowCell> = cells
+                            .into_iter()
+                            .map(|cell| FlowCell {
+                                text: cell.text,
+                                span: cell.span,
+                            })
+                            .collect();
+                        push_flow(
+                            blocks,
+                            FlowKind::TableRow(cells),
+                            orientation,
+                            content_source("table-row", path, span.or(node.span)),
+                        );
                     }
                 }
-                Value::Node(child) => flow_blocks(child, blocks, context, orientation),
+                Value::Node(child) => {
+                    let child_path = child_path(path, child);
+                    flow_blocks(child, blocks, context, orientation, &child_path);
+                }
                 other => {
                     let text = value_inline(other);
                     if !text.trim().is_empty() {
-                        push_flow(blocks, FlowKind::Paragraph(text), orientation);
+                        push_flow(
+                            blocks,
+                            FlowKind::Paragraph(text),
+                            orientation,
+                            content_source("table", path, span.or(node.span)),
+                        );
                     }
                 }
             }
@@ -2352,8 +3013,9 @@ fn flow_node_body(
                     blocks,
                     FlowKind::Paragraph(entry.caption("Figure", caption)),
                     orientation,
+                    source,
                 );
-                flow_value_blocks(&node.content, blocks, context, orientation);
+                flow_value_blocks(node, blocks, context, orientation, path);
                 return;
             }
         }
@@ -2375,7 +3037,7 @@ fn flow_node_body(
             } else {
                 format!("Formula {number}: {text}")
             };
-            push_flow(blocks, FlowKind::Paragraph(label), orientation);
+            push_flow(blocks, FlowKind::Paragraph(label), orientation, source);
             return;
         }
     }
@@ -2390,27 +3052,42 @@ fn flow_node_body(
             .collect::<Vec<_>>()
             .join("\n");
         if !text.is_empty() {
-            push_flow(blocks, FlowKind::Code(text), orientation);
+            push_flow(blocks, FlowKind::Code(text), orientation, source);
         }
         return;
     }
     if kind == "list" {
-        for value in &node.content {
+        for (index, value) in node.content.iter().enumerate() {
+            let span = node
+                .content_spans
+                .get(index)
+                .copied()
+                .flatten()
+                .or(node.span);
             match value {
-                Value::Node(child) => flow_blocks(child, blocks, context, orientation),
+                Value::Node(child) => {
+                    let child_path = child_path(path, child);
+                    flow_blocks(child, blocks, context, orientation, &child_path);
+                }
                 Value::Text(text) => {
                     if !text.trim().is_empty() {
                         push_flow(
                             blocks,
                             FlowKind::Paragraph(format!("- {}", text.trim())),
                             orientation,
+                            content_source("list-item", path, span),
                         );
                     }
                 }
                 other => {
                     let text = value_inline(other);
                     if !text.trim().is_empty() {
-                        push_flow(blocks, FlowKind::Paragraph(text), orientation);
+                        push_flow(
+                            blocks,
+                            FlowKind::Paragraph(text),
+                            orientation,
+                            content_source("list-item", path, span),
+                        );
                     }
                 }
             }
@@ -2424,52 +3101,94 @@ fn flow_node_body(
                     blocks,
                     FlowKind::Paragraph(title.trim().to_string()),
                     orientation,
+                    content_source("admonition", path, node.slot_span("title")),
                 );
             }
         }
-        flow_value_blocks(&node.content, blocks, context, orientation);
+        flow_value_blocks(node, blocks, context, orientation, path);
         return;
     }
-    flow_value_blocks(&node.content, blocks, context, orientation);
+    flow_value_blocks(node, blocks, context, orientation, path);
 }
 
 fn flow_value_blocks(
-    content: &[Value],
+    node: &Node,
     blocks: &mut Vec<FlowBlock>,
     context: &mut FlowContext<'_>,
     orientation: Option<FlowOrientation>,
+    path: &str,
 ) {
     let numbering = context.numbering;
-    for value in content {
+    let parent_kind = classify_node(node);
+    for (index, value) in node.content.iter().enumerate() {
+        let span = node
+            .content_spans
+            .get(index)
+            .copied()
+            .flatten()
+            .or(node.span);
         match value {
-            Value::Node(child) => flow_blocks(child, blocks, context, orientation),
+            Value::Node(child) => {
+                let child_path = child_path(path, child);
+                flow_blocks(child, blocks, context, orientation, &child_path);
+            }
             Value::Text(text) => {
                 let text = numbering::resolve_inline_text(text, numbering);
                 if !text.trim().is_empty() {
-                    push_flow(blocks, FlowKind::Paragraph(text), orientation);
+                    let source_span = if parent_kind == "figure" {
+                        node.span.or(span)
+                    } else {
+                        span
+                    };
+                    push_flow(
+                        blocks,
+                        FlowKind::Paragraph(text),
+                        orientation,
+                        content_source(content_kind(parent_kind), path, source_span),
+                    );
                 }
             }
             Value::List(items) => {
                 if items.iter().all(|item| matches!(item, Value::Node(_))) {
-                    flow_value_blocks(items, blocks, context, orientation);
+                    for item in items {
+                        if let Value::Node(child) = item {
+                            let child_path = child_path(path, child);
+                            flow_blocks(child, blocks, context, orientation, &child_path);
+                        }
+                    }
                 } else {
                     let text = value_inline(value);
                     if !text.trim().is_empty() {
-                        push_flow(blocks, FlowKind::Paragraph(text), orientation);
+                        push_flow(
+                            blocks,
+                            FlowKind::Paragraph(text),
+                            orientation,
+                            content_source(content_kind(parent_kind), path, span),
+                        );
                     }
                 }
             }
             Value::Reference(reference) => {
                 let label = numbering.reference_label(reference, None, None, None);
                 if !label.trim().is_empty() {
-                    push_flow(blocks, FlowKind::Paragraph(label), orientation);
+                    push_flow(
+                        blocks,
+                        FlowKind::Paragraph(label),
+                        orientation,
+                        content_source("reference", path, span),
+                    );
                 }
             }
             Value::Nil => {}
             other => {
                 let text = value_inline(other);
                 if !text.trim().is_empty() {
-                    push_flow(blocks, FlowKind::Paragraph(text), orientation);
+                    push_flow(
+                        blocks,
+                        FlowKind::Paragraph(text),
+                        orientation,
+                        content_source(content_kind(parent_kind), path, span),
+                    );
                 }
             }
         }
@@ -2490,11 +3209,13 @@ fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>
             outline: false,
         },
         None,
+        None,
     );
     for entry in numbering.toc() {
         push_flow(
             blocks,
             FlowKind::Paragraph(format!("{}{}", "  ".repeat(entry.level), entry.label)),
+            None,
             None,
         );
     }
@@ -2614,6 +3335,8 @@ pub fn to_pdf(document: &Document) -> Vec<u8> {
 struct SvgLine {
     text: String,
     kind: SvgKind,
+    source: Option<FlowSource>,
+    cells: Vec<FlowCell>,
 }
 
 enum SvgKind {
@@ -2625,25 +3348,38 @@ enum SvgKind {
 fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
     let mut lines = Vec::new();
     for block in blocks {
+        let source = block.source.clone();
         match &block.kind {
             FlowKind::Heading { level, text, .. } => lines.push(SvgLine {
                 text: text.clone(),
                 kind: SvgKind::Heading(*level),
+                source,
+                cells: Vec::new(),
             }),
             FlowKind::Paragraph(text) => {
                 for line in wrap_flow_text(text, 96) {
                     lines.push(SvgLine {
                         text: line,
                         kind: SvgKind::Body,
+                        source: source.clone(),
+                        cells: Vec::new(),
                     });
                 }
             }
             FlowKind::TableRow(cells) => {
-                let text = cells.join(" | ");
-                for line in wrap_flow_text(&text, 96) {
+                let text = cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let wrapped = wrap_flow_text(&text, 96);
+                let single = wrapped.len() == 1;
+                for line in wrapped {
                     lines.push(SvgLine {
                         text: line,
                         kind: SvgKind::Body,
+                        source: source.clone(),
+                        cells: if single { cells.clone() } else { Vec::new() },
                     });
                 }
             }
@@ -2659,6 +3395,8 @@ fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
                         lines.push(SvgLine {
                             text: line,
                             kind: SvgKind::Code,
+                            source: source.clone(),
+                            cells: Vec::new(),
                         });
                     }
                 }
@@ -2681,6 +3419,24 @@ fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
 /// the numbered titles starts the document. Every text run is XML-escaped
 /// (`&`, `<`, `>`, `"`), so the same graph produces the same SVG bytes.
 pub fn to_svg(document: &Document) -> String {
+    render_svg(document, false).0
+}
+
+/// Project a document's graph to SVG together with its source map: every
+/// rendered line (heading, paragraph line, table row line and its cells, code
+/// line) is mapped to the source node, content value or table cell it came
+/// from. The output is byte for byte the output of [`to_svg`].
+fn to_svg_with_map(document: &Document) -> (String, SourceMap) {
+    let (svg, map) = render_svg(document, true);
+    let map = map
+        .map(|map| map.finish_text("svg", &svg))
+        .unwrap_or_else(|| SourceMap::new("svg", Vec::new()));
+    (svg, map)
+}
+
+/// Render a document's graph to SVG, collecting its source map when
+/// `with_map` is set.
+fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder>) {
     const WIDTH: usize = 800;
     const LINE_HEIGHT: usize = 22;
     const MARGIN: usize = 24;
@@ -2692,8 +3448,9 @@ pub fn to_svg(document: &Document) -> String {
     }
     let rules = pdf::FlowRules::default();
     let mut context = FlowContext::new(&numbering, &rules);
-    flow_blocks(&document.root, &mut blocks, &mut context, None);
+    flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let lines = svg_lines(&blocks);
+    let mut map = with_map.then(MapBuilder::default);
     let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
     let mut out = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\">\n"
@@ -2718,19 +3475,59 @@ pub fn to_svg(document: &Document) -> String {
             SvgKind::Code => (13, "Courier, monospace", None),
         };
         let y = MARGIN + 16 + index * LINE_HEIGHT;
+        let line_start = out.len();
         out.push_str(&format!(
             "<text x=\"{MARGIN}\" y=\"{y}\" font-family=\"{family}\" font-size=\"{size}\""
         ));
         if let Some(weight) = weight {
             out.push_str(&format!(" font-weight=\"{weight}\""));
         }
-        out.push_str(&format!(
-            " fill=\"#000000\">{}</text>\n",
-            html_escape(&line.text)
-        ));
+        out.push_str(" fill=\"#000000\">");
+        let text_start = out.len();
+        out.push_str(&html_escape(&line.text));
+        out.push_str("</text>\n");
+        let Some(map) = &mut map else {
+            continue;
+        };
+        let Some(source) = &line.source else {
+            continue;
+        };
+        if line.text.is_empty() {
+            continue;
+        }
+        map.push_text(
+            source.kind,
+            &source.path,
+            source.span,
+            line_start,
+            out.len(),
+        );
+        let mut cursor = 0usize;
+        for cell in &line.cells {
+            if cell.text.is_empty() {
+                continue;
+            }
+            let Some(offset) = find_char_offset(&line.text, &cell.text, cursor) else {
+                continue;
+            };
+            cursor = offset + cell.text.chars().count();
+            let byte_start = char_to_byte(&line.text, offset);
+            let byte_end = byte_start + cell.text.len();
+            let prefix = html_escape(&line.text[..byte_start]);
+            let cell_text = html_escape(&line.text[byte_start..byte_end]);
+            let cell_start = text_start + prefix.len();
+            let cell_end = cell_start + cell_text.len();
+            map.push_text(
+                "table-cell",
+                &source.path,
+                cell.span.or(source.span),
+                cell_start,
+                cell_end,
+            );
+        }
     }
     out.push_str("</svg>\n");
-    out
+    (out, map)
 }
 
 // --- loss report ------------------------------------------------------------
@@ -3964,5 +4761,412 @@ models rice {
         assert!(pdf.contains("(See Clause 1.1 and Table 1.) Tj"), "{pdf}");
         let svg = to_svg(&document);
         assert!(svg.contains(">See Clause 1.1 and Table 1.</text>"), "{svg}");
+    }
+
+    /// A document with every kind of rendered node a source map covers: a
+    /// heading, a paragraph, a code block, a list with two items, a table
+    /// with a header row and a figure.
+    fn source_map_document() -> (&'static str, Document) {
+        let source = "~~ Scope\ntype: iso-standard.section.scope\nid: scope\n\nRice is a grain.\n\n{\ntype: code\nsurface: ruby\n\nputs \"hi\"\n}\n\n{\ntype: list\n\n- one\n- two\n}\n\n{\ntype: table\nid: tab-1\nheader-rows: 1\ntitle: Measured values\n\n| Sample | Moisture |\n| A | 14.2 % |\n}\n\n{\ntype: figure\nid: fig-1\nalt: \"A bag of rice\"\n\n! grain.png\n}\n";
+        let document = crate::parser::parse(source).expect("the document parses");
+        (source, document)
+    }
+
+    fn source_slice(source: &str, span: Span) -> &str {
+        &source[span.start..span.end]
+    }
+
+    /// The one-based line and character column of the first occurrence of
+    /// `needle` in `output`.
+    fn output_position(output: &str, needle: &str) -> (usize, usize) {
+        let byte = output
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` is in the output"));
+        let before = &output[..byte];
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        (line, column)
+    }
+
+    fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    }
+
+    fn pdf_streams(pdf: &[u8]) -> Vec<Vec<u8>> {
+        let mut streams = Vec::new();
+        let needle = b"stream\n";
+        let mut start = 0usize;
+        while let Some(found) = find_bytes(&pdf[start..], needle) {
+            let content_start = start + found + needle.len();
+            let end = find_bytes(&pdf[content_start..], b"\nendstream")
+                .map(|index| content_start + index)
+                .unwrap_or(pdf.len());
+            streams.push(pdf[content_start..end].to_vec());
+            start = end;
+        }
+        streams
+    }
+
+    #[test]
+    fn a_source_map_maps_the_html_heading_and_table_cells_to_their_source_spans() {
+        let (source, document) = source_map_document();
+        let (bytes, map) = project_with_map(&document, "html").expect("html projects");
+        let html = String::from_utf8(bytes.clone()).expect("html is UTF-8");
+        assert_eq!(
+            bytes,
+            project(&document, "html").unwrap(),
+            "the map does not change the rendered bytes"
+        );
+        assert_eq!(map.target, "html");
+        let section = match &document.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("the first content value is the section, got {other:?}"),
+        };
+        let section_span = section.span.expect("the section carries its heading span");
+
+        // The heading: the output position of `<h1>Scope</h1>` (and of the
+        // title inside it) resolves to the section node and its source span.
+        for needle in ["<h1>Scope</h1>", "Scope</h1>"] {
+            let (line, column) = output_position(&html, needle);
+            let entry = map
+                .lookup(line, column)
+                .unwrap_or_else(|| panic!("`{needle}` is mapped"));
+            assert_eq!(entry.kind, "heading", "{entry:?}");
+            assert_eq!(entry.source.path, "document.#scope");
+            assert_eq!(entry.source.span, section_span);
+            assert_eq!(source_slice(source, entry.source.span), "~~ Scope");
+        }
+
+        // The table cell: the output position of the cell text resolves to
+        // the cell's own source span within the table node.
+        let (line, column) = output_position(&html, "Sample</th>");
+        let cell = map.lookup(line, column).expect("the cell is mapped");
+        assert_eq!(cell.kind, "table-cell", "{cell:?}");
+        assert_eq!(cell.source.path, "document.#scope.#tab-1");
+        assert_eq!(source_slice(source, cell.source.span), "Sample");
+        let (line, column) = output_position(&html, "Moisture</th>");
+        let cell = map.lookup(line, column).expect("the second cell is mapped");
+        assert_eq!(cell.kind, "table-cell", "{cell:?}");
+        assert_eq!(source_slice(source, cell.source.span), "Moisture");
+        let (line, column) = output_position(&html, "14.2 %</td>");
+        let cell = map.lookup(line, column).expect("the body cell is mapped");
+        assert_eq!(cell.kind, "table-cell", "{cell:?}");
+        assert_eq!(source_slice(source, cell.source.span), "14.2 %");
+
+        // The paragraph, the code block, the list item and the figure are
+        // covered as well.
+        let (line, column) = output_position(&html, "Rice is a grain.</p>");
+        let paragraph = map.lookup(line, column).expect("the paragraph is mapped");
+        assert_eq!(paragraph.kind, "paragraph", "{paragraph:?}");
+        assert_eq!(
+            source_slice(source, paragraph.source.span),
+            "Rice is a grain."
+        );
+        let (line, column) = output_position(&html, "puts");
+        let code = map.lookup(line, column).expect("the code block is mapped");
+        assert_eq!(code.kind, "code", "{code:?}");
+        let (line, column) = output_position(&html, "<li>two</li>");
+        let item = map.lookup(line, column).expect("the list item is mapped");
+        assert_eq!(item.kind, "list-item", "{item:?}");
+        assert_eq!(source_slice(source, item.source.span), "two");
+        let (line, column) = output_position(&html, "<figure");
+        let figure = map.lookup(line, column).expect("the figure is mapped");
+        assert_eq!(figure.kind, "figure", "{figure:?}");
+        assert_eq!(figure.source.path, "document.#scope.#fig-1");
+
+        // The reverse lookup: a source byte offset finds the innermost entry
+        // whose span contains it, and its output position looks back.
+        let cell_offset = source
+            .find("Sample")
+            .expect("the cell text is in the source");
+        let located = map
+            .lookup_source(cell_offset)
+            .expect("the cell offset maps back to its output");
+        assert_eq!(located.kind, "table-cell");
+        assert_eq!(source_slice(source, located.source.span), "Sample");
+        let looked_up = map
+            .lookup(located.output.line, located.output.column)
+            .expect("the output position of the cell maps to the source");
+        assert_eq!(looked_up.source.span, located.source.span);
+        assert_eq!(
+            map.lookup_source(0).expect("the heading offset").kind,
+            "heading"
+        );
+        assert!(map.lookup(1, 1).is_none(), "the doctype line is not mapped");
+        assert!(map.lookup_source(source.len()).is_none());
+
+        // Every entry carries a real span of the source and a node path.
+        for entry in &map.entries {
+            assert!(entry.source.path.starts_with("document"), "{entry:?}");
+            assert!(entry.source.span.start < entry.source.span.end, "{entry:?}");
+            assert!(entry.source.span.end <= source.len(), "{entry:?}");
+            assert!(source.is_char_boundary(entry.source.span.start));
+            assert!(source.is_char_boundary(entry.source.span.end));
+            assert!(!source_slice(source, entry.source.span).is_empty());
+            assert!(entry.output.length > 0, "{entry:?}");
+        }
+    }
+
+    #[test]
+    fn every_mapped_target_covers_every_rendered_node_kind() {
+        let (source, document) = source_map_document();
+        let per_target: &[(&str, &[&str])] = &[
+            (
+                "html",
+                &[
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "table-row",
+                    "table-cell",
+                    "code",
+                    "list",
+                    "list-item",
+                    "figure",
+                ],
+            ),
+            (
+                "text",
+                &[
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "table-row",
+                    "table-cell",
+                    "code",
+                    "list",
+                    "list-item",
+                    "figure",
+                ],
+            ),
+            (
+                "svg",
+                &[
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "table-row",
+                    "table-cell",
+                    "code",
+                    "list-item",
+                    "figure",
+                ],
+            ),
+            (
+                "pdf",
+                &[
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "table-row",
+                    "table-cell",
+                    "code",
+                    "list-item",
+                    "figure",
+                ],
+            ),
+            (
+                "json",
+                &[
+                    "heading",
+                    "paragraph",
+                    "table",
+                    "table-row",
+                    "table-cell",
+                    "code",
+                    "list",
+                    "list-item",
+                    "figure",
+                ],
+            ),
+        ];
+        for (target, kinds) in per_target {
+            let (bytes, map) = project_with_map(&document, target).expect("the target projects");
+            assert_eq!(
+                bytes,
+                project(&document, target).unwrap(),
+                "{target}: the map does not change the rendered bytes"
+            );
+            assert_eq!(map.target, *target);
+            for kind in *kinds {
+                assert!(
+                    map.entries.iter().any(|entry| entry.kind == *kind),
+                    "{target} misses a `{kind}` entry: {:?}",
+                    map.entries
+                        .iter()
+                        .map(|entry| &entry.kind)
+                        .collect::<Vec<_>>()
+                );
+            }
+            for entry in &map.entries {
+                assert!(
+                    entry.source.path.starts_with("document"),
+                    "{target}: {entry:?}"
+                );
+                assert!(
+                    entry.source.span.start < entry.source.span.end,
+                    "{target}: {entry:?}"
+                );
+                assert!(entry.source.span.end <= source.len(), "{target}: {entry:?}");
+                assert!(source.is_char_boundary(entry.source.span.start));
+                assert!(source.is_char_boundary(entry.source.span.end));
+                if *target == "pdf" {
+                    assert!(entry.output.page.is_some(), "{target}: {entry:?}");
+                    assert!(entry.output.offset.is_some(), "{target}: {entry:?}");
+                } else {
+                    assert!(entry.output.page.is_none(), "{target}: {entry:?}");
+                    assert!(entry.output.offset.is_none(), "{target}: {entry:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_source_map_looks_up_the_table_cell_of_every_text_target() {
+        let (source, document) = source_map_document();
+        for target in ["text", "svg", "json"] {
+            let (bytes, map) = project_with_map(&document, target).expect("the target projects");
+            let output = String::from_utf8(bytes).expect("the output is UTF-8");
+            let cell_offset = source
+                .find("Sample")
+                .expect("the cell text is in the source");
+            let entry = map
+                .lookup_source(cell_offset)
+                .unwrap_or_else(|| panic!("{target}: the cell offset maps back"));
+            assert_eq!(entry.kind, "table-cell", "{target}: {entry:?}");
+            assert_eq!(source_slice(source, entry.source.span), "Sample");
+            let looked_up = map
+                .lookup(entry.output.line, entry.output.column)
+                .unwrap_or_else(|| panic!("{target}: the cell output position looks back"));
+            assert_eq!(looked_up.source.span, entry.source.span, "{target}");
+            assert!(
+                output.contains("Sample"),
+                "{target}: the cell text is in the output"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pdf_source_map_locates_blocks_by_page_and_offset() {
+        let (source, document) = source_map_document();
+        let (bytes, map) = project_with_map(&document, "pdf").expect("pdf projects");
+        assert_eq!(bytes, project(&document, "pdf").unwrap());
+        let streams = pdf_streams(&bytes);
+        assert!(!streams.is_empty(), "the PDF has content streams");
+        let heading = map
+            .entries_of_kind("heading")
+            .next()
+            .expect("the heading is mapped");
+        assert_eq!(heading.source.path, "document.#scope");
+        assert_eq!(source_slice(source, heading.source.span), "~~ Scope");
+        let page = heading
+            .output
+            .page
+            .expect("the PDF position carries a page");
+        let offset = heading
+            .output
+            .offset
+            .expect("the PDF position carries an offset");
+        let stream = &streams[page - 1];
+        assert!(
+            stream[offset..].starts_with(b"BT\n"),
+            "the heading offset starts a text object: {:?}",
+            String::from_utf8_lossy(&stream[offset..offset + 12])
+        );
+        assert!(
+            String::from_utf8_lossy(&stream[offset..]).contains("(Scope) Tj"),
+            "the heading text object draws the title"
+        );
+        let located = map
+            .lookup_page_offset(page, offset)
+            .expect("the page and offset look back to the heading");
+        assert_eq!(located.kind, "heading");
+        assert_eq!(located.source.span, heading.source.span);
+
+        let cell = map
+            .entries_of_kind("table-cell")
+            .next()
+            .expect("the table cell is mapped");
+        let cell_page = cell.output.page.expect("the cell carries a page");
+        let cell_offset = cell.output.offset.expect("the cell carries an offset");
+        let cell_text = source_slice(source, cell.source.span);
+        let cell_stream = &streams[cell_page - 1];
+        assert!(
+            cell_stream[cell_offset..].starts_with(cell_text.as_bytes()),
+            "the cell offset points at the cell text: {:?}",
+            String::from_utf8_lossy(&cell_stream[cell_offset..cell_offset + 16])
+        );
+        let located = map
+            .lookup_page_offset(cell_page, cell_offset)
+            .expect("the page and offset look back to the cell");
+        assert_eq!(located.kind, "table-cell");
+        assert_eq!(located.source.span, cell.source.span);
+    }
+
+    #[test]
+    fn a_source_map_is_deterministic_and_its_json_has_the_map_shape() {
+        let (_, document) = source_map_document();
+        for target in TARGETS {
+            let (first_bytes, first_map) = project_with_map(&document, target).expect("projects");
+            let (second_bytes, second_map) = project_with_map(&document, target).expect("projects");
+            assert_eq!(
+                first_bytes, second_bytes,
+                "{target}: bytes are deterministic"
+            );
+            assert_eq!(first_map, second_map, "{target}: the map is deterministic");
+            assert_eq!(first_map.to_json(), second_map.to_json(), "{target}");
+            assert_eq!(
+                first_bytes,
+                project(&document, target).unwrap(),
+                "{target}: the mapped output is the unmapped output"
+            );
+            if matches!(*target, "html" | "text" | "pdf" | "svg" | "json") {
+                assert!(!first_map.is_empty(), "{target} has entries");
+            } else {
+                assert!(first_map.is_empty(), "{target} carries no map");
+            }
+        }
+        let (_, map) = project_with_map(&document, "html").expect("html projects");
+        let json: serde_json::Value =
+            serde_json::from_str(&map.to_json()).expect("the map JSON parses");
+        assert_eq!(json["target"], "html");
+        let first = &json["entries"][0];
+        assert!(first["output"]["line"].is_u64(), "{first}");
+        assert!(first["output"]["column"].is_u64(), "{first}");
+        assert!(first["output"]["length"].is_u64(), "{first}");
+        assert!(first["source"]["path"].is_string(), "{first}");
+        for key in ["start", "end", "line", "column"] {
+            assert!(first["source"]["span"][key].is_u64(), "{key}: {first}");
+        }
+        assert!(first["type"].is_string(), "{first}");
+        let pretty: serde_json::Value =
+            serde_json::from_str(&map.to_json_pretty()).expect("the pretty JSON parses");
+        assert_eq!(json, pretty);
+    }
+
+    #[test]
+    fn the_html_source_map_honours_the_projection_options() {
+        let (source, document) = source_map_document();
+        let options = ProjectOptions {
+            html: HtmlOptions {
+                theme: Theme::Dark,
+                highlight: true,
+            },
+        };
+        let (bytes, map) =
+            project_with_options_and_map(&document, "html", &options).expect("html projects");
+        assert_eq!(
+            bytes,
+            project_with_options(&document, "html", &options).unwrap(),
+            "the map does not change the themed, highlighted output"
+        );
+        let html = String::from_utf8(bytes).expect("html is UTF-8");
+        assert!(html.contains("tok-"), "the code is highlighted: {html}");
+        let (line, column) = output_position(&html, "puts");
+        let code = map.lookup(line, column).expect("the code block is mapped");
+        assert_eq!(code.kind, "code", "{code:?}");
+        assert_eq!(source_slice(source, code.source.span), "{");
     }
 }

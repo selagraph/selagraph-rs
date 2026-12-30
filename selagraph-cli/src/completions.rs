@@ -90,6 +90,10 @@ const VERBS: &[Verb] = &[
                 name: "--watch",
                 description: "re-render when the document changes",
             },
+            Flag {
+                name: "--source-map",
+                description: "write the projection source map beside the output",
+            },
         ],
     },
     Verb {
