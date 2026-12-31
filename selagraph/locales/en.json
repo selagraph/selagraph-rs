@@ -3,6 +3,7 @@
   "SG-Lex-002": "a brace block is opened and not closed",
   "SG-Lex-003": "{detail}",
   "SG-Lex-004": "a brace span is opened and not closed",
+  "SG-Lex-006": "annotation marker `{value}` is opened and not closed",
   "SG-Lex-008": "a heading has a depth outside two to six tildes",
   "SG-Type-001": "{detail}",
   "SG-Type-002": "`{slot}` is a required slot of `{path}` and is not filled",

@@ -236,6 +236,7 @@ mod tests {
         "SG-Lex-002",
         "SG-Lex-003",
         "SG-Lex-004",
+        "SG-Lex-006",
         "SG-Lex-008",
         "SG-Type-001",
         "SG-Type-002",

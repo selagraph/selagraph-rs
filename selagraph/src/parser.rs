@@ -181,6 +181,7 @@ pub fn parse_recovering(
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
     let locale = document_locale(&document.root);
     resolve_titles(&mut document.root, &active, &document.vocabulary, &locale);
+    crate::annotation::read(&mut document, &mut diagnostics);
     crate::lml::validate(&document, &mut diagnostics);
     crate::collection::validate(&document, options.base, &mut diagnostics);
     crate::projections::validate_fonts(&document, &mut diagnostics);
@@ -438,7 +439,7 @@ fn edition_four_forms(source: &str) -> Vec<Diagnostic> {
     }
     for braced in braced_spans(source) {
         let body = braced.inner.trim();
-        if body.starts_with("type:") || is_annotation_entry(body) {
+        if body.starts_with("type:") || crate::annotation::is_entry(body) {
             continue;
         }
         let span = Span::new(braced.start, braced.end, braced.line, braced.column);
@@ -484,17 +485,6 @@ fn is_preamble_marker(trimmed: &str) -> bool {
         })
         .collect();
     !name.is_empty() && rest[name.len()..].trim().is_empty()
-}
-
-/// A CHAM annotation entry: `{1|pron|學而|xué ér}` — a numeric target, then
-/// bars (Extension 9). Its bars are separators of the annotation model, not
-/// pipelines.
-fn is_annotation_entry(body: &str) -> bool {
-    let target: String = body
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    !target.is_empty() && body[target.len()..].starts_with('|')
 }
 
 /// A top-level brace span on one line: its one-based line and character
@@ -1597,6 +1587,11 @@ fn fill(
                         .unwrap_or_else(|| format!("{{{body}}}"));
                     node.content.push(Value::Text(raw));
                     node.content_spans.push(Some(*span));
+                } else if let Some(entry) =
+                    crate::annotation::entry_node(body, Some(*span), Some(*body_span))
+                {
+                    node.content.push(Value::Node(Box::new(entry)));
+                    node.content_spans.push(Some(*span));
                 } else {
                     match interpolation_line(body) {
                         Some(text) => {
@@ -2256,7 +2251,7 @@ fn looks_like_locale(tag: &str) -> bool {
 /// span, evaluated with the enclosing node in scope.
 fn interpolation_line(body: &str) -> Option<String> {
     let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed.starts_with("type:") || is_annotation_entry(trimmed) {
+    if trimmed.is_empty() || trimmed.starts_with("type:") || crate::annotation::is_entry(trimmed) {
         return None;
     }
     let (head, content) = split_inline_bar(trimmed);
