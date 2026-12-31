@@ -31,7 +31,7 @@
 //! same boundary renders a key-value mapping (`mapping <format> { map <wire>
 //! to: <field> }`), which `lutaml-rs` parses into `wire_mappings` but its
 //! canonical formatter does not emit, through the equivalent serialization
-//! mapping rule before formatting ([`format_document`]).
+//! mapping rule before formatting (`format_document`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
