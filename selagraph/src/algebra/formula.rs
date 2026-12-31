@@ -2,12 +2,14 @@
 //! Extension 6, *Formulas*; Extension 9, *Mathematics*).
 //!
 //! A formula is a semantic formula tree, not a string. It is written in a
-//! formula surface (the `asciimath` and `latexmath` surfaces are read here;
-//! `mathml` is read for its common elements; `umath`, `omml` and `openmath`
-//! preserve their text as an opaque tree) and preserves the authored text
-//! alongside the tree. Two formulas are equal when their semantic trees are
-//! equal, so the same formula read from two surfaces is equal. A formula
-//! renders to ASCIIMath, LaTeX, MathML and SVG.
+//! formula surface — `asciimath`, `latexmath`, `umath` (UnicodeMath),
+//! `mathml`, `omml` (Office Math) or `openmath` — and read into the same
+//! tree, preserving the authored text alongside it. Two formulas are equal
+//! when their semantic trees are equal, so the same formula read from two
+//! surfaces is equal. A formula renders to ASCIIMath, LaTeX, UnicodeMath,
+//! MathML, SVG, OMML and OpenMath.
+
+mod surfaces;
 
 /// A node of a semantic formula tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,10 +118,20 @@ impl Formula {
                 surface: "mathml".to_string(),
                 message,
             })?,
-            "umath" | "omml" | "openmath" => FormulaTree::Opaque {
-                surface: normalized,
-                text: text.to_string(),
-            },
+            "umath" => surfaces::parse_umath_tree(text).map_err(|message| FormulaError::Parse {
+                surface: "umath".to_string(),
+                message,
+            })?,
+            "omml" => surfaces::parse_omml_tree(text).map_err(|message| FormulaError::Parse {
+                surface: "omml".to_string(),
+                message,
+            })?,
+            "openmath" => {
+                surfaces::parse_openmath_tree(text).map_err(|message| FormulaError::Parse {
+                    surface: "openmath".to_string(),
+                    message,
+                })?
+            }
             _ => {
                 return Err(FormulaError::UnsupportedSurface(raw_surface.to_string()));
             }
@@ -138,13 +150,16 @@ impl Formula {
     }
 
     /// Render the formula to a projection target: `mathml`, `svg`, `latex`,
-    /// `latexmath`, `asciimath` or `text`.
+    /// `latexmath`, `asciimath`, `umath`, `omml`, `openmath` or `text`.
     pub fn render_to(&self, target: &str) -> Option<String> {
         Some(match target.trim().to_ascii_lowercase().as_str() {
             "mathml" => self.to_mathml(),
             "svg" => self.to_svg(),
             "latex" | "latexmath" => self.to_latex(),
             "asciimath" => self.to_asciimath(),
+            "umath" => self.to_umath(),
+            "omml" => self.to_omml(),
+            "openmath" => self.to_openmath(),
             "text" => self.text.clone(),
             _ => return None,
         })
@@ -166,6 +181,21 @@ impl Formula {
             "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mrow>{}</mrow></math>",
             render_mathml(&self.tree)
         )
+    }
+
+    /// Render the tree as UnicodeMath.
+    pub fn to_umath(&self) -> String {
+        surfaces::render_umath(&self.tree)
+    }
+
+    /// Render the tree as OMML (Office Math Markup Language).
+    pub fn to_omml(&self) -> String {
+        surfaces::render_omml(&self.tree)
+    }
+
+    /// Render the tree as OpenMath.
+    pub fn to_openmath(&self) -> String {
+        surfaces::render_openmath(&self.tree)
     }
 
     /// Render the tree as SVG.
@@ -1266,9 +1296,12 @@ mod tests {
     }
 
     #[test]
-    fn an_opaque_surface_preserves_its_text() {
-        let formula = Formula::parse("openmath", "<OMOBJ/>").unwrap();
-        assert_eq!(formula.render(), "<OMOBJ/>");
-        assert_eq!(formula.to_asciimath(), "<OMOBJ/>");
+    fn every_surface_preserves_its_authored_text() {
+        let openmath =
+            "<OMOBJ><OMA><OMS cd=\"arith1\" name=\"plus\"/><OMI>1</OMI><OMI>2</OMI></OMA></OMOBJ>";
+        let formula = Formula::parse("openmath", openmath).unwrap();
+        assert_eq!(formula.render(), openmath);
+        assert_eq!(formula.to_asciimath(), "1 + 2");
+        assert!(Formula::parse("openmath", "<OMOBJ/>").is_err());
     }
 }
