@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Complete Extension 2 surfaces with reStructuredText and CHAM ([#140](https://github.com/selagraph/selagraph-rs/pull/140))
+- Add the R4 domain targets and validate font selector registers ([#136](https://github.com/selagraph/selagraph-rs/pull/136))
+- Diagnostic constraint and suggestion fields and SG-Ref-002 coverage ([#134](https://github.com/selagraph/selagraph-rs/pull/134))
+
+### Other
+
+- Update suite counts and fixtures for the 485-case suite ([#144](https://github.com/selagraph/selagraph-rs/pull/144))
+
+### Added
+
 - Expand the C ABI and browser bundle with the remaining CLI verbs ([#130](https://github.com/selagraph/selagraph-rs/pull/130))
 - Extension 6 value algebra ([#125](https://github.com/selagraph/selagraph-rs/pull/125))
 
