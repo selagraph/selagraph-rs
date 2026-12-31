@@ -1140,7 +1140,7 @@ fn set_typed_node_slot(
             node.slots.insert(slot.to_string(), new_value.clone());
             return true;
         }
-        for (_, value) in &mut node.slots {
+        for value in node.slots.values_mut() {
             match value {
                 Value::Node(child) => {
                     if walk(child, type_value, slot, new_value) {
