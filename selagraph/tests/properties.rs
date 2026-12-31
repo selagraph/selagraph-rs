@@ -264,6 +264,11 @@ fn is_compound(value: &Value) -> bool {
 }
 
 fn expected_loss_paths(node: &Node, path: &str, target: &str, out: &mut Vec<String>) {
+    let leaf = node
+        .type_value
+        .rsplit('.')
+        .next()
+        .unwrap_or(&node.type_value);
     match target {
         "csv" => {
             if !node.content.is_empty() {
@@ -281,6 +286,28 @@ fn expected_loss_paths(node: &Node, path: &str, target: &str, out: &mut Vec<Stri
                     out.push(format!("{path}.{slot}"));
                 }
             }
+        }
+        "mathml" | "latex" | "omml" | "openmath" => {
+            if node.type_value != "math.formula" && leaf != "formula" {
+                out.push(path.to_string());
+            }
+        }
+        "cml" => {
+            if node.type_value != "chem.substance" && leaf != "substance" {
+                out.push(path.to_string());
+            }
+        }
+        "skos" => {
+            if node.type_value != "glossarist.concept" && leaf != "concept" {
+                out.push(path.to_string());
+            }
+        }
+        "rxl"
+            if node.type_value != "relaton.bibliographic-item"
+                && leaf != "bibliographic-item"
+                && leaf != "bibdata" =>
+        {
+            out.push(path.to_string());
         }
         _ => {}
     }
@@ -406,7 +433,7 @@ proptest! {
             prop_assert_eq!(&first, &from_reparsed, "target {}", target);
             prop_assert!(first.is_ok(), "target {}: {:?}", target, first);
         }
-        let unknown = project(&document, "rxl");
+        let unknown = project(&document, "htmk");
         prop_assert!(unknown.is_err());
     }
 
@@ -420,7 +447,8 @@ proptest! {
             let mut expected = Vec::new();
             match *target {
                 "jsonld" => expected.push("@context".to_string()),
-                controller if controller == "csv" || controller == "text" => {
+                "csv" | "text" | "mathml" | "latex" | "omml" | "openmath" | "cml" | "skos"
+                | "rxl" => {
                     expected_loss_paths(&document.root, "document", target, &mut expected);
                 }
                 _ => {}
@@ -428,7 +456,7 @@ proptest! {
             prop_assert_eq!(&paths, &expected, "target {}", target);
             prop_assert!(losses.iter().all(|loss| !loss.reason.is_empty()));
         }
-        prop_assert!(loss_report(&document, "rxl").is_err());
+        prop_assert!(loss_report(&document, "htmk").is_err());
     }
 
     #[test]

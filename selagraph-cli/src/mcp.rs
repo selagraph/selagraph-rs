@@ -247,7 +247,7 @@ fn tool_definitions() -> Vec<Json> {
         }),
         json!({
             "name": "selagraph_project",
-            "description": "Evaluate a Selagraph document and project it to a target (json, yaml, xml, csv, text, jsonld, html, pdf, svg).",
+            "description": "Evaluate a Selagraph document and project it to a target (json, yaml, xml, csv, text, jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml, skos, rxl).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

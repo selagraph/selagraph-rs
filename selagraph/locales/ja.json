@@ -85,5 +85,7 @@
   "SG-Type-015": "派生スロットが自身に依存しています: {detail}",
   "SG-Unresolved-013": "変換 `{value}` は宣言された変換に解決されません",
   "SG-Unresolved-014": "名前付きインスタンス `{value}` はクラスのインスタンスに解決されません",
-  "SG-Surface-007": "ノード `{value}` は key_value マッピングを宣言していません"
+  "SG-Surface-007": "ノード `{value}` は key_value マッピングを宣言していません",
+  "SG-Type-016": "値がスロットの境界を満たしていません: {detail}",
+  "SG-Model-006": "バージョンの移行経路が見つかりません: {detail}"
 }

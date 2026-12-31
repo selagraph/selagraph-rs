@@ -85,5 +85,7 @@
   "SG-Type-015": "a derived slot depends on itself: {detail}",
   "SG-Unresolved-013": "the transform `{value}` resolves to no declared transform",
   "SG-Unresolved-014": "the named instance `{value}` resolves to no instance of its class",
-  "SG-Surface-007": "the node `{value}` declares no key_value mapping"
+  "SG-Surface-007": "the node `{value}` declares no key_value mapping",
+  "SG-Type-016": "{detail}",
+  "SG-Model-006": "{detail}"
 }

@@ -111,6 +111,9 @@ pub struct ModuleSchema {
     /// The transforms the model declares, by transform name (Extension 1,
     /// *Instances, mappings and transforms*).
     pub transforms: BTreeMap<String, TransformSchema>,
+    /// The version the model declares (`models M version "1.0" { … }`), where
+    /// it states one (Core II, *Model versioning and deprecation*).
+    pub version: Option<String>,
 }
 
 /// A named instance a model class declares (Extension 1, *Instances,
@@ -137,6 +140,11 @@ pub struct TransformSchema {
     pub to: Option<String>,
     /// The slot mappings in declaration order.
     pub mappings: Vec<TransformMappingSchema>,
+    /// The source version of a migration transform, where it declares one
+    /// (Core II, *Model versioning and deprecation*).
+    pub from_version: Option<String>,
+    /// The target version of a migration transform, where it declares one.
+    pub to_version: Option<String>,
 }
 
 /// One slot mapping of a transform: the target slot and the expression
@@ -277,6 +285,56 @@ pub struct SlotSchema {
     /// the instance, where the slot is derived (Extension 1, *Derived slots*;
     /// Core II, *Derived slots and instances*).
     pub derive: Option<String>,
+    /// The bounds a numeric, text or collection value of the slot must
+    /// satisfy, imported from a source schema (Extension 1, *Schema import*).
+    pub bounds: SlotBounds,
+    /// The one value the slot admits, where a source schema declares a
+    /// constant (`const`).
+    pub const_value: Option<Value>,
+}
+
+/// The bounds a value of a slot must satisfy (Extension 1, *Schema import*):
+/// the numeric range, the text length range and the collection size range a
+/// source schema declares, plus the item uniqueness and multiple-of
+/// constraints.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SlotBounds {
+    /// The inclusive lower bound of a numeric value.
+    pub minimum: Option<f64>,
+    /// The inclusive upper bound of a numeric value.
+    pub maximum: Option<f64>,
+    /// The exclusive lower bound of a numeric value.
+    pub exclusive_minimum: Option<f64>,
+    /// The exclusive upper bound of a numeric value.
+    pub exclusive_maximum: Option<f64>,
+    /// The numeric value must be a multiple of this number.
+    pub multiple_of: Option<f64>,
+    /// The minimum length of a text value, in characters.
+    pub min_length: Option<u64>,
+    /// The maximum length of a text value, in characters.
+    pub max_length: Option<u64>,
+    /// The minimum number of items of a collection value.
+    pub min_items: Option<u64>,
+    /// The maximum number of items of a collection value.
+    pub max_items: Option<u64>,
+    /// Whether every item of a collection value is distinct.
+    pub unique_items: bool,
+}
+
+impl SlotBounds {
+    /// Whether the bounds constrain nothing.
+    pub fn is_empty(&self) -> bool {
+        self.minimum.is_none()
+            && self.maximum.is_none()
+            && self.exclusive_minimum.is_none()
+            && self.exclusive_maximum.is_none()
+            && self.multiple_of.is_none()
+            && self.min_length.is_none()
+            && self.max_length.is_none()
+            && self.min_items.is_none()
+            && self.max_items.is_none()
+            && !self.unique_items
+    }
 }
 
 /// A declared cardinality: the minimum and the maximum tokens as the model
@@ -1112,6 +1170,8 @@ fn module_from_runtime_with(
                         .or_else(|| non_empty_text(attribute.definition.as_deref())),
                     deprecation: slot_docs.and_then(|docs| docs.deprecated.clone()),
                     derive: None,
+                    bounds: SlotBounds::default(),
+                    const_value: None,
                 },
             );
         }
@@ -1178,6 +1238,7 @@ fn module_from_runtime_with(
             );
         }
     }
+    attach_runtime_instances(module, runtime, &mut classes);
     resolve_local_inheritance(&mut classes);
     let mut enums = BTreeMap::new();
     for (name, enumeration) in &model.enums {
@@ -1252,10 +1313,139 @@ fn module_from_runtime_with(
                                 expression: mapping.expression.clone(),
                             })
                             .collect(),
+                        from_version: declaration.from_version.clone(),
+                        to_version: declaration.to_version.clone(),
                     },
                 )
             })
             .collect(),
+        version: runtime.model().versions.get(module).cloned().or_else(|| {
+            let mut versions = runtime.model().versions.values();
+            let first = versions.next()?;
+            versions.next().is_none().then(|| first.clone())
+        }),
+    }
+}
+
+/// Attach the named instances a model declares at its top level (`instances
+/// { … }` collections and top-level `instance` declarations) to the classes
+/// they name (Extension 1, *Instances, mappings and transforms*). The LutaML
+/// runtime reads these declarations; each typed instance is a named instance
+/// of its class, exposed through `model.instance`, `model.instances` and
+/// `model.describe`.
+fn attach_runtime_instances(
+    module: &str,
+    runtime: &LmlRuntime,
+    classes: &mut BTreeMap<String, ClassSchema>,
+) {
+    for instance in runtime.hydrate_all() {
+        let Some(name) = instance.name.clone() else {
+            continue;
+        };
+        let type_name = instance
+            .type_name
+            .as_deref()
+            .or(instance.isa.as_deref())
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let Some(type_name) = type_name else {
+            continue;
+        };
+        let Some(path) = resolve_instance_class(type_name, classes) else {
+            continue;
+        };
+        let slots = instance_slots(module, &instance, classes);
+        if let Some(class) = classes.get_mut(&path) {
+            class
+                .instances
+                .insert(name.clone(), NamedInstanceSchema { name, slots });
+        }
+    }
+}
+
+/// The class path in the module's classes a top-level instance's type names:
+/// a class path, a class name, or a type value qualified with the module.
+fn resolve_instance_class(name: &str, classes: &BTreeMap<String, ClassSchema>) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidates: Vec<String> = vec![
+        class_path(trimmed),
+        trimmed.to_string(),
+        class_path(
+            trimmed
+                .rsplit_once('.')
+                .map(|(_, rest)| rest)
+                .unwrap_or(trimmed),
+        ),
+    ];
+    for candidate in &candidates {
+        if classes.contains_key(candidate) {
+            return Some(candidate.clone());
+        }
+    }
+    classes
+        .iter()
+        .find(|(_, class)| class.name == trimmed || class.type_value == trimmed)
+        .map(|(path, _)| path.clone())
+}
+
+/// The slot values of a hydrated top-level instance, converting nested
+/// instances and reference values to the engine's value model.
+fn instance_slots(
+    module: &str,
+    instance: &lutaml_rs::lml::HydratedInstance,
+    classes: &BTreeMap<String, ClassSchema>,
+) -> BTreeMap<String, Value> {
+    let mut slots = BTreeMap::new();
+    for (name, attribute) in &instance.attributes {
+        if matches!(name.as_str(), "Comment" | "definition") {
+            continue;
+        }
+        let value = if let Some(literal) = &attribute.value {
+            if literal.as_value().is_null() {
+                continue;
+            }
+            value_from_json(literal.as_value())
+        } else if !attribute.instances.is_empty() {
+            Value::List(
+                attribute
+                    .instances
+                    .iter()
+                    .map(|nested| hydrated_instance_value(module, nested, classes))
+                    .collect(),
+            )
+        } else if let Some(reference) = &attribute.reference {
+            Value::Reference(reference.clone())
+        } else {
+            continue;
+        };
+        slots.insert(name.clone(), value);
+    }
+    slots
+}
+
+/// A nested instance value: a node of its class where the type resolves,
+/// otherwise a map of its slots.
+fn hydrated_instance_value(
+    module: &str,
+    instance: &lutaml_rs::lml::HydratedInstance,
+    classes: &BTreeMap<String, ClassSchema>,
+) -> Value {
+    let slots = instance_slots(module, instance, classes);
+    let type_name = instance
+        .type_name
+        .as_deref()
+        .or(instance.isa.as_deref())
+        .and_then(|name| resolve_instance_class(name, classes));
+    match type_name {
+        Some(path) => {
+            let mut node = Node::new(format!("{module}.{path}"));
+            node.slots = slots;
+            Value::Node(Box::new(node))
+        }
+        None => Value::Map(slots),
     }
 }
 
@@ -1516,7 +1706,13 @@ pub(crate) fn load_imports_uncached(
                 if !files.contains(&resolved.path) {
                     files.push(resolved.path.clone());
                 }
-                match load_module(&statement.module, &resolved.location, &resolved.bytes) {
+                match load_module(
+                    &statement.module,
+                    &resolved.location,
+                    &resolved.bytes,
+                    Some(&resolved.path),
+                    &mut files,
+                ) {
                     Ok(module) => {
                         vocabulary.modules.insert(statement.module.clone(), module);
                     }
@@ -1638,6 +1834,8 @@ fn load_module(
     module: &str,
     location: &str,
     bytes: &[u8],
+    path: Option<&Path>,
+    dependencies: &mut Vec<PathBuf>,
 ) -> Result<ModuleSchema, Vec<Diagnostic>> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         vec![import_diagnostic(
@@ -1648,7 +1846,7 @@ fn load_module(
     })?;
     let kind = crate::model::ModelFileKind::for_location(location);
     if kind == crate::model::ModelFileKind::Schema {
-        return crate::model_import::import_schema(module, location, text);
+        return crate::model_import::import_schema_at(module, location, text, path, dependencies);
     }
     let model_file = crate::model::ModelFile::parse(text, kind);
     if !model_file.diagnostics.is_empty() {
@@ -1715,6 +1913,31 @@ fn validate_constructs(
                 ))
             }
             Some(_) => {}
+        }
+    }
+    for declaration in &constructs.transforms {
+        match (&declaration.from_version, &declaration.to_version) {
+            (Some(_), None) | (None, Some(_)) => diagnostics.push(import_diagnostic(
+                "SG-Model-004",
+                location,
+                format!(
+                    "`use {} from \"{location}\"`: the migration transform `{}` declares only one of its versions",
+                    schema.name, declaration.name
+                ),
+            )),
+            (Some(from), Some(to))
+                if crate::registry::compare_versions(from, to) != std::cmp::Ordering::Less =>
+            {
+                diagnostics.push(import_diagnostic(
+                    "SG-Model-004",
+                    location,
+                    format!(
+                        "`use {} from \"{location}\"`: the migration transform `{}` does not move from a version to a later version (`{from}` to `{to}`)",
+                        schema.name, declaration.name
+                    ),
+                ))
+            }
+            _ => {}
         }
     }
     for declaration in &constructs.instances {
@@ -2175,6 +2398,16 @@ fn validate_slots(
                 }
             }
         }
+        if let Some(value) = node.slots.get(&slot.name) {
+            validate_slot_value_constraints(
+                slot,
+                value,
+                &class.type_value,
+                &format!("{path}.{}", slot.name),
+                node.slot_span(&slot.name),
+                diagnostics,
+            );
+        }
         if slot.values.is_empty() {
             continue;
         }
@@ -2223,6 +2456,226 @@ fn validate_slots(
                 });
             }
         }
+    }
+}
+
+/// Check the bounds and constant constraint of a slot against its value:
+/// `SG-Type-016` for a value outside the numeric, text-length or
+/// collection-size bounds, `SG-Type-004` for a value that is not the slot's
+/// constant.
+pub(crate) fn validate_slot_value_constraints(
+    slot: &SlotSchema,
+    value: &Value,
+    class_type_value: &str,
+    path: &str,
+    span: Option<crate::core::Span>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if let Some(constant) = &slot.const_value {
+        let equal = match (constant, value) {
+            (Value::Text(left), Value::Text(right)) => left == right,
+            (Value::Number(left), Value::Number(right)) => left == right,
+            (Value::Boolean(left), Value::Boolean(right)) => left == right,
+            _ => false,
+        };
+        if !equal {
+            diagnostics.push(Diagnostic {
+                code: "SG-Type-004".to_string(),
+                path: path.to_string(),
+                slot: Some(slot.name.clone()),
+                value: Some(value_texts(value).join(", ")),
+                message: format!(
+                    "`{}` is not the constant value `{}` of `{}` of `{}`",
+                    value_texts(value).join(", "),
+                    value_texts(constant).join(", "),
+                    slot.name,
+                    class_type_value
+                ),
+                constraint: None,
+                suggestion: None,
+                span,
+            });
+        }
+    }
+    if slot.bounds.is_empty() {
+        return;
+    }
+    check_bounds_value(
+        slot,
+        &slot.bounds,
+        value,
+        class_type_value,
+        path,
+        span,
+        diagnostics,
+    );
+}
+
+fn check_bounds_value(
+    slot: &SlotSchema,
+    bounds: &SlotBounds,
+    value: &Value,
+    class_type_value: &str,
+    path: &str,
+    span: Option<crate::core::Span>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let mut report = |message: String, value_text: String| {
+        diagnostics.push(Diagnostic {
+            code: "SG-Type-016".to_string(),
+            path: path.to_string(),
+            slot: Some(slot.name.clone()),
+            value: Some(value_text),
+            message,
+            constraint: None,
+            suggestion: None,
+            span,
+        });
+    };
+    match value {
+        Value::Number(number) => {
+            let number = *number;
+            if let Some(minimum) = bounds.minimum {
+                if number < minimum {
+                    report(
+                        format!(
+                            "`{number}` is below the minimum `{minimum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        number.to_string(),
+                    );
+                }
+            }
+            if let Some(maximum) = bounds.maximum {
+                if number > maximum {
+                    report(
+                        format!(
+                            "`{number}` is above the maximum `{maximum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        number.to_string(),
+                    );
+                }
+            }
+            if let Some(minimum) = bounds.exclusive_minimum {
+                if number <= minimum {
+                    report(
+                        format!(
+                            "`{number}` is not above the exclusive minimum `{minimum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        number.to_string(),
+                    );
+                }
+            }
+            if let Some(maximum) = bounds.exclusive_maximum {
+                if number >= maximum {
+                    report(
+                        format!(
+                            "`{number}` is not below the exclusive maximum `{maximum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        number.to_string(),
+                    );
+                }
+            }
+            if let Some(multiple) = bounds.multiple_of {
+                if multiple > 0.0 {
+                    let quotient = number / multiple;
+                    if (quotient - quotient.round()).abs() > 1e-9 {
+                        report(
+                            format!(
+                                "`{number}` is not a multiple of `{multiple}` of `{}` of `{class_type_value}`",
+                                slot.name
+                            ),
+                            number.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        Value::Text(text) => {
+            let length = text.chars().count() as u64;
+            if let Some(minimum) = bounds.min_length {
+                if length < minimum {
+                    report(
+                        format!(
+                            "`{text}` is shorter than the minimum length `{minimum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        text.clone(),
+                    );
+                }
+            }
+            if let Some(maximum) = bounds.max_length {
+                if length > maximum {
+                    report(
+                        format!(
+                            "`{text}` is longer than the maximum length `{maximum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        text.clone(),
+                    );
+                }
+            }
+        }
+        Value::List(items) => {
+            let length = items.len() as u64;
+            if let Some(minimum) = bounds.min_items {
+                if length < minimum {
+                    report(
+                        format!(
+                            "the collection has {length} items, fewer than the minimum `{minimum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        length.to_string(),
+                    );
+                }
+            }
+            if let Some(maximum) = bounds.max_items {
+                if length > maximum {
+                    report(
+                        format!(
+                            "the collection has {length} items, more than the maximum `{maximum}` of `{}` of `{class_type_value}`",
+                            slot.name
+                        ),
+                        length.to_string(),
+                    );
+                }
+            }
+            if bounds.unique_items {
+                'outer: for (index, item) in items.iter().enumerate() {
+                    if items[..index].iter().any(|seen| seen == item) {
+                        report(
+                            format!(
+                                "the collection has a repeated item of `{}` of `{class_type_value}`",
+                                slot.name
+                            ),
+                            value_texts(item).join(", "),
+                        );
+                        break 'outer;
+                    }
+                }
+            }
+            let item_bounds = SlotBounds {
+                min_items: None,
+                max_items: None,
+                unique_items: false,
+                ..bounds.clone()
+            };
+            for item in items {
+                check_bounds_value(
+                    slot,
+                    &item_bounds,
+                    item,
+                    class_type_value,
+                    path,
+                    span,
+                    diagnostics,
+                );
+            }
+        }
+        _ => {}
     }
 }
 
