@@ -876,10 +876,10 @@ pub unsafe extern "C" fn selagraph_review(
 /// the engine's `selagraph convert` verb.
 ///
 /// `from_surface` and `to_surface` name a surface: `sel`, `asciidoc` (`adoc`),
-/// `markdown` (`md`) or `pandoc-json` (`pandoc`). Importing (`--from
-/// asciidoc|markdown|pandoc-json`, `--to sel`) produces a Selagraph document;
-/// projecting (`--from sel --to asciidoc|markdown`) projects the model graph
-/// back to the surface. `to_surface` may be null or empty, defaulting to
+/// `markdown` (`md`), `rst`, `cham` or `pandoc-json` (`pandoc`). Importing
+/// (`--from asciidoc|markdown|rst|cham|pandoc-json`, `--to sel`) produces a
+/// Selagraph document; projecting (`--from sel --to asciidoc|markdown|rst|cham`)
+/// projects the model graph back to the surface. `to_surface` may be null or empty, defaulting to
 /// `sel` as the CLI does. An unknown surface returns `{"ok":false,
 /// "error":"…"}`.
 ///
@@ -908,7 +908,7 @@ pub unsafe extern "C" fn selagraph_convert(
     };
     let Some(from) = selagraph::interop::Surface::parse_name(from_name) else {
         return result_string(error_result(&format!(
-            "unknown surface `{from_name}` (expected sel, asciidoc, markdown or pandoc-json)"
+            "unknown surface `{from_name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
         )));
     };
     let to = if to_surface.is_null() {
@@ -924,7 +924,7 @@ pub unsafe extern "C" fn selagraph_convert(
                 Some(surface) => surface,
                 None => {
                     return result_string(error_result(&format!(
-                    "unknown surface `{to_name}` (expected sel, asciidoc, markdown or pandoc-json)"
+                    "unknown surface `{to_name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
                 )))
                 }
             }

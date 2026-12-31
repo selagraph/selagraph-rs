@@ -125,15 +125,41 @@ fn main() -> ExitCode {
     }
 }
 
+/// Read a document through the surface its file extension names (Extension 2,
+/// *Document surfaces*): a file with the extension of a document surface
+/// (AsciiDoc, Markdown, reStructuredText or CHAM) is converted to the native
+/// syntax before it is parsed.
+fn read_through_surface(path: &Path, source: &str) -> Result<String, Vec<Diagnostic>> {
+    let surface = match selagraph::interop::Surface::from_path(path) {
+        Some(
+            surface @ (selagraph::interop::Surface::AsciiDoc
+            | selagraph::interop::Surface::Markdown
+            | selagraph::interop::Surface::Rst
+            | selagraph::interop::Surface::Cham),
+        ) => surface,
+        _ => return Ok(source.to_string()),
+    };
+    selagraph::interop::convert_with_base(
+        source,
+        surface,
+        selagraph::interop::Surface::Sel,
+        path.parent(),
+    )
+    .map(|converted| converted.text)
+}
+
 /// Read and parse a document, resolving its model imports relative to its
 /// directory.
 fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
     match fs::read_to_string(path) {
         Err(error) => Err(vec![io_diagnostic(path, &error)]),
-        Ok(source) => match selagraph::parser::parse_with_base(&source, path.parent()) {
-            Ok(document) => Ok((source, document)),
-            Err(diagnostics) => Err(diagnostics),
-        },
+        Ok(source) => {
+            let source = read_through_surface(path, &source)?;
+            match selagraph::parser::parse_with_base(&source, path.parent()) {
+                Ok(document) => Ok((source, document)),
+                Err(diagnostics) => Err(diagnostics),
+            }
+        }
     }
 }
 
@@ -509,6 +535,12 @@ fn diagnostics_for(path: &Path, locale: Option<&str>) -> Vec<Diagnostic> {
         Err(error) => {
             let diagnostic = io_diagnostic(path, &error);
             return selagraph::locales::localize_all(locale.unwrap_or("en"), &[diagnostic]);
+        }
+    };
+    let source = match read_through_surface(path, &source) {
+        Ok(source) => source,
+        Err(diagnostics) => {
+            return selagraph::locales::localize_all(locale.unwrap_or("en"), &diagnostics);
         }
     };
     let options = selagraph::ParseOptions {
@@ -1434,19 +1466,21 @@ fn render_one(
 
 /// Convert a document between surfaces (Selagraph Extension 2, *Document
 /// surfaces*):
-/// `selagraph convert <file> --from <surface> [--to <surface>] [--out <file>] [--round-trip]`.
+/// `selagraph convert <file> [--from <surface>] [--to <surface>] [--out <file>] [--round-trip]`.
 ///
-/// `--from asciidoc|markdown|pandoc-json` imports the surface into a
+/// `--from asciidoc|markdown|rst|cham|pandoc-json` imports the surface into a
 /// Selagraph document (the default `--to sel`): its sections and blocks are
-/// typed with the ISO document model where the mappings fit. `--from sel
-/// --to asciidoc|markdown` projects the model graph back to the surface. The
-/// converted text goes to standard output, or to `--out`; the loss report of
-/// the conversion prints on standard error as `loss: <path>: <reason>`.
+/// typed with the ISO document model where the mappings fit. Without `--from`
+/// the surface is the one the file extension names. `--from sel
+/// --to asciidoc|markdown|rst|cham` projects the model graph back to the
+/// surface. The converted text goes to standard output, or to `--out`; the
+/// loss report of the conversion prints on standard error as
+/// `loss: <path>: <reason>`.
 /// With `--round-trip` (with `--from sel`), the projected text is read back
 /// and the graphs compared: every difference prints as `difference: <path>`.
 fn run_convert(args: &[String]) -> ExitCode {
     const USAGE: &str =
-        "selagraph convert <file> --from <surface> [--to <surface>] [--out <file>] [--round-trip]";
+        "selagraph convert <file> [--from <surface>] [--to <surface>] [--out <file>] [--round-trip]";
     let mut file: Option<String> = None;
     let mut from: Option<String> = None;
     let mut to: Option<String> = None;
@@ -1494,28 +1528,42 @@ fn run_convert(args: &[String]) -> ExitCode {
             return usage(USAGE);
         }
     }
-    let (Some(file), Some(from_name)) = (file, from) else {
+    let Some(file) = file else {
         return usage(USAGE);
     };
-    let Some(from_surface) = selagraph::interop::Surface::parse_name(&from_name) else {
-        eprintln!(
-            "selagraph convert: unknown surface `{from_name}` (expected sel, asciidoc, markdown or pandoc-json)"
-        );
-        return ExitCode::from(1);
+    let path = Path::new(&file);
+    let from_surface = match from {
+        Some(from_name) => match selagraph::interop::Surface::parse_name(&from_name) {
+            Some(surface) => surface,
+            None => {
+                eprintln!(
+                    "selagraph convert: unknown surface `{from_name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
+                );
+                return ExitCode::from(1);
+            }
+        },
+        None => match selagraph::interop::Surface::from_path(path) {
+            Some(surface) => surface,
+            None => {
+                eprintln!(
+                    "selagraph convert: the surface of `{file}` is not named by its extension; pass --from"
+                );
+                return ExitCode::from(1);
+            }
+        },
     };
     let to_surface = match &to {
         Some(name) => match selagraph::interop::Surface::parse_name(name) {
             Some(surface) => surface,
             None => {
                 eprintln!(
-                    "selagraph convert: unknown surface `{name}` (expected sel, asciidoc, markdown or pandoc-json)"
+                    "selagraph convert: unknown surface `{name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
                 );
                 return ExitCode::from(1);
             }
         },
         None => selagraph::interop::Surface::Sel,
     };
-    let path = Path::new(&file);
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
@@ -1528,7 +1576,10 @@ fn run_convert(args: &[String]) -> ExitCode {
         if from_surface != selagraph::interop::Surface::Sel
             || !matches!(
                 to_surface,
-                selagraph::interop::Surface::AsciiDoc | selagraph::interop::Surface::Markdown
+                selagraph::interop::Surface::AsciiDoc
+                    | selagraph::interop::Surface::Markdown
+                    | selagraph::interop::Surface::Rst
+                    | selagraph::interop::Surface::Cham
             )
         {
             return usage(USAGE);
@@ -2317,17 +2368,20 @@ JSON array of {type, model, projection, target} objects.
         }
         "convert" => {
             "\
-selagraph convert <file> --from <surface> [--to <surface>] [--out <file>] [--round-trip]
+selagraph convert <file> [--from <surface>] [--to <surface>] [--out <file>] [--round-trip]
 
 Convert a document between surfaces (Extension 2). Importing
-(--from asciidoc|markdown|pandoc-json, --to sel by default) produces a
-Selagraph document typed with the ISO document model where the mappings fit;
-projecting (--from sel --to asciidoc|markdown) projects the model graph back
-to the surface. The converted text goes to standard output, or to --out; the
-loss report of the conversion prints on standard error as
+(--from asciidoc|markdown|rst|cham|pandoc-json, --to sel by default) produces
+a Selagraph document typed with the ISO document model where the mappings
+fit; projecting (--from sel --to asciidoc|markdown|rst|cham) projects the
+model graph back to the surface. Without --from the surface is the one the
+file extension names. The converted text goes to standard output, or to
+--out; the loss report of the conversion prints on standard error as
 `loss: <path>: <reason>`.
 
-  --from, -f <surface>  sel, asciidoc (adoc), markdown (md) or pandoc-json
+  --from, -f <surface>  sel, asciidoc (adoc), markdown (md), rst, cham or
+                        pandoc-json; inferred from the file extension when
+                        omitted
   --to, -t <surface>    the target surface; defaults to sel
   --out, -o <file>      write the converted text to <file>
   --round-trip          with --from sel: read the projected text back and
@@ -2470,7 +2524,7 @@ fn print_help() {
     println!(
         "  render [--locale <tag>] <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight] [--source-map] [--stream]  render a document to a target"
     );
-    println!("  convert <file> --from <surface> [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, pandoc-json)");
+    println!("  convert <file> [--from <surface>] [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, rst, cham, pandoc-json)");
     println!("  matrix <file>                print the projection matrix from the loaded models");
     println!(
         "  round-trip <file>            format, reparse and report every difference of the graphs"

@@ -99,7 +99,7 @@ review one document. A state outside `open`, `accepted`, `rejected`,
 ### Convert and render (Extensions 2 and 3)
 
 `convert(source, from, to?)` converts between the surfaces `sel`, `asciidoc`
-(`adoc`), `markdown` (`md`) and `pandoc-json` (`pandoc`); `to` defaults to
+(`adoc`), `markdown` (`md`), `rst`, `cham` and `pandoc-json` (`pandoc`); `to` defaults to
 `sel`. It returns `{ ok: true, text, losses, diagnostics }`.
 
 `render(source, target, options?)` takes the options of `selagraph render` as

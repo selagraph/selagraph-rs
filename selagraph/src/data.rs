@@ -468,7 +468,7 @@ fn read_data_statement(
             return;
         }
     };
-    let resolved = crate::vfs::resolve_path(options.base, &statement.path);
+    let resolved = crate::vfs::resolve_path(node.base.as_deref().or(options.base), &statement.path);
     let Some(file_text) = crate::vfs::read_text(&resolved) else {
         diagnostics.push(Diagnostic {
             code: "SG-IO-001".to_string(),
@@ -714,6 +714,7 @@ fn fill_table_text(node: &mut Node, text: &str) {
         let cells = table_cells_with_spans(line.trim_start_matches('|'), None);
         let mut row = Node::new(node.type_value.clone());
         row.span = node.span;
+        row.base = node.base.clone();
         for (index, column) in columns.iter().enumerate() {
             if column.is_empty() {
                 continue;
@@ -787,6 +788,7 @@ fn read_table_block(node: &mut Node, vocabulary: &Vocabulary, diagnostics: &mut 
         let cells = table_cells_with_spans(text, *row_span);
         let mut row = Node::new(node.type_value.clone());
         row.span = *row_span;
+        row.base = node.base.clone();
         let mut missing: BTreeSet<String> = BTreeSet::new();
         for (index, column) in columns.iter().enumerate() {
             let Some(slot) = column else {
@@ -946,6 +948,7 @@ fn apply_data_value(
             for item in items {
                 let mut row = Node::new(node.type_value.clone());
                 row.span = node.span;
+                row.base = node.base.clone();
                 apply_json(&mut row, item, class, format, diagnostics, raw, raw_span);
                 rows.push(Value::Node(Box::new(row)));
                 spans.push(node.span);
@@ -1093,7 +1096,7 @@ fn validate_schema(
         });
         return;
     }
-    let Some(base) = options.base else {
+    let Some(base) = node.base.as_deref().or(options.base) else {
         diagnostics.push(Diagnostic {
             code: "SG-Schema-002".to_string(),
             path: String::new(),

@@ -588,3 +588,325 @@ fn asciidoc_roles_are_lossy_and_name_the_role_and_text() {
     );
     assert!(output.text.contains("A formatted word."));
 }
+
+#[test]
+fn rst_imports_and_checks() {
+    let source = "\
+Sample guide
+============
+
+.. _scope:
+
+Scope
+-----
+
+This document specifies **minimum requirements** and *test methods* for ``rice``.
+
+* first item
+* second item
+
+#. first step
+#. second step
+
+See :ref:`scope`, `ISO <https://www.iso.org>`_ and [1]_.
+
+.. [1] A note on the sample.
+
+.. code-block:: ruby
+   :caption: Sample code
+
+   puts \"Hello, world.\"
+
+.. note::
+
+   The sample is drawn from the consignment.
+
+.. list-table:: Maximum permissible mass fraction
+   :header-rows: 1
+
+   * - Defect
+     - Maximum
+   * - Extraneous matter
+     - 1,0
+
+Figure below.
+
+.. figure:: img/grain.png
+   :alt: Rice grain
+
+   Rice grain
+";
+    let output = convert(source, Surface::Rst, Surface::Sel).expect("the import converts");
+    let document = selagraph::parser::parse(&output.text)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}\n{}", output.text));
+    assert_eq!(document.root.type_value, "iso-standard.document");
+    assert_eq!(
+        text_slot(&document.root, "title").as_deref(),
+        Some("Sample guide")
+    );
+    assert!(selagraph::check::check(&document).is_empty());
+    selagraph::eval::evaluate(&document)
+        .unwrap_or_else(|diagnostics| panic!("the imported document evaluates: {diagnostics:?}"));
+
+    let all = sections(&document.root);
+    let scope = all
+        .iter()
+        .find(|node| node.type_value == "iso-standard.section.scope")
+        .expect("Scope section");
+    assert_eq!(scope.id.as_deref(), Some("scope"));
+    assert_eq!(
+        text_slot(scope, "title-from").as_deref(),
+        Some("iso-standard.scope")
+    );
+
+    let tables = nodes_of_type(&document.root, "table");
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].content.len(), 2);
+    assert_eq!(
+        text_slot(tables[0], "title").as_deref(),
+        Some("Maximum permissible mass fraction")
+    );
+
+    let code = nodes_of_type(&document.root, "code");
+    assert_eq!(code.len(), 1);
+    assert_eq!(text_slot(code[0], "title").as_deref(), Some("Sample code"));
+    assert_eq!(text_slot(code[0], "surface").as_deref(), Some("ruby"));
+    assert_eq!(
+        text_content(code[0]),
+        vec!["puts \"Hello, world.\"".to_string()]
+    );
+
+    let admonitions = nodes_of_type(&document.root, "admonition");
+    assert_eq!(admonitions.len(), 1);
+    assert_eq!(text_slot(admonitions[0], "kind").as_deref(), Some("note"));
+
+    let figures = nodes_of_type(&document.root, "figure");
+    assert_eq!(figures.len(), 1);
+    assert_eq!(
+        text_slot(figures[0], "path").as_deref(),
+        Some("img/grain.png")
+    );
+    assert_eq!(text_slot(figures[0], "alt").as_deref(), Some("Rice grain"));
+
+    assert!(output.text.contains("{ xref(#scope) }"));
+    assert!(output
+        .text
+        .contains("{ type: link, target: \"https://www.iso.org\" | ISO }"));
+    assert!(output
+        .text
+        .contains("{ type: footnote | A note on the sample. }"));
+    assert!(output.text.contains("- first item"));
+    assert!(output.text.contains("1. first step"));
+}
+
+#[test]
+fn rst_declares_its_lossy_interpreted_roles() {
+    let source = "Scope\n=====\n\nSee :custom:`text` here.\n";
+    let output = convert(source, Surface::Rst, Surface::Sel).expect("the import converts");
+    assert!(
+        output.losses.iter().any(|loss| {
+            loss.reason.contains("interpreted text role")
+                && loss.reason.contains("custom")
+                && loss.reason.contains("text")
+        }),
+        "{:?}",
+        output.losses
+    );
+    assert!(output.text.contains("See text here."), "{}", output.text);
+    let classes = selagraph::interop::round_trip_classes();
+    assert!(classes.iter().any(|entry| entry.surface == Surface::Rst
+        && entry.class == selagraph::interop::RoundTripClass::Lossless));
+    assert!(classes.iter().any(|entry| entry.surface == Surface::Rst
+        && entry.class == selagraph::interop::RoundTripClass::Lossy
+        && entry.construct.contains("interpreted text roles")));
+}
+
+#[test]
+fn a_malformed_rst_text_is_sg_surface_001() {
+    let source = "A heading\n---\n\nBody.\n";
+    let errors = convert(source, Surface::Rst, Surface::Sel).expect_err("the underline is short");
+    assert_eq!(errors[0].code, "SG-Surface-001", "{errors:?}");
+    assert!(errors[0].message.contains("underline"), "{:?}", errors[0]);
+    assert!(errors[0].span.is_some());
+}
+
+#[test]
+fn a_lossless_rst_document_round_trips_losslessly() {
+    let source = "\
+Sample
+======
+
+.. _scope:
+
+Scope
+-----
+
+A paragraph.
+
+.. code-block:: ruby
+
+   puts 1
+
+.. note::
+
+   Take care.
+";
+    let (document, _) = import_to_document(source, Surface::Rst).expect("the import reads");
+    let report = round_trip(&document, Surface::Rst).expect("the round trip runs");
+    assert!(report.differences.is_empty(), "{:?}", report.differences);
+    assert!(report.losses.is_empty(), "{:?}", report.losses);
+    assert_eq!(
+        report.class,
+        selagraph::interop::RoundTripClass::Lossless,
+        "directives with a model construct are the declared lossless RST class:\n{}",
+        report.text
+    );
+}
+
+#[test]
+fn the_rice_slice_round_trips_through_rst_with_a_loss_report() {
+    let source = fixture("rice-slice.sel");
+    let (document, _) = read_sel(&source, None).expect("the slice parses");
+    let report = round_trip(&document, Surface::Rst).expect("the round trip runs");
+    for difference in &report.differences {
+        assert!(
+            report.losses.iter().any(|loss| loss.path == *difference),
+            "the loss report does not name the difference `{difference}`"
+        );
+    }
+    let (back, _) = import_to_document(&report.text, Surface::Rst).expect("the text reads back");
+    assert_sections_losslessly_preserved(&document, &back, Surface::Rst);
+}
+
+#[test]
+fn cham_imports_and_checks() {
+    let source = "~~ 論語\ntype: cham.piece\nid: xue-er\n\n子曰{1}學{/1}而時習之，不亦說乎。\n\n{1|pron|學而|xué ér}\n{1|meaning|學習}\n";
+    let output = convert(source, Surface::Cham, Surface::Sel).expect("the import converts");
+    assert!(output.text.starts_with("use cham"), "{}", output.text);
+    let document = selagraph::parser::parse(&output.text)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}\n{}", output.text));
+    assert!(selagraph::check::check(&document).is_empty());
+    selagraph::eval::evaluate(&document)
+        .unwrap_or_else(|diagnostics| panic!("the imported document evaluates: {diagnostics:?}"));
+    let pieces = nodes_of_type(&document.root, "cham.piece");
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].id.as_deref(), Some("xue-er"));
+    let markers = selagraph::annotation::markers(&document);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].text, "學");
+    let annotations = selagraph::annotation::annotations(&document);
+    assert_eq!(annotations.len(), 2);
+    assert_eq!(annotations[0].kind, "pron");
+}
+
+#[test]
+fn a_malformed_cham_text_is_sg_surface_001() {
+    let unclosed = "子曰{1}學而時習之\n";
+    let errors =
+        convert(unclosed, Surface::Cham, Surface::Sel).expect_err("the marker is unclosed");
+    assert_eq!(errors[0].code, "SG-Surface-001", "{errors:?}");
+    let malformed = "子曰{1|}學\n";
+    let errors =
+        convert(malformed, Surface::Cham, Surface::Sel).expect_err("the entry is malformed");
+    assert_eq!(errors[0].code, "SG-Surface-001", "{errors:?}");
+}
+
+#[test]
+fn a_cham_document_round_trips_through_its_surface() {
+    let source = "use cham\n\n~~ 論語\ntype: cham.piece\nid: xue-er\n\n子曰{1}學{/1}而時習之，不亦說乎。\n\n{1|pron|學而|xué ér}\n{1|meaning|學習}\n";
+    let (document, _) = import_to_document(source, Surface::Cham).expect("the import reads");
+    let report = round_trip(&document, Surface::Cham).expect("the round trip runs");
+    assert!(
+        report.differences.is_empty(),
+        "{:?}\n{}",
+        report.differences,
+        report.text
+    );
+    assert!(report.losses.is_empty(), "{:?}", report.losses);
+}
+
+#[test]
+fn surfaces_are_detected_by_file_extension() {
+    use std::path::Path;
+    assert_eq!(Surface::from_extension("sel"), Some(Surface::Sel));
+    assert_eq!(Surface::from_extension(".adoc"), Some(Surface::AsciiDoc));
+    assert_eq!(Surface::from_extension("md"), Some(Surface::Markdown));
+    assert_eq!(Surface::from_extension("RST"), Some(Surface::Rst));
+    assert_eq!(Surface::from_extension("cham"), Some(Surface::Cham));
+    assert_eq!(Surface::from_extension("txt"), None);
+    assert_eq!(
+        Surface::from_path(Path::new("guide.rst")),
+        Some(Surface::Rst)
+    );
+    assert_eq!(
+        Surface::from_path(Path::new("analects.cham")),
+        Some(Surface::Cham)
+    );
+    assert_eq!(Surface::parse_name("restructuredtext"), Some(Surface::Rst));
+}
+
+#[test]
+fn asciidoc_and_restructuredtext_includes_convert_to_native_includes() {
+    let asciidoc = "= Guide\n\ninclude::chapter.adoc[]\n";
+    let output = convert(asciidoc, Surface::AsciiDoc, Surface::Sel).expect("the import converts");
+    assert!(
+        output.text.contains("include \"chapter.adoc\""),
+        "{}",
+        output.text
+    );
+
+    let rst = "Sample\n======\n\n.. include:: chapter.rst\n";
+    let output = convert(rst, Surface::Rst, Surface::Sel).expect("the import converts");
+    assert!(
+        output.text.contains("include \"chapter.rst\""),
+        "{}",
+        output.text
+    );
+}
+
+#[test]
+fn native_includes_project_to_asciidoc_and_restructuredtext() {
+    let source = "~~ Scope\ntype: iso-standard.section.scope\n\ninclude \"chapter.adoc\"\n";
+    let (document, _) = read_sel(source, None).expect("the document reads");
+    let asciidoc =
+        selagraph::interop::project_surface(&document, Surface::AsciiDoc).expect("projects");
+    assert!(
+        asciidoc.text.contains("include::chapter.adoc[]"),
+        "{}",
+        asciidoc.text
+    );
+    let rst = selagraph::interop::project_surface(&document, Surface::Rst).expect("projects");
+    assert!(
+        rst.text.contains(".. include:: chapter.adoc"),
+        "{}",
+        rst.text
+    );
+}
+
+#[test]
+fn a_malformed_restructuredtext_directive_is_sg_surface_001() {
+    let errors = convert(".. image::\n", Surface::Rst, Surface::Sel)
+        .expect_err("the image directive names no path");
+    assert_eq!(errors[0].code, "SG-Surface-001", "{errors:?}");
+    assert!(errors[0].span.is_some());
+}
+
+#[test]
+fn cham_hierarchy_blocks_import_and_validate_their_markers() {
+    let source = "{\ntype: cham.book\nid: analects\ntitle: 論語\n\n{\ntype: cham.piece\nid: xue-er\ntitle: 學而\n\n{\ntype: cham.part\nid: xue-er-1\n\n子曰{1}學{/1}而時習之。\n}\n}\n}\n";
+    let output = convert(source, Surface::Cham, Surface::Sel).expect("the import converts");
+    let document = selagraph::parser::parse(&output.text)
+        .unwrap_or_else(|diagnostics| panic!("{diagnostics:?}\n{}", output.text));
+    assert!(selagraph::check::check(&document).is_empty());
+    assert_eq!(nodes_of_type(&document.root, "cham.book").len(), 1);
+    assert_eq!(nodes_of_type(&document.root, "cham.piece").len(), 1);
+    assert_eq!(nodes_of_type(&document.root, "cham.part").len(), 1);
+    let markers = selagraph::annotation::markers(&document);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].text, "學");
+
+    let malformed = "{\ntype: cham.book\n\n子曰{1|}學\n}\n";
+    let errors = convert(malformed, Surface::Cham, Surface::Sel)
+        .expect_err("the entry inside the block is malformed");
+    assert_eq!(errors[0].code, "SG-Surface-001", "{errors:?}");
+}

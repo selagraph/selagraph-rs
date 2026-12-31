@@ -218,9 +218,9 @@ enum IncludeOutcome {
     Preserve(Box<Node>),
 }
 
-struct IncludeSpec {
-    path: String,
-    alias: Option<String>,
+pub(crate) struct IncludeSpec {
+    pub(crate) path: String,
+    pub(crate) alias: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -288,33 +288,16 @@ fn resolve_include(
     };
     let included_base = resolved.parent().map(Path::to_path_buf);
     // A document surface other than the native syntax is read by its surface
-    // (Extension 2, *Document surfaces*): AsciiDoc and Markdown convert to
-    // the native syntax before the included graph is read.
-    let source = match resolved
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("adoc") | Some("asciidoc") => {
-            match crate::interop::convert(
-                &source,
-                crate::interop::Surface::AsciiDoc,
-                crate::interop::Surface::Sel,
-            ) {
-                Ok(converted) => converted.text,
-                Err(errors) => {
-                    diagnostics.extend(errors);
-                    return IncludeOutcome::Preserve(Box::new(include_node.clone()));
-                }
-            }
-        }
-        Some("md") | Some("markdown") => {
-            match crate::interop::convert(
-                &source,
-                crate::interop::Surface::Markdown,
-                crate::interop::Surface::Sel,
-            ) {
+    // (Extension 2, *Document surfaces*): AsciiDoc, Markdown, reStructuredText
+    // and CHAM convert to the native syntax before the included graph is read.
+    let source = match crate::interop::Surface::from_extension(
+        resolved
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or(""),
+    ) {
+        Some(surface) if surface != crate::interop::Surface::Sel => {
+            match crate::interop::import_to_sel(&source, surface) {
                 Ok(converted) => converted.text,
                 Err(errors) => {
                     diagnostics.extend(errors);
@@ -344,6 +327,12 @@ fn resolve_include(
     }
     let included_locale = included_document.root.locale.clone();
     let mut included_root = included_document.root;
+    // The nodes of the included document keep its directory as the base
+    // their relative paths resolve against (Extension 2, *Include*; R3,
+    // `SG-IO-001`: a path is relative to the document that declares it).
+    // Nested includes overwrite the base of the nodes they splice with their
+    // own directory.
+    set_base(&mut included_root, included_base.as_deref());
     resolve_node_includes(
         &mut included_root,
         included_base.as_deref(),
@@ -535,6 +524,36 @@ fn prefix_anchors(node: &mut Node, alias: &str) {
     }
 }
 
+/// Set the declaring-document directory of every node of an included
+/// document, so a relative path the node names resolves against the document
+/// that declares it.
+fn set_base(node: &mut Node, base: Option<&Path>) {
+    node.base = base.map(Path::to_path_buf);
+    for value in node.slots.values_mut() {
+        set_base_in_value(value, base);
+    }
+    for value in node.content.iter_mut() {
+        set_base_in_value(value, base);
+    }
+}
+
+fn set_base_in_value(value: &mut Value, base: Option<&Path>) {
+    match value {
+        Value::Node(child) => set_base(child, base),
+        Value::List(items) => {
+            for item in items {
+                set_base_in_value(item, base);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values_mut() {
+                set_base_in_value(item, base);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn prefix_anchors_in_value(value: &mut Value, alias: &str) {
     match value {
         Value::Node(child) => prefix_anchors(child, alias),
@@ -552,7 +571,7 @@ fn prefix_anchors_in_value(value: &mut Value, alias: &str) {
     }
 }
 
-fn parse_include_spec(text: &str) -> Option<IncludeSpec> {
+pub(crate) fn parse_include_spec(text: &str) -> Option<IncludeSpec> {
     let chars: Vec<char> = text.trim().chars().collect();
     let mut index = 0usize;
     while index < chars.len() && chars[index].is_whitespace() {
@@ -641,6 +660,10 @@ fn validate_node_surfaces(
     resource_ids: &mut BTreeSet<String>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    // A path is relative to the document that declares the node: an included
+    // node keeps its own document's directory in its base.
+    let node_base = node.base.clone().or_else(|| base.map(Path::to_path_buf));
+    let base = node_base.as_deref();
     let head_resource = node
         .slots
         .get("head")
@@ -1122,6 +1145,118 @@ mod tests {
             node.slots.get("identity"),
             Some(&Value::Text("not an identifier".to_string()))
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_data_file_declared_in_an_included_document_resolves_relative_to_it() {
+        let dir = temp_dir("include-data");
+        std::fs::create_dir_all(dir.join("sub")).expect("the subdirectory creates");
+        std::fs::write(
+            dir.join("sub/limits.yaml"),
+            "limits:\n  - defect: organic\n    milled-rice: 0.5\n",
+        )
+        .expect("the data file writes");
+        std::fs::write(
+            dir.join("sub/clause.sel"),
+            "type: iso-standard.section.clause\nid: clause-6\ntitle: Clause 6\n\ndata limits from \"limits.yaml\" as limit-set\n",
+        )
+        .expect("the included document writes");
+        let source = "~~ Scope\ntype: iso-standard.section.scope\n\ninclude \"sub/clause.sel\"\n";
+        let output = parse_at(source, &dir);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let value =
+            crate::eval::evaluate_expression(&output.document, "limit-set.limits[0].defect")
+                .expect("the data binding of the included document is in scope");
+        assert_eq!(value, Value::Text("organic".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_included_restructuredtext_document_is_read_through_its_surface() {
+        let dir = temp_dir("include-rst");
+        std::fs::create_dir_all(dir.join("sub")).expect("the subdirectory creates");
+        std::fs::write(
+            dir.join("sub/guide.rst"),
+            "Sample\n======\n\nScope\n-----\n\nBody from reStructuredText.\n",
+        )
+        .expect("the RST document writes");
+        let output = parse_at("include \"sub/guide.rst\"\n", &dir);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let scope = find_type(&output.document.root, "iso-standard.section.scope")
+            .expect("the included RST section is in the graph");
+        assert!(
+            scope
+                .content
+                .iter()
+                .any(|value| matches!(value, Value::Text(text) if text.contains("Body from reStructuredText."))),
+            "{:?}",
+            scope.content
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_nested_restructuredtext_include_resolves_relative_to_its_document() {
+        let dir = temp_dir("include-rst-nested");
+        std::fs::create_dir_all(dir.join("sub")).expect("the subdirectory creates");
+        std::fs::write(
+            dir.join("sub/guide.rst"),
+            "Sample\n======\n\n.. include:: chapter.rst\n",
+        )
+        .expect("the RST guide writes");
+        std::fs::write(
+            dir.join("sub/chapter.rst"),
+            "Chapter\n=======\n\nScope\n-----\n\nBody from the chapter.\n",
+        )
+        .expect("the RST chapter writes");
+        let output = parse_at("include \"sub/guide.rst\"\n", &dir);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let scope = find_type(&output.document.root, "iso-standard.section.scope")
+            .expect("the nested RST include is in the graph");
+        assert!(
+            scope
+                .content
+                .iter()
+                .any(|value| matches!(value, Value::Text(text) if text.contains("Body from the chapter."))),
+            "{:?}",
+            scope.content
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_malformed_included_restructuredtext_document_is_sg_surface_001() {
+        let dir = temp_dir("include-rst-bad");
+        std::fs::create_dir_all(dir.join("sub")).expect("the subdirectory creates");
+        std::fs::write(dir.join("sub/bad.rst"), "A heading\n---\n\nBody.\n")
+            .expect("the RST document writes");
+        let output = parse_at("include \"sub/bad.rst\"\n", &dir);
+        assert_eq!(codes(&output.diagnostics), vec!["SG-Surface-001"]);
+        assert!(
+            find_type(&output.document.root, "include").is_some(),
+            "the failing include is preserved as text"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_included_cham_document_is_read_through_its_surface() {
+        let dir = temp_dir("include-cham");
+        std::fs::create_dir_all(dir.join("sub")).expect("the subdirectory creates");
+        std::fs::write(
+            dir.join("sub/analects.cham"),
+            "~~ 論語\ntype: cham.piece\nid: xue-er\n\n子曰{1}學{/1}而時習之。\n",
+        )
+        .expect("the CHAM document writes");
+        let output = parse_at("include \"sub/analects.cham\"\n", &dir);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let piece = find_type(&output.document.root, "cham.piece")
+            .expect("the included CHAM piece is in the graph");
+        assert_eq!(piece.id.as_deref(), Some("xue-er"));
+        let markers = crate::annotation::markers(&output.document);
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].text, "學");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

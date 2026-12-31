@@ -195,9 +195,11 @@ char *selagraph_review(const char *base, const char *source);
 /* Convert a document between surfaces (Extension 2, *Surfaces and data*).
  *
  * `from_surface` and `to_surface` name a surface: "sel", "asciidoc" ("adoc"),
- * "markdown" ("md") or "pandoc-json" ("pandoc"). Importing (asciidoc,
- * markdown or pandoc-json to sel) produces a Selagraph document; projecting
- * (sel to asciidoc or markdown) projects the model graph back to the surface.
+ * "markdown" ("md"), "rst", "cham" or "pandoc-json" ("pandoc"). Importing
+ * (asciidoc, markdown, rst, cham or pandoc-json to sel) produces a Selagraph
+ * document; projecting
+ * (sel to asciidoc, markdown, rst or cham) projects the model graph back to the
+ * surface.
  * `to_surface` may be NULL or "" to default to "sel". An unknown surface
  * returns {"ok":false,"error":"…"}.
  *

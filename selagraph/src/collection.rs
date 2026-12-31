@@ -25,8 +25,15 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
     let mut members = Vec::new();
     collect_typed(&document.root, "member", &mut members);
     let mut member_ids: BTreeSet<String> = BTreeSet::new();
-    let mut member_files: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_files: BTreeMap<String, PathBuf> = BTreeMap::new();
     for member in &members {
+        // A member file is relative to the document that declares the member:
+        // an included collection keeps its own document's directory.
+        let member_base = member.base.as_deref().or(base);
+        let resolved = match member.slots.get("file") {
+            Some(Value::Text(file)) => member_base.map(|base| resolve_member_path(file, base)),
+            _ => None,
+        };
         if let Some(id) = &member.id {
             if !member_ids.insert(id.clone()) {
                 diagnostics.push(Diagnostic {
@@ -39,14 +46,13 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                         .slot_span("id")
                         .or_else(|| member.type_span_or_span()),
                 });
-            } else if let Some(Value::Text(file)) = member.slots.get("file") {
-                member_files.insert(id.clone(), file.clone());
+            } else if let Some(path) = &resolved {
+                member_files.insert(id.clone(), path.clone());
             }
         }
         if let Some(Value::Text(file)) = member.slots.get("file") {
-            if let Some(base) = base {
-                let path = resolve_member_path(file, base);
-                match member_file_is_file(&path) {
+            if let Some(path) = &resolved {
+                match member_file_is_file(path) {
                     Ok(true) => {}
                     Ok(false) => diagnostics.push(Diagnostic {
                         code: "SG-Collection-001".to_string(),
@@ -98,8 +104,7 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                 });
                 continue;
             }
-            let Some(anchors) = member_anchors(&member, &member_files, base, &mut anchors_cache)
-            else {
+            let Some(anchors) = member_anchors(&member, &member_files, &mut anchors_cache) else {
                 continue;
             };
             if !anchors.contains(&anchor) {
@@ -126,18 +131,15 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
 /// SG-Collection-004.
 fn member_anchors(
     member: &str,
-    member_files: &BTreeMap<String, String>,
-    base: Option<&Path>,
+    member_files: &BTreeMap<String, PathBuf>,
     cache: &mut BTreeMap<String, Option<BTreeSet<String>>>,
 ) -> Option<BTreeSet<String>> {
     if let Some(cached) = cache.get(member) {
         return cached.clone();
     }
     let anchors = (|| {
-        let base = base?;
-        let file = member_files.get(member)?;
-        let path = resolve_member_path(file, base);
-        let text = read_member_text(&path)?;
+        let path = member_files.get(member)?;
+        let text = read_member_text(path)?;
         let document = crate::parser::parse_document_structure(&text)?;
         let mut anchors = BTreeSet::new();
         collect_anchors(&document.root, &mut anchors);
