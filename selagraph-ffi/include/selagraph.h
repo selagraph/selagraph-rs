@@ -214,7 +214,8 @@ char *selagraph_convert(const char *source, const char *from_surface,
  * render`.
  *
  * `target` names a projection target (json, yaml, xml, csv, text, jsonld,
- * html, pdf, svg). `options_json` is optional (NULL for defaults); otherwise
+ * html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml,
+ * skos, rxl). `options_json` is optional (NULL for defaults); otherwise
  * it is a JSON object with any of:
  *   "theme": "default"|"light"|"dark"|"print"  — the html stylesheet;
  *   "highlight": bool                          — html syntax highlighting;

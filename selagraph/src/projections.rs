@@ -8,13 +8,12 @@
 //!
 //! This slice of the projector (selagraph/selagraph#20) serves the flattening
 //! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text`,
-//! `jsonld`, `toml`, `lml`, `urn` and `rdf` — the formula targets `mathml`
-//! and `latex`, and the presentation targets `html`, `pdf` and `svg`: the
-//! target table (`TARGETS`) dispatches them, and [`project`] resolves them
-//! all. The remaining presentation target (`rxl`) is a projection of the hub
-//! and is not served here: an unknown target is the diagnostic
-//! `SG-Unresolved-006` naming the target (R3, *Unresolved names*). An
-//! `output { … }` directive for a target no projection serves is the same
+//! `jsonld`, `toml`, `lml`, `urn` and `rdf` — the domain projections `mathml`,
+//! `latex`, `omml`, `openmath`, `cml`, `skos` and `rxl`, and the presentation
+//! targets `html`, `pdf` and `svg`: the target table (`TARGETS`) dispatches
+//! them, and [`project`] resolves them all. An unknown target is the
+//! diagnostic `SG-Unresolved-006` naming the target (R3, *Unresolved names*).
+//! An `output { … }` directive for a target no projection serves is the same
 //! diagnostic, and a projection a loaded model declares resolves by name to
 //! its target; [`project_chain`] chains projections left to right.
 //!
@@ -202,10 +201,13 @@ pub use theme::Theme;
 
 use sourcemap::{char_to_byte, classify_node, content_kind, MapBuilder};
 
+mod cml;
 mod highlight;
 mod math;
 mod numbering;
 mod pdf;
+mod rxl;
+mod skos;
 mod sourcemap;
 mod stream;
 mod theme;
@@ -248,7 +250,7 @@ pub struct ProjectOptions {
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
     "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn",
-    "rdf", "mathml", "latex",
+    "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl",
 ];
 
 /// One entry of the target table: the name of a target and the functions
@@ -375,6 +377,61 @@ static TARGET_SPECS: &[TargetSpec] = &[
         project: |document, _| to_latex(document).into_bytes(),
         project_with_map: None,
         project_text: Some(math::escape_latex_text),
+    },
+    TargetSpec {
+        name: "omml",
+        project: |document, _| to_omml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>{}</m:t></m:r></m:oMath>",
+                math::escape_markup(text)
+            )
+        }),
+    },
+    TargetSpec {
+        name: "openmath",
+        project: |document, _| to_openmath(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\"><OMSTR>{}</OMSTR></OMOBJ>",
+                math::escape_markup(text)
+            )
+        }),
+    },
+    TargetSpec {
+        name: "cml",
+        project: |document, _| to_cml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<cml xmlns=\"http://www.xml-cml.org/schema\"><formula>{}</formula></cml>",
+                xml_text(text)
+            )
+        }),
+    },
+    TargetSpec {
+        name: "skos",
+        project: |document, _| to_skos(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:skos=\"http://www.w3.org/2004/02/skos/core#\"><skos:Concept><skos:prefLabel>{}</skos:prefLabel></skos:Concept></rdf:RDF>",
+                xml_text(text)
+            )
+        }),
+    },
+    TargetSpec {
+        name: "rxl",
+        project: |document, _| to_rxl(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<bibdata type=\"standard\"><title format=\"text/plain\" type=\"main\">{}</title></bibdata>",
+                xml_text(text)
+            )
+        }),
     },
 ];
 
@@ -2029,12 +2086,76 @@ pub fn to_latex(document: &Document) -> String {
     formula_projection(document, "latex")
 }
 
+/// Project a document's formulas to Office Math Markup Language (R4,
+/// *Mathematics and units*: `math.formula → omml`), the same formulas as
+/// [`to_mathml`], separated by newlines.
+pub fn to_omml(document: &Document) -> String {
+    formula_projection(document, "omml")
+}
+
+/// Project a document's formulas to OpenMath XML (R4, *Mathematics and
+/// units*: `math.formula → openmath`), the same formulas as [`to_mathml`],
+/// separated by newlines.
+pub fn to_openmath(document: &Document) -> String {
+    formula_projection(document, "openmath")
+}
+
+/// Project a document's `chem.substance` nodes to Chemical Markup Language
+/// (R4, *Mathematics and units*: `chem.substance → cml`): one `<molecule>`
+/// per substance inside a `<cml>` document, in graph order.
+pub fn to_cml(document: &Document) -> String {
+    cml::to_cml(document)
+}
+
+/// Project a document's `glossarist.concept` nodes to a SKOS RDF/XML graph
+/// (R4, *Documents and values*: `glossarist.concept → skos`): one
+/// `skos:Concept` per concept, in graph order.
+pub fn to_skos(document: &Document) -> String {
+    skos::to_skos(document)
+}
+
+/// Project a document to Relaton XML (R4, *Documents and values*:
+/// `document.document → rxl`): its bibliographic record (the `bibdata` node,
+/// or the first `relaton.bibliographic-item` node) as a `<bibdata>` element,
+/// or several records wrapped in a `<relaton-collection>`.
+pub fn to_rxl(document: &Document) -> String {
+    rxl::to_rxl(document)
+}
+
+/// Whether a node is a formula node: `math.formula`, or any node whose type
+/// leaf is `formula`.
+fn is_formula_node(node: &Node) -> bool {
+    node.type_value == "math.formula" || type_segment(&node.type_value) == "formula"
+}
+
+/// Whether a node is a chemistry substance: `chem.substance`, or any node
+/// whose type leaf is `substance`.
+fn is_substance_node(node: &Node) -> bool {
+    node.type_value == "chem.substance" || type_segment(&node.type_value) == "substance"
+}
+
+/// Whether a node is a terminology concept: `glossarist.concept`, or any node
+/// whose type leaf is `concept`.
+fn is_concept_node(node: &Node) -> bool {
+    node.type_value == "glossarist.concept" || type_segment(&node.type_value) == "concept"
+}
+
+/// Whether a node is a bibliographic record: `relaton.bibliographic-item`, or
+/// any node whose type leaf is `bibliographic-item` or `bibdata`.
+fn is_bibliographic_node(node: &Node) -> bool {
+    node.type_value == "relaton.bibliographic-item"
+        || matches!(
+            type_segment(&node.type_value),
+            "bibliographic-item" | "bibdata"
+        )
+}
+
 fn formula_projection(document: &Document, target: &str) -> String {
     let mut sources = Vec::new();
     let mut nodes = Vec::new();
     collect_nodes(&document.root, &mut nodes);
     for node in nodes {
-        if node.type_value == "math.formula" || type_segment(&node.type_value) == "formula" {
+        if is_formula_node(node) {
             let surface = match node.slots.get("surface") {
                 Some(Value::Text(surface)) => surface.trim().to_string(),
                 _ => "asciimath".to_string(),
@@ -2362,6 +2483,81 @@ fn xml_attribute(text: &str) -> String {
         }
     }
     out
+}
+
+/// The text of a scalar value: a text, number, quantity, localized value
+/// (its first entry), temporal, interval, version, formula or boolean.
+/// `None` for a compound value (a list, map, node, reference or nil) or an
+/// empty text.
+pub(crate) fn scalar_text(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Text(text) => text.trim().to_string(),
+        Value::Number(number) => {
+            if number.is_finite()
+                && number.fract() == 0.0
+                && number.abs() <= 9_007_199_254_740_992.0
+            {
+                format!("{}", *number as i64)
+            } else {
+                format!("{number}")
+            }
+        }
+        Value::Quantity(quantity) => quantity.render(),
+        Value::Localized(map) => map.values().next().cloned().unwrap_or_default(),
+        Value::Temporal(temporal) => temporal.render(),
+        Value::Interval(interval) => interval.render(),
+        Value::Version(version) => version.render(),
+        Value::Formula(formula) => formula.render(),
+        Value::Boolean(flag) => flag.to_string(),
+        _ => return None,
+    };
+    let text = text.trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The language of a node: its locale tag, or its `locale`, `language` or
+/// `lang` slot.
+pub(crate) fn node_language(node: &Node) -> Option<String> {
+    if let Some(locale) = node
+        .locale
+        .as_ref()
+        .map(|locale| locale.trim())
+        .filter(|locale| !locale.is_empty())
+    {
+        return Some(locale.to_string());
+    }
+    for key in ["locale", "language", "lang"] {
+        if let Some(text) = node.slots.get(key).and_then(scalar_text) {
+            return Some(text);
+        }
+    }
+    None
+}
+
+/// The text of a node: its text content, or its `text`, `content` or `title`
+/// slot.
+pub(crate) fn node_text(node: &Node) -> String {
+    let content = node
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            Value::Text(text) => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !content.is_empty() {
+        return content;
+    }
+    for key in ["text", "content", "title"] {
+        if let Some(text) = node.slots.get(key).and_then(scalar_text) {
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
 }
 
 // --- CSV --------------------------------------------------------------------
@@ -5248,12 +5444,17 @@ pub struct Loss {
 /// report*; Extension 3, *Determinism, escaping and lossiness*): one [`Loss`]
 /// per difference the projection cannot carry.
 ///
-/// `json`, `yaml`, `xml`, `html`, `pdf` and `svg` carry the whole graph and
-/// report nothing.
+/// `json`, `yaml`, `xml`, `toml`, `lml`, `rdf`, `html`, `pdf` and `svg`
+/// carry the whole graph and report nothing.
 /// `jsonld` reports the `@context` it writes once, on the root. `csv` reports
 /// the content it has no column for and every compound slot value it writes
 /// as compact JSON in one cell; `text` reports every compound slot value it
-/// writes inline. An unknown target is the diagnostic `SG-Unresolved-006`, as
+/// writes inline. The formula targets (`mathml`, `latex`, `omml`,
+/// `openmath`), `cml`, `skos` and `rxl` carry only their nodes —
+/// `math.formula` (and semantic formula values), `chem.substance`,
+/// `glossarist.concept` and the bibliographic record (`bibdata` /
+/// `relaton.bibliographic-item`) respectively — and report every other node
+/// of the graph. An unknown target is the diagnostic `SG-Unresolved-006`, as
 /// for [`project`].
 pub fn loss_report(document: &Document, target: &str) -> Result<Vec<Loss>, Vec<Diagnostic>> {
     if !TARGETS.contains(&target) {
@@ -5288,9 +5489,51 @@ pub fn loss_report(document: &Document, target: &str) -> Result<Vec<Loss>, Vec<D
                 &mut losses,
             );
         }),
+        "mathml" | "latex" | "omml" | "openmath" => selective_losses(
+            document,
+            &format!("the {target} projection carries only `math.formula` nodes"),
+            is_formula_node,
+            &mut losses,
+        ),
+        "cml" => selective_losses(
+            document,
+            "the cml projection carries only `chem.substance` nodes",
+            is_substance_node,
+            &mut losses,
+        ),
+        "skos" => selective_losses(
+            document,
+            "the skos projection carries only `glossarist.concept` nodes",
+            is_concept_node,
+            &mut losses,
+        ),
+        "rxl" => selective_losses(
+            document,
+            "the rxl projection carries only the bibliographic record",
+            is_bibliographic_node,
+            &mut losses,
+        ),
         _ => {}
     }
     Ok(losses)
+}
+
+/// Record a loss at every node of the graph the selective projection
+/// `carries` does not accept.
+fn selective_losses(
+    document: &Document,
+    reason: &str,
+    carries: fn(&Node) -> bool,
+    losses: &mut Vec<Loss>,
+) {
+    walk_nodes(&document.root, "document", &mut |node, path| {
+        if !carries(node) {
+            losses.push(Loss {
+                path: path.to_string(),
+                reason: reason.to_string(),
+            });
+        }
+    });
 }
 
 fn compound_slot_losses(node: &Node, path: &str, reason: &str, losses: &mut Vec<Loss>) {
@@ -5421,11 +5664,11 @@ mod tests {
             root: Node::new("iso-standard.document"),
             vocabulary: Vocabulary::default(),
         };
-        let err = project(&doc, "rxl").unwrap_err();
+        let err = project(&doc, "htmk").unwrap_err();
         assert_eq!(err.len(), 1);
         assert_eq!(err[0].code, "SG-Unresolved-006");
-        assert_eq!(err[0].value.as_deref(), Some("rxl"));
-        assert!(err[0].message.contains("rxl"));
+        assert_eq!(err[0].value.as_deref(), Some("htmk"));
+        assert!(err[0].message.contains("htmk"));
         assert!(err[0].message.contains("iso-standard.document"));
     }
 
@@ -5850,6 +6093,108 @@ models rice {
     }
 
     #[test]
+    fn a_formula_projects_to_omml_and_openmath() {
+        let document = formula_document();
+        let omml = to_omml(&document);
+        assert!(
+            omml.starts_with(
+                "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
+            ),
+            "{omml}"
+        );
+        assert!(omml.contains("<m:t>t_90</m:t>"), "{omml}");
+        assert!(omml.contains("<m:f><m:num>"), "{omml}");
+        assert_eq!(to_omml(&document), omml, "OMML is deterministic");
+        assert_eq!(project(&document, "omml").unwrap(), omml.into_bytes());
+        let openmath = to_openmath(&document);
+        assert!(
+            openmath.starts_with("<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\">"),
+            "{openmath}"
+        );
+        assert!(openmath.contains("<OMV name=\"t_90\"/>"), "{openmath}");
+        assert!(
+            openmath.contains("<OMS cd=\"arith1\" name=\"divide\"/>"),
+            "{openmath}"
+        );
+        assert_eq!(
+            to_openmath(&document),
+            openmath,
+            "OpenMath is deterministic"
+        );
+        assert_eq!(
+            project(&document, "openmath").unwrap(),
+            openmath.into_bytes()
+        );
+
+        // A formula authored in an opaque surface is preserved as written.
+        let opaque = crate::parser::parse(
+            "{\ntype: math.formula\nsurface: omml\n\n<m:oMath><m:r/></m:oMath>\n}\n",
+        )
+        .expect("the formula parses");
+        assert_eq!(to_omml(&opaque), "<m:oMath><m:r/></m:oMath>");
+    }
+
+    #[test]
+    fn a_substance_and_a_concept_project_to_cml_and_skos() {
+        let document = crate::parser::parse(
+            "{\ntype: chem.substance\nid: water\nidentity: \"InChI=1S/H2O/h1H2\"\n\nH2O\n}\n",
+        )
+        .expect("the document parses");
+        let cml = to_cml(&document);
+        assert!(cml.contains("<molecule id=\"water\">"), "{cml}");
+        assert!(cml.contains("<atom id=\"a3\" elementType=\"O\"/>"), "{cml}");
+        assert_eq!(to_cml(&document), cml, "CML is deterministic");
+        assert_eq!(project(&document, "cml").unwrap(), cml.into_bytes());
+
+        let document = crate::parser::parse(
+            "{\ntype: glossarist.concept\nid: paddy\ndesignation { text: paddy, locale: \"en\", status: preferred }\n}\n",
+        )
+        .expect("the document parses");
+        let skos = to_skos(&document);
+        assert!(
+            skos.contains("<skos:Concept rdf:about=\"#paddy\">"),
+            "{skos}"
+        );
+        assert!(
+            skos.contains("<skos:prefLabel xml:lang=\"en\">paddy</skos:prefLabel>"),
+            "{skos}"
+        );
+        assert_eq!(to_skos(&document), skos, "SKOS is deterministic");
+        assert_eq!(project(&document, "skos").unwrap(), skos.into_bytes());
+    }
+
+    #[test]
+    fn a_document_projects_its_bibliographic_record_to_rxl() {
+        let document = crate::parser::parse(
+            "bibdata {\n  type: relaton.bibliographic-item\n  id: iso-17301-1\n  identifier { type: pubid.iso, docnumber: 17301, partnumber: 1, year: 2016 }\n  title: { en: \"Rice\" }\n  docnumber: 17301\n  language: en\n  script: latn\n}\n\n~~ Scope\n\nBody.\n",
+        )
+        .expect("the document parses");
+        let rxl = to_rxl(&document);
+        assert!(rxl.starts_with("<bibdata type=\"standard\">\n"), "{rxl}");
+        assert!(
+            rxl.contains("<docidentifier type=\"ISO\">ISO 17301-1:2016</docidentifier>"),
+            "{rxl}"
+        );
+        assert!(
+            rxl.contains("<title language=\"en\" format=\"text/plain\" type=\"main\">Rice</title>"),
+            "{rxl}"
+        );
+        assert_eq!(to_rxl(&document), rxl, "RXL is deterministic");
+        assert_eq!(project(&document, "rxl").unwrap(), rxl.into_bytes());
+        let losses = loss_report(&document, "rxl").unwrap();
+        assert!(
+            losses
+                .iter()
+                .any(|loss| loss.path == "document" && loss.reason.contains("bibliographic")),
+            "{losses:?}"
+        );
+        assert!(
+            !losses.iter().any(|loss| loss.path == "document.bibdata"),
+            "the bibliographic record is carried: {losses:?}"
+        );
+    }
+
+    #[test]
     fn a_projection_chain_runs_left_to_right() {
         let document = formula_document();
         let chain = project_chain(&document, &["mathml", "html"]).expect("the chain projects");
@@ -5859,6 +6204,37 @@ models rice {
         let fragment =
             project_chain(&document, &["mathml", "html-fragment"]).expect("the chain projects");
         assert_eq!(fragment, chain);
+        // The new targets encode and decode chained text as their syntax.
+        let omml = String::from_utf8(
+            project_chain(&document, &["mathml", "omml"]).expect("the chain projects"),
+        )
+        .expect("the chained projection is UTF-8");
+        assert!(omml.starts_with("<m:oMath xmlns:m="), "{omml}");
+        assert!(
+            omml.contains("&lt;math"),
+            "the MathML text is escaped: {omml}"
+        );
+        let openmath = String::from_utf8(
+            project_chain(&document, &["latex", "openmath"]).expect("the chain projects"),
+        )
+        .expect("the chained projection is UTF-8");
+        assert!(openmath.starts_with("<OMOBJ xmlns="), "{openmath}");
+        let cml = String::from_utf8(
+            project_chain(&document, &["text", "cml"]).expect("the chain projects"),
+        )
+        .expect("the chained projection is UTF-8");
+        assert!(cml.starts_with("<cml xmlns="), "{cml}");
+        let skos = String::from_utf8(
+            project_chain(&document, &["text", "skos"]).expect("the chain projects"),
+        )
+        .expect("the chained projection is UTF-8");
+        assert!(skos.contains("<skos:prefLabel>"), "{skos}");
+        let rxl = String::from_utf8(
+            project_chain(&document, &["text", "rxl"]).expect("the chain projects"),
+        )
+        .expect("the chained projection is UTF-8");
+        assert!(rxl.starts_with("<bibdata"), "{rxl}");
+        assert!(rxl.contains("<title"), "{rxl}");
 
         let scope = scope_document();
         let json_yaml = project_chain(&scope, &["json", "yaml"]).expect("the chain projects");
@@ -6376,6 +6752,42 @@ models rice {
         assert!(loss_report(&document, "html").unwrap().is_empty());
         assert!(loss_report(&document, "pdf").unwrap().is_empty());
         assert!(loss_report(&document, "svg").unwrap().is_empty());
+        assert!(loss_report(&document, "toml").unwrap().is_empty());
+        assert!(loss_report(&document, "lml").unwrap().is_empty());
+        assert!(loss_report(&document, "rdf").unwrap().is_empty());
+        let mathml = loss_report(&document, "mathml").unwrap();
+        assert!(
+            mathml
+                .iter()
+                .any(|loss| loss.path == "document" && loss.reason.contains("math.formula")),
+            "{mathml:?}"
+        );
+        assert!(
+            mathml.iter().any(|loss| loss.path == "document.#scope"),
+            "{mathml:?}"
+        );
+        let cml = loss_report(&document, "cml").unwrap();
+        assert!(
+            cml.iter()
+                .any(|loss| loss.path == "document" && loss.reason.contains("chem.substance")),
+            "{cml:?}"
+        );
+        let skos = loss_report(&document, "skos").unwrap();
+        assert!(
+            skos.iter()
+                .any(|loss| loss.path == "document" && loss.reason.contains("glossarist.concept")),
+            "{skos:?}"
+        );
+        let formula = formula_document();
+        let mathml = loss_report(&formula, "mathml").unwrap();
+        assert_eq!(
+            mathml
+                .iter()
+                .map(|loss| loss.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["document"],
+            "the formula node is carried; the document root is not a formula"
+        );
         let csv = loss_report(&document, "csv").unwrap();
         assert!(
             csv.iter()
@@ -6401,7 +6813,7 @@ models rice {
         let jsonld = loss_report(&document, "jsonld").unwrap();
         assert_eq!(jsonld.len(), 1);
         assert_eq!(jsonld[0].path, "@context");
-        let err = loss_report(&document, "rxl").unwrap_err();
+        let err = loss_report(&document, "htmk").unwrap_err();
         assert_eq!(err[0].code, "SG-Unresolved-006");
     }
 

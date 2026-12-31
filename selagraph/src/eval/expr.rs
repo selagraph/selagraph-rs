@@ -3136,7 +3136,9 @@ fn evaluate_project(arguments: &[Argument], context: &Context<'_>) -> Result<Val
     let value = argument.value.evaluate(context)?;
     match target.as_str() {
         "json-schema" => project_json_schema(&value, context),
-        "mathml" | "svg" | "latex" | "latexmath" | "asciimath" => project_formula(&value, &target),
+        "mathml" | "svg" | "latex" | "latexmath" | "asciimath" | "omml" | "openmath" => {
+            project_formula(&value, &target)
+        }
         other => Err(crate::projections::unknown_target_diagnostic(
             context.document,
             other,
@@ -4990,6 +4992,18 @@ mod tests {
             .evaluate(&context)
             .unwrap();
         assert!(matches!(&svg, Value::Text(text) if text.contains("<svg")));
+        let omml = parse("project(math(\"a / b\"), target: omml)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(matches!(&omml, Value::Text(text) if text.contains("<m:f>")));
+        let openmath = parse("project(math(\"a / b\"), target: openmath)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(
+            matches!(&openmath, Value::Text(text) if text.contains("<OMS cd=\"arith1\" name=\"divide\"/>"))
+        );
         let error = parse("math(\"(\")")
             .unwrap()
             .evaluate(&context)

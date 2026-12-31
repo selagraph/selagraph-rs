@@ -24,6 +24,17 @@ export const TARGETS = [
   "html",
   "pdf",
   "svg",
+  "toml",
+  "lml",
+  "urn",
+  "rdf",
+  "mathml",
+  "latex",
+  "omml",
+  "openmath",
+  "cml",
+  "skos",
+  "rxl",
 ];
 
 const encoder = new TextEncoder();

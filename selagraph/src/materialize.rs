@@ -213,7 +213,12 @@ impl Materializer<'_> {
         };
         let written = match self.format {
             WireFormat::KeyValue => match codec.to_hash(&instance) {
-                Ok(fields) => Ok(render_key_value(&fields, class)),
+                Ok(fields) => Ok(render_key_value(
+                    &fields,
+                    class,
+                    &self.document.vocabulary,
+                    module_name(&node.type_value),
+                )),
                 Err(error) => Err(error),
             },
             WireFormat::Model(format) => match format {
@@ -267,8 +272,27 @@ fn no_key_value_mapping_diagnostic(node: &Node, path: &str) -> Diagnostic {
 /// `wire_name: value` line per attribute, the wire names of the class's
 /// `key_value` mapping first (in mapping order), then the class's remaining
 /// slots in declaration order, then any remaining attribute by name.
-fn render_key_value(fields: &BTreeMap<String, ModelValue>, class: &ClassSchema) -> String {
-    let mappings = key_value_mappings(class);
+///
+/// A compound value — a list, map or nested instance — is written inline in
+/// braces (`{slot: value, …}`, `[item, …]`); a nested instance is rendered
+/// through the `key_value` mapping of its own class where the vocabulary
+/// declares one, so its wire names and slot order apply at every depth.
+fn render_key_value(
+    fields: &BTreeMap<String, ModelValue>,
+    class: &ClassSchema,
+    vocabulary: &Vocabulary,
+    module: &str,
+) -> String {
+    render_fields(fields, Some(class), vocabulary, module)
+}
+
+fn render_fields(
+    fields: &BTreeMap<String, ModelValue>,
+    class: Option<&ClassSchema>,
+    vocabulary: &Vocabulary,
+    module: &str,
+) -> String {
+    let mappings = class.map(key_value_mappings).unwrap_or_default();
     let wire_name = |slot: &str| -> String {
         mappings
             .iter()
@@ -283,9 +307,11 @@ fn render_key_value(fields: &BTreeMap<String, ModelValue>, class: &ClassSchema) 
             order.push(mapping.slot.clone());
         }
     }
-    for slot in &class.slot_order {
-        if fields.contains_key(slot) && seen.insert(slot.clone()) {
-            order.push(slot.clone());
+    if let Some(class) = class {
+        for slot in &class.slot_order {
+            if fields.contains_key(slot) && seen.insert(slot.clone()) {
+                order.push(slot.clone());
+            }
         }
     }
     // `fields` is a BTreeMap, so any attribute outside the class order comes
@@ -303,13 +329,13 @@ fn render_key_value(fields: &BTreeMap<String, ModelValue>, class: &ClassSchema) 
         out.push_str(&format!(
             "{}: {}\n",
             wire_name(&slot),
-            model_value_inline(value)
+            model_value_inline(value, vocabulary, module)
         ));
     }
     out
 }
 
-fn model_value_inline(value: &ModelValue) -> String {
+fn model_value_inline(value: &ModelValue, vocabulary: &Vocabulary, module: &str) -> String {
     match value {
         ModelValue::Null => String::new(),
         ModelValue::Bool(flag) => flag.to_string(),
@@ -318,27 +344,63 @@ fn model_value_inline(value: &ModelValue) -> String {
             "[{}]",
             items
                 .iter()
-                .map(model_value_inline)
+                .map(|item| model_value_inline(item, vocabulary, module))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
         ModelValue::Map(map) => format!(
             "{{{}}}",
             map.iter()
-                .map(|(key, value)| format!("{key}: {}", model_value_inline(value)))
+                .map(|(key, value)| {
+                    format!("{key}: {}", model_value_inline(value, vocabulary, module))
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        ModelValue::Instance(instance) => format!(
-            "{{{}}}",
-            instance
-                .fields()
-                .iter()
-                .map(|(key, value)| format!("{key}: {}", model_value_inline(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        ModelValue::Instance(instance) => {
+            let nested = class_named(vocabulary, module, instance.class_name());
+            let rendered = render_fields(instance.fields(), nested, vocabulary, module);
+            format!(
+                "{{{}}}",
+                rendered
+                    .lines()
+                    .map(|line| line.trim_end())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     }
+}
+
+/// The class a nested instance names: a class of the named module with that
+/// class name, else the first class of any loaded module with it.
+fn class_named<'a>(
+    vocabulary: &'a Vocabulary,
+    module: &str,
+    class_name: &str,
+) -> Option<&'a ClassSchema> {
+    if let Some(module) = vocabulary.modules.get(module) {
+        if let Some(class) = module
+            .classes
+            .values()
+            .find(|class| class.name == class_name)
+        {
+            return Some(class);
+        }
+    }
+    vocabulary
+        .modules
+        .values()
+        .flat_map(|module| module.classes.values())
+        .find(|class| class.name == class_name)
+}
+
+/// The module name of a type value (`rice.sample` → `rice`).
+fn module_name(type_value: &str) -> &str {
+    type_value
+        .split_once('.')
+        .map(|(module, _)| module)
+        .unwrap_or("")
 }
 
 fn module_runtime<'a>(
@@ -713,6 +775,116 @@ models M {
         assert_eq!(diagnostic.value.as_deref(), Some("m.sample"));
         assert_eq!(diagnostic.path, "document.m.sample");
         assert!(diagnostic.message.contains("key_value"), "{diagnostic:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const NESTED_MAPPED_MODEL: &str = r#"lml "1.0"
+
+models M {
+  class Sample {
+    attribute mass, String { cardinality 1 }
+    attribute note, String { default: "none" }
+    attribute tags, String { cardinality 0..n }
+    attribute grain, Grain
+
+    mapping key_value {
+      map massValue to: mass
+    }
+  }
+
+  class Grain {
+    attribute variety, String
+    attribute grade, String
+
+    mapping key_value {
+      map grainVariety to: variety
+      map grainGrade to: grade
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn a_key_value_materialization_renders_lists_and_nested_instances_through_their_mappings() {
+        let dir = temp_model(NESTED_MAPPED_MODEL, "m.lml");
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\ntags: [a, b]\ngrain {\n  variety: indica\n  grade: A\n}\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let materialized = materialize(&document, "key_value").expect("the document materializes");
+        let text = &materialized[0].text;
+        assert!(text.contains("massValue: 2.5 µg"), "{text}");
+        assert!(text.contains("note: none"), "{text}");
+        assert!(text.contains("tags: [a, b]"), "{text}");
+        assert!(
+            text.contains("grain: {grainVariety: indica, grainGrade: A}"),
+            "{text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_class_with_only_a_json_mapping_has_no_key_value_mapping() {
+        let dir = temp_model(
+            r#"lml "1.0"
+
+models M {
+  class Sample {
+    attribute mass, String { cardinality 1 }
+
+    mapping json {
+      map massValue to: mass
+    }
+  }
+}
+"#,
+            "m.lml",
+        );
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let diagnostics = materialize(&document, "key_value")
+            .expect_err("a json mapping is not a key_value mapping");
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-Surface-007"),
+            "{diagnostics:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_value_mapping_is_inherited_by_a_subclass() {
+        let dir = temp_model(
+            r#"lml "1.0"
+
+models M {
+  class Base {
+    attribute code, String { cardinality 1 }
+
+    mapping key_value {
+      map baseCode to: code
+    }
+  }
+
+  class Sub < Base {
+    attribute extra, String
+
+    mapping key_value {
+      map extraValue to: extra
+    }
+  }
+}
+"#,
+            "m.lml",
+        );
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sub\ncode: s1\nextra: x\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let materialized = materialize(&document, "key_value").expect("the document materializes");
+        let text = &materialized[0].text;
+        assert!(text.contains("baseCode: s1"), "{text}");
+        assert!(text.contains("extraValue: x"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

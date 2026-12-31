@@ -48,7 +48,9 @@
 //!   or `lang.<ISO 639>: true`); the most specific matching rule selects the
 //!   face and size of the blocks in that locale, and a locale selector beats
 //!   a script selector. A family the font model does not resolve is reported
-//!   as `SG-IO-004` (R3) and the rule falls back to the default face.
+//!   as `SG-IO-004` (R3) and the rule falls back to the default face; a
+//!   script or language code outside its ISO 15924 or ISO 639 register is
+//!   reported as `SG-Unresolved-009`.
 //! * **Structure and determinism.** Section headings are written as PDF
 //!   outline (bookmark) objects nested by level and pointing at the heading's
 //!   page and vertical position; figure captions carry the figure's
@@ -127,8 +129,10 @@ fn last_entry<'a>(entries: &'a [(String, PdfDir)], name: &str) -> Option<&'a Pdf
 
 /// The `output` directive of the document, where it declares one.
 fn output_value(root: &Node) -> Option<&Value> {
-    if let Some(value @ Value::Node(_)) = root.slots.get("output") {
-        return Some(value);
+    if let Some(value) = root.slots.get("output") {
+        if matches!(value, Value::Node(_) | Value::Map(_)) {
+            return Some(value);
+        }
     }
     root.content
         .iter()
@@ -499,6 +503,10 @@ impl FontFace {
 /// (`Courier New`, `Noto Sans Mono`, …) to Courier. Returns the family and,
 /// for a variant name, the style it implies. A family of no class does not
 /// resolve.
+///
+/// Extension 9 names Fontist and Fontisan as the font model; the engine ships
+/// no font-model declarations of its own, so this table is the resolver's
+/// model of the families a pure projection can name.
 fn resolve_family(name: &str) -> Option<(Family, Option<(bool, bool)>)> {
     let lower = name.trim().to_ascii_lowercase();
     let resolved = match lower.as_str() {
@@ -621,7 +629,7 @@ fn scripts_for_locale(locale: &str) -> Vec<String> {
     let locale = normalize_selector(locale);
     let language = locale.split('-').next().unwrap_or(&locale);
     let scripts: &[&str] = match language {
-        "ja" => &["jpan", "jpne"],
+        "ja" => &["jpan"],
         "zh" => &["hans", "hant", "hani"],
         "ko" => &["kore", "hang"],
         "ar" | "fa" | "ur" | "ps" | "sd" => &["arab"],
@@ -652,12 +660,24 @@ fn pdfdir_true(value: &PdfDir) -> bool {
     }
 }
 
-fn collect_font_selectors(value: &PdfDir, out: &mut Vec<String>) {
+/// Normalize a font-rule script selector: lowercased, with the `jpne`
+/// spelling of the specification's font example (Extension 3, *Fonts*)
+/// resolved to its ISO 15924 code `jpan`.
+fn normalize_script_selector(code: &str) -> String {
+    let code = normalize_selector(code);
+    if code == "jpne" {
+        "jpan".to_string()
+    } else {
+        code
+    }
+}
+
+fn collect_font_selectors(value: &PdfDir, out: &mut Vec<String>, normalize: fn(&str) -> String) {
     match value {
         PdfDir::Bool(false) => {}
         PdfDir::Bool(true) => {}
         PdfDir::Text(text) => {
-            let code = normalize_selector(text);
+            let code = normalize(text);
             if !code.is_empty() && code != "true" {
                 out.push(code);
             }
@@ -665,7 +685,7 @@ fn collect_font_selectors(value: &PdfDir, out: &mut Vec<String>) {
         PdfDir::Group(fields) => {
             for (code, flag) in fields {
                 if pdfdir_true(flag) {
-                    let code = normalize_selector(code);
+                    let code = normalize(code);
                     if !code.is_empty() {
                         out.push(code);
                     }
@@ -674,7 +694,7 @@ fn collect_font_selectors(value: &PdfDir, out: &mut Vec<String>) {
         }
         PdfDir::List(items) => {
             for item in items {
-                collect_font_selectors(item, out);
+                collect_font_selectors(item, out, normalize);
             }
         }
     }
@@ -722,14 +742,16 @@ fn parse_font_rule(entries: &[(String, PdfDir)]) -> FontRule {
                     rule.size = parse_font_size(text);
                 }
             }
-            "script" => collect_font_selectors(value, &mut rule.scripts),
-            "locale" | "lang" => collect_font_selectors(value, &mut rule.locales),
+            "script" => collect_font_selectors(value, &mut rule.scripts, normalize_script_selector),
+            "locale" | "lang" => {
+                collect_font_selectors(value, &mut rule.locales, normalize_selector)
+            }
             other if other.starts_with("script.") => {
                 let Some(raw) = other.strip_prefix("script.") else {
                     continue;
                 };
                 if pdfdir_true(value) {
-                    let code = normalize_selector(raw);
+                    let code = normalize_script_selector(raw);
                     if !code.is_empty() {
                         rule.scripts.push(code);
                     }
@@ -768,10 +790,10 @@ fn parse_font_size(text: &str) -> Option<f64> {
     }
 }
 
-fn unresolved_font_diagnostic(family: &str, span: Option<Span>) -> Diagnostic {
+fn unresolved_font_diagnostic(family: &str, path: &str, span: Option<Span>) -> Diagnostic {
     Diagnostic {
         code: "SG-IO-004".to_string(),
-        path: "document.output.pdf".to_string(),
+        path: path.to_string(),
         slot: Some("family".to_string()),
         value: Some(family.to_string()),
         message: format!(
@@ -781,31 +803,140 @@ fn unresolved_font_diagnostic(family: &str, span: Option<Span>) -> Diagnostic {
     }
 }
 
-/// Report every unresolved font family of the document's output directives as
-/// `SG-IO-004` (Extension 3, *Fonts*; R3).
+/// The register of a font selector's code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorKind {
+    Script,
+    Language,
+}
+
+/// Report every unresolved font family and every unregistered selector code
+/// of the document's output directives: a family as `SG-IO-004` and a script
+/// or language code as `SG-Unresolved-009` (Extension 3, *Fonts*; R3).
 pub(crate) fn validate_fonts(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     let entries = output_entries(&document.root);
-    let mut families = Vec::new();
-    collect_font_families(&entries, &mut families);
     let span = document.root.slot_span("output");
-    for family in families {
-        if resolve_family(&family).is_none() {
-            diagnostics.push(unresolved_font_diagnostic(&family, span));
+    validate_font_entries(&entries, "document.output", span, diagnostics);
+}
+
+fn validate_font_entries(
+    entries: &[(String, PdfDir)],
+    path: &str,
+    span: Option<Span>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (name, value) in entries {
+        let PdfDir::Group(fields) = value else {
+            continue;
+        };
+        if name == "font" {
+            let rule = parse_font_rule(fields);
+            if let Some(family) = &rule.family {
+                if resolve_family(family).is_none() {
+                    diagnostics.push(unresolved_font_diagnostic(family, path, span));
+                }
+            }
+            validate_font_selectors(fields, path, span, diagnostics);
+        } else {
+            let child_path = if path == "document.output" {
+                format!("{path}.{name}")
+            } else {
+                path.to_string()
+            };
+            validate_font_entries(fields, &child_path, span, diagnostics);
         }
     }
 }
 
-fn collect_font_families(entries: &[(String, PdfDir)], families: &mut Vec<String>) {
-    for (name, value) in entries {
-        if name == "font" {
-            if let PdfDir::Group(fields) = value {
-                let rule = parse_font_rule(fields);
-                if let Some(family) = rule.family {
-                    families.push(family);
+/// The selector codes of a `font` rule, as written: `script.<code>`,
+/// `locale.<code>`, `lang.<code>`, the grouped `script: { <code>: true }` and
+/// the text and list spellings.
+fn font_selector_codes(fields: &[(String, PdfDir)]) -> Vec<(SelectorKind, String)> {
+    let mut selectors = Vec::new();
+    let mut push = |kind: SelectorKind, code: &str| {
+        let code = code.trim();
+        if !code.is_empty() && !selectors.contains(&(kind, code.to_string())) {
+            selectors.push((kind, code.to_string()));
+        }
+    };
+    for (key, value) in fields {
+        if let Some(raw) = key.strip_prefix("script.") {
+            if pdfdir_true(value) {
+                push(SelectorKind::Script, raw);
+            }
+        } else if key.starts_with("locale.") || key.starts_with("lang.") {
+            if pdfdir_true(value) {
+                if let Some((_, raw)) = key.split_once('.') {
+                    push(SelectorKind::Language, raw);
                 }
             }
-        } else if let PdfDir::Group(fields) = value {
-            collect_font_families(fields, families);
+        } else if key == "script" {
+            let mut codes = Vec::new();
+            raw_selector_codes(value, &mut codes);
+            for code in codes {
+                push(SelectorKind::Script, &code);
+            }
+        } else if key == "locale" || key == "lang" {
+            let mut codes = Vec::new();
+            raw_selector_codes(value, &mut codes);
+            for code in codes {
+                push(SelectorKind::Language, &code);
+            }
+        }
+    }
+    selectors
+}
+
+/// The raw codes of a grouped, listed or text selector value.
+fn raw_selector_codes(value: &PdfDir, out: &mut Vec<String>) {
+    match value {
+        PdfDir::Bool(_) => {}
+        PdfDir::Text(text) => {
+            let code = text.trim();
+            if !code.is_empty() && !code.eq_ignore_ascii_case("true") {
+                out.push(code.to_string());
+            }
+        }
+        PdfDir::Group(fields) => {
+            for (code, flag) in fields {
+                if pdfdir_true(flag) {
+                    out.push(code.clone());
+                }
+            }
+        }
+        PdfDir::List(items) => {
+            for item in items {
+                raw_selector_codes(item, out);
+            }
+        }
+    }
+}
+
+fn validate_font_selectors(
+    fields: &[(String, PdfDir)],
+    path: &str,
+    span: Option<Span>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    for (kind, code) in font_selector_codes(fields) {
+        let checked = match kind {
+            SelectorKind::Script => crate::registers::check_script_code(
+                &normalize_script_selector(&code),
+            )
+            .map_err(|_| crate::registers::UnregisteredCode {
+                field: "script",
+                code: code.clone(),
+            }),
+            SelectorKind::Language => crate::registers::check_locale_tag(&code),
+        };
+        if let Err(error) = checked {
+            let slot = match kind {
+                SelectorKind::Script => "script",
+                SelectorKind::Language => "locale",
+            };
+            diagnostics.push(crate::registers::unregistered_code_diagnostic(
+                &error, slot, path, span,
+            ));
         }
     }
 }
@@ -1305,7 +1436,11 @@ fn read_config(document: &Document) -> (PdfConfig, Vec<Diagnostic>) {
                     let rule = parse_font_rule(fields);
                     if let Some(family) = &rule.family {
                         if resolve_family(family).is_none() {
-                            diagnostics.push(unresolved_font_diagnostic(family, None));
+                            diagnostics.push(unresolved_font_diagnostic(
+                                family,
+                                "document.output.pdf",
+                                None,
+                            ));
                             continue;
                         }
                     }
@@ -2396,6 +2531,66 @@ mod tests {
     }
 
     #[test]
+    fn an_unregistered_font_selector_code_is_sg_unresolved_009() {
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Times\"\n        role: body\n        script.Hirx: true\n        locale.zz: true\n        lang: { xx: true }\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let recovered =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document recovers");
+        let diagnostics: Vec<_> = recovered
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "SG-Unresolved-009")
+            .collect();
+        assert_eq!(diagnostics.len(), 3, "{:?}", recovered.diagnostics);
+        let script = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.slot.as_deref() == Some("script"))
+            .expect("the script selector is reported");
+        assert_eq!(script.value.as_deref(), Some("Hirx"));
+        assert_eq!(script.path, "document.output.pdf");
+        assert!(script.message.contains("ISO 15924"), "{script:?}");
+        let locale = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.value.as_deref() == Some("zz"))
+            .expect("the locale selector is reported");
+        assert_eq!(locale.slot.as_deref(), Some("locale"));
+        assert!(locale.message.contains("ISO 639"), "{locale:?}");
+        let lang = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.value.as_deref() == Some("xx"))
+            .expect("the lang group selector is reported");
+        assert_eq!(lang.slot.as_deref(), Some("locale"));
+    }
+
+    #[test]
+    fn registered_font_selector_codes_are_clean() {
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Times\"\n        role: body\n        script.Latn: true\n        script: { Jpan: true }\n        script.jpne: true\n        locale.ja: true\n        lang: fr\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let document = crate::parser::parse(source).expect("registered selector codes parse");
+        let (config, _) = read_config(&document);
+        assert_eq!(config.scoped.len(), 1);
+    }
+
+    #[test]
+    fn a_font_selector_under_another_target_names_its_target_path() {
+        let source = "document {\n  output {\n    site {\n      font {\n        family: \"Source Serif\"\n        role: body\n        locale.zz: true\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let recovered =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document recovers");
+        let diagnostic = recovered
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Unresolved-009")
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected SG-Unresolved-009, got {:?}",
+                    recovered.diagnostics
+                )
+            });
+        assert_eq!(diagnostic.path, "document.output.site");
+        assert_eq!(diagnostic.value.as_deref(), Some("zz"));
+    }
+
+    #[test]
     fn the_font_model_resolves_families_by_name_and_generic_class() {
         let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Source Serif\"\n        role: body\n      }\n      font {\n        family: \"Source Sans\"\n        role: headings\n      }\n      font {\n        family: \"Noto Sans Mono\"\n        role: code\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
         let doc = crate::parser::parse(source).expect("the spec's font families resolve");
@@ -2425,7 +2620,7 @@ mod tests {
         let (fr, _) = config.face_for(FontRole::Body, "fr-FR");
         assert_eq!(fr.family, Family::Helvetica);
 
-        // The spec's `script.jpne: true` spelling selects the face for ja.
+        // A script selector selects the face for ja.
         let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Source Serif\"\n        role: body\n      }\n      font {\n        family: \"Source Sans\"\n        role: body\n        script.jpne: true\n        locale.ja: true\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
         let doc = crate::parser::parse(source).expect("the document parses");
         let (config, _) = read_config(&doc);

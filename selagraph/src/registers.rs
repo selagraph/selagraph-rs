@@ -10,6 +10,8 @@
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
+use crate::core::{Diagnostic, Span};
+
 /// The ISO 639 language codes (parts 1, 2, 3 and 5), space-separated.
 const ISO_639: &str = include_str!("../data/iso639.txt");
 
@@ -58,6 +60,33 @@ pub struct UnregisteredCode {
     pub field: &'static str,
     /// The code as written.
     pub code: String,
+}
+
+/// The `SG-Unresolved-009` diagnostic of a code outside its register (R3,
+/// *Unresolved names*): the slot the code was written in, the path of the
+/// construct and the source span.
+pub(crate) fn unregistered_code_diagnostic(
+    error: &UnregisteredCode,
+    slot: &str,
+    path: &str,
+    span: Option<Span>,
+) -> Diagnostic {
+    let register = if error.field == "language" {
+        "ISO 639"
+    } else {
+        "ISO 15924"
+    };
+    Diagnostic {
+        code: "SG-Unresolved-009".to_string(),
+        path: path.to_string(),
+        slot: Some(slot.to_string()),
+        value: Some(error.code.clone()),
+        message: format!(
+            "the {} code `{}` is not in the {register} register",
+            error.field, error.code
+        ),
+        span,
+    }
 }
 
 /// Check a locale tag (`en`, `ja-Hira`, `ja-Jpan`, `fr-CA`) against the
