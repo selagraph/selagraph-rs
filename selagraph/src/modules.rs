@@ -154,6 +154,8 @@ fn slot(name: &str, type_name: &str, required: bool) -> SlotSchema {
         description: None,
         deprecation: None,
         derive: None,
+        bounds: crate::lml::SlotBounds::default(),
+        const_value: None,
     }
 }
 
@@ -324,6 +326,7 @@ fn rice_module() -> BuiltinModule {
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),
             transforms: BTreeMap::new(),
+            version: None,
         }),
         regions: BTreeMap::new(),
     }
@@ -433,6 +436,7 @@ fn annotation_module() -> BuiltinModule {
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),
             transforms: BTreeMap::new(),
+            version: None,
         }),
         regions: BTreeMap::new(),
     }
@@ -595,6 +599,7 @@ fn cham_module() -> BuiltinModule {
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),
             transforms: BTreeMap::new(),
+            version: None,
         }),
         regions: BTreeMap::new(),
     }

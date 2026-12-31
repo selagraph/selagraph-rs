@@ -227,6 +227,40 @@ fn slot_detail(vocabulary: &Vocabulary, module: &str, slot: &SlotSchema) -> Json
     if let Some(derive) = &slot.derive {
         detail.insert("derive".to_string(), Json::String(derive.clone()));
     }
+    if let Some(constant) = &slot.const_value {
+        detail.insert("const".to_string(), value_to_json(constant));
+    }
+    let bounds = &slot.bounds;
+    if let Some(value) = bounds.minimum {
+        detail.insert("minimum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.maximum {
+        detail.insert("maximum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.exclusive_minimum {
+        detail.insert("exclusive-minimum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.exclusive_maximum {
+        detail.insert("exclusive-maximum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.multiple_of {
+        detail.insert("multiple-of".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.min_length {
+        detail.insert("min-length".to_string(), Json::Number(value.into()));
+    }
+    if let Some(value) = bounds.max_length {
+        detail.insert("max-length".to_string(), Json::Number(value.into()));
+    }
+    if let Some(value) = bounds.min_items {
+        detail.insert("min-items".to_string(), Json::Number(value.into()));
+    }
+    if let Some(value) = bounds.max_items {
+        detail.insert("max-items".to_string(), Json::Number(value.into()));
+    }
+    if bounds.unique_items {
+        detail.insert("unique-items".to_string(), Json::Bool(true));
+    }
     if let Some(text) = &slot.description {
         detail.insert("description".to_string(), Json::String(text.clone()));
     }
@@ -330,10 +364,44 @@ fn slot_json_schema(slot: &SlotSchema) -> Json {
     if let Some(pattern) = &slot.pattern {
         scalar.insert("pattern".to_string(), Json::String(pattern.clone()));
     }
+    if let Some(constant) = &slot.const_value {
+        scalar.insert("const".to_string(), value_to_json(constant));
+    }
+    let bounds = &slot.bounds;
+    if let Some(value) = bounds.minimum {
+        scalar.insert("minimum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.maximum {
+        scalar.insert("maximum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.exclusive_minimum {
+        scalar.insert("exclusiveMinimum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.exclusive_maximum {
+        scalar.insert("exclusiveMaximum".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.multiple_of {
+        scalar.insert("multipleOf".to_string(), json_number(value));
+    }
+    if let Some(value) = bounds.min_length {
+        scalar.insert("minLength".to_string(), Json::Number(value.into()));
+    }
+    if let Some(value) = bounds.max_length {
+        scalar.insert("maxLength".to_string(), Json::Number(value.into()));
+    }
     let mut schema = if slot.collection {
         let mut array = JsonMap::new();
         array.insert("type".to_string(), Json::String("array".to_string()));
         array.insert("items".to_string(), Json::Object(scalar));
+        if let Some(value) = bounds.min_items {
+            array.insert("minItems".to_string(), Json::Number(value.into()));
+        }
+        if let Some(value) = bounds.max_items {
+            array.insert("maxItems".to_string(), Json::Number(value.into()));
+        }
+        if bounds.unique_items {
+            array.insert("uniqueItems".to_string(), Json::Bool(true));
+        }
         array
     } else {
         scalar
@@ -348,6 +416,12 @@ fn slot_json_schema(slot: &SlotSchema) -> Json {
         schema.insert("deprecated".to_string(), Json::Bool(true));
     }
     Json::Object(schema)
+}
+
+fn json_number(value: f64) -> Json {
+    serde_json::Number::from_f64(value)
+        .map(Json::Number)
+        .unwrap_or(Json::Null)
 }
 
 fn json_type_name(type_name: Option<&str>) -> &'static str {
