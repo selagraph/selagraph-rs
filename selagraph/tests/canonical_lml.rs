@@ -169,7 +169,8 @@ profile m {
     assert!(canonical.contains("require \"selm/1.0\""), "{canonical}");
     assert!(canonical.contains("selm::Region"), "{canonical}");
     assert!(canonical.contains("selm::ProfileBlock"), "{canonical}");
-    let parsed = CanonicalLml::parse(&canonical).expect("the canonical profile parses");
+    let parsed = CanonicalLml::parse(&canonical)
+        .unwrap_or_else(|errors| panic!("the canonical profile parses: {errors:?}\n{canonical}"));
     assert!(parsed.is_fixed_point(), "{canonical}");
     let round_trip = selm_profile::round_trip(source).expect("the selm model round-trips");
     assert!(round_trip.fixed_point);
@@ -316,15 +317,58 @@ namespace selm {
 #[test]
 fn the_selm_profile_model_is_published_and_valid() {
     let model = selm_profile::selm_profile_model().expect("the selm model canonicalizes");
-    assert!(model.contains("models Selm"), "{model}");
+    assert!(model.contains("models Selm version \"1.0\""), "{model}");
     assert_eq!(
         profile::model_for("selm").as_deref(),
         Some(model.as_str()),
         "the embedded selm model is already in canonical form"
     );
-    assert!(model.contains("class Node"), "{model}");
-    assert!(model.contains("class Region"), "{model}");
-    assert!(CanonicalLml::parse(&model).unwrap().is_fixed_point());
+    for class in [
+        "Profile",
+        "ProfileBlock",
+        "Class",
+        "ContentModel",
+        "Param",
+        "Function",
+        "Config",
+        "ConfigOption",
+        "Meta",
+        "MetaSlot",
+        "Shorthand",
+        "SurfaceMember",
+        "Region",
+        "Node",
+        "Slot",
+        "Template",
+        "View",
+        "Rule",
+        "Assertion",
+        "Surface",
+        "Projection",
+        "Data",
+        "Security",
+        "Evaluation",
+        "Annotation",
+    ] {
+        assert!(
+            model.contains(&format!("class {class} {{")),
+            "class {class}: {model}"
+        );
+    }
+    assert!(model.contains("enum ConstructKind"), "{model}");
+    assert!(model.contains("enum Role"), "{model}");
+    assert!(
+        CanonicalLml::parse(&model).unwrap().is_fixed_point(),
+        "the published model is a canonical LML fixed point"
+    );
+    // The embedded model is the published model byte for byte: its canonical
+    // form equals the constant and its checksum is the registry checksum of
+    // selagraph/selagraph-models registry/selm/1.0/model.selm.
+    assert_eq!(model, profile::SELM_PROFILE_MODEL);
+    assert_eq!(
+        selagraph::registry::checksum_of(profile::SELM_PROFILE_MODEL.as_bytes()),
+        "sha3-256:4294a48d68c7adf4707907d9b5a3ba1a7ccb83e20b8f75ff87431a1144437788"
+    );
     let info = selm_profile::selm_profile_info();
     assert_eq!(info["profile"]["namespace"], "selm");
     assert_eq!(info["capabilities"]["native"], true);
@@ -336,6 +380,217 @@ fn the_selm_profile_model_is_published_and_valid() {
         .as_str()
         .unwrap()
         .contains("class Requirement"));
+}
+
+fn selm_model_contract(
+) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, bool>> {
+    let model = CanonicalLml::parse(profile::SELM_PROFILE_MODEL)
+        .expect("the published selm profile model parses");
+    let graph = model.graph_json();
+    let mut classes = std::collections::BTreeMap::new();
+    for class in graph["classes"]
+        .as_array()
+        .expect("the model declares classes")
+    {
+        let name = class["name"].as_str().unwrap_or_default().to_string();
+        let mut attributes = std::collections::BTreeMap::new();
+        for attribute in class["attributes"]
+            .as_array()
+            .expect("class attributes parse")
+        {
+            let attribute_name = attribute["name"].as_str().unwrap_or_default().to_string();
+            let required = attribute["cardinality"]["min"] == serde_json::json!("1")
+                && match attribute["cardinality"]["max"].as_str() {
+                    None => true,
+                    Some(max) => max == "1",
+                };
+            attributes.insert(attribute_name, required);
+        }
+        classes.insert(name, attributes);
+    }
+    classes
+}
+
+fn collect_selm_instances<'a>(
+    instance: &'a serde_json::Value,
+    out: &mut Vec<&'a serde_json::Value>,
+) {
+    if instance["type"]
+        .as_str()
+        .is_some_and(|kind| kind.starts_with("selm::"))
+    {
+        out.push(instance);
+    }
+    for attribute in instance["attributes"].as_array().into_iter().flatten() {
+        for nested in attribute["instances"].as_array().into_iter().flatten() {
+            collect_selm_instances(nested, out);
+        }
+    }
+    if let Some(nested) = instance.get("instance").filter(|value| !value.is_null()) {
+        collect_selm_instances(nested, out);
+    }
+}
+
+#[test]
+fn every_selm_lens_class_and_field_is_declared_by_the_published_model() {
+    let source = r#"lml "1.0"
+
+namespace m {
+  prefix m
+  uri "https://example.org/ns/m#"
+}
+
+models M {
+  class Scope {
+    attribute title, String
+  }
+  class Sample {
+    attribute mass, Quantity
+  }
+}
+
+/// A documented region.
+@since: "1.0"
+region m.scope.title {
+  title: {
+    en: "Scope"
+    fr: "Domaine d'application"
+  }
+}
+
+/// The m profile.
+@since: "1.0"
+@deprecated: "2.0", replacement: m.profile
+profile m {
+  projection html { target: "html" }
+
+  /// A profile class.
+  @since: "1.0"
+  class Scope < Base {
+    role: section
+    content: {
+      requires: [title, statement]
+      allows: [note]
+      title: region(m.scope.title)
+    }
+    kind: enum(a, b)
+    nature: enum(normative, informative)
+    layer: enum(core, extension)
+  }
+
+  /// A function.
+  @since: "1.0"
+  fn m.fn.twice(n: number, factor: number = "2") -> number {
+    n * 2
+  }
+  /// A template.
+  @since: "1.0"
+  template m-entry(s: Sample, label: string = "note") -> Sample {
+    mass: s.mass
+  }
+  /// A view.
+  @since: "1.0"
+  view Sample {
+    show: html
+  }
+  /// An assertion.
+  @since: "1.0"
+  assert: "count(modules.loaded) > 0"
+
+  /// A surface.
+  @since: "1.0"
+  surface asciimath {
+    parse: asciimath-parse
+    render: asciimath-render
+  }
+  /// Configuration options.
+  @since: "1.0"
+  config {
+    section.refsig: { default: "Clause" }
+    table.caption: "Table"
+  }
+  /// Metadata slots.
+  @since: "1.0"
+  meta {
+    language: string
+    revdate: date
+  }
+  /// A shorthand.
+  @since: "1.0"
+  shorthand strong: "**"
+}
+"#;
+    let canonical = selm_profile::selm_to_canonical(source).expect("the selm lens compiles");
+    let parsed = CanonicalLml::parse(&canonical)
+        .unwrap_or_else(|errors| panic!("the canonical lens parses: {errors:?}\n{canonical}"));
+    assert!(parsed.is_fixed_point(), "{canonical}");
+    let graph = parsed.graph_json();
+    let contract = selm_model_contract();
+    let mut instances = Vec::new();
+    if let Some(instance) = graph.get("instance").filter(|value| !value.is_null()) {
+        collect_selm_instances(instance, &mut instances);
+    }
+    if let Some(collection) = graph.get("instances").filter(|value| !value.is_null()) {
+        for instance in collection["instances"].as_array().into_iter().flatten() {
+            collect_selm_instances(instance, &mut instances);
+        }
+    }
+    assert!(!instances.is_empty(), "{canonical}");
+    let mut seen = std::collections::BTreeSet::new();
+    for instance in &instances {
+        let kind = instance["type"].as_str().expect("every instance is typed");
+        let class = kind.strip_prefix("selm::").unwrap_or_else(|| {
+            panic!("the selm lens emits only selm:: instances, got {kind}: {canonical}")
+        });
+        let declared = contract.get(class).unwrap_or_else(|| {
+            panic!("the selm lens emits selm::{class}, which the published model does not declare: {canonical}")
+        });
+        seen.insert(class.to_string());
+        let used: std::collections::BTreeSet<&str> = instance["attributes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|attribute| attribute["name"].as_str())
+            .collect();
+        for name in &used {
+            assert!(
+                declared.contains_key(*name),
+                "selm::{class} uses attribute {name}, which the published model does not declare: {canonical}"
+            );
+        }
+        for (name, required) in declared {
+            if *required {
+                assert!(
+                    used.contains(name.as_str()),
+                    "the selm::{class} instance is missing required attribute {name}: {canonical}"
+                );
+            }
+        }
+    }
+    for expected in [
+        "ProfileBlock",
+        "Projection",
+        "Class",
+        "ContentModel",
+        "Param",
+        "Function",
+        "Template",
+        "View",
+        "Assertion",
+        "Surface",
+        "SurfaceMember",
+        "Config",
+        "ConfigOption",
+        "Meta",
+        "MetaSlot",
+        "Shorthand",
+        "Region",
+    ] {
+        assert!(
+            seen.contains(expected),
+            "the lens sample emits selm::{expected}: {seen:?}"
+        );
+    }
 }
 
 #[test]

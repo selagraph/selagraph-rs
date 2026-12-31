@@ -192,17 +192,171 @@ fn the_embedded_selm_model_declares_the_shared_fixture_classes_and_fields() {
             &["type", "id", "title", "locale", "role", "slots", "parent"],
         ),
         ("selm.slot", &["name", "value"]),
-        ("selm.region", &["name", "title", "locale"]),
-        ("selm.template", &["name", "target", "slots"]),
-        ("selm.view", &["name", "show"]),
+        (
+            "selm.region",
+            &[
+                "name",
+                "title",
+                "locale",
+                "titles",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        (
+            "selm.template",
+            &[
+                "name",
+                "target",
+                "slots",
+                "body",
+                "returns",
+                "param",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        (
+            "selm.view",
+            &[
+                "name",
+                "show",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
         ("selm.rule", &["name", "expression"]),
-        ("selm.assertion", &["expression", "message"]),
-        ("selm.surface", &["name", "parse", "render"]),
-        ("selm.projection", &["name", "target"]),
+        (
+            "selm.assertion",
+            &[
+                "expression",
+                "message",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        (
+            "selm.surface",
+            &[
+                "name",
+                "parse",
+                "render",
+                "member",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        (
+            "selm.projection",
+            &[
+                "name",
+                "target",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
         ("selm.data", &["name", "format", "schema", "source"]),
         ("selm.security", &["classification", "algorithm"]),
         ("selm.evaluation", &["mode", "budget"]),
         ("selm.annotation", &["target", "kind", "text"]),
+        (
+            "selm.profile-block",
+            &[
+                "name",
+                "projection",
+                "class",
+                "function",
+                "template_decl",
+                "view",
+                "assertion",
+                "surface",
+                "config",
+                "meta",
+                "shorthand",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        (
+            "selm.class",
+            &[
+                "name",
+                "parent",
+                "role",
+                "content",
+                "kind",
+                "nature",
+                "layer",
+                "attributes",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        ("selm.content-model", &["requires", "allows", "title"]),
+        ("selm.param", &["name", "type_name", "default"]),
+        (
+            "selm.function",
+            &[
+                "name",
+                "body",
+                "returns",
+                "param",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        (
+            "selm.config",
+            &[
+                "option",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        ("selm.config-option", &["key", "value", "default"]),
+        (
+            "selm.meta",
+            &[
+                "slot",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        ("selm.meta-slot", &["name", "type_name"]),
+        (
+            "selm.shorthand",
+            &[
+                "name",
+                "value",
+                "description",
+                "since",
+                "deprecated_version",
+                "deprecated_replacement",
+            ],
+        ),
+        ("selm.surface-member", &["name", "value"]),
     ];
     for (type_value, fields) in expected {
         assert_class_fields(&vocabulary, type_value, fields);
@@ -229,7 +383,10 @@ fn the_embedded_selm_model_declares_the_shared_fixture_classes_and_fields() {
         .iter()
         .map(|value| value.name.clone())
         .collect();
-    assert_eq!(roles, vec!["section", "block", "inline"]);
+    assert_eq!(
+        roles,
+        vec!["section", "block", "inline", "list", "table", "row", "cell"]
+    );
     let kinds: Vec<String> = vocabulary
         .enumeration("selm.construct-kind")
         .expect("the selm model declares the ConstructKind enum")
@@ -261,7 +418,7 @@ fn the_embedded_selm_model_declares_the_shared_fixture_classes_and_fields() {
     assert_eq!(describe["type"], "selm.node", "{describe}");
     assert_eq!(
         describe["slot-details"]["role"]["values"],
-        serde_json::json!(["section", "block", "inline"])
+        serde_json::json!(["section", "block", "inline", "list", "table", "row", "cell"])
     );
 }
 
@@ -282,7 +439,7 @@ selm::Profile "selm" {
 
   evaluator = "selagraph"
 
-  constructs = ["document", "node", "slot", "region", "profile", "template", "view", "rule", "assertion", "surface", "projection", "data", "security", "evaluation"]
+  constructs = ["document", "node", "slot", "region", "profile", "template", "view", "rule", "assertion", "surface", "projection", "data", "security", "evaluation", "annotation"]
 }
 "#;
     let primmel = r#"lml "1.0"
@@ -323,12 +480,12 @@ primmel::Profile "primmel" {
     assert_eq!(ProfileManifest::selm().evaluator, "selagraph");
     assert_eq!(ProfileManifest::primmel().evaluator, "primmel");
     assert!(ProfileManifest::primmel().delegates_semantics());
-    // The reserved construct set of the model still declares `annotation`,
-    // which the published manifest does not list.
+    // The manifest declares every construct of the model, including
+    // `annotation`.
     assert!(profile::reserved_constructs("selm")
         .unwrap()
         .contains(&"annotation"));
-    assert!(!ProfileManifest::selm()
+    assert!(ProfileManifest::selm()
         .constructs
         .iter()
         .any(|construct| construct == "annotation"));

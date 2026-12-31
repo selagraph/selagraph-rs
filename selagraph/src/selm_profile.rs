@@ -339,7 +339,7 @@ fn encode_extension(extension: &ModelExtension) -> Vec<LmlInstance> {
 }
 
 fn encode_profile(profile: &ProfileDecl) -> LmlInstance {
-    let mut attributes = Vec::new();
+    let mut attributes = vec![string_attr("name", &profile.name)];
     documentation_attrs(&profile.documentation, &mut attributes);
     for projection in &profile.projections {
         attributes.push(child_attr("projection", encode_projection(projection)));
@@ -371,11 +371,7 @@ fn encode_profile(profile: &ProfileDecl) -> LmlInstance {
     for shorthand in &profile.shorthands {
         attributes.push(child_attr("shorthand", encode_shorthand(shorthand)));
     }
-    let mut profile_instance = instance("ProfileBlock", attributes);
-    profile_instance
-        .attributes
-        .push(string_attr("name", &profile.name));
-    profile_instance
+    instance("ProfileBlock", attributes)
 }
 
 fn encode_projection(projection: &ProjectionDecl) -> LmlInstance {
@@ -490,7 +486,7 @@ fn encode_template(template: &TemplateDecl) -> LmlInstance {
 
 fn encode_view(view: &ViewDecl) -> LmlInstance {
     let mut attributes = vec![
-        string_attr("type_value", &view.type_value),
+        string_attr("name", &view.type_value),
         string_attr("show", &view.show),
     ];
     documentation_attrs(&view.documentation, &mut attributes);
@@ -666,7 +662,7 @@ fn decode_extension(instances: &[LmlInstance]) -> ModelExtension {
     for item in instances {
         let kind = item.r#type.as_deref().unwrap_or("");
         match kind {
-            "selm::ProfileBlock" | "selm::ProfileDecl" => {
+            "selm::ProfileBlock" => {
                 extension.profiles.push(decode_profile(item));
             }
             "selm::Region" => extension.regions.push(decode_region(item)),
@@ -702,7 +698,9 @@ fn decode_profile(instance: &LmlInstance) -> ProfileDecl {
     }
     for child in child_instances(instance, "view") {
         profile.views.push(ViewDecl {
-            type_value: attr_string(child, "type_value").unwrap_or_default(),
+            type_value: attr_string(child, "name")
+                .or_else(|| attr_string(child, "type_value"))
+                .unwrap_or_default(),
             show: attr_string(child, "show").unwrap_or_default(),
             span: default_span(),
             documentation: documentation_of(child),
