@@ -31,6 +31,17 @@ fn script_codes() -> &'static BTreeSet<String> {
     })
 }
 
+/// The ISO 639 language codes in register order, for diagnostic suggestions.
+pub fn language_code_candidates() -> Vec<&'static str> {
+    language_codes().iter().copied().collect()
+}
+
+/// The ISO 15924 script codes in register order and canonical case, for
+/// diagnostic suggestions.
+pub fn script_code_candidates() -> Vec<&'static str> {
+    ISO_15924.split_whitespace().collect()
+}
+
 /// Whether `code` is an ISO 639 language code.
 pub fn is_language_code(code: &str) -> bool {
     let code = code.trim();

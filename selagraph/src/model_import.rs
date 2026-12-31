@@ -161,6 +161,8 @@ pub fn import_schema_at(
 
 fn schema_diagnostic(location: &str, detail: String) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Schema-002".to_string(),
         path: String::new(),
         slot: None,

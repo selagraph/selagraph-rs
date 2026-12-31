@@ -123,6 +123,8 @@ impl Change {
 pub fn diff(left: &Document, right: &Document) -> Result<Vec<Change>, Vec<Diagnostic>> {
     if left.root.type_value != right.root.type_value {
         return Err(vec![Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Diff-004".to_string(),
             path: "document".to_string(),
             slot: Some("type".to_string()),
@@ -1361,6 +1363,8 @@ fn apply_error(
     span: Option<Span>,
 ) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Diff-001".to_string(),
         path: target.to_string(),
         slot,
@@ -2045,7 +2049,7 @@ pub fn validate_review_annotations(document: &Document) -> Vec<Diagnostic> {
     for annotation in review_annotations(document) {
         match annotation.state.as_deref() {
             Some(state) if REVIEW_STATES.contains(&state) => {}
-            Some(state) => diagnostics.push(Diagnostic {
+            Some(state) => diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                 code: "SG-Diff-003".to_string(),
                 path: annotation.path,
                 slot: Some("state".to_string()),
@@ -2055,7 +2059,7 @@ pub fn validate_review_annotations(document: &Document) -> Vec<Diagnostic> {
                 ),
                 span: annotation.state_span.or(annotation.span),
             }),
-            None => diagnostics.push(Diagnostic {
+            None => diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                 code: "SG-Diff-003".to_string(),
                 path: annotation.path,
                 slot: Some("state".to_string()),

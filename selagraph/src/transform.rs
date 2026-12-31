@@ -28,7 +28,7 @@
 //! source instances otherwise — and to a whole graph with
 //! [`apply_transform`].
 
-use crate::core::{child_path, Diagnostic, Document, Node, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Value};
 use crate::eval::expr;
 use crate::lml::{TransformSchema, Vocabulary};
 
@@ -59,13 +59,24 @@ pub fn resolve<'a>(
     vocabulary: &'a Vocabulary,
     name: &str,
 ) -> Result<ResolvedTransform<'a>, Diagnostic> {
-    let schema = vocabulary.transform(name).ok_or_else(|| Diagnostic {
-        code: "SG-Unresolved-013".to_string(),
-        path: String::new(),
-        slot: None,
-        value: Some(name.to_string()),
-        message: format!("the transform `{name}` resolves to no declared transform"),
-        span: None,
+    let schema = vocabulary.transform(name).ok_or_else(|| {
+        let declared: Vec<String> = vocabulary
+            .transforms()
+            .iter()
+            .map(|transform| transform.name.clone())
+            .collect();
+        let suggestion = nearest_candidate(name, declared.iter().map(String::as_str))
+            .map(|nearest| format!("Use \"{nearest}\"."));
+        Diagnostic {
+            constraint: Some(format!("transform: enum({})", declared.join(", "))),
+            suggestion,
+            code: "SG-Unresolved-013".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(name.to_string()),
+            message: format!("the transform `{name}` resolves to no declared transform"),
+            span: None,
+        }
     })?;
     let (inferred_from, inferred_to) = infer_modules(&schema.name);
     let source = match &schema.from {
@@ -87,6 +98,10 @@ pub fn resolve<'a>(
         None => {
             let Some(module) = inferred_to.as_deref() else {
                 return Err(Diagnostic {
+                    constraint: Some(
+                        "transform: a `to:` target type or a `<source>-to-<target>` name".to_string(),
+                    ),
+                    suggestion: Some("Declare the target type with `to:`.".to_string()),
                     code: "SG-Unresolved-008".to_string(),
                     path: String::new(),
                     slot: None,
@@ -99,7 +114,12 @@ pub fn resolve<'a>(
                 });
             };
             let Some(target_module) = vocabulary.module(module) else {
+                let loaded: Vec<&str> = vocabulary.modules.keys().map(String::as_str).collect();
+                let suggestion = nearest_candidate(module, loaded.iter().copied())
+                    .map(|nearest| format!("Import the module \"{nearest}\"."));
                 return Err(Diagnostic {
+                    constraint: Some(format!("module: enum({})", loaded.join(", "))),
+                    suggestion,
                     code: "SG-Unresolved-001".to_string(),
                     path: String::new(),
                     slot: None,
@@ -131,7 +151,17 @@ pub fn resolve<'a>(
                     .type_value
                     .clone(),
                 None => {
+                    let classes: Vec<&str> =
+                        target_module.classes.keys().map(String::as_str).collect();
                     return Err(Diagnostic {
+                        constraint: Some(format!(
+                            "{}.target: enum({})",
+                            schema.name,
+                            classes.join(", ")
+                        )),
+                        suggestion: Some(format!(
+                            "Declare the target type with `to: {module}.<class>`."
+                        )),
                         code: "SG-Unresolved-008".to_string(),
                         path: String::new(),
                         slot: None,
@@ -142,7 +172,7 @@ pub fn resolve<'a>(
                             target_module.classes.len()
                         ),
                         span: None,
-                    })
+                    });
                 }
             }
         }
@@ -192,7 +222,12 @@ fn resolve_type(
             return Ok(format!("{candidate}.{}", crate::lml::class_path(trimmed)));
         }
     }
+    let candidates = vocabulary.type_values();
+    let suggestion = nearest_candidate(trimmed, candidates.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."));
     Err(Diagnostic {
+        constraint: Some("type: a class of a loaded model".to_string()),
+        suggestion,
         code: "SG-Unresolved-001".to_string(),
         path: String::new(),
         slot: None,
@@ -232,7 +267,14 @@ fn transform_node_with(
     let path = crate::core::node_path(&document.root, node)
         .unwrap_or_else(|| format!("document.{}", node.type_value));
     if !node_matches_source(vocabulary, node, &resolved.source) {
+        let expected = match &resolved.source {
+            SourceSelector::Any => "any".to_string(),
+            SourceSelector::Module(module) => format!("{module}.*"),
+            SourceSelector::Type(type_value) => type_value.clone(),
+        };
         return Err(Diagnostic {
+            constraint: Some(format!("{}.from: {expected}", resolved.schema.name)),
+            suggestion: None,
             code: "SG-Type-001".to_string(),
             path,
             slot: None,
@@ -245,7 +287,12 @@ fn transform_node_with(
         });
     }
     let Some(target_class) = vocabulary.class(&resolved.target) else {
+        let candidates = vocabulary.type_values();
+        let suggestion = nearest_candidate(&resolved.target, candidates.iter().map(String::as_str))
+            .map(|nearest| format!("Use \"{nearest}\"."));
         return Err(Diagnostic {
+            constraint: Some("type: a class of a loaded model".to_string()),
+            suggestion,
             code: "SG-Unresolved-001".to_string(),
             path,
             slot: None,
@@ -287,7 +334,16 @@ fn transform_node_with(
     } else {
         for mapping in &resolved.schema.mappings {
             let Some(slot) = target_class.slots.get(&mapping.slot) else {
+                let declared: Vec<&str> = target_class.slots.keys().map(String::as_str).collect();
+                let suggestion = nearest_candidate(&mapping.slot, declared.iter().copied())
+                    .map(|nearest| format!("Use \"{nearest}\"."));
                 return Err(Diagnostic {
+                    constraint: Some(format!(
+                        "{}.slots: enum({})",
+                        resolved.target,
+                        declared.join(", ")
+                    )),
+                    suggestion,
                     code: "SG-Unresolved-002".to_string(),
                     path,
                     slot: Some(mapping.slot.clone()),
@@ -323,6 +379,11 @@ fn transform_node_with(
                     .unwrap_or("");
                 if !expr::value_matches_type_name(vocabulary, module, type_name, &value) {
                     return Err(Diagnostic {
+                        constraint: Some(format!(
+                            "{}.{}: {}",
+                            resolved.target, mapping.slot, type_name
+                        )),
+                        suggestion: Some(format!("Map a value of type `{type_name}`.")),
                         code: "SG-Type-001".to_string(),
                         path,
                         slot: Some(mapping.slot.clone()),
@@ -348,6 +409,8 @@ fn transform_node_with(
         }
         if !slots.contains_key(&slot.name) {
             return Err(Diagnostic {
+                constraint: Some(format!("{}.{}: required", resolved.target, slot.name)),
+                suggestion: Some(format!("Map a value to the required slot `{}`.", slot.name)),
                 code: "SG-Type-002".to_string(),
                 path,
                 slot: Some(slot.name.clone()),
@@ -435,6 +498,8 @@ fn transform_tree(
     let limits = expr::Limits::for_document(document);
     if depth > limits.depth {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Eval-003".to_string(),
             path: String::new(),
             slot: None,

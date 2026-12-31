@@ -1,7 +1,8 @@
 //! Shared output forms of the command line.
 //!
 //! The commands and the MCP server emit the same JSON shapes: a diagnostic as
-//! `{file, code, path, slot, value, message, span}` ([`diagnostic_json`]), a
+//! `{file, code, path, slot, value, constraint, message, suggestion, span}`
+//! ([`diagnostic_json`]), a
 //! model value as JSON ([`value_json`]), and a REPL result as text
 //! ([`render_result`]). The span is `{start, end, line, column}` from the
 //! diagnostic's source span; a diagnostic without one falls back to the line
@@ -63,9 +64,9 @@ pub fn span_json(span: &selagraph::core::Span) -> serde_json::Value {
 }
 
 /// The JSON object of one diagnostic: `{file, code, path, slot, value,
-/// message, span}`, every key present (a missing field is `null`). The span
-/// is the diagnostic's source span, or the line and column its message names
-/// where it carries none.
+/// constraint, message, suggestion, span}`, every key present (a missing field
+/// is `null`). The span is the diagnostic's source span, or the line and
+/// column its message names where it carries none.
 pub fn diagnostic_json(file: &str, diagnostic: &Diagnostic) -> serde_json::Value {
     let span = match diagnostic.span {
         Some(span) => span_json(&span),
@@ -77,7 +78,9 @@ pub fn diagnostic_json(file: &str, diagnostic: &Diagnostic) -> serde_json::Value
         "path": diagnostic.path,
         "slot": diagnostic.slot,
         "value": diagnostic.value,
+        "constraint": diagnostic.constraint,
         "message": diagnostic.message,
+        "suggestion": diagnostic.suggestion,
         "span": span,
     })
 }
@@ -117,6 +120,38 @@ mod tests {
     #[test]
     fn a_diagnostic_object_carries_every_key() {
         let diagnostic = Diagnostic {
+            constraint: Some(
+                "iso-standard.requirement.obligation: enum(normative, informative)".to_string(),
+            ),
+            suggestion: Some("Use \"normative\".".to_string()),
+            code: "SG-Type-004".to_string(),
+            path: "document.clause[7].requirement[2].obligation".to_string(),
+            slot: Some("obligation".to_string()),
+            value: Some("shall".to_string()),
+            message: "The value \"shall\" is not an obligation of iso-standard.requirement."
+                .to_string(),
+            span: None,
+        };
+        let json = diagnostic_json("a.sel", &diagnostic);
+        assert_eq!(json["file"], "a.sel");
+        assert_eq!(json["code"], "SG-Type-004");
+        assert_eq!(json["path"], "document.clause[7].requirement[2].obligation");
+        assert_eq!(json["slot"], "obligation");
+        assert_eq!(json["value"], "shall");
+        assert_eq!(
+            json["constraint"],
+            "iso-standard.requirement.obligation: enum(normative, informative)"
+        );
+        assert_eq!(json["suggestion"], "Use \"normative\".");
+        assert_eq!(json["message"], diagnostic.message);
+        assert_eq!(json["span"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn a_diagnostic_object_emits_null_constraint_and_suggestion_when_absent() {
+        let diagnostic = Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Lex-002".to_string(),
             path: "document".to_string(),
             slot: None,
@@ -125,17 +160,20 @@ mod tests {
             span: None,
         };
         let json = diagnostic_json("a.sel", &diagnostic);
-        assert_eq!(json["file"], "a.sel");
-        assert_eq!(json["code"], "SG-Lex-002");
-        assert_eq!(json["path"], "document");
-        assert!(json.get("slot").is_some_and(serde_json::Value::is_null));
-        assert!(json.get("value").is_some_and(serde_json::Value::is_null));
+        assert!(json
+            .get("constraint")
+            .is_some_and(serde_json::Value::is_null));
+        assert!(json
+            .get("suggestion")
+            .is_some_and(serde_json::Value::is_null));
         assert_eq!(json["span"], serde_json::json!({"line": 1}));
     }
 
     #[test]
     fn a_diagnostic_span_is_the_source_span() {
         let diagnostic = Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Lex-002".to_string(),
             path: String::new(),
             slot: None,

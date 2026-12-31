@@ -322,6 +322,12 @@ mod tests {
         "SG-Security-011",
     ];
 
+    /// A code in the catalogue that the engine does not emit: `SG-Ref-002` (R3,
+    /// *Reference diagnostics*) requires a model-declared forbidden cycle, and
+    /// no construct of Core I, Core II, Extension 1, Extension 5 or Extension
+    /// 6 declares one; see [`crate::validate`]. Its templates stay shipped.
+    const UNEMITTED_CODES: &[&str] = &["SG-Ref-002"];
+
     fn missing_slot_document(locale: &str) -> Vec<Diagnostic> {
         let source =
             format!("locale: \"{locale}\"\n\nuse rice\n\n{{\ntype: rice.sample\nid: s1\n}}\n");
@@ -355,6 +361,33 @@ mod tests {
                 assert!(
                     template(locale, code).is_some(),
                     "{locale} has no template for {code}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_catalogued_code_is_emitted_or_documented_unemitted() {
+        for (locale, messages) in catalogs() {
+            for code in messages.keys() {
+                assert!(
+                    EMITTED_CODES.contains(&code.as_str())
+                        || UNEMITTED_CODES.contains(&code.as_str()),
+                    "{locale} catalogues {code}, which is neither emitted nor documented unemitted"
+                );
+            }
+        }
+        for code in EMITTED_CODES {
+            assert!(
+                !UNEMITTED_CODES.contains(code),
+                "{code} is marked unemitted"
+            );
+        }
+        for code in UNEMITTED_CODES {
+            for locale in supported_locales() {
+                assert!(
+                    template(locale, code).is_some(),
+                    "{locale} has no template for the catalogued code {code}"
                 );
             }
         }

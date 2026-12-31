@@ -1415,6 +1415,8 @@ impl<'a> Parser<'a> {
 
     fn malformed(&mut self, span: Span, detail: impl Into<String>) {
         self.diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Model-004".to_string(),
             path: String::new(),
             slot: None,
@@ -1430,7 +1432,7 @@ impl<'a> Parser<'a> {
     }
 
     fn extension_in_lml(&mut self, span: Span, construct: &str) {
-        self.diagnostics.push(Diagnostic {
+        self.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
             code: "SG-Model-004".to_string(),
             path: String::new(),
             slot: None,
@@ -1444,7 +1446,7 @@ impl<'a> Parser<'a> {
     }
 
     fn unknown_member(&mut self, span: Span, name: &str, context: &str) {
-        self.diagnostics.push(Diagnostic {
+        self.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
             code: "SG-Model-005".to_string(),
             path: String::new(),
             slot: None,
