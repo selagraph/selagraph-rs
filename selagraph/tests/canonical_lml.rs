@@ -206,7 +206,7 @@ fn the_builtin_profile_manifests_are_canonical_lml_fixed_points() {
 }
 
 #[test]
-fn an_invalid_manifest_reports_sg_profile_002() {
+fn an_invalid_manifest_reports_sg_profile_001() {
     let bad = r#"lml "1.0"
 
 selm::Profile {
@@ -222,7 +222,7 @@ selm::Profile {
     assert!(
         error
             .iter()
-            .any(|diagnostic| diagnostic.code == "SG-Profile-002"),
+            .any(|diagnostic| diagnostic.code == "SG-Profile-001"),
         "{error:?}"
     );
     let report = profile::validate_text(bad).expect("validate_text returns a report");
@@ -253,7 +253,7 @@ acme::Widget "gear" {
         document
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "SG-Profile-001"),
+            .any(|diagnostic| diagnostic.code == "SG-Profile-003"),
         "{:?}",
         document.diagnostics
     );
@@ -286,6 +286,7 @@ namespace selm {
             .diagnostics
             .iter()
             .all(|diagnostic| diagnostic.code != "SG-Profile-001"
+                && diagnostic.code != "SG-Profile-002"
                 && diagnostic.code != "SG-Profile-003"),
         "{:?}",
         document.diagnostics
@@ -296,7 +297,7 @@ namespace selm {
         document
             .diagnostics
             .iter()
-            .any(|diagnostic| diagnostic.code == "SG-Profile-003"),
+            .any(|diagnostic| diagnostic.code == "SG-Profile-002"),
         "{:?}",
         document.diagnostics
     );

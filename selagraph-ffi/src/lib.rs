@@ -3315,7 +3315,7 @@ mod tests {
         assert_eq!(missing["diagnostics"][0]["code"], "SG-Profile-003");
 
         let manifest = CString::new(
-            "lml \"1.0\"\n\nselm::Profile {\n  name = \"selagraph\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"regions\"]\n}\n",
+            "lml \"1.0\"\n\nselm::Profile {\n  name = \"selm\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"region\"]\n}\n",
         )
         .unwrap();
         // SAFETY: the source is valid and the result is freed.

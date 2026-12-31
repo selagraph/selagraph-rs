@@ -23,8 +23,10 @@
 //!   semantics; the manifest names the external evaluator.
 //!
 //! A profile that is not known is never reinterpreted: its requirement is
-//! reported as delegated (`SG-Profile-001`) and its canonical LML graph is
-//! preserved losslessly.
+//! reported as foreign (`SG-Profile-003`) and its canonical LML graph is
+//! preserved losslessly. A malformed manifest is `SG-Profile-001`; a
+//! requirement whose version the manifest does not satisfy is
+//! `SG-Profile-002`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -42,11 +44,46 @@ pub const SELM_PROFILE_PREFIX: &str = "selm";
 /// The namespace URI of the Selagraph profile.
 pub const SELM_PROFILE_URI: &str = "https://www.selagraph.org/ns/selm#";
 /// The profile name of the Selagraph profile.
-pub const SELM_PROFILE_NAME: &str = "selagraph";
+pub const SELM_PROFILE_NAME: &str = "selm";
 /// The version of the Selagraph profile.
 pub const SELM_PROFILE_VERSION: &str = "1.0";
 /// The evaluator the Selagraph profile names: the engine itself.
 pub const SELM_EVALUATOR: &str = "selagraph";
+
+/// The construct names the published `selm` profile model declares (the
+/// `ConstructKind` enum of `models/selm/1.0/model.selm`).
+pub const SELM_PROFILE_CONSTRUCTS: &[&str] = &[
+    "document",
+    "node",
+    "slot",
+    "region",
+    "profile",
+    "template",
+    "view",
+    "rule",
+    "assertion",
+    "surface",
+    "projection",
+    "data",
+    "security",
+    "evaluation",
+    "annotation",
+];
+
+/// The construct names the published `primmel` profile model declares (the
+/// `ConstructKind` enum of `models/primmel/1.0/model.selm`).
+pub const PRIMMEL_PROFILE_CONSTRUCTS: &[&str] = &[
+    "subject",
+    "requirement",
+    "limit",
+    "conformance-test",
+    "verdict",
+    "evidence",
+    "process",
+    "state-machine",
+    "form",
+    "passport",
+];
 
 /// The prefix of the Primmel profile.
 pub const PRIMMEL_PROFILE_PREFIX: &str = "primmel";
@@ -195,23 +232,10 @@ impl ProfileManifest {
             namespace: SELM_PROFILE_PREFIX.to_string(),
             uri: SELM_PROFILE_URI.to_string(),
             evaluator: SELM_EVALUATOR.to_string(),
-            constructs: [
-                "document-graph",
-                "regions",
-                "profiles",
-                "types",
-                "templates",
-                "views",
-                "assertions",
-                "surfaces",
-                "data",
-                "security",
-                "evaluation",
-                "projection-directives",
-            ]
-            .iter()
-            .map(|name| name.to_string())
-            .collect(),
+            constructs: SELM_PROFILE_CONSTRUCTS
+                .iter()
+                .map(|name| name.to_string())
+                .collect(),
         }
     }
 
@@ -232,12 +256,14 @@ impl ProfileManifest {
     }
 
     /// Validate the manifest: required fields, version, namespace, URI,
-    /// evaluator and construct names. Every defect is `SG-Profile-002`.
+    /// evaluator and construct names, including the reserved namespace URI
+    /// and the construct set of a built-in profile model. Every defect is
+    /// `SG-Profile-001`.
     pub fn validate(&self) -> Vec<Diagnostic> {
         let mut diagnostics = Vec::new();
         let mut defect = |slot: &str, value: &str, message: String| {
             diagnostics.push(profile_diagnostic(
-                "SG-Profile-002",
+                "SG-Profile-001",
                 slot,
                 Some(value),
                 message,
@@ -313,6 +339,32 @@ impl ProfileManifest {
                     construct,
                     format!("the profile construct `{construct}` is declared twice"),
                 );
+            }
+        }
+        if let Some(uri) = reserved_uri(&self.namespace) {
+            if self.uri != uri {
+                defect(
+                    "uri",
+                    &self.uri,
+                    format!(
+                        "the profile manifest URI `{}` is not the reserved namespace URI `{uri}` for `{}`",
+                        self.uri, self.namespace
+                    ),
+                );
+            }
+        }
+        if let Some(constructs) = reserved_constructs(&self.namespace) {
+            for construct in &self.constructs {
+                if !constructs.contains(&construct.as_str()) {
+                    defect(
+                        "constructs",
+                        construct,
+                        format!(
+                            "the profile construct `{construct}` is not declared by the `{}` profile model",
+                            self.namespace
+                        ),
+                    );
+                }
             }
         }
         if self.namespace == PRIMMEL_PROFILE_PREFIX && self.evaluator == SELM_EVALUATOR {
@@ -397,7 +449,7 @@ impl ProfileManifest {
         });
         let Some(instance) = profile else {
             return Err(vec![profile_diagnostic(
-                "SG-Profile-002",
+                "SG-Profile-001",
                 "instance",
                 None,
                 "the document carries no `<prefix>::Profile` manifest instance".to_string(),
@@ -408,7 +460,7 @@ impl ProfileManifest {
         if diagnostics.is_empty() {
             Ok(manifest)
         } else {
-            diagnostics.retain(|diagnostic| diagnostic.code == "SG-Profile-002");
+            diagnostics.retain(|diagnostic| diagnostic.code == "SG-Profile-001");
             Err(diagnostics)
         }
     }
@@ -422,7 +474,7 @@ impl ProfileManifest {
                 Some(value) => Ok(value),
                 None => {
                     diagnostics.push(profile_diagnostic(
-                        "SG-Profile-002",
+                        "SG-Profile-001",
                         slot,
                         None,
                         format!("the profile manifest has no `{slot}` attribute"),
@@ -444,6 +496,20 @@ impl ProfileManifest {
         let uri = string("uri").unwrap_or_default();
         let evaluator = string("evaluator").unwrap_or_default();
         let constructs = attribute_strings(instance, "constructs");
+        let instance_type = instance.r#type.clone().unwrap_or_default();
+        if !namespace.is_empty()
+            && !instance_type.is_empty()
+            && instance_type != format!("{namespace}::Profile")
+        {
+            diagnostics.push(profile_diagnostic(
+                "SG-Profile-001",
+                "type",
+                Some(&instance_type),
+                format!(
+                    "the profile manifest instance type `{instance_type}` is not `{namespace}::Profile`"
+                ),
+            ));
+        }
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
@@ -494,6 +560,26 @@ fn valid_prefix(prefix: &str) -> bool {
     chars.all(|character| {
         character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
     })
+}
+
+/// The reserved namespace URI of a built-in profile prefix, where the prefix
+/// is reserved.
+pub fn reserved_uri(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        SELM_PROFILE_PREFIX => Some(SELM_PROFILE_URI),
+        PRIMMEL_PROFILE_PREFIX => Some(PRIMMEL_PROFILE_URI),
+        _ => None,
+    }
+}
+
+/// The construct names the published profile model of a built-in profile
+/// prefix declares (its `ConstructKind` enum), where the prefix is reserved.
+pub fn reserved_constructs(prefix: &str) -> Option<&'static [&'static str]> {
+    match prefix {
+        SELM_PROFILE_PREFIX => Some(SELM_PROFILE_CONSTRUCTS),
+        PRIMMEL_PROFILE_PREFIX => Some(PRIMMEL_PROFILE_CONSTRUCTS),
+        _ => None,
+    }
 }
 
 /// A `require "<profile>/<version>"` declaration, split into its parts.
@@ -559,19 +645,19 @@ impl ProfileRegistry {
     }
 
     /// Resolve a requirement to a built-in manifest, or report a diagnostic:
-    /// `SG-Profile-003` for a version mismatch, `SG-Profile-001` for a
-    /// foreign profile that semantics are delegated to.
+    /// `SG-Profile-003` for a foreign profile whose semantics are refused,
+    /// `SG-Profile-002` for a version the manifest does not satisfy.
     pub fn resolve(
         &self,
         requirement: &ProfileRequirement,
     ) -> Result<&ProfileManifest, Diagnostic> {
         let Some(manifest) = self.manifest(&requirement.profile) else {
             return Err(profile_diagnostic(
-                "SG-Profile-001",
+                "SG-Profile-003",
                 "require",
                 Some(&requirement.raw),
                 format!(
-                    "the foreign profile `{}` is preserved losslessly and its semantics are delegated; Selagraph does not interpret it",
+                    "the foreign profile `{}` is preserved losslessly and its semantics are refused; Selagraph does not interpret it",
                     requirement.profile
                 ),
             ));
@@ -580,7 +666,7 @@ impl ProfileRegistry {
             && !crate::registry::version_matches(&requirement.version, &manifest.version)
         {
             return Err(profile_diagnostic(
-                "SG-Profile-003",
+                "SG-Profile-002",
                 "require",
                 Some(&requirement.raw),
                 format!(
@@ -604,6 +690,59 @@ pub fn registry() -> &'static ProfileRegistry {
     REGISTRY.get_or_init(ProfileRegistry::builtin)
 }
 
+/// Resolve a profile requirement against explicit manifests first (the
+/// manifests a canonical LML interchange case loads), then the built-in
+/// registry.
+///
+/// A foreign profile is `SG-Profile-003` (its data is preserved losslessly
+/// and its semantics are refused); a requirement whose version the manifest
+/// does not satisfy is `SG-Profile-002`; an empty requirement is
+/// `SG-Profile-001`.
+pub fn resolve_with<'a>(
+    requirement: &ProfileRequirement,
+    manifests: &'a [ProfileManifest],
+) -> Result<&'a ProfileManifest, Diagnostic> {
+    if requirement.profile.is_empty() {
+        return Err(profile_diagnostic(
+            "SG-Profile-001",
+            "require",
+            Some(&requirement.raw),
+            "the profile requirement is empty".to_string(),
+        ));
+    }
+    let manifest: Option<&'a ProfileManifest> = manifests
+        .iter()
+        .find(|manifest| {
+            manifest.namespace == requirement.profile || manifest.name == requirement.profile
+        })
+        .or_else(|| registry().manifest(&requirement.profile));
+    let Some(manifest) = manifest else {
+        return Err(profile_diagnostic(
+            "SG-Profile-003",
+            "require",
+            Some(&requirement.raw),
+            format!(
+                "the foreign profile `{}` is preserved losslessly and its semantics are refused; Selagraph does not interpret it",
+                requirement.profile
+            ),
+        ));
+    };
+    if !requirement.version.is_empty()
+        && !crate::registry::version_matches(&requirement.version, &manifest.version)
+    {
+        return Err(profile_diagnostic(
+            "SG-Profile-002",
+            "require",
+            Some(&requirement.raw),
+            format!(
+                "the profile `{}` requires version `{}`, but the manifest provides {} `{}`",
+                requirement.profile, requirement.version, manifest.namespace, manifest.version
+            ),
+        ));
+    }
+    Ok(manifest)
+}
+
 /// Validate the `require` declarations of an LML document.
 pub fn validate_requires(requires: &[String]) -> Vec<Diagnostic> {
     let registry = registry();
@@ -612,7 +751,7 @@ pub fn validate_requires(requires: &[String]) -> Vec<Diagnostic> {
         let requirement = parse_requirement(raw);
         if requirement.profile.is_empty() {
             diagnostics.push(profile_diagnostic(
-                "SG-Profile-002",
+                "SG-Profile-001",
                 "require",
                 Some(raw),
                 "the profile requirement is empty".to_string(),
@@ -694,7 +833,7 @@ impl ProfileDocument {
                 "delegated": true,
             })).collect::<Vec<_>>(),
             "diagnostics": self.diagnostics.iter().map(diagnostic_json).collect::<Vec<_>>(),
-            "ok": self.diagnostics.iter().all(|diagnostic| diagnostic.code != "SG-Profile-002" && diagnostic.code != "SG-Profile-003"),
+            "ok": self.diagnostics.iter().all(|diagnostic| diagnostic.code != "SG-Profile-001" && diagnostic.code != "SG-Profile-002"),
         })
     }
 }
@@ -727,7 +866,7 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
     for requirement in &requirements {
         match registry().resolve(requirement) {
             Ok(_) => {}
-            Err(diagnostic) if diagnostic.code == "SG-Profile-001" => {
+            Err(diagnostic) if diagnostic.code == "SG-Profile-003" => {
                 foreign.push(ForeignProfile {
                     requirement: requirement.clone(),
                     preserved: true,
@@ -768,7 +907,7 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
     diagnostics.extend(
         crate::canonical_lml::validate_document(document)
             .into_iter()
-            .filter(|diagnostic| diagnostic.code != "SG-Profile-001"),
+            .filter(|diagnostic| !diagnostic.code.starts_with("SG-Profile-")),
     );
     Ok(ProfileDocument {
         canonical,
@@ -877,7 +1016,12 @@ pub fn validate_text(source: &str) -> Result<Json, Vec<Diagnostic>> {
     Ok(document.report())
 }
 
-fn profile_diagnostic(code: &str, slot: &str, value: Option<&str>, message: String) -> Diagnostic {
+pub(crate) fn profile_diagnostic(
+    code: &str,
+    slot: &str,
+    value: Option<&str>,
+    message: String,
+) -> Diagnostic {
     Diagnostic {
         constraint: Some("canonical LML profile contract".to_string()),
         suggestion: None,

@@ -24,6 +24,12 @@ use crate::core::{Diagnostic, Document, Node, Value};
 /// The expectation keys a `read` case (or an evaluated document) may name.
 const READ_EXPECT_KEYS: &[&str] = &["node", "title", "depth", "id", "locale", "slots", "inlines"];
 
+/// The expectation keys a `canonical` case may name.
+const CANONICAL_EXPECT_KEYS: &[&str] = &["text", "file", "fixed_point", "codes", "capabilities"];
+
+/// The expectation keys a canonical LML interchange `diagnose` case may name.
+const INTERCHANGE_DIAGNOSE_EXPECT_KEYS: &[&str] = &["codes", "capabilities"];
+
 /// A conformance test case (Selagraph R8, *Test cases*).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Case {
@@ -31,14 +37,22 @@ pub struct Case {
     pub id: String,
     /// The clause the case tests: `<document>#<clause>`.
     pub clause: String,
-    /// The kind of case: `read`, `diagnose`, `evaluate` or `project`.
+    /// The kind of case: `read`, `diagnose`, `evaluate`, `project` or
+    /// `canonical`.
     pub kind: String,
     /// The Selagraph document the case reads.
     pub input: String,
+    /// The fixture document the case reads, relative to the suite root
+    /// (`input_file`; canonical LML interchange cases). When present the
+    /// case reads this file instead of `input`.
+    pub input_file: Option<String>,
     /// The models loaded for the case.
     pub modules: Vec<String>,
     /// The schema files the case loads.
     pub schemas: Vec<String>,
+    /// The profile manifest files the case loads, relative to the suite root
+    /// (`profiles`; canonical LML interchange cases).
+    pub profiles: Vec<String>,
     /// Values bound for the evaluation, by name (R8, *A test case*).
     pub inputs: BTreeMap<String, Value>,
     /// The graph a diff or a merge compares against (R8, *A test case*).
@@ -99,7 +113,9 @@ pub struct Report {
 /// the projector runs every `project` case and takes any Extension 3 case
 /// automatically. The engine is the four classes together: it implements all
 /// four capabilities and runs every case of the suite, including the cases of
-/// the extension documents outside the individual class scopes.
+/// the extension documents outside the individual class scopes and the
+/// canonical LML interchange cases of the `interchange` document (their
+/// `canonical` kind belongs to the engine class alone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ConformanceClass {
     /// Reads documents: the `read` and `diagnose` cases of Core I and R7.
@@ -386,9 +402,19 @@ fn case_from_yaml(value: &Yaml) -> Result<Case, String> {
     let id = required_string(mapping, "id")?;
     let clause = required_string(mapping, "clause")?;
     let kind = required_string(mapping, "kind")?;
-    let input = required_string(mapping, "input")?;
+    let inline_input = optional_string(mapping, "input")?;
+    let input_file = optional_string(mapping, "input_file")?;
+    let input = match (inline_input, &input_file) {
+        (Some(input), None) => input,
+        (None, Some(_)) => String::new(),
+        (Some(_), Some(_)) => {
+            return Err("a case names either `input` or `input_file`, not both".to_string())
+        }
+        (None, None) => return Err("missing string field `input`".to_string()),
+    };
     let modules = optional_string_list(mapping, "modules")?;
     let schemas = optional_string_list(mapping, "schemas")?;
+    let profiles = optional_string_list(mapping, "profiles")?;
     let inputs = optional_inputs(mapping, "inputs")?;
     let base = optional_string(mapping, "base")?;
     let expr = optional_string(mapping, "expr")?;
@@ -402,8 +428,10 @@ fn case_from_yaml(value: &Yaml) -> Result<Case, String> {
         clause,
         kind,
         input,
+        input_file,
         modules,
         schemas,
+        profiles,
         inputs,
         base,
         expr,
@@ -529,6 +557,7 @@ fn run_case(case: &Case, directory: &Path) -> Result<(), String> {
         "diagnose" => check_diagnose(case, directory),
         "evaluate" => check_evaluate(case, directory),
         "project" => check_project(case, directory),
+        "canonical" => check_canonical(case, directory),
         other => Err(format!("unknown case kind `{other}`")),
     }
 }
@@ -571,12 +600,40 @@ fn parse_options<'a>(case: &'a Case, directory: &'a Path) -> crate::parser::Pars
 
 fn parse_document(case: &Case, directory: &Path) -> Result<Document, String> {
     let options = parse_options(case, directory);
-    crate::parser::parse_with_options(&case.input, &options).map_err(|diagnostics| {
+    let input = case_input(case, directory)?;
+    crate::parser::parse_with_options(&input, &options).map_err(|diagnostics| {
         format!(
             "the document does not parse: {}",
             diagnostics_summary(&diagnostics)
         )
     })
+}
+
+/// The document text a case reads: its inline `input`, or the fixture its
+/// `input_file` names, relative to the suite root.
+fn case_input(case: &Case, directory: &Path) -> Result<String, String> {
+    match &case.input_file {
+        Some(relative) => read_fixture(directory, relative),
+        None => Ok(case.input.clone()),
+    }
+}
+
+/// Read a fixture named by a case (relative to the suite root), through the
+/// in-memory file map first and the filesystem second.
+fn read_fixture(directory: &Path, relative: &str) -> Result<String, String> {
+    let path = directory.join(relative);
+    crate::vfs::read_text(&path).ok_or_else(|| {
+        format!(
+            "{}: fixture does not exist or cannot be read",
+            path.display()
+        )
+    })
+}
+
+/// Whether text is a canonical LML document: its first non-empty line declares
+/// the LML version (`lml "1.0"`). No Selagraph document begins that way.
+fn is_canonical_lml_source(text: &str) -> bool {
+    text.trim_start().starts_with("lml \"")
 }
 
 fn diagnostics_summary(diagnostics: &[Diagnostic]) -> String {
@@ -815,6 +872,10 @@ fn value_contains_text(value: &Value, needle: &str) -> bool {
 
 fn check_diagnose(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
+    let input = case_input(case, directory)?;
+    if is_interchange_diagnose(case, expect, &input) {
+        return check_interchange_diagnose(case, directory, expect, &input);
+    }
     check_expect_keys(expect, &["codes", "path", "nodes", "preserved"], "diagnose")?;
     let codes_value = expect
         .get("codes")
@@ -822,7 +883,7 @@ fn check_diagnose(case: &Case, directory: &Path) -> Result<(), String> {
     let expected_codes = string_sequence(codes_value, "expect.codes")?;
 
     let options = parse_options(case, directory);
-    let (document, diagnostics) = match crate::parser::parse_recovering(&case.input, &options) {
+    let (document, diagnostics) = match crate::parser::parse_recovering(&input, &options) {
         Ok(output) => {
             if output.diagnostics.is_empty() {
                 diagnose_parsed(case, output.document)
@@ -875,6 +936,240 @@ fn check_diagnose(case: &Case, directory: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Whether a `diagnose` case exercises the canonical LML interchange contract:
+/// it names profile manifests, expects capabilities, or reads a canonical LML
+/// document.
+fn is_interchange_diagnose(case: &Case, expect: &Mapping, input: &str) -> bool {
+    !case.profiles.is_empty()
+        || expect.contains_key("capabilities")
+        || is_canonical_lml_source(input)
+}
+
+/// Diagnose a canonical LML interchange case: validate the profile manifests
+/// the case loads, parse and validate the canonical LML document and resolve
+/// its profile requirements against the loaded manifests (then the built-in
+/// profiles). Report the diagnostics codes and the capability outcome of each
+/// named profile.
+fn check_interchange_diagnose(
+    case: &Case,
+    directory: &Path,
+    expect: &Mapping,
+    input: &str,
+) -> Result<(), String> {
+    check_expect_keys(expect, INTERCHANGE_DIAGNOSE_EXPECT_KEYS, "diagnose")?;
+    let codes_value = expect
+        .get("codes")
+        .ok_or_else(|| "expect.codes is required for a diagnose case".to_string())?;
+    let expected_codes = string_sequence(codes_value, "expect.codes")?;
+    let (manifests, mut diagnostics) = load_profile_manifests(case, directory)?;
+    match crate::canonical_lml::CanonicalLml::parse(input) {
+        Ok(parsed) => {
+            diagnostics.extend(
+                crate::canonical_lml::validate_document(&parsed.document)
+                    .into_iter()
+                    .filter(|diagnostic| !diagnostic.code.starts_with("SG-Profile-")),
+            );
+            for raw in &parsed.document.requires {
+                let requirement = crate::profile::parse_requirement(raw);
+                if let Err(diagnostic) = crate::profile::resolve_with(&requirement, &manifests) {
+                    diagnostics.push(diagnostic);
+                }
+            }
+        }
+        Err(errors) => diagnostics.extend(errors),
+    }
+    let codes = diagnostic_codes(&diagnostics);
+    if codes != expected_codes {
+        return Err(format!(
+            "expected codes {}, got {} ({})",
+            render_codes(&expected_codes),
+            render_codes(&codes),
+            diagnostics_summary(&diagnostics)
+        ));
+    }
+    check_capabilities(expect, &manifests)
+}
+
+/// Check a `canonical` case: read the LML document (`input` or `input_file`),
+/// canonicalize it through the engine's canonical LML reader and serializer,
+/// and compare the result with `expect.file` or `expect.text`. A
+/// `expect.fixed_point: true` also verifies that the canonical form and the
+/// expected text are fixed points; `expect.codes` compares the parse and
+/// manifest diagnostics, and `expect.capabilities` the capability outcome of
+/// each named profile.
+fn check_canonical(case: &Case, directory: &Path) -> Result<(), String> {
+    let expect = expect_mapping(case)?;
+    check_expect_keys(expect, CANONICAL_EXPECT_KEYS, "canonical")?;
+    if !expect.contains_key("text") && !expect.contains_key("file") {
+        return Err("a canonical case expects `text` or `file`".to_string());
+    }
+    let input = case_input(case, directory)?;
+    let (manifests, mut diagnostics) = load_profile_manifests(case, directory)?;
+    let parsed = match crate::canonical_lml::CanonicalLml::parse(&input) {
+        Ok(parsed) => Some(parsed),
+        Err(errors) => {
+            diagnostics.extend(errors);
+            None
+        }
+    };
+    if let Some(codes_value) = expect.get("codes") {
+        let expected_codes = string_sequence(codes_value, "expect.codes")?;
+        let codes = diagnostic_codes(&diagnostics);
+        if codes != expected_codes {
+            return Err(format!(
+                "expected codes {}, got {} ({})",
+                render_codes(&expected_codes),
+                render_codes(&codes),
+                diagnostics_summary(&diagnostics)
+            ));
+        }
+    }
+    let parsed = parsed.ok_or_else(|| {
+        format!(
+            "the canonical LML document does not parse: {}",
+            diagnostics_summary(&diagnostics)
+        )
+    })?;
+    let expected_text = canonical_expected_text(expect, directory)?;
+    if parsed.canonical != expected_text {
+        return Err(format!(
+            "canonical LML: {}",
+            describe_text_mismatch(&expected_text, &parsed.canonical)
+        ));
+    }
+    if let Some(fixed_point) = expect.get("fixed_point") {
+        if !matches!(fixed_point, Yaml::Bool(true)) {
+            return Err(format!(
+                "expect.fixed_point: expected true, got {}",
+                describe_yaml(fixed_point)
+            ));
+        }
+        if !crate::canonical_lml::fixed_point_of(&parsed.canonical) {
+            return Err(
+                "the canonical LML form is not a fixed point: re-formatting it differs".to_string(),
+            );
+        }
+        if !crate::canonical_lml::fixed_point_of(&expected_text) {
+            return Err("the expected canonical LML text is not a fixed point".to_string());
+        }
+    }
+    check_capabilities(expect, &manifests)
+}
+
+/// The expected canonical LML text of a `canonical` case: `expect.text`, or
+/// the fixture `expect.file` names relative to the suite root.
+fn canonical_expected_text(expect: &Mapping, directory: &Path) -> Result<String, String> {
+    if let Some(expected) = expect.get("text") {
+        return expected.as_str().map(str::to_string).ok_or_else(|| {
+            format!(
+                "expect.text: expected a string, got {}",
+                describe_yaml(expected)
+            )
+        });
+    }
+    let relative = expect
+        .get("file")
+        .and_then(Yaml::as_str)
+        .ok_or_else(|| "expect.file: expected a string".to_string())?;
+    read_fixture(directory, relative)
+}
+
+/// Describe the first difference between two texts (line by line), or their
+/// sizes when one is a prefix of the other.
+fn describe_text_mismatch(expected: &str, actual: &str) -> String {
+    for (index, (expected_line, actual_line)) in expected.lines().zip(actual.lines()).enumerate() {
+        if expected_line != actual_line {
+            return format!(
+                "line {}: expected {:?}, got {:?}",
+                index + 1,
+                expected_line,
+                actual_line
+            );
+        }
+    }
+    format!(
+        "expected {} bytes on {} lines, got {} bytes on {} lines",
+        expected.len(),
+        expected.lines().count(),
+        actual.len(),
+        actual.lines().count()
+    )
+}
+
+/// Load the profile manifests a case names, validating each manifest. A
+/// malformed manifest is reported as a diagnostic (`SG-Profile-001`) and is
+/// not part of the loaded manifests.
+fn load_profile_manifests(
+    case: &Case,
+    directory: &Path,
+) -> Result<(Vec<crate::profile::ProfileManifest>, Vec<Diagnostic>), String> {
+    let mut manifests = Vec::new();
+    let mut diagnostics = Vec::new();
+    for relative in &case.profiles {
+        let text = read_fixture(directory, relative)?;
+        match crate::profile::ProfileManifest::from_lml(&text) {
+            Ok(manifest) => manifests.push(manifest),
+            Err(errors) => diagnostics.extend(errors),
+        }
+    }
+    Ok((manifests, diagnostics))
+}
+
+/// Compare the `expect.capabilities` mapping with the capability outcome of
+/// each named profile: `native` when the engine evaluates the profile's
+/// semantics itself, `delegated` when the manifest names an external
+/// evaluator, `refused` when the profile is unknown to the processor.
+fn check_capabilities(
+    expect: &Mapping,
+    manifests: &[crate::profile::ProfileManifest],
+) -> Result<(), String> {
+    let Some(expected) = expect.get("capabilities") else {
+        return Ok(());
+    };
+    let mapping = expected.as_mapping().ok_or_else(|| {
+        format!(
+            "expect.capabilities: expected a mapping, got {}",
+            describe_yaml(expected)
+        )
+    })?;
+    for (key, value) in mapping {
+        let Some(profile) = key.as_str() else {
+            return Err(format!(
+                "expect.capabilities: key {} is not a string",
+                describe_yaml(key)
+            ));
+        };
+        let expected_outcome = value.as_str().ok_or_else(|| {
+            format!(
+                "expect.capabilities.{profile}: expected a string, got {}",
+                describe_yaml(value)
+            )
+        })?;
+        let actual = capability_outcome(profile, manifests);
+        if actual != expected_outcome {
+            return Err(format!(
+                "capability `{profile}`: expected {expected_outcome:?}, got {actual:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn capability_outcome(
+    profile: &str,
+    manifests: &[crate::profile::ProfileManifest],
+) -> &'static str {
+    let manifest = manifests
+        .iter()
+        .find(|manifest| manifest.namespace == profile || manifest.name == profile)
+        .or_else(|| crate::profile::registry().manifest(profile));
+    match manifest {
+        None => "refused",
+        Some(manifest) if manifest.evaluator == crate::profile::SELM_EVALUATOR => "native",
+        Some(_) => "delegated",
+    }
 }
 
 /// The diagnostics a parsed document reports: the static check, the
@@ -1546,14 +1841,24 @@ mod tests {
             clause: clause.to_string(),
             kind: kind.to_string(),
             input: String::new(),
+            input_file: None,
             modules: Vec::new(),
             schemas: Vec::new(),
+            profiles: Vec::new(),
             inputs: BTreeMap::new(),
             base: None,
             expr: None,
             target: None,
             expect: Yaml::Null,
         }
+    }
+
+    fn write_fixture(suite: &TempSuite, relative: &str, text: &str) {
+        let path = suite.path.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("the fixture directory is created");
+        }
+        fs::write(path, text).expect("the fixture is written");
     }
 
     #[test]
@@ -1876,7 +2181,7 @@ mod tests {
     #[test]
     fn the_conformance_classes_are_cumulative() {
         let cases = load_suite(&suite_root()).expect("the bundled suite loads");
-        assert_eq!(cases.len(), 485);
+        assert_eq!(cases.len(), 508);
         for case in &cases {
             let narrowest = class_of(case);
             for class in ConformanceClass::ALL {
@@ -1947,7 +2252,7 @@ mod tests {
             (ConformanceClass::Evaluator, 38),
             (ConformanceClass::Validator, 101),
             (ConformanceClass::Projector, 137),
-            (ConformanceClass::Engine, 485),
+            (ConformanceClass::Engine, 508),
         ];
         let mut previous = 0;
         for (class, count) in expected {
@@ -1975,7 +2280,7 @@ mod tests {
             run_suite(&root).expect("the suite runs"),
             "the engine class is every case of the suite"
         );
-        assert_eq!(engine.passed, 485);
+        assert_eq!(engine.passed, 508);
         assert_eq!(engine.failed, 0);
     }
 
@@ -2044,5 +2349,150 @@ mod tests {
             assert_eq!(from_disk.passed, count, "{}", class.name());
             assert_eq!(from_disk.failed, 0, "{}", class.name());
         }
+    }
+
+    #[test]
+    fn canonical_cases_compare_the_expected_file_and_fixed_point() {
+        let suite = TempSuite::new(
+            "canonical",
+            r#"cases:
+  - id: core-1/interchange/001
+    clause: core-1#interchange
+    kind: canonical
+    input_file: fixtures/interchange/canonical/form.input.lml
+    expect:
+      file: fixtures/interchange/canonical/form.canonical.lml
+      fixed_point: true
+      codes: []
+  - id: core-1/interchange/002
+    clause: core-1#interchange
+    kind: canonical
+    input_file: fixtures/interchange/canonical/form.input.lml
+    expect:
+      file: fixtures/interchange/canonical/other.canonical.lml
+      fixed_point: true
+      codes: []
+"#,
+        );
+        let form =
+            "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String\n  }\n}\n";
+        let other = form.replace("Sample", "Other");
+        write_fixture(
+            &suite,
+            "fixtures/interchange/canonical/form.input.lml",
+            form,
+        );
+        write_fixture(
+            &suite,
+            "fixtures/interchange/canonical/form.canonical.lml",
+            form,
+        );
+        write_fixture(
+            &suite,
+            "fixtures/interchange/canonical/other.canonical.lml",
+            &other,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.passed, 1, "{:?}", report.failures);
+        assert_eq!(report.failed, 1, "{:?}", report.failures);
+        assert_eq!(report.failures[0].id, "core-1/interchange/002");
+        assert!(
+            report.failures[0].message.contains("canonical LML"),
+            "{}",
+            report.failures[0].message
+        );
+    }
+
+    #[test]
+    fn interchange_diagnose_cases_compare_codes_and_capabilities() {
+        let suite = TempSuite::new(
+            "interchange-diagnose",
+            r#"cases:
+  - id: core-1/interchange/001
+    clause: core-1#interchange
+    kind: diagnose
+    profiles:
+      - fixtures/interchange/profiles/malformed/selm-missing-version.manifest.lml
+    input: |
+      lml "1.0"
+
+      require "selm/1.0"
+    expect:
+      codes: [SG-Profile-001]
+  - id: core-1/interchange/002
+    clause: core-1#interchange
+    kind: diagnose
+    profiles:
+      - fixtures/interchange/profiles/mismatched/selm-2.0.manifest.lml
+    input: |
+      lml "1.0"
+
+      require "selm/1.0"
+    expect:
+      codes: [SG-Profile-002]
+  - id: core-1/interchange/003
+    clause: core-1#interchange
+    kind: diagnose
+    input: |
+      lml "1.0"
+
+      require "acme/1.0"
+
+      namespace acme {
+        uri "https://example.org/ns/acme#"
+        prefix acme
+      }
+    expect:
+      codes: [SG-Profile-003]
+      capabilities:
+        acme: refused
+  - id: core-1/interchange/004
+    clause: core-1#interchange
+    kind: diagnose
+    profiles:
+      - fixtures/interchange/profiles/selm/1.0/manifest.lml
+    input: |
+      lml "1.0"
+
+      require "selm/1.0"
+
+      namespace selm {
+        uri "https://www.selagraph.org/ns/selm#"
+        prefix selm
+      }
+    expect:
+      codes: []
+      capabilities:
+        selm: native
+"#,
+        );
+        let manifest = |version: &str, with_version: bool| {
+            let version_line = if with_version {
+                format!("  version = \"{version}\"\n")
+            } else {
+                String::new()
+            };
+            format!(
+                "lml \"1.0\"\n\nrequire \"selm/{version}\"\n\nselm::Profile \"selm\" {{\n  name = \"selm\"\n{version_line}  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"document\", \"region\"]\n}}\n"
+            )
+        };
+        write_fixture(
+            &suite,
+            "fixtures/interchange/profiles/selm/1.0/manifest.lml",
+            &manifest("1.0", true),
+        );
+        write_fixture(
+            &suite,
+            "fixtures/interchange/profiles/mismatched/selm-2.0.manifest.lml",
+            &manifest("2.0", true),
+        );
+        write_fixture(
+            &suite,
+            "fixtures/interchange/profiles/malformed/selm-missing-version.manifest.lml",
+            &manifest("1.0", false),
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.passed, 4, "{:?}", report.failures);
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
     }
 }

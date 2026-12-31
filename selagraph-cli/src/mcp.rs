@@ -2493,7 +2493,7 @@ mod tests {
         assert_eq!(info["profile"]["namespace"], "primmel", "{info}");
         assert_eq!(info["capabilities"]["delegated"], true, "{info}");
 
-        let manifest = "lml \"1.0\"\n\nselm::Profile {\n  name = \"selagraph\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"regions\"]\n}\n";
+        let manifest = "lml \"1.0\"\n\nselm::Profile {\n  name = \"selm\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"region\"]\n}\n";
         let validated = tool_structured(
             &server,
             "selagraph_profile_validate",

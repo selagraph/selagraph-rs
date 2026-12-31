@@ -579,7 +579,7 @@ test("canonical LML, profiles and the evaluator boundary are exposed", () => {
   assert.equal(info.capabilities.delegated, true);
 
   const validated = engine.profileValidate(
-    'lml "1.0"\n\nselm::Profile {\n  name = "selagraph"\n  version = "1.0"\n  namespace = "selm"\n  uri = "https://www.selagraph.org/ns/selm#"\n  evaluator = "selagraph"\n  constructs = ["regions"]\n}\n'
+    'lml "1.0"\n\nselm::Profile {\n  name = "selm"\n  version = "1.0"\n  namespace = "selm"\n  uri = "https://www.selagraph.org/ns/selm#"\n  evaluator = "selagraph"\n  constructs = ["region"]\n}\n'
   );
   assert.equal(validated.ok, true, JSON.stringify(validated));
 
