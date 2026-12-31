@@ -77,6 +77,18 @@ pub fn evaluate(document: &Document) -> Result<Document, Vec<Diagnostic>> {
     evaluate_with_limits(document, &Limits::default())
 }
 
+/// Evaluate a document with external input bindings in scope.
+///
+/// The inputs are bound before the document's own `let` bindings are
+/// evaluated, so a binding can read an input, and a `let` of the same name
+/// shadows the input. The evaluation is otherwise [`evaluate`].
+pub fn evaluate_with_inputs(
+    document: &Document,
+    inputs: &BTreeMap<String, Value>,
+) -> Result<Document, Vec<Diagnostic>> {
+    evaluate_inner(document, &Limits::default(), None, None, inputs).0
+}
+
 /// Evaluate a document over its own graph with explicit budgets.
 ///
 /// `limits` is the baseline; a `limits { … }` node of the document overrides
@@ -104,7 +116,7 @@ fn evaluate_traced_with_limits(
     limits: &Limits,
     trace: Option<TraceSink>,
 ) -> (Result<Document, Vec<Diagnostic>>, Vec<TraceStep>) {
-    evaluate_inner(document, limits, trace, None)
+    evaluate_inner(document, limits, trace, None, &BTreeMap::new())
 }
 
 /// Evaluate a document incrementally over the run `incremental` (Core II,
@@ -117,7 +129,7 @@ pub(crate) fn evaluate_incrementally(
     limits: &Limits,
     incremental: &RunRef,
 ) -> Result<Document, Vec<Diagnostic>> {
-    let (result, _) = evaluate_inner(document, limits, None, Some(incremental));
+    let (result, _) = evaluate_inner(document, limits, None, Some(incremental), &BTreeMap::new());
     result
 }
 
@@ -126,9 +138,10 @@ fn evaluate_inner(
     limits: &Limits,
     trace: Option<TraceSink>,
     incremental: Option<&RunRef>,
+    inputs: &BTreeMap<String, Value>,
 ) -> (Result<Document, Vec<Diagnostic>>, Vec<TraceStep>) {
     let limits = Limits::for_document_over(document, *limits);
-    let context = match context_for_traced(document, limits, trace.clone(), incremental) {
+    let context = match context_for_traced(document, limits, trace.clone(), incremental, inputs) {
         Ok(context) => context,
         Err(diagnostic) => {
             if let Some(incremental) = incremental {
@@ -171,6 +184,20 @@ pub fn evaluate_expression(
     evaluate_expression_traced(document, expression).0
 }
 
+/// Evaluate one expression over a document with external input bindings in
+/// scope.
+///
+/// The inputs are bound before the document's `let` bindings, as in
+/// [`evaluate_with_inputs`]; the expression is otherwise evaluated as
+/// [`evaluate_expression`] does.
+pub fn evaluate_expression_with_inputs(
+    document: &Document,
+    expression: &str,
+    inputs: &BTreeMap<String, Value>,
+) -> Result<Value, Vec<Diagnostic>> {
+    evaluate_expression_traced_with_inputs(document, expression, inputs).0
+}
+
 /// Evaluate one expression over a document and record the steps of its
 /// evaluation.
 ///
@@ -183,12 +210,21 @@ pub fn evaluate_expression_traced(
     document: &Document,
     expression: &str,
 ) -> (Result<Value, Vec<Diagnostic>>, Vec<TraceStep>) {
+    evaluate_expression_traced_with_inputs(document, expression, &BTreeMap::new())
+}
+
+fn evaluate_expression_traced_with_inputs(
+    document: &Document,
+    expression: &str,
+    inputs: &BTreeMap<String, Value>,
+) -> (Result<Value, Vec<Diagnostic>>, Vec<TraceStep>) {
     let trace: TraceSink = TraceSink::default();
     let result = match context_for_traced(
         document,
         Limits::for_document(document),
         Some(trace.clone()),
         None,
+        inputs,
     ) {
         Err(diagnostic) => Err(vec![diagnostic]),
         Ok(context) => match expr::parse(expression) {
@@ -273,7 +309,19 @@ pub fn available_types(document: &Document) -> Vec<String> {
 /// values are returned as evaluated, before rendering into the surrounding
 /// text.
 pub fn interpolation_values(document: &Document) -> Result<Vec<Value>, Vec<Diagnostic>> {
-    let context = context_for_traced(document, Limits::for_document(document), None, None)
+    interpolation_values_with_inputs(document, &BTreeMap::new())
+}
+
+/// The values of the document's interpolations with external input bindings
+/// in scope.
+///
+/// The inputs are bound as in [`evaluate_with_inputs`]; the values are
+/// otherwise those of [`interpolation_values`].
+pub fn interpolation_values_with_inputs(
+    document: &Document,
+    inputs: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, Vec<Diagnostic>> {
+    let context = context_for_traced(document, Limits::for_document(document), None, None, inputs)
         .map_err(|diagnostic| vec![diagnostic])?;
     let context = Context {
         this: None,
@@ -445,11 +493,17 @@ fn context_for_traced<'a>(
     limits: Limits,
     trace: Option<TraceSink>,
     incremental: Option<&RunRef>,
+    inputs: &BTreeMap<String, Value>,
 ) -> Result<Context<'a>, Diagnostic> {
     let mut context = Context::new(document);
     context.limits = limits;
     context.trace = trace;
     context.incremental = incremental.cloned();
+    // The external inputs are bound first; a `let` binding of the document
+    // shadows an input of the same name.
+    for (name, value) in inputs {
+        context.bindings.insert(name.clone(), value.clone());
+    }
     let mut let_nodes: Vec<(&Node, Option<String>, Option<String>)> = Vec::new();
     if incremental.is_some() {
         collect_let_sites(&document.root, "document", "document", &mut let_nodes);

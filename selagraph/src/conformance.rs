@@ -39,6 +39,10 @@ pub struct Case {
     pub modules: Vec<String>,
     /// The schema files the case loads.
     pub schemas: Vec<String>,
+    /// Values bound for the evaluation, by name (R8, *A test case*).
+    pub inputs: BTreeMap<String, Value>,
+    /// The graph a diff or a merge compares against (R8, *A test case*).
+    pub base: Option<String>,
     /// The expression an `evaluate` case computes over the input.
     pub expr: Option<String>,
     /// The target a `project` case projects to.
@@ -257,6 +261,33 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
 /// failing case never stops the suite; failures are reported in test
 /// identifier order.
 pub fn run_suite_for_class(directory: &Path, class: ConformanceClass) -> Result<Report, String> {
+    run_with_runner_stack(|| run_suite_for_class_inner(directory, class))
+}
+
+/// The stack reserved for a conformance-suite run on hosted targets: Windows
+/// gives the main thread 1 MiB, which the recursive template and rule cases
+/// of the suite can exhaust before the evaluation depth budget reports
+/// `SG-Eval-003`. The suite runs on its own thread so every host runs it.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_with_runner_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    const RUNNER_STACK: usize = 8 * 1024 * 1024;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("selagraph-conformance".to_string())
+            .stack_size(RUNNER_STACK)
+            .spawn_scoped(scope, run)
+            .expect("the conformance runner thread starts")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn run_with_runner_stack<T>(run: impl FnOnce() -> T) -> T {
+    run()
+}
+
+fn run_suite_for_class_inner(directory: &Path, class: ConformanceClass) -> Result<Report, String> {
     let cases = load_suite(directory)?;
     let mut report = Report {
         passed: 0,
@@ -350,6 +381,8 @@ fn case_from_yaml(value: &Yaml) -> Result<Case, String> {
     let input = required_string(mapping, "input")?;
     let modules = optional_string_list(mapping, "modules")?;
     let schemas = optional_string_list(mapping, "schemas")?;
+    let inputs = optional_inputs(mapping, "inputs")?;
+    let base = optional_string(mapping, "base")?;
     let expr = optional_string(mapping, "expr")?;
     let target = optional_string(mapping, "target")?;
     let expect = mapping
@@ -363,6 +396,8 @@ fn case_from_yaml(value: &Yaml) -> Result<Case, String> {
         input,
         modules,
         schemas,
+        inputs,
+        base,
         expr,
         target,
         expect,
@@ -392,6 +427,74 @@ fn optional_string_list(mapping: &Mapping, key: &str) -> Result<Vec<String>, Str
     match mapping.get(key) {
         None | Some(Yaml::Null) => Ok(Vec::new()),
         Some(value) => string_sequence(value, key),
+    }
+}
+
+/// The external input bindings of a case: a mapping of names to values.
+fn optional_inputs(mapping: &Mapping, key: &str) -> Result<BTreeMap<String, Value>, String> {
+    match mapping.get(key) {
+        None | Some(Yaml::Null) => Ok(BTreeMap::new()),
+        Some(value) => {
+            let entries = value.as_mapping().ok_or_else(|| {
+                format!(
+                    "field `{key}` must be a mapping of names to values, got {}",
+                    describe_yaml(value)
+                )
+            })?;
+            let mut inputs = BTreeMap::new();
+            for (name, value) in entries {
+                let Some(name) = name.as_str() else {
+                    return Err(format!(
+                        "field `{key}`: a binding name must be a string, got {}",
+                        describe_yaml(name)
+                    ));
+                };
+                inputs.insert(
+                    name.to_string(),
+                    input_value(value, &format!("{key}.{name}"))?,
+                );
+            }
+            Ok(inputs)
+        }
+    }
+}
+
+/// A YAML value of a case's `inputs` as a core value.
+fn input_value(value: &Yaml, field: &str) -> Result<Value, String> {
+    match value {
+        Yaml::Null => Ok(Value::Nil),
+        Yaml::Bool(boolean) => Ok(Value::Boolean(*boolean)),
+        Yaml::Number(number) => number
+            .as_f64()
+            .map(Value::Number)
+            .ok_or_else(|| format!("{field}: the number is not representable")),
+        Yaml::String(text) => Ok(Value::Text(text.clone())),
+        Yaml::Sequence(items) => {
+            let mut values = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                values.push(input_value(item, &format!("{field}[{index}]"))?);
+            }
+            Ok(Value::List(values))
+        }
+        Yaml::Mapping(mapping) => {
+            let mut map = BTreeMap::new();
+            for (key, item) in mapping {
+                let Some(key) = key.as_str() else {
+                    return Err(format!(
+                        "{field}: a mapping key must be a string, got {}",
+                        describe_yaml(key)
+                    ));
+                };
+                map.insert(
+                    key.to_string(),
+                    input_value(item, &format!("{field}.{key}"))?,
+                );
+            }
+            Ok(Value::Map(map))
+        }
+        Yaml::Tagged(tagged) => Err(format!(
+            "{field}: a tagged value is not an input binding: {tagged:?}"
+        )),
     }
 }
 
@@ -704,29 +807,33 @@ fn value_contains_text(value: &Value, needle: &str) -> bool {
 
 fn check_diagnose(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
-    check_expect_keys(expect, &["codes", "nodes", "preserved"], "diagnose")?;
+    check_expect_keys(expect, &["codes", "path", "nodes", "preserved"], "diagnose")?;
     let codes_value = expect
         .get("codes")
         .ok_or_else(|| "expect.codes is required for a diagnose case".to_string())?;
     let expected_codes = string_sequence(codes_value, "expect.codes")?;
 
     let options = parse_options(case, directory);
-    let (document, mut codes) = match crate::parser::parse_recovering(&case.input, &options) {
-        Ok(output) => (Some(output.document), diagnostic_codes(&output.diagnostics)),
-        Err(diagnostics) => (None, diagnostic_codes(&diagnostics)),
+    let (document, diagnostics) = match crate::parser::parse_recovering(&case.input, &options) {
+        Ok(output) => {
+            if output.diagnostics.is_empty() {
+                diagnose_parsed(case, output.document)
+            } else {
+                (Some(output.document), output.diagnostics)
+            }
+        }
+        Err(diagnostics) => (None, diagnostics),
     };
-    if let (Some(expression), Some(document)) = (&case.expr, &document) {
-        codes = match crate::eval::evaluate_expression(document, expression) {
-            Ok(_) => Vec::new(),
-            Err(diagnostics) => diagnostic_codes(&diagnostics),
-        };
-    }
+    let codes = diagnostic_codes(&diagnostics);
     if codes != expected_codes {
         return Err(format!(
             "expected codes {}, got {}",
             render_codes(&expected_codes),
             render_codes(&codes)
         ));
+    }
+    if let Some(expected_path) = expect.get("path") {
+        check_diagnostic_paths(&diagnostics, expected_path)?;
     }
 
     if let Some(nodes_value) = expect.get("nodes") {
@@ -762,15 +869,96 @@ fn check_diagnose(case: &Case, directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The diagnostics a parsed document reports: the static check, the
+/// evaluation (rules, assertions and expressions), the security declarations
+/// and the review annotations, stopping at the first stage that reports.
+/// An `expr` case evaluates its expression instead.
+fn diagnose_parsed(case: &Case, document: Document) -> (Option<Document>, Vec<Diagnostic>) {
+    if let Some(expression) = &case.expr {
+        let diagnostics =
+            match crate::eval::evaluate_expression_with_inputs(&document, expression, &case.inputs)
+            {
+                Ok(_) => Vec::new(),
+                Err(diagnostics) => diagnostics,
+            };
+        return (Some(document), diagnostics);
+    }
+    let checked = crate::check::check(&document);
+    if !checked.is_empty() {
+        return (Some(document), checked);
+    }
+    match crate::eval::evaluate_with_inputs(&document, &case.inputs) {
+        Err(diagnostics) => (Some(document), diagnostics),
+        Ok(_) => {
+            let mut diagnostics =
+                crate::security::validate(&document, &crate::security::SecurityOptions::default());
+            diagnostics.extend(crate::change::validate_review_annotations(&document));
+            (Some(document), diagnostics)
+        }
+    }
+}
+
+/// Compare the `path` of the diagnostics with the expectation: a string is
+/// the path of the first diagnostic, a sequence the paths in diagnostic
+/// order.
+fn check_diagnostic_paths(diagnostics: &[Diagnostic], expected: &Yaml) -> Result<(), String> {
+    match expected {
+        Yaml::String(path) => {
+            let actual = diagnostics
+                .first()
+                .map(|diagnostic| diagnostic.path.as_str());
+            if actual != Some(path.as_str()) {
+                return Err(format!(
+                    "expected diagnostic path {path:?}, got {}",
+                    match actual {
+                        Some(actual) => format!("{actual:?}"),
+                        None => "no diagnostic".to_string(),
+                    }
+                ));
+            }
+            Ok(())
+        }
+        Yaml::Sequence(paths) => {
+            if paths.len() != diagnostics.len() {
+                return Err(format!(
+                    "expected {} diagnostic paths, got {} diagnostics",
+                    paths.len(),
+                    diagnostics.len()
+                ));
+            }
+            for (index, (diagnostic, expected_path)) in diagnostics.iter().zip(paths).enumerate() {
+                let expected_path = expected_path.as_str().ok_or_else(|| {
+                    format!(
+                        "expect.path[{index}]: expected a string, got {}",
+                        describe_yaml(expected_path)
+                    )
+                })?;
+                if diagnostic.path != expected_path {
+                    return Err(format!(
+                        "diagnostics[{index}].path: expected {expected_path:?}, got {:?}",
+                        diagnostic.path
+                    ));
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "expect.path: expected a string or a sequence of strings, got {}",
+            describe_yaml(other)
+        )),
+    }
+}
+
 fn check_evaluate(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
     if let Some(expression) = &case.expr {
         check_expect_keys(expect, &["value"], "evaluate")?;
         let document = parse_document(case, directory)?;
         let value =
-            crate::eval::evaluate_expression(&document, expression).map_err(|diagnostics| {
-                format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
-            })?;
+            crate::eval::evaluate_expression_with_inputs(&document, expression, &case.inputs)
+                .map_err(|diagnostics| {
+                    format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
+                })?;
         let expected = expect.get("value").ok_or_else(|| {
             "expect.value is required for an evaluate case with `expr`".to_string()
         })?;
@@ -778,16 +966,18 @@ fn check_evaluate(case: &Case, directory: &Path) -> Result<(), String> {
     } else if let Some(expected_values) = expect.get("values") {
         check_expect_keys(expect, &["values"], "evaluate")?;
         let document = parse_document(case, directory)?;
-        let values = crate::eval::interpolation_values(&document).map_err(|diagnostics| {
-            format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
-        })?;
+        let values = crate::eval::interpolation_values_with_inputs(&document, &case.inputs)
+            .map_err(|diagnostics| {
+                format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
+            })?;
         compare_interpolation_values(&values, expected_values)
     } else {
         check_expect_keys(expect, READ_EXPECT_KEYS, "evaluate")?;
         let document = parse_document(case, directory)?;
-        let evaluated = crate::eval::evaluate(&document).map_err(|diagnostics| {
-            format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
-        })?;
+        let evaluated =
+            crate::eval::evaluate_with_inputs(&document, &case.inputs).map_err(|diagnostics| {
+                format!("evaluation failed: {}", diagnostics_summary(&diagnostics))
+            })?;
         check_read_expectation(&evaluated, expect, "evaluate")
     }
 }
@@ -826,17 +1016,48 @@ fn compare_interpolation_values(actual: &[Value], expected: &Yaml) -> Result<(),
 fn check_project(case: &Case, directory: &Path) -> Result<(), String> {
     let expect = expect_mapping(case)?;
     check_expect_keys(expect, &["text", "value"], "project")?;
+    if !expect.contains_key("text") && !expect.contains_key("value") {
+        return Err(
+            "a project case expects the projected output: `text` or `value` is required"
+                .to_string(),
+        );
+    }
     let target = case
         .target
         .as_deref()
         .ok_or_else(|| "a project case needs a `target`".to_string())?;
     let document = parse_document(case, directory)?;
-    let bytes = crate::projections::project(&document, target).map_err(|diagnostics| {
-        format!(
-            "projection to {target:?} failed: {}",
-            diagnostics_summary(&diagnostics)
-        )
-    })?;
+    let bytes = if target == "diff" {
+        let base = case
+            .base
+            .as_deref()
+            .ok_or_else(|| "a project case with target `diff` needs a `base`".to_string())?;
+        let options = parse_options(case, directory);
+        let base_document =
+            crate::parser::parse_with_options(base, &options).map_err(|diagnostics| {
+                format!(
+                    "the base document does not parse: {}",
+                    diagnostics_summary(&diagnostics)
+                )
+            })?;
+        crate::change::canonical_diff_between(&base_document, &document)
+            .map_err(|diagnostics| {
+                format!("the diff failed: {}", diagnostics_summary(&diagnostics))
+            })?
+            .into_bytes()
+    } else {
+        if case.base.is_some() {
+            return Err(format!(
+                "a project case's `base` is supported for target `diff`, not `{target}`"
+            ));
+        }
+        crate::projections::project(&document, target).map_err(|diagnostics| {
+            format!(
+                "projection to {target:?} failed: {}",
+                diagnostics_summary(&diagnostics)
+            )
+        })?
+    };
     for key in ["text", "value"] {
         if let Some(expected) = expect.get(key) {
             let expected_text = expected.as_str().ok_or_else(|| {
@@ -1255,7 +1476,7 @@ mod tests {
             } else if path.extension().is_some_and(|extension| {
                 matches!(
                     extension.to_str(),
-                    Some("yaml" | "yml" | "json" | "xsd" | "lml" | "selm")
+                    Some("yaml" | "yml" | "json" | "xsd" | "lml" | "selm" | "adoc" | "sel")
                 )
             }) {
                 let relative = path
@@ -1281,10 +1502,199 @@ mod tests {
             input: String::new(),
             modules: Vec::new(),
             schemas: Vec::new(),
+            inputs: BTreeMap::new(),
+            base: None,
             expr: None,
             target: None,
             expect: Yaml::Null,
         }
+    }
+
+    #[test]
+    fn a_project_case_without_expected_output_fails() {
+        let suite = TempSuite::new(
+            "project-empty",
+            r#"cases:
+  - id: ext-projections/project/001
+    clause: ext-projections#wire-formats
+    kind: project
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+
+      The scope.
+    target: json
+    expect: {}
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.passed, 0);
+        assert_eq!(report.failed, 1);
+        assert!(
+            report.failures[0].message.contains("text"),
+            "{}",
+            report.failures[0].message
+        );
+        assert!(
+            report.failures[0].message.contains("value"),
+            "{}",
+            report.failures[0].message
+        );
+    }
+
+    #[test]
+    fn a_diagnose_case_compares_the_expected_path() {
+        let cases = |path: &str| {
+            format!(
+                r#"cases:
+  - id: ext-rules/validation/001
+    clause: ext-rules#the-constraints-checked
+    kind: diagnose
+    modules: [rice]
+    input: |
+      {{
+      type: rice.sample
+      id: sample-1
+      }}
+    expect:
+      codes: [SG-Type-002]
+      path: "{path}"
+"#
+            )
+        };
+        let matching = TempSuite::new("diagnose-path-ok", &cases("document.#sample-1"));
+        let report = run_suite(&matching.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 1);
+
+        let differing = TempSuite::new("diagnose-path-bad", &cases("document.other"));
+        let report = run_suite(&differing.path).expect("the suite runs");
+        assert_eq!(report.passed, 0);
+        assert_eq!(report.failed, 1);
+        assert!(
+            report.failures[0].message.contains("diagnostic path"),
+            "{}",
+            report.failures[0].message
+        );
+    }
+
+    #[test]
+    fn a_diagnose_case_reports_evaluation_and_validation_diagnostics() {
+        let suite = TempSuite::new(
+            "diagnose-pipeline",
+            r#"cases:
+  - id: ext-rules/assertions/001
+    clause: ext-rules#assertions
+    kind: diagnose
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+
+      assert count(sections) == 99
+    expect:
+      codes: [SG-Eval-002]
+  - id: ext-security/classification/001
+    clause: ext-security#levels-and-scoping
+    kind: diagnose
+    input: |
+      {
+      type: clause
+      id: clause-1
+      classification: top-secret
+      }
+    expect:
+      codes: [SG-Type-004]
+      path: "document.#clause-1"
+  - id: core-2/validation/001
+    clause: core-2#validation-constraints
+    kind: diagnose
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+    expect:
+      codes: []
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 3);
+    }
+
+    #[test]
+    fn evaluate_cases_bind_inputs() {
+        let suite = TempSuite::new(
+            "inputs",
+            r#"cases:
+  - id: core-2/bindings-let-and-fn/001
+    clause: core-2#bindings-let-and-fn
+    kind: evaluate
+    input: |
+      let a = 2
+    inputs:
+      b: 3
+    expr: a + b
+    expect:
+      value: 5
+  - id: core-2/bindings-let-and-fn/002
+    clause: core-2#bindings-let-and-fn
+    kind: evaluate
+    input: |
+      { type: note | { base } }
+    inputs:
+      base: "hello"
+    expect:
+      values: ["hello"]
+  - id: core-2/bindings-let-and-fn/003
+    clause: core-2#bindings-let-and-fn
+    kind: evaluate
+    input: |
+      {
+      type: note
+      value: = base * 2
+      }
+    inputs:
+      base: 21
+    expect:
+      node: note
+      slots:
+        value: 42
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 3);
+    }
+
+    #[test]
+    fn a_project_case_with_base_projects_the_canonical_diff() {
+        let suite = TempSuite::new(
+            "diff-base",
+            r#"cases:
+  - id: ext-change/diff/001
+    clause: ext-change#the-canonical-diff
+    kind: project
+    base: |
+      ~~ Scope
+      type: iso-standard.section.scope
+      id: scope-1
+      label: one
+
+      Body.
+    input: |
+      ~~ Scope
+      type: iso-standard.section.scope
+      id: scope-1
+      label: two
+
+      Body.
+    target: diff
+    expect:
+      text: '{"diff":[{"kind":"slot-changed","target":"document.#scope-1","slot":"label","from":"one","to":"two"}]}'
+"#,
+        );
+        let report = run_suite(&suite.path).expect("the suite runs");
+        assert_eq!(report.failed, 0, "{:?}", report.failures);
+        assert_eq!(report.passed, 1);
     }
 
     #[test]
@@ -1420,7 +1830,7 @@ mod tests {
     #[test]
     fn the_conformance_classes_are_cumulative() {
         let cases = load_suite(&suite_root()).expect("the bundled suite loads");
-        assert_eq!(cases.len(), 61);
+        assert_eq!(cases.len(), 175);
         for case in &cases {
             let narrowest = class_of(case);
             for class in ConformanceClass::ALL {
@@ -1459,7 +1869,7 @@ mod tests {
             .iter()
             .filter(|case| case_in_class(case, ConformanceClass::Reader))
             .collect();
-        assert_eq!(reader.len(), 11);
+        assert_eq!(reader.len(), 12);
         for case in &reader {
             assert!(
                 matches!(case.kind.as_str(), "read" | "diagnose"),
@@ -1487,11 +1897,11 @@ mod tests {
         let root = suite_root();
         let cases = load_suite(&root).expect("the bundled suite loads");
         let expected = [
-            (ConformanceClass::Reader, 11),
-            (ConformanceClass::Evaluator, 16),
-            (ConformanceClass::Validator, 18),
-            (ConformanceClass::Projector, 19),
-            (ConformanceClass::Engine, 61),
+            (ConformanceClass::Reader, 12),
+            (ConformanceClass::Evaluator, 26),
+            (ConformanceClass::Validator, 44),
+            (ConformanceClass::Projector, 58),
+            (ConformanceClass::Engine, 175),
         ];
         let mut previous = 0;
         for (class, count) in expected {
@@ -1519,7 +1929,7 @@ mod tests {
             run_suite(&root).expect("the suite runs"),
             "the engine class is every case of the suite"
         );
-        assert_eq!(engine.passed, 61);
+        assert_eq!(engine.passed, 175);
         assert_eq!(engine.failed, 0);
     }
 
