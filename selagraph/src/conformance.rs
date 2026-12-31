@@ -261,6 +261,14 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
 /// failing case never stops the suite; failures are reported in test
 /// identifier order.
 pub fn run_suite_for_class(directory: &Path, class: ConformanceClass) -> Result<Report, String> {
+    // A suite run parses documents with bare `use` imports, which look up the
+    // registry named by the process-wide `SELAGRAPH_REGISTRY`; serialize with
+    // the registry tests that set that variable so a temporary registry is
+    // not observed here.
+    #[cfg(test)]
+    let _env = crate::registry::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     run_with_runner_stack(|| run_suite_for_class_inner(directory, class))
 }
 

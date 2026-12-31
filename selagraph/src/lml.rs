@@ -1847,9 +1847,11 @@ fn resolve_component_value(value: &mut Value, slot_name: &str, expected: &str) {
 /// a conforming processor SHALL report a media node without its required
 /// alternative text as a diagnostic), naming the slot `alt`.
 ///
-/// Only what the loaded LML declares is checked: a type value naming no
-/// loaded model, an unknown slot name, cardinality and patterns are left to
-/// the full validator.
+/// Only what the loaded LML declares is checked here: a type value naming no
+/// loaded model and an unknown slot name are left to the full validator. The
+/// document-level constraints — identifiers, attachment resources, references,
+/// CURIEs, language and script registers, cardinality, patterns and the
+/// lexical spans — are reported by [`crate::validate::validate`].
 pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     validate_node(
         &document.root,
@@ -1860,6 +1862,7 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     validate_inline_roles(document, diagnostics);
     validate_module_configs(document, diagnostics);
     validate_metadata(document, diagnostics);
+    crate::validate::validate(document, diagnostics);
 }
 
 /// Whether a node is a media node: a `figure`, `image` or `media` class,
@@ -2717,7 +2720,7 @@ fn validate_metadata(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
 /// module of the node's class, where it names a loaded class. A primitive,
 /// an enum or a type of an unloaded model names no class and is not checked
 /// here.
-fn slot_class_type(
+pub(crate) fn slot_class_type(
     vocabulary: &Vocabulary,
     class_type_value: &str,
     type_name: Option<&str>,
