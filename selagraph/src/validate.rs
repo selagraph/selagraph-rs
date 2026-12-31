@@ -217,7 +217,10 @@ impl Validator<'_> {
             slot,
             "locale" | "language" | "script" | "scheme" | "format" | "path" | "id"
         ) || slot.ends_with("-hash")
-            || matches!(slot, "hash" | "checksum" | "digest")
+            || matches!(
+                slot,
+                "hash" | "checksum" | "digest" | "signature" | "algorithm"
+            )
         {
             return;
         }
@@ -701,7 +704,7 @@ fn curie_prefix(text: &str) -> Option<&str> {
     }
     let mut local_chars = local.chars();
     match local_chars.next() {
-        Some(character) if character.is_ascii_alphanumeric() || character == '_' => {}
+        Some(character) if character.is_ascii_alphabetic() || character == '_' => {}
         _ => return None,
     }
     if !local_chars
@@ -1069,6 +1072,12 @@ mod tests {
     #[test]
     fn a_curie_with_a_bound_prefix_is_clean() {
         let source = "prefixes {\n  skos: \"http://www.w3.org/2004/02/skos/core#\"\n}\n\n{\ntype: rice.note\nalignment: skos:prefLabel\n}\n";
+        assert!(codes(source).is_empty());
+    }
+
+    #[test]
+    fn a_signature_with_an_algorithm_prefix_is_not_a_curie() {
+        let source = "security.chain-anchor {\n  id: anchor-1\n  payload-hash: \"sha3-256:b94d27b9934d3e08\"\n  signature: \"ml-dsa:00\"\n}\n";
         assert!(codes(source).is_empty());
     }
 
