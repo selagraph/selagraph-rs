@@ -15,6 +15,15 @@ fn testsuite_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../testsuite")
 }
 
+/// Read a fixture as canonical LF text: a Windows checkout may materialize the
+/// shared fixtures with CRLF line endings while the embedded models and
+/// manifests, and the canonical LML form, use LF.
+fn read_normalized(path: &std::path::Path) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .replace("\r\n", "\n")
+}
+
 fn class_slots(vocabulary: &Vocabulary, type_value: &str) -> BTreeSet<String> {
     let class = vocabulary
         .class(type_value)
@@ -612,18 +621,16 @@ fn the_shared_interchange_fixtures_load_against_the_embedded_models() {
         "primmel-profile",
         "mixed-profile",
     ] {
-        let input = fs::read_to_string(
-            interchange
+        let input = read_normalized(
+            &interchange
                 .join("canonical")
                 .join(format!("{name}.input.lml")),
-        )
-        .expect("the shared fixture input reads");
-        let canonical = fs::read_to_string(
-            interchange
+        );
+        let canonical = read_normalized(
+            &interchange
                 .join("canonical")
                 .join(format!("{name}.canonical.lml")),
-        )
-        .expect("the shared fixture canonical form reads");
+        );
         let document = profile::parse_document(&input)
             .unwrap_or_else(|diagnostics| panic!("{name}: {diagnostics:?}"));
         assert!(
@@ -686,7 +693,7 @@ fn the_shared_profile_manifests_load_against_the_embedded_manifests() {
             .join(name)
             .join("1.0")
             .join("manifest.lml");
-        let text = fs::read_to_string(&path).expect("the shared manifest reads");
+        let text = read_normalized(&path);
         let read = ProfileManifest::from_lml(&text).expect("the shared manifest validates");
         assert_eq!(
             read, manifest,
@@ -716,14 +723,13 @@ fn the_embedded_profile_models_match_the_testsuite_model_bytes() {
     }
     for name in ["selm", "primmel"] {
         let path = models.join(name).join("1.0").join("model.selm");
-        let text = fs::read_to_string(&path).expect("the mirrored model reads");
+        let text = read_normalized(&path);
         assert_eq!(
             profile::model_for(name).as_deref(),
             Some(text.as_str()),
             "{name}: the embedded model is the published model bytes"
         );
-        let manifest = fs::read_to_string(models.join(name).join("1.0").join("manifest.lml"))
-            .expect("the mirrored manifest reads");
+        let manifest = read_normalized(&models.join(name).join("1.0").join("manifest.lml"));
         let builtin = match name {
             "selm" => ProfileManifest::selm(),
             _ => ProfileManifest::primmel(),
