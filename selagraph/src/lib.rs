@@ -18,6 +18,10 @@
 //! - [`cache`] — the vocabulary cache: imported model schemas loaded once and
 //!   reused while the document's imports and model files are unchanged.
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
+//! - [`validate`] — document-level validation: identifiers, resources,
+//!   references, units, schemes, CURIEs, language and script registers and
+//!   lexical spans (Extension 5, *The constraints checked*; R3).
+//! - [`registers`] — the ISO 639 language and ISO 15924 script registers.
 //! - [`model`] — the Selagraph model file: the LML subset through lutaml-rs
 //!   plus the Selagraph model extension AST, diagnostics and spans.
 //! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
@@ -84,9 +88,11 @@ pub mod model;
 pub mod modules;
 pub mod parser;
 pub mod projections;
+pub mod registers;
 pub mod registry;
 pub mod schema;
 pub mod security;
+pub mod validate;
 pub mod vfs;
 
 pub use canonical::canonical;

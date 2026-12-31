@@ -1595,7 +1595,18 @@ impl Expr {
     fn evaluate_inner(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
         match self {
             Expr::Number(number) => Ok(Value::Number(*number)),
-            Expr::Quantity(quantity) => Ok(Value::Quantity(quantity.clone())),
+            Expr::Quantity(quantity) => {
+                if !unit_resolves(&quantity.unit) {
+                    return Err(diagnostic(
+                        "SG-Unresolved-004",
+                        format!(
+                            "the unit `{}` resolves to no unit of the units model",
+                            quantity.unit
+                        ),
+                    ));
+                }
+                Ok(Value::Quantity(quantity.clone()))
+            }
             Expr::Text(text) => Ok(Value::Text(text.clone())),
             Expr::Boolean(boolean) => Ok(Value::Boolean(*boolean)),
             Expr::Nil => Ok(Value::Nil),
@@ -3300,9 +3311,10 @@ pub(crate) fn value_matches_type_name(
 
 /// Convert a quantity to the unit `target` (Extension 6, *Quantities and
 /// units*): an explicit conversion names its target unit; a conversion
-/// between dimensions is `SG-Eval-005`. The base factors cover the common SI
-/// units, the mass and length prefixes and the time and volume units the
-/// domain models use.
+/// between dimensions is `SG-Eval-005` and a unit the units model does not
+/// know is `SG-Unresolved-004`. The base factors cover the common SI units,
+/// the mass and length prefixes and the time and volume units the domain
+/// models use.
 fn convert_quantity(quantity: &Quantity, target: &str) -> Result<Quantity, Diagnostic> {
     let target = target.trim();
     if quantity.unit.trim() == target {
@@ -3310,14 +3322,17 @@ fn convert_quantity(quantity: &Quantity, target: &str) -> Result<Quantity, Diagn
     }
     let Some((source_base, source_factor)) = unit_base_factor(&quantity.unit) else {
         return Err(diagnostic(
-            "SG-Eval-005",
-            format!("cannot convert from the unit `{}`", quantity.unit),
+            "SG-Unresolved-004",
+            format!(
+                "the unit `{}` resolves to no unit of the units model",
+                quantity.unit
+            ),
         ));
     };
     let Some((target_base, target_factor)) = unit_base_factor(target) else {
         return Err(diagnostic(
-            "SG-Eval-005",
-            format!("cannot convert to the unit `{target}`"),
+            "SG-Unresolved-004",
+            format!("the unit `{target}` resolves to no unit of the units model"),
         ));
     };
     if source_base != target_base {
@@ -3363,6 +3378,38 @@ fn unit_base_factor(unit: &str) -> Option<(&'static str, f64)> {
         "%" => ("%", 1.0),
         "1" | "" => ("1", 1.0),
         _ => return None,
+    })
+}
+
+/// Whether `unit` resolves to a unit of the units model: a unit of the
+/// engine's table, or a unit expression of such units joined by `/`, `·` or
+/// `*` with an exponent (`m/s²`, `kg·m^-3`).
+pub(crate) fn unit_resolves(unit: &str) -> bool {
+    let unit = unit.trim();
+    if unit.is_empty() {
+        return true;
+    }
+    if unit_base_factor(unit).is_some() {
+        return true;
+    }
+    unit.split(['/', '·', '*']).all(|part| {
+        let part = part.trim();
+        if part.is_empty() {
+            return false;
+        }
+        let base: String = part
+            .chars()
+            .take_while(|character| {
+                character.is_alphabetic() || matches!(character, 'µ' | 'μ' | '%' | '°' | 'Ω' | 'Å')
+            })
+            .collect();
+        let rest = &part[base.len()..];
+        !base.is_empty()
+            && unit_base_factor(&base).is_some()
+            && (rest.is_empty()
+                || rest.chars().all(|character| {
+                    character.is_ascii_digit() || matches!(character, '^' | '²' | '³' | '-' | '.')
+                }))
     })
 }
 

@@ -275,7 +275,7 @@ pub fn import_to_sel(source: &str, surface: Surface) -> Result<ConvertOutput, Ve
         Surface::PandocJson => match pandoc::parse(source) {
             Ok(doc) => Ok(render_import(&doc)),
             Err(message) => Err(vec![Diagnostic {
-                code: "SG-Lex-001".to_string(),
+                code: "SG-Surface-001".to_string(),
                 path: "document".to_string(),
                 slot: None,
                 value: None,

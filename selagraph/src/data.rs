@@ -5,8 +5,9 @@
 //! slots: JSON, YAML, XML and table data blocks are read here. A table block's
 //! header row names the slots (or the wire names) of its type and each row
 //! after it becomes an instance of the type: a header cell naming no slot is
-//! SG-Surface-003, a row lacking a field of its type is SG-Eval-006 and a
-//! format the engine does not support is SG-Surface-002 (R3).
+//! SG-Surface-003, a row lacking a field of its type is SG-Eval-006, a
+//! format the engine does not support is SG-Surface-002 and text its format
+//! cannot parse is SG-Surface-001 (R3).
 //! A block naming `schema` is validated against the JSON Schema or the XML
 //! Schema its schema path resolves to (SG-Schema-001); a schema the document
 //! does not declare is SG-Schema-003 and one that cannot be imported is
@@ -353,9 +354,11 @@ fn data_content_span(node: &Node) -> Option<Span> {
     }
 }
 
+/// The diagnostic of a data block whose text its surface cannot parse
+/// (`SG-Surface-001`, R3).
 fn data_diagnostic(message: String, span: Option<Span>) -> Diagnostic {
     Diagnostic {
-        code: "SG-Lex-001".to_string(),
+        code: "SG-Surface-001".to_string(),
         path: String::new(),
         slot: None,
         value: None,

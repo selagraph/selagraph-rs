@@ -114,43 +114,8 @@ pub fn parse_recovering(
     let shape = match artifact.parse_shape("document", source) {
         Ok(shape) => shape,
         Err(error) => {
-            let Some(unclosed) = unclosed_braces(source) else {
-                return Err(vec![syntax_diagnostic(&error, source)]);
-            };
-            diagnostics.push(Diagnostic {
-                code: "SG-Lex-002".to_string(),
-                path: String::new(),
-                slot: None,
-                value: None,
-                message: format!(
-                    "line {}: a brace block is opened and not closed",
-                    unclosed.line
-                ),
-                span: Some(Span::new(
-                    unclosed.offset,
-                    unclosed.offset + 1,
-                    unclosed.line,
-                    unclosed.column,
-                )),
-            });
-            let mut recovered = source.to_string();
-            if !recovered.ends_with('\n') {
-                recovered.push('\n');
-            }
-            for _ in 0..unclosed.depth {
-                recovered.push_str("}\n");
-            }
-            let shape = match artifact.parse_shape("document", &recovered) {
-                Ok(shape) => shape,
-                Err(recovered_error) => {
-                    if let Ok(shape) = artifact.parse_shape_recovering("document", &recovered) {
-                        shape
-                    } else {
-                        return Err(vec![syntax_diagnostic(&recovered_error, &recovered)]);
-                    }
-                }
-            };
-            recovered_source = Some(recovered);
+            let (shape, recovered) = recover_unclosed(artifact, source, &error, &mut diagnostics)?;
+            recovered_source = recovered;
             shape
         }
     };
@@ -362,6 +327,173 @@ fn unclosed_braces(source: &str) -> Option<UnclosedBrace> {
     })
 }
 
+/// Recover a source whose grammar parse failed at a construct the reader
+/// closes and re-reads: an unclosed triple-braced span (`SG-Lex-007`) or an
+/// unclosed brace block (`SG-Lex-002`). Returns the recovered shape and the
+/// recovered source the spans map to.
+fn recover_unclosed(
+    artifact: &parsanol::parg::PargArtifact,
+    source: &str,
+    error: &parsanol::parg::PargError,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Json, Option<String>), Vec<Diagnostic>> {
+    let triples = unclosed_triple_braces(source);
+    if !triples.is_empty() {
+        for triple in &triples {
+            diagnostics.push(Diagnostic {
+                code: "SG-Lex-007".to_string(),
+                path: String::new(),
+                slot: None,
+                value: None,
+                message: format!(
+                    "line {}: a triple-braced span is opened and not closed",
+                    triple.line
+                ),
+                span: Some(Span::new(
+                    triple.offset,
+                    triple.offset + 3,
+                    triple.line,
+                    triple.column,
+                )),
+            });
+        }
+        let recovered = close_triple_braces(source, &triples);
+        let reparsed = artifact
+            .parse_shape("document", &recovered)
+            .or_else(|_| artifact.parse_shape_recovering("document", &recovered));
+        if let Ok(shape) = reparsed {
+            return Ok((shape, Some(recovered)));
+        }
+        return recover_unclosed_braces(artifact, &recovered, error, diagnostics);
+    }
+    recover_unclosed_braces(artifact, source, error, diagnostics)
+}
+
+/// Close the open brace blocks of a source that failed its grammar parse
+/// (`SG-Lex-002`) and re-read it.
+fn recover_unclosed_braces(
+    artifact: &parsanol::parg::PargArtifact,
+    source: &str,
+    error: &parsanol::parg::PargError,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Result<(Json, Option<String>), Vec<Diagnostic>> {
+    let Some(unclosed) = unclosed_braces(source) else {
+        return Err(vec![syntax_diagnostic(error, source)]);
+    };
+    diagnostics.push(Diagnostic {
+        code: "SG-Lex-002".to_string(),
+        path: String::new(),
+        slot: None,
+        value: None,
+        message: format!(
+            "line {}: a brace block is opened and not closed",
+            unclosed.line
+        ),
+        span: Some(Span::new(
+            unclosed.offset,
+            unclosed.offset + 1,
+            unclosed.line,
+            unclosed.column,
+        )),
+    });
+    let mut recovered = source.to_string();
+    if !recovered.ends_with('\n') {
+        recovered.push('\n');
+    }
+    for _ in 0..unclosed.depth {
+        recovered.push_str("}\n");
+    }
+    let shape = match artifact.parse_shape("document", &recovered) {
+        Ok(shape) => shape,
+        Err(recovered_error) => {
+            if let Ok(shape) = artifact.parse_shape_recovering("document", &recovered) {
+                shape
+            } else {
+                return Err(vec![syntax_diagnostic(&recovered_error, &recovered)]);
+            }
+        }
+    };
+    Ok((shape, Some(recovered)))
+}
+
+/// A triple-braced span `{{{` opened on a line outside code fences and not
+/// closed by `}}}` later on the same line: its one-based line and character
+/// column, the byte offset of the opening and the byte offset of the line's
+/// end.
+struct UnclosedTripleBrace {
+    line: usize,
+    column: usize,
+    offset: usize,
+    line_end: usize,
+}
+
+/// Every `{{{` opened on a line outside code fences and not closed by `}}}`
+/// before the end of the line (R3, SG-Lex-007).
+fn unclosed_triple_braces(source: &str) -> Vec<UnclosedTripleBrace> {
+    let mut found = Vec::new();
+    let mut line_offset = 0usize;
+    let mut in_fence = false;
+    for (index, chunk) in source.split_inclusive('\n').enumerate() {
+        let line = chunk.trim_end_matches(['\n', '\r']);
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            line_offset += chunk.len();
+            continue;
+        }
+        if in_fence {
+            line_offset += chunk.len();
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut at = 0usize;
+        let mut in_quotes = false;
+        while at + 2 < bytes.len() {
+            match bytes[at] {
+                b'\\' => {
+                    at += 2;
+                    continue;
+                }
+                b'"' => in_quotes = !in_quotes,
+                b'{' if !in_quotes && bytes[at + 1] == b'{' && bytes[at + 2] == b'{' => {
+                    if !line[at + 3..].contains("}}}") {
+                        found.push(UnclosedTripleBrace {
+                            line: index + 1,
+                            column: line[..at].chars().count() + 1,
+                            offset: line_offset + at,
+                            line_end: line_offset + line.len(),
+                        });
+                        break;
+                    }
+                    at += 3;
+                    continue;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        line_offset += chunk.len();
+    }
+    found
+}
+
+/// Close each unclosed triple-braced span at the end of its line.
+fn close_triple_braces(source: &str, triples: &[UnclosedTripleBrace]) -> String {
+    let mut positions: Vec<usize> = triples.iter().map(|triple| triple.line_end).collect();
+    positions.sort_unstable();
+    positions.dedup();
+    let mut recovered = String::with_capacity(source.len() + positions.len() * 3);
+    let mut cursor = 0usize;
+    for position in positions {
+        let position = position.min(source.len());
+        recovered.push_str(&source[cursor..position]);
+        recovered.push_str("}}}");
+        cursor = position;
+    }
+    recovered.push_str(&source[cursor..]);
+    recovered
+}
+
 fn syntax_diagnostic(error: &parsanol::parg::PargError, source: &str) -> Diagnostic {
     match error {
         parsanol::parg::PargError::ParseWire {
@@ -431,7 +563,7 @@ fn edition_four_forms(source: &str) -> Vec<Diagnostic> {
     }
     for braced in braced_spans(source) {
         let body = braced.inner.trim();
-        if body.starts_with("type:") || is_annotation_entry(body) {
+        if body.starts_with("type:") || body.starts_with('{') || is_annotation_entry(body) {
             continue;
         }
         let span = Span::new(braced.start, braced.end, braced.line, braced.column);
@@ -1382,6 +1514,7 @@ fn fill(
                 key_span,
                 value_span,
             } => {
+                check_declaration_key(key, *key_span, diagnostics);
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     if let Some((run, next)) = indented_run(items, index, *indent) {
@@ -1441,6 +1574,9 @@ fn fill(
                 body_span,
                 ..
             } => {
+                if split_top_level(body).iter().any(|part| part.contains(':')) {
+                    check_declaration_list(body, *body_span, diagnostics);
+                }
                 let value = brace_value(body);
                 node.slots.insert(key.clone(), value);
                 node.slot_spans.entry(key.clone()).or_insert(*body_span);
@@ -1454,6 +1590,7 @@ fn fill(
                 body,
                 ..
             } => {
+                check_map_body(body, diagnostics);
                 let value = map_from_items(body);
                 node.slots.insert(key.clone(), value);
                 let slot_span = (*key_span).unwrap_or(*span);
@@ -1494,6 +1631,10 @@ fn fill(
                                 .push(Some(interpolation_content_span(*span, *body_span)));
                         }
                         None => {
+                            if !is_annotation_entry(body.trim()) {
+                                let (head, _) = split_inline_bar(body);
+                                check_declaration_list(head, *body_span, diagnostics);
+                            }
                             let mut child = build_one_line_block(body, *span, *body_span);
                             child.span = Some(*span);
                             node.content.push(Value::Node(Box::new(child)));
@@ -1534,6 +1675,7 @@ fn fill(
                 body_span,
                 ..
             } => {
+                check_declaration_list(body, *body_span, diagnostics);
                 let child = build_one_line_group(
                     head,
                     body,
@@ -1546,6 +1688,22 @@ fn fill(
                 index += 1;
             }
             Item::Paragraph { text, span, .. } => {
+                if !paragraph_open
+                    && matches!(
+                        node.type_value.as_str(),
+                        "document" | "section" | "block" | "group"
+                    )
+                    && text.trim_start().starts_with(':')
+                {
+                    diagnostics.push(Diagnostic {
+                        code: "SG-Lex-005".to_string(),
+                        path: String::new(),
+                        slot: None,
+                        value: Some(text.trim().to_string()),
+                        message: format!("line {}: a declaration line has no key", span.line),
+                        span: Some(*span),
+                    });
+                }
                 if !paragraph_open {
                     if let Some(name) = rule_name(text.trim()) {
                         let invocation = rule_invocation(&name, *span);
@@ -1746,6 +1904,7 @@ fn build_section(
             ..
         } = &slice[index]
         {
+            check_declaration_key(key, *key_span, diagnostics);
             attach_declaration(&mut node, key, value.trim(), *span, *key_span, *value_span);
             index += 1;
         } else {
@@ -1870,6 +2029,160 @@ fn is_dotted_name(text: &str) -> bool {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         })
+}
+
+/// Whether `text` is a declaration key: a dotted name of Core I, *Declarations*
+/// and R7, *Names and identifiers* (a segment starts with a letter or `_`,
+/// followed by letters, digits, `_` or `-`; segments are joined by dots).
+pub(crate) fn is_valid_key(text: &str) -> bool {
+    !text.is_empty()
+        && text.split('.').all(|segment| {
+            let mut characters = segment.chars();
+            match characters.next() {
+                Some(first) if first.is_alphabetic() || first == '_' => {}
+                _ => return false,
+            }
+            characters
+                .all(|character| character.is_alphanumeric() || matches!(character, '_' | '-'))
+        })
+}
+
+/// Report a declaration key that is not a dotted name (`SG-Lex-005`, R3).
+fn check_declaration_key(key: &str, key_span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    let key = key.trim();
+    if is_valid_key(key) {
+        return;
+    }
+    let message = if key.is_empty() {
+        format!("line {}: a declaration line has no key", key_span.line)
+    } else {
+        format!(
+            "line {}: the declaration key `{key}` is invalid; a key is a dotted name",
+            key_span.line
+        )
+    };
+    diagnostics.push(Diagnostic {
+        code: "SG-Lex-005".to_string(),
+        path: String::new(),
+        slot: None,
+        value: (!key.is_empty()).then(|| key.to_string()),
+        message,
+        span: Some(key_span),
+    });
+}
+
+/// Report the declaration list `head` (the comma-separated head of a one-line
+/// block, group or map) for a part with no key, no colon or an invalid key
+/// (`SG-Lex-005`, R3).
+fn check_declaration_list(head: &str, head_span: Span, diagnostics: &mut Vec<Diagnostic>) {
+    let mut search_from = 0usize;
+    for part in split_top_level(head) {
+        let Some(relative) = head.get(search_from..).and_then(|rest| rest.find(&part)) else {
+            continue;
+        };
+        let byte_start = search_from + relative;
+        search_from = byte_start + part.len();
+        if has_top_level_brace(&part) {
+            // A group `key { … }` has no colon before its brace (Core I,
+            // *Groups*): it is a group, not a declaration line.
+            continue;
+        }
+        let message = match part.split_once(':') {
+            None => "a declaration line has no colon".to_string(),
+            Some((key, _)) => {
+                let key = key.trim();
+                if key.is_empty() {
+                    "a declaration line has no key".to_string()
+                } else if !is_valid_key(key) {
+                    format!("the declaration key `{key}` is invalid; a key is a dotted name")
+                } else {
+                    continue;
+                }
+            }
+        };
+        let span = head_span
+            .subspan(
+                head,
+                head[..byte_start].chars().count(),
+                part.chars().count(),
+            )
+            .unwrap_or(head_span);
+        let message = format!("line {}: {message}", span.line);
+        diagnostics.push(Diagnostic {
+            code: "SG-Lex-005".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(part.clone()),
+            message,
+            span: Some(span),
+        });
+    }
+}
+
+/// Whether `text` opens a brace at its top level: a group (`key { … }`) or a
+/// component rather than a `key: value` declaration.
+fn has_top_level_brace(text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    for character in text.chars() {
+        match character {
+            '"' => in_quotes = !in_quotes,
+            '{' if !in_quotes => {
+                if depth == 0 {
+                    return true;
+                }
+                depth += 1;
+            }
+            '}' if !in_quotes => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Report a non-empty paragraph line inside a map block: a map block holds
+/// declarations, so a line with no colon is `SG-Lex-005` (R3).
+fn check_map_body(items: &[Item], diagnostics: &mut Vec<Diagnostic>) {
+    for item in items {
+        match item {
+            Item::Declaration { key, key_span, .. } => {
+                check_declaration_key(key, *key_span, diagnostics)
+            }
+            Item::OneLineMap {
+                key,
+                body,
+                body_span,
+                span,
+                ..
+            } => {
+                check_declaration_key(key, *span, diagnostics);
+                if split_top_level(body).iter().any(|part| part.contains(':')) {
+                    check_declaration_list(body, *body_span, diagnostics);
+                }
+            }
+            Item::MapBlock {
+                key,
+                span,
+                key_span,
+                body,
+                ..
+            } => {
+                check_declaration_key(key, (*key_span).unwrap_or(*span), diagnostics);
+                check_map_body(body, diagnostics);
+            }
+            Item::Paragraph { text, span, .. } if !text.trim().is_empty() => {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Lex-005".to_string(),
+                    path: String::new(),
+                    slot: None,
+                    value: Some(text.trim().to_string()),
+                    message: format!("line {}: a declaration line has no colon", span.line),
+                    span: Some(*span),
+                });
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A `key:` optionally followed by an indented run: collect the run and the
