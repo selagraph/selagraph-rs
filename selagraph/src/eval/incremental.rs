@@ -328,7 +328,7 @@ pub(crate) enum NodeLookup {
 pub(crate) enum LetLookup {
     /// The binding was unchanged: its cached value is reused.
     Reuse {
-        value: Result<Value, Diagnostic>,
+        value: Box<Result<Value, Diagnostic>>,
         usage: Usage,
     },
     /// The binding must be evaluated.
@@ -610,7 +610,10 @@ impl Run {
             None => unreachable!("the entry was present"),
         };
         self.stats.hits += 1;
-        LetLookup::Reuse { value, usage }
+        LetLookup::Reuse {
+            value: Box::new(value),
+            usage,
+        }
     }
 
     /// Store the evaluation of a `let` binding.

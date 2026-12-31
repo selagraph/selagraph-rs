@@ -30,6 +30,8 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
         if let Some(id) = &member.id {
             if !member_ids.insert(id.clone()) {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Collection-002".to_string(),
                     path: String::new(),
                     slot: Some("id".to_string()),
@@ -48,7 +50,7 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                 let path = resolve_member_path(file, base);
                 match member_file_is_file(&path) {
                     Ok(true) => {}
-                    Ok(false) => diagnostics.push(Diagnostic {
+                    Ok(false) => diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                         code: "SG-Collection-001".to_string(),
                         path: String::new(),
                         slot: Some("file".to_string()),
@@ -59,7 +61,7 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
                         ),
                         span: member.slot_span("file"),
                     }),
-                    Err(error) => diagnostics.push(Diagnostic {
+                    Err(error) => diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                         code: "SG-Collection-001".to_string(),
                         path: String::new(),
                         slot: Some("file".to_string()),
@@ -86,6 +88,8 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
             });
             if !member_ids.contains(&member) {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Collection-003".to_string(),
                     path: String::new(),
                     slot: None,
@@ -104,6 +108,8 @@ pub fn validate(document: &Document, base: Option<&Path>, diagnostics: &mut Vec<
             };
             if !anchors.contains(&anchor) {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Collection-004".to_string(),
                     path: String::new(),
                     slot: None,

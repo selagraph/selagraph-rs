@@ -347,8 +347,6 @@ fn annotation_module() -> BuiltinModule {
         &[
             slot("target", "String", false),
             slot("text", "String", false),
-            slot("offset", "Number", false),
-            slot("length", "Number", false),
         ],
     );
     let entry = class(
@@ -535,8 +533,6 @@ fn cham_module() -> BuiltinModule {
         &[
             slot("text", "String", false),
             slot("target", "String", false),
-            slot("offset", "Number", false),
-            slot("length", "Number", false),
         ],
     );
     let subordinate = class(

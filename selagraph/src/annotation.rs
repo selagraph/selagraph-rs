@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Span, Value};
 use crate::lml::Vocabulary;
 
 /// The annotation kinds of the CHAM profile and the parameters each kind
@@ -513,7 +513,7 @@ pub fn registries(document: &Document) -> Vec<Registry> {
 }
 
 /// A marker node read from the graph: the marker id and the text it
-/// delimits, with its range in the plain text of the block.
+/// delimits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerNode {
     /// The marker identifier (`1`).
@@ -523,11 +523,6 @@ pub struct MarkerNode {
     pub text: String,
     /// The node's identifier in the graph (`m1`).
     pub node_id: Option<String>,
-    /// Zero-based character offset of the target in the plain text of the
-    /// block.
-    pub offset: usize,
-    /// Character length of the target in the plain text of the block.
-    pub length: usize,
 }
 
 /// Every marker node of the graph, in document order.
@@ -947,10 +942,6 @@ fn marker_node(
         .insert("target".to_string(), Value::Text(marker.id.clone()));
     node.slots
         .insert("text".to_string(), Value::Text(marker.text.clone()));
-    node.slots
-        .insert("offset".to_string(), Value::Number(marker.offset as f64));
-    node.slots
-        .insert("length".to_string(), Value::Number(marker.length as f64));
     node.span = span_range(
         base_span,
         text,
@@ -1414,16 +1405,6 @@ fn slot_strings(node: &Node, name: &str) -> Vec<String> {
     node.slots.get(name).map(value_texts).unwrap_or_default()
 }
 
-fn slot_usize(node: &Node, name: &str) -> Option<usize> {
-    match node.slots.get(name) {
-        Some(Value::Number(number)) if number.is_finite() && *number >= 0.0 => {
-            Some(*number as usize)
-        }
-        Some(Value::Text(text)) => text.trim().parse().ok(),
-        _ => None,
-    }
-}
-
 fn number_text(number: f64) -> String {
     if number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
         format!("{}", number as i64)
@@ -1521,8 +1502,6 @@ fn collect_markers(node: &Node, profile: &Profile, out: &mut Vec<MarkerNode>) {
             id,
             text,
             node_id: node.id.clone(),
-            offset: slot_usize(node, "offset").unwrap_or(0),
-            length: slot_usize(node, "length").unwrap_or(0),
         });
     }
     for value in &node.content {
@@ -1785,6 +1764,36 @@ fn collect_declared_hierarchy_in_value(value: &Value, profile: &Profile, out: &m
     }
 }
 
+/// A suggestion naming the nearest node identifier in the document for an
+/// unresolved reference target (`SG-Ref-001`).
+fn reference_suggestion(context: &ValidationContext<'_>, target: &str) -> Option<String> {
+    let mut ids = BTreeSet::new();
+    collect_ids(&context.document.root, &mut ids);
+    nearest_candidate(target, ids.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+/// A suggestion naming the nearest marker of the text for an unresolved
+/// bracket-entry target (`SG-Ref-001`).
+fn marker_suggestion(context: &ValidationContext<'_>, target: &str) -> Option<String> {
+    nearest_candidate(target, context.marker_targets.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+/// A suggestion naming the nearest permitted value of an enum-like set
+/// (`SG-Unresolved-008`).
+fn candidate_suggestion(value: &str, allowed: &[String]) -> Option<String> {
+    nearest_candidate(value, allowed.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+/// A suggestion naming the nearest named entity of the annotation registry
+/// (`SG-Unresolved-008`).
+fn registry_suggestion(context: &ValidationContext<'_>, value: &str) -> Option<String> {
+    nearest_candidate(value, context.registry_names.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
 fn find_node_by_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
     if node.id.as_deref() == Some(id) {
         return Some(node);
@@ -2026,6 +2035,8 @@ fn validate_registry_node(
     for kind in slot_strings(node, "kinds") {
         if !allowed_kinds.iter().any(|candidate| candidate == &kind) {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!("kind: enum({})", allowed_kinds.join(", "))),
+                suggestion: candidate_suggestion(&kind, &allowed_kinds),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.kinds"),
                 slot: Some("kinds".to_string()),
@@ -2056,6 +2067,8 @@ fn validate_registry_node(
     for nature in slot_strings(node, "natures") {
         if !allowed_natures.iter().any(|candidate| candidate == &nature) {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!("nature: enum({})", allowed_natures.join(", "))),
+                suggestion: candidate_suggestion(&nature, &allowed_natures),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.natures"),
                 slot: Some("natures".to_string()),
@@ -2084,6 +2097,8 @@ fn validate_annotation_section(
     };
     if !allowed.iter().any(|candidate| candidate == &nature) {
         diagnostics.push(Diagnostic {
+            constraint: Some(format!("nature: enum({})", allowed.join(", "))),
+            suggestion: candidate_suggestion(&nature, &allowed),
             code: "SG-Unresolved-008".to_string(),
             path: format!("{path}.nature"),
             slot: Some("nature".to_string()),
@@ -2119,6 +2134,8 @@ fn validate_annotation_node(
         if let Some(allowed) = check_kind {
             if !allowed.iter().any(|candidate| candidate == kind) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("kind: enum({})", allowed.join(", "))),
+                    suggestion: candidate_suggestion(kind, &allowed),
                     code: "SG-Unresolved-008".to_string(),
                     path: format!("{path}.kind"),
                     slot: Some("kind".to_string()),
@@ -2136,6 +2153,8 @@ fn validate_annotation_node(
         if let Some(Value::Text(target)) = node.slots.get("target") {
             if !context.marker_targets.contains(target) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some("target: a marker of the text".to_string()),
+                    suggestion: marker_suggestion(context, target),
                     code: "SG-Ref-001".to_string(),
                     path: format!("{path}.target"),
                     slot: Some("target".to_string()),
@@ -2167,23 +2186,21 @@ fn validate_annotation_node(
     if include_references {
         if let Some(target_value) = node.slots.get("target") {
             if !annotation_target_resolves(context, target_value) {
-                let value = value_string(target_value)
-                    .map(|target| {
-                        if target.starts_with('#') {
-                            target
-                        } else {
-                            format!("#{target}")
-                        }
-                    })
-                    .unwrap_or_default();
+                let target = value_string(target_value).unwrap_or_default();
+                let value = if target.starts_with('#') {
+                    target.clone()
+                } else {
+                    format!("#{target}")
+                };
                 diagnostics.push(Diagnostic {
+                    constraint: Some("target: a node identifier of the document".to_string()),
+                    suggestion: reference_suggestion(context, &target),
                     code: "SG-Ref-001".to_string(),
                     path: format!("{path}.target"),
                     slot: Some("target".to_string()),
                     value: Some(value),
                     message: format!(
-                        "the annotation target `{}` resolves to no node of the document",
-                        value_string(target_value).unwrap_or_default()
+                        "the annotation target `{target}` resolves to no node of the document"
                     ),
                     span: node.slot_span("target"),
                 });
@@ -2198,6 +2215,10 @@ fn validate_annotation_node(
             if let Some(overridden) = overridden {
                 match find_node_by_id(&context.document.root, &overridden) {
                     None => diagnostics.push(Diagnostic {
+                        constraint: Some(
+                            "overrides: a node identifier of the document".to_string(),
+                        ),
+                        suggestion: reference_suggestion(context, &overridden),
                         code: "SG-Ref-001".to_string(),
                         path: format!("{path}.overrides"),
                         slot: Some("overrides".to_string()),
@@ -2210,6 +2231,8 @@ fn validate_annotation_node(
                     Some(target) => {
                         if !matches!(leaf_of(&target.type_value), "annotation" | "entry") {
                             diagnostics.push(Diagnostic {
+                                constraint: Some("overrides: an annotation".to_string()),
+                                suggestion: None,
                                 code: "SG-Ref-005".to_string(),
                                 path: format!("{path}.overrides"),
                                 slot: Some("overrides".to_string()),
@@ -2337,19 +2360,17 @@ fn validate_named_entities(
         return;
     }
     let slot = slot.clone().unwrap_or_else(|| "parameters".to_string());
+    let names: Vec<&str> = context.registry_names.iter().map(String::as_str).collect();
     diagnostics.push(Diagnostic {
+        constraint: Some(format!("name: registry({})", names.join(", "))),
+        suggestion: registry_suggestion(context, first),
         code: "SG-Unresolved-008".to_string(),
         path: format!("{path}.{slot}"),
         slot: Some(slot.clone()),
         value: Some(first.clone()),
         message: format!(
             "the name `{first}` is not in the annotation registry: {}",
-            context
-                .registry_names
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            names.join(", ")
         ),
         span: node.slot_span(&slot),
     });
@@ -2380,19 +2401,17 @@ fn validate_witnesses(
             .unwrap_or_default();
         if let Some(witness) = parameters.first() {
             if !context.registry_names.contains(witness) {
+                let names: Vec<&str> = context.registry_names.iter().map(String::as_str).collect();
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("name: registry({})", names.join(", "))),
+                    suggestion: registry_suggestion(context, witness),
                     code: "SG-Unresolved-008".to_string(),
                     path: format!("{path}.parameters"),
                     slot: Some("parameters".to_string()),
                     value: Some(witness.clone()),
                     message: format!(
                         "the witness `{witness}` is not in the annotation registry: {}",
-                        context
-                            .registry_names
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        names.join(", ")
                     ),
                     span: node.slot_span("parameters"),
                 });
@@ -2407,19 +2426,17 @@ fn validate_witnesses(
         .unwrap_or_default()
     {
         if !context.registry_names.contains(&witness) {
+            let names: Vec<&str> = context.registry_names.iter().map(String::as_str).collect();
             diagnostics.push(Diagnostic {
+                constraint: Some(format!("name: registry({})", names.join(", "))),
+                suggestion: registry_suggestion(context, &witness),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.witnesses"),
                 slot: Some("witnesses".to_string()),
                 value: Some(witness.clone()),
                 message: format!(
                     "the witness `{witness}` is not in the annotation registry: {}",
-                    context
-                        .registry_names
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join(", ")
+                    names.join(", ")
                 ),
                 span: node.slot_span("witnesses"),
             });
@@ -2440,6 +2457,11 @@ fn validate_hierarchy_node(
             .any(|candidate| candidate == &level)
         {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "level: enum({})",
+                    context.hierarchy_levels.join(", ")
+                )),
+                suggestion: candidate_suggestion(&level, &context.hierarchy_levels),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.levels"),
                 slot: Some("levels".to_string()),
@@ -2467,6 +2489,11 @@ fn validate_frontmatter_node(
             .any(|candidate| candidate == &level)
         {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "level: enum({})",
+                    context.hierarchy_levels.join(", ")
+                )),
+                suggestion: candidate_suggestion(&level, &context.hierarchy_levels),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.hierarchy"),
                 slot: Some("hierarchy".to_string()),
@@ -2482,19 +2509,17 @@ fn validate_frontmatter_node(
     if !context.registry_names.is_empty() {
         for contributor in slot_strings(node, "contributors") {
             if !context.registry_names.contains(&contributor) {
+                let names: Vec<&str> = context.registry_names.iter().map(String::as_str).collect();
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("name: registry({})", names.join(", "))),
+                    suggestion: registry_suggestion(context, &contributor),
                     code: "SG-Unresolved-008".to_string(),
                     path: format!("{path}.contributors"),
                     slot: Some("contributors".to_string()),
                     value: Some(contributor.clone()),
                     message: format!(
                         "the name `{contributor}` is not in the annotation registry: {}",
-                        context
-                            .registry_names
-                            .iter()
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join(", ")
+                        names.join(", ")
                     ),
                     span: node.slot_span("contributors"),
                 });
@@ -2525,6 +2550,8 @@ fn validate_reference_node(
     };
     if !resolved {
         diagnostics.push(Diagnostic {
+            constraint: Some("target: a node identifier or hierarchy path".to_string()),
+            suggestion: reference_suggestion(context, &target),
             code: "SG-Ref-001".to_string(),
             path: format!("{path}.target"),
             slot: Some("target".to_string()),
@@ -3019,11 +3046,8 @@ mod tests {
         assert_eq!(markers.len(), 2, "{markers:?}");
         let one = markers.iter().find(|marker| marker.id == "1").unwrap();
         let two = markers.iter().find(|marker| marker.id == "2").unwrap();
-        assert_eq!(
-            (one.offset, one.length, one.text.as_str()),
-            (0, 3, "奈若何")
-        );
-        assert_eq!((two.offset, two.length, two.text.as_str()), (1, 2, "若何"));
+        assert_eq!(one.text, "奈若何");
+        assert_eq!(two.text, "若何");
     }
 
     #[test]

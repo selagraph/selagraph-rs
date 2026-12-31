@@ -18,12 +18,23 @@
 //! * `SG-Unresolved-009` — a language code or script code is not in its
 //!   register.
 //!
+//! `SG-Ref-002` — *a reference chain is cyclic where the model forbids a
+//! cycle* (R3, *Reference diagnostics*) — is catalogued and its locale
+//! templates are shipped, but it is not emitted: the catalogue row is its
+//! only specification, and no construct of Core I, Core II, Extension 1
+//! (*Model import and vocabulary*), Extension 5 (*Validation*) or Extension 6
+//! (*Types*) declares that a model forbids a cycle. An unconditional cycle
+//! check would reject legitimate bidirectional references (Core II,
+//! *References and back-references*; Extension 9, *Terminology*). Emitting the
+//! code requires a model-declared acyclicity constraint the specifications do
+//! not define.
+//!
 //! A value that fails a check is preserved as authored: no diagnostic removes
 //! content (Extension 5, *Validation*).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Span, Value};
 use crate::lml::slot_class_type;
 use crate::registers;
 
@@ -195,7 +206,16 @@ impl Validator<'_> {
         } else {
             "ISO 15924"
         };
+        let candidates = if error.field == "language" {
+            registers::language_code_candidates()
+        } else {
+            registers::script_code_candidates()
+        };
+        let suggestion = nearest_candidate(&error.code, candidates.iter().copied())
+            .map(|nearest| format!("Use \"{nearest}\"."));
         self.diagnostics.push(Diagnostic {
+            constraint: Some(format!("{}: {register} code", error.field)),
+            suggestion,
             code: "SG-Unresolved-009".to_string(),
             path: path.to_string(),
             slot: Some(slot.to_string()),
@@ -231,7 +251,14 @@ impl Validator<'_> {
         if self.prefixes.contains(&prefix) {
             return;
         }
+        let suggestion = Some(
+            nearest_candidate(&prefix, self.prefixes.iter().map(String::as_str))
+                .map(|nearest| format!("Bind the prefix `{nearest}`, or use the full IRI."))
+                .unwrap_or_else(|| format!("Bind the prefix `{prefix}`, or use the full IRI.")),
+        );
         self.diagnostics.push(Diagnostic {
+            constraint: Some("prefix: bound in `prefixes` or a model namespace".to_string()),
+            suggestion,
             code: "SG-Unresolved-007".to_string(),
             path: path.to_string(),
             slot: Some(slot.to_string()),
@@ -259,6 +286,10 @@ impl Validator<'_> {
         if let Some(first) = self.identifiers.get(id) {
             let first = first.clone();
             self.diagnostics.push(Diagnostic {
+                constraint: Some("id: unique in a document".to_string()),
+                suggestion: Some(format!(
+                    "Rename one of the identifiers; `{id}` is also carried by `{first}`."
+                )),
                 code: "SG-Ref-003".to_string(),
                 path: path.to_string(),
                 slot: Some("id".to_string()),
@@ -285,6 +316,10 @@ impl Validator<'_> {
         if let Some(first) = self.resources.get(&id) {
             let first = first.clone();
             self.diagnostics.push(Diagnostic {
+                constraint: Some("resource id: unique in a document".to_string()),
+                suggestion: Some(format!(
+                    "Rename one of the resource identifiers; `{id}` is also carried by `{first}`."
+                )),
                 code: "SG-Ref-004".to_string(),
                 path: path.to_string(),
                 slot: Some("id".to_string()),
@@ -356,7 +391,23 @@ impl Validator<'_> {
         {
             return;
         }
+        let mut admitted = Vec::new();
+        collect_admitted_ids(
+            &self.document.root,
+            expected,
+            &self.document.vocabulary,
+            &mut admitted,
+        );
+        let suggestion = if admitted.is_empty() {
+            None
+        } else {
+            let nearest =
+                nearest_candidate(id, admitted.iter().map(String::as_str)).unwrap_or(&admitted[0]);
+            Some(format!("Point at the node `#{nearest}`."))
+        };
         self.diagnostics.push(Diagnostic {
+            constraint: Some(format!("{slot}: {expected}")),
+            suggestion,
             code: "SG-Ref-005".to_string(),
             path: path.to_string(),
             slot: Some(slot.to_string()),
@@ -385,6 +436,8 @@ impl Validator<'_> {
             None => "a triple-braced span is opened and not closed".to_string(),
         };
         self.diagnostics.push(Diagnostic {
+            constraint: Some("triple-braced span: opened and closed with `}}}`".to_string()),
+            suggestion: Some("Close the span with `}}}`.".to_string()),
             code: "SG-Lex-007".to_string(),
             path: path.to_string(),
             slot: None,
@@ -427,6 +480,10 @@ impl Validator<'_> {
             }
             let line = span.map(|span| span.line).unwrap_or(1);
             self.diagnostics.push(Diagnostic {
+                constraint: Some(format!("table row: {header_cells} cell(s) as the header row")),
+                suggestion: Some(format!(
+                    "Make the row {header_cells} cell(s) long, as the header row."
+                )),
                 code: "SG-Lex-009".to_string(),
                 path: path.to_string(),
                 slot: None,
@@ -549,6 +606,8 @@ impl Validator<'_> {
             None => message.to_string(),
         };
         self.diagnostics.push(Diagnostic {
+            constraint: Some("declaration: `key: value` with a valid dotted key".to_string()),
+            suggestion: Some("Write `key: value` with a dotted name as the key.".to_string()),
             code: "SG-Lex-005".to_string(),
             path: path.to_string(),
             slot: None,
@@ -598,6 +657,51 @@ fn resource_identifier(node: &Node) -> Option<String> {
         return None;
     }
     node.id.clone()
+}
+
+/// The identifiers of the nodes whose type is a subtype of `expected`:
+/// the candidates a `SG-Ref-005` suggestion may point at.
+fn collect_admitted_ids(
+    node: &Node,
+    expected: &str,
+    vocabulary: &crate::lml::Vocabulary,
+    out: &mut Vec<String>,
+) {
+    if vocabulary.is_subtype(&node.type_value, expected) {
+        if let Some(id) = &node.id {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+    }
+    for value in &node.content {
+        collect_admitted_ids_in_value(value, expected, vocabulary, out);
+    }
+    for value in node.slots.values() {
+        collect_admitted_ids_in_value(value, expected, vocabulary, out);
+    }
+}
+
+fn collect_admitted_ids_in_value(
+    value: &Value,
+    expected: &str,
+    vocabulary: &crate::lml::Vocabulary,
+    out: &mut Vec<String>,
+) {
+    match value {
+        Value::Node(node) => collect_admitted_ids(node, expected, vocabulary, out),
+        Value::List(items) => {
+            for item in items {
+                collect_admitted_ids_in_value(item, expected, vocabulary, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_admitted_ids_in_value(item, expected, vocabulary, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The node carrying the identifier `id`, where the graph holds one.
@@ -1166,7 +1270,7 @@ mod tests {
             "lml \"1.0\"\n\nmodels M {\n  class Holder {\n    attribute target, Target\n  }\n  class Target {\n    attribute name, String\n  }\n  class Sample {\n    attribute name, String\n  }\n}\n",
             "m.lml",
         );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.holder\ntarget: #other\n}\n\n{\ntype: m.sample\nid: other\n}\n";
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.holder\ntarget: #other\n}\n\n{\ntype: m.sample\nid: other\n}\n\n{\ntype: m.target\nid: tgt-1\n}\n";
         let diagnostics = model_codes(source, &dir);
         assert_eq!(
             diagnostics
@@ -1177,6 +1281,14 @@ mod tests {
         );
         assert_eq!(diagnostics[0].value.as_deref(), Some("#other"));
         assert!(diagnostics[0].message.contains("m.target"));
+        assert_eq!(
+            diagnostics[0].constraint.as_deref(),
+            Some("target: m.target")
+        );
+        assert_eq!(
+            diagnostics[0].suggestion.as_deref(),
+            Some("Point at the node `#tgt-1`.")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1190,5 +1302,47 @@ mod tests {
         let diagnostics = model_codes(source, &dir);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bidirectional_references_are_not_a_cycle_diagnostic() {
+        // R3, SG-Ref-002: the specs define no construct by which a model
+        // forbids a cycle, so legitimate bidirectional references report
+        // nothing.
+        let source = "{\ntype: note\nid: a\nnext: #b\n}\n\n{\ntype: note\nid: b\nnext: #a\n}\n";
+        assert!(codes(source).is_empty());
+    }
+
+    #[test]
+    fn an_unresolved_curie_prefix_names_a_suggestion_and_constraint() {
+        let source = "\u{7b}\ntype: rice.note\nsee: ricex:thing\n\u{7d}\n";
+        let diagnostics = diagnostics(source);
+        let curie = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Unresolved-007")
+            .unwrap_or_else(|| panic!("expected SG-Unresolved-007, got {diagnostics:?}"));
+        assert_eq!(
+            curie.constraint.as_deref(),
+            Some("prefix: bound in `prefixes` or a model namespace")
+        );
+        assert!(
+            curie
+                .suggestion
+                .as_deref()
+                .is_some_and(|suggestion| suggestion.starts_with("Bind the prefix `")),
+            "{curie:?}"
+        );
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn an_unregistered_language_code_carries_the_register_as_constraint() {
+        let source = "{\ntype: rice.note\nlanguage: zz\n}\n";
+        let diagnostics = diagnostics(source);
+        assert_eq!(
+            diagnostics[0].constraint.as_deref(),
+            Some("language: ISO 639 code")
+        );
+        assert_eq!(diagnostics[0].suggestion.as_deref(), Some("Use \"az\"."));
     }
 }

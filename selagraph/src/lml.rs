@@ -44,7 +44,9 @@ use std::path::{Path, PathBuf};
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
-use crate::core::{child_path, node_path, Diagnostic, Document, Node, Value};
+use crate::core::{
+    child_path, nearest_candidate, node_path, use_candidates, Diagnostic, Document, Node, Value,
+};
 use crate::modules::Region;
 
 pub use crate::model::{
@@ -1961,7 +1963,17 @@ fn validate_constructs(
 }
 
 pub(crate) fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
+    let (constraint, suggestion) = if code == "SG-Unresolved-003" {
+        (
+            Some("module: a module name or a path given with `from`".to_string()),
+            Some("Correct the module name or give its path with `from`.".to_string()),
+        )
+    } else {
+        (None, None)
+    };
     Diagnostic {
+        constraint,
+        suggestion,
         code: code.to_string(),
         path: String::new(),
         slot: None,
@@ -2103,6 +2115,8 @@ fn validate_media_alt(node: &Node, path: &str, diagnostics: &mut Vec<Diagnostic>
         return;
     }
     diagnostics.push(Diagnostic {
+        constraint: Some(format!("{}.alt: required", node.type_value)),
+        suggestion: Some("Add the `alt` slot with alternative text.".to_string()),
         code: "SG-IO-005".to_string(),
         path: path.to_string(),
         slot: Some("alt".to_string()),
@@ -2182,17 +2196,33 @@ fn validate_node_inner(
                 // A `<module>.meta { … }` metadata block is named by its
                 // module, not typed as a class; validate_metadata checks it.
                 None if class_path == "meta" && node.type_span.is_none() => {}
-                None => diagnostics.push(Diagnostic {
-                    code: "SG-Unresolved-001".to_string(),
-                    path: path.to_string(),
-                    slot: None,
-                    value: Some(node.type_value.clone()),
-                    message: format!(
-                        "the type value `{}` resolves to no class of the model `{module_name}`",
-                        node.type_value
-                    ),
-                    span: node.type_span_or_span(),
-                }),
+                None => {
+                    let class_path = node
+                        .type_value
+                        .split_once('.')
+                        .map(|(_, path)| path)
+                        .unwrap_or(class_path);
+                    let candidates: Vec<&str> =
+                        module.classes.keys().map(|class| class.as_str()).collect();
+                    let suggestion = nearest_candidate(class_path, candidates.iter().copied())
+                        .map(|candidate| format!("Use \"{module_name}.{candidate}\"."));
+                    diagnostics.push(Diagnostic {
+                        constraint: Some(format!(
+                            "type: {module_name}.<class>; loaded model `{module_name}` declares: {}",
+                            candidates.join(", ")
+                        )),
+                        suggestion,
+                        code: "SG-Unresolved-001".to_string(),
+                        path: path.to_string(),
+                        slot: None,
+                        value: Some(node.type_value.clone()),
+                        message: format!(
+                            "the type value `{}` resolves to no class of the model `{module_name}`",
+                            node.type_value
+                        ),
+                        span: node.type_span_or_span(),
+                    })
+                }
                 Some(class) if !skip_class => {
                     validate_role(node, path, vocabulary, diagnostics);
                     validate_content_model(node, path, vocabulary, diagnostics);
@@ -2230,7 +2260,15 @@ pub(crate) fn deprecation_diagnostic(
     deprecation: &Deprecation,
     span: Option<crate::core::Span>,
 ) -> Diagnostic {
+    let suggestion = deprecation
+        .replacement
+        .as_deref()
+        .map(str::trim)
+        .filter(|replacement| !replacement.is_empty())
+        .map(|replacement| format!("Use \"{replacement}\"."));
     Diagnostic {
+        constraint: Some(format!("deprecated: {subject}")),
+        suggestion,
         code: "SG-Type-013".to_string(),
         path: path.to_string(),
         slot,
@@ -2312,6 +2350,8 @@ fn validate_slots(
             .is_some_and(|value| !matches!(value, Value::Nil));
         if slot.required && !filled && !skip_required && slot.derive.is_none() {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!("{}.{}: required", class.type_value, slot.name)),
+                suggestion: Some(format!("Add the slot `{}`.", slot.name)),
                 code: "SG-Type-002".to_string(),
                 path: path.to_string(),
                 slot: Some(slot.name.clone()),
@@ -2331,6 +2371,11 @@ fn validate_slots(
                 for candidate in slot_node_types(value) {
                     if !vocabulary.is_subtype(candidate, &expected) {
                         diagnostics.push(Diagnostic {
+                            constraint: Some(format!(
+                                "{}.{}: {}",
+                                class.type_value, slot.name, slot.type_name.as_deref().unwrap_or(&expected)
+                            )),
+                            suggestion: Some(format!("Use a `{expected}`.")),
                             code: "SG-Type-001".to_string(),
                             path: format!("{path}.{}", slot.name),
                             slot: Some(slot.name.clone()),
@@ -2372,7 +2417,18 @@ fn validate_slots(
         };
         for candidate in value_texts(value) {
             if !slot.values.iter().any(|allowed| allowed == &candidate) {
+                let allowed: Vec<&str> = slot.values.iter().map(String::as_str).collect();
+                let suggestion = nearest_candidate(&candidate, allowed.iter().copied())
+                    .map(|nearest| format!("Use \"{nearest}\"."))
+                    .unwrap_or_else(|| use_candidates(&allowed));
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!(
+                        "{}.{}: enum({})",
+                        class.type_value,
+                        slot.name,
+                        slot.values.join(", ")
+                    )),
+                    suggestion: Some(suggestion),
                     code: "SG-Type-004".to_string(),
                     path: format!("{path}.{}", slot.name),
                     slot: Some(slot.name.clone()),
@@ -2445,6 +2501,8 @@ fn validate_role(
     let expected = node_structural_kind(node);
     if role != expected {
         diagnostics.push(Diagnostic {
+            constraint: Some(format!("{}.role: {expected}", node.type_value)),
+            suggestion: Some(format!("Type the construct with a class of the role `{expected}`.")),
             code: "SG-Type-008".to_string(),
             path: path.to_string(),
             slot: None,
@@ -2592,6 +2650,8 @@ fn validate_content_model(
         if entry == "title" {
             if !has_title(node) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("{}.content: requires(title)", node.type_value)),
+                    suggestion: Some("Give the node a title or delegate it to a region.".to_string()),
                     code: "SG-Type-007".to_string(),
                     path: path.to_string(),
                     slot: Some("title".to_string()),
@@ -2607,6 +2667,17 @@ fn validate_content_model(
         }
         if !content_satisfies(node, entry, module, vocabulary) {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "{}.content: requires({})",
+                    node.type_value,
+                    content
+                        .requires
+                        .iter()
+                        .map(|required| required.name.trim())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                suggestion: Some(format!("Add the required child `{entry}`.")),
                 code: "SG-Type-007".to_string(),
                 path: path.to_string(),
                 slot: Some(entry.to_string()),
@@ -2632,7 +2703,22 @@ fn validate_content_model(
                     .iter()
                     .any(|entry| entry_matches_child(entry, child, module, vocabulary))
                 {
+                    let suggestion = nearest_candidate(
+                        child
+                            .type_value
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&child.type_value),
+                        allowed.iter().copied(),
+                    )
+                    .map(|nearest| format!("Use \"{nearest}\"."));
                     diagnostics.push(Diagnostic {
+                        constraint: Some(format!(
+                            "{}.content: allows({})",
+                            node.type_value,
+                            allowed.join(", ")
+                        )),
+                        suggestion,
                         code: "SG-Type-006".to_string(),
                         path: child_path(path, child),
                         slot: None,
@@ -2653,6 +2739,12 @@ fn validate_content_model(
             {
                 let preview: String = text.trim().chars().take(40).collect();
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!(
+                        "{}.content: allows({})",
+                        node.type_value,
+                        allowed.join(", ")
+                    )),
+                    suggestion: None,
                     code: "SG-Type-006".to_string(),
                     path: path.to_string(),
                     slot: None,
@@ -2694,7 +2786,11 @@ fn validate_surface(
         .iter()
         .map(|declared| declared.name.as_str())
         .collect();
+    let suggestion =
+        nearest_candidate(name, names.iter().copied()).map(|nearest| format!("Use \"{nearest}\"."));
     diagnostics.push(Diagnostic {
+        constraint: Some(format!("{module}.surface: enum({})", names.join(", "))),
+        suggestion,
         code: "SG-Unresolved-008".to_string(),
         path: format!("{path}.surface"),
         slot: Some("surface".to_string()),
@@ -2714,6 +2810,11 @@ fn validate_inline_roles(document: &Document, diagnostics: &mut Vec<Diagnostic>)
         if let Some(role) = document.vocabulary.class_role(&inline.type_value) {
             if role != "inline" {
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("{}.role: inline", inline.type_value)),
+                    suggestion: Some(
+                        "Type the inline construct with a class whose role is `inline`."
+                            .to_string(),
+                    ),
                     code: "SG-Type-008".to_string(),
                     path: String::new(),
                     slot: None,
@@ -2739,7 +2840,15 @@ fn validate_module_configs(document: &Document, diagnostics: &mut Vec<Diagnostic
         let settings = document.vocabulary.document_module_config(document, module);
         for key in settings.keys() {
             if !declared.contains_key(key) {
+                let declared_names: Vec<&str> = declared.keys().map(String::as_str).collect();
+                let suggestion = nearest_candidate(key, declared_names.iter().copied())
+                    .map(|nearest| format!("Use \"{nearest}\"."));
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!(
+                        "{module}.config: enum({})",
+                        declared_names.join(", ")
+                    )),
+                    suggestion,
                     code: "SG-Unresolved-012".to_string(),
                     path: format!("document.{module}.{key}"),
                     slot: Some(key.clone()),
@@ -2910,7 +3019,17 @@ fn validate_metadata(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
         let path = node_path(&document.root, node).unwrap_or_else(|| "document.meta".to_string());
         for (name, value) in &node.slots {
             let Some(slot) = schema.iter().find(|slot| slot.name == *name) else {
+                let declared_names: Vec<&str> =
+                    schema.iter().map(|slot| slot.name.as_str()).collect();
+                let suggestion = nearest_candidate(name, declared_names.iter().copied())
+                    .map(|nearest| format!("Use \"{nearest}\"."));
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!(
+                        "{}.meta: slots({})",
+                        node.type_value,
+                        declared_names.join(", ")
+                    )),
+                    suggestion,
                     code: "SG-Unresolved-002".to_string(),
                     path: format!("{path}.{name}"),
                     slot: Some(name.clone()),
@@ -2929,6 +3048,8 @@ fn validate_metadata(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
             };
             if !meta_value_matches(&document.vocabulary, module, &slot.type_name, value) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("{}.{name}: {}", node.type_value, slot.type_name)),
+                    suggestion: Some(format!("Use a `{}`.", slot.type_name)),
                     code: "SG-Type-001".to_string(),
                     path: format!("{path}.{name}"),
                     slot: Some(name.clone()),
@@ -3801,6 +3922,11 @@ models M {
         assert_eq!(diagnostic.slot.as_deref(), Some("obligation"));
         assert_eq!(diagnostic.value.as_deref(), Some("shall"));
         assert_eq!(
+            diagnostic.constraint.as_deref(),
+            Some("m.requirement.obligation: enum(normative, informative)")
+        );
+        assert_eq!(diagnostic.suggestion.as_deref(), Some("Use \"normative\"."));
+        assert_eq!(
             diagnostic.span.map(|span| (span.line, span.column)),
             Some((5, 13)),
             "the span points at the offending slot value: {diagnostic:?}"
@@ -3811,11 +3937,17 @@ models M {
     #[test]
     fn a_relative_import_with_no_base_is_reported() {
         let error = crate::parser::parse("use m from \"models/m.lml\"\n").unwrap_err();
-        assert!(
-            error
-                .iter()
-                .any(|diagnostic| diagnostic.code == "SG-Unresolved-003"),
-            "got {error:?}"
+        let import = error
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Unresolved-003")
+            .unwrap_or_else(|| panic!("expected SG-Unresolved-003, got {error:?}"));
+        assert_eq!(
+            import.constraint.as_deref(),
+            Some("module: a module name or a path given with `from`")
+        );
+        assert_eq!(
+            import.suggestion.as_deref(),
+            Some("Correct the module name or give its path with `from`.")
         );
     }
 

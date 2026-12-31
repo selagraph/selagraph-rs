@@ -404,6 +404,8 @@ fn recover_unclosed(
     if !triples.is_empty() {
         for triple in &triples {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Lex-007".to_string(),
                 path: String::new(),
                 slot: None,
@@ -444,6 +446,8 @@ fn recover_unclosed_braces(
         return Err(vec![syntax_diagnostic(error, source)]);
     };
     diagnostics.push(Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Lex-002".to_string(),
         path: String::new(),
         slot: None,
@@ -1638,6 +1642,8 @@ fn fill(
                 } = &items[index]
                 {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Lex-008".to_string(),
                         path: String::new(),
                         slot: None,
@@ -1857,6 +1863,8 @@ fn fill(
                     && text.trim_start().starts_with(':')
                 {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Lex-005".to_string(),
                         path: String::new(),
                         slot: None,
@@ -2223,6 +2231,8 @@ fn check_declaration_key(key: &str, key_span: Span, diagnostics: &mut Vec<Diagno
         )
     };
     diagnostics.push(Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Lex-005".to_string(),
         path: String::new(),
         slot: None,
@@ -2270,6 +2280,8 @@ fn check_declaration_list(head: &str, head_span: Span, diagnostics: &mut Vec<Dia
             .unwrap_or(head_span);
         let message = format!("line {}: {message}", span.line);
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Lex-005".to_string(),
             path: String::new(),
             slot: None,
@@ -2333,6 +2345,8 @@ fn check_map_body(items: &[Item], diagnostics: &mut Vec<Diagnostic>) {
             }
             Item::Paragraph { text, span, .. } if !text.trim().is_empty() => {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Lex-005".to_string(),
                     path: String::new(),
                     slot: None,
