@@ -1449,7 +1449,7 @@ mod tests {
             } else if path.extension().is_some_and(|extension| {
                 matches!(
                     extension.to_str(),
-                    Some("yaml" | "yml" | "json" | "xsd" | "lml" | "selm" | "adoc")
+                    Some("yaml" | "yml" | "json" | "xsd" | "lml" | "selm" | "adoc" | "sel")
                 )
             }) {
                 let relative = path
