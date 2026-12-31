@@ -344,7 +344,81 @@ test("evaluate applies inputs and limits", () => {
   assert.match(bad.error, /unknown evaluate option/);
 });
 
-test("protect and verifyChain report SG-Security-010 on wasm security declarations", () => {
+// The wasm cryptographic backend's fixed deterministic test vector: the
+// payload `[{"t":"text","v":"Identical plaintext, identical ciphertext."}]`
+// encrypted with password "pas", key name "alice", algorithm aes-256-siv and
+// deterministic mode (the same vector the engine's wasm_backend unit tests
+// assert, produced by the native enprot backend).
+const PROTECTED_VECTOR_PLAINTEXT = "Identical plaintext, identical ciphertext.";
+const PROTECTED_VECTOR_PASSPHRASE = "pas";
+const PROTECTED_VECTOR_PBKDF = "$argon2$m=65536,p=4,t=3$p9zvmu8mIC/OgqfH1mcq+w==";
+const PROTECTED_VECTOR_CIPHERTEXT =
+  "PSFbsKUG0Lr7iRDbzzlZwmfnJeUU8jwOzHlaaJedcdnqU7jD7pBVLWSBjERwhXy+YKAKp7YORjGO8CAIWxK/GkpK7nDmpTIsTN+mSU3trQ==";
+const PROTECTED_VECTOR_PLAIN_SOURCE = `security.key {
+  name: alice
+  method: passphrase
+  kdf: argon2id
+}
+
+{
+type: clause
+id: clause-1
+classification: confidential
+security.protected {
+  recipients: [alice]
+  algorithm: aes-256-siv
+  deterministic: true
+}
+
+Identical plaintext, identical ciphertext.
+}
+`;
+const PROTECTED_VECTOR_SOURCE = `security.key {
+  name: alice
+  method: passphrase
+  kdf: argon2id
+}
+
+{
+type: clause
+id: clause-1
+classification: confidential
+security.protected {
+  recipients: [alice]
+  algorithm: aes-256-siv
+  deterministic: true
+  protected: true
+  key: alice
+  extfields: { pbkdf: "${PROTECTED_VECTOR_PBKDF}" }
+}
+${PROTECTED_VECTOR_CIPHERTEXT}
+}
+`;
+const ML_DSA_SECRET = "selagraph-secret-v1:ml-dsa:" + Buffer.from(Array(32).fill(1)).toString("base64");
+const ANCHOR_SOURCE = `security.key {
+  name: alice
+  method: identity-provider
+}
+
+{
+type: clause
+id: clause-1
+classification: confidential
+
+Anchored clause.
+}
+
+security.chain-anchor {
+  id: anchor-1
+  parents: []
+  signer: alice
+  timestamp: 2026-12-27T10:00:00Z
+  payload-hash: "sha3-256:…"
+  signature: "ml-dsa:…"
+}
+`;
+
+test("protect and verifyChain run the cryptographic pipeline on wasm", () => {
   const plain = "~~ Scope\ntype: iso-standard.section.scope\n";
   const protectedPlain = engine.protect(plain);
   assert.equal(protectedPlain.ok, true, JSON.stringify(protectedPlain));
@@ -357,11 +431,111 @@ test("protect and verifyChain report SG-Security-010 on wasm security declaratio
   assert.deepEqual(verifiedPlain, { ok: true, anchors: [] });
   assert.equal(typeof engine.verify_chain, "function");
 
+  // Muting stores the content by address and clears it — no SG-Security-010.
   const muted = "{\ntype: draft-note\nid: note-1\nsecurity.muted: true\n\nMuted.\n}\n";
-  for (const result of [engine.protect(muted), engine.verifyChain(muted)]) {
-    assert.equal(result.ok, false);
-    assert.equal(result.diagnostics[0].code, "SG-Security-010");
-  }
+  const protectedMuted = engine.protect(muted);
+  assert.equal(protectedMuted.ok, true, JSON.stringify(protectedMuted));
+  const addresses = Object.values(protectedMuted.muted);
+  assert.equal(addresses.length, 1, JSON.stringify(protectedMuted.muted));
+  assert.match(addresses[0], /^[0-9a-f]{64}$/);
+  assert.ok(!protectedMuted.output.includes("Muted."), protectedMuted.output);
+
+  // The protected view encrypts with the key option and reproduces the
+  // deterministic native-compatible vector byte for byte.
+  const options = {
+    view: "protected",
+    capabilities: { reader: ["alice"] },
+    keys: { alice: PROTECTED_VECTOR_PASSPHRASE },
+  };
+  const encrypted = engine.render(PROTECTED_VECTOR_PLAIN_SOURCE, "json", options);
+  assert.equal(encrypted.ok, true, JSON.stringify(encrypted));
+  assert.ok(!encrypted.output.includes(PROTECTED_VECTOR_PLAINTEXT), encrypted.output);
+  assert.ok(encrypted.output.includes(PROTECTED_VECTOR_CIPHERTEXT), encrypted.output);
+  assert.ok(encrypted.output.includes(PROTECTED_VECTOR_PBKDF), encrypted.output);
+  const encryptedAgain = engine.render(PROTECTED_VECTOR_PLAIN_SOURCE, "json", options);
+  assert.equal(encryptedAgain.output, encrypted.output, "deterministic encryption repeats");
+
+  // A non-deterministic AES-256-GCM protection draws a random salt and nonce
+  // from the host's cryptographic RNG and yields a fresh ciphertext each time.
+  const randomOptions = {
+    view: "protected",
+    capabilities: { reader: ["alice"] },
+    keys: { alice: PROTECTED_VECTOR_PASSPHRASE },
+  };
+  const randomSource = PROTECTED_VECTOR_PLAIN_SOURCE.replace("aes-256-siv", "aes-256-gcm").replace(
+    "  deterministic: true\n",
+    ""
+  );
+  const randomFirst = engine.render(randomSource, "json", randomOptions);
+  assert.equal(randomFirst.ok, true, JSON.stringify(randomFirst));
+  assert.ok(!randomFirst.output.includes(PROTECTED_VECTOR_PLAINTEXT), randomFirst.output);
+  assert.ok(randomFirst.output.includes("aes-256-gcm$iv="), randomFirst.output);
+  const randomSecond = engine.render(randomSource, "json", randomOptions);
+  assert.equal(randomSecond.ok, true, JSON.stringify(randomSecond));
+  assert.notEqual(randomSecond.output, randomFirst.output, "random encryption uses a fresh nonce");
+
+  // The full view decrypts for a holder of the reader capability.
+  const full = engine.render(PROTECTED_VECTOR_SOURCE, "json", {
+    view: "full",
+    holder: "alice",
+    capabilities: { reader: ["alice"] },
+    keys: { alice: PROTECTED_VECTOR_PASSPHRASE },
+  });
+  assert.equal(full.ok, true, JSON.stringify(full));
+  assert.ok(full.output.includes(PROTECTED_VECTOR_PLAINTEXT), full.output);
+
+  const withoutCapability = engine.render(PROTECTED_VECTOR_SOURCE, "json", {
+    view: "full",
+    holder: "bob",
+    keys: { alice: PROTECTED_VECTOR_PASSPHRASE },
+  });
+  assert.equal(withoutCapability.ok, false, JSON.stringify(withoutCapability));
+  assert.equal(withoutCapability.diagnostics[0].code, "SG-Security-006");
+
+  const wrongPassword = engine.render(PROTECTED_VECTOR_SOURCE, "json", {
+    view: "full",
+    holder: "alice",
+    capabilities: { reader: ["alice"] },
+    keys: { alice: "not the passphrase" },
+  });
+  assert.equal(wrongPassword.ok, false, JSON.stringify(wrongPassword));
+  assert.equal(wrongPassword.diagnostics[0].code, "SG-Security-011");
+
+  const sanitized = engine.render(PROTECTED_VECTOR_SOURCE, "json", { view: "sanitized" });
+  assert.equal(sanitized.ok, true, JSON.stringify(sanitized));
+  assert.ok(!sanitized.output.includes(PROTECTED_VECTOR_PLAINTEXT), sanitized.output);
+  assert.ok(!sanitized.output.includes(PROTECTED_VECTOR_CIPHERTEXT), sanitized.output);
+
+  const staysProtected = engine.render(PROTECTED_VECTOR_SOURCE, "json", { view: "protected" });
+  assert.equal(staysProtected.ok, true, JSON.stringify(staysProtected));
+  assert.ok(staysProtected.output.includes(PROTECTED_VECTOR_CIPHERTEXT));
+  assert.ok(!staysProtected.output.includes(PROTECTED_VECTOR_PLAINTEXT));
+
+  // A chain anchor is signed by the secret key envelope and verifies with it.
+  const signed = engine.protect(ANCHOR_SOURCE, { keys: { alice: ML_DSA_SECRET } });
+  assert.equal(signed.ok, true, JSON.stringify(signed));
+  assert.equal(signed.anchors.length, 1, JSON.stringify(signed.anchors));
+  assert.equal(signed.anchors[0].ok, true, JSON.stringify(signed.anchors[0]));
+  const projected = JSON.parse(signed.output);
+  const anchor = projected.slots["security.chain-anchor"];
+  const signature = anchor.slots.signature;
+  const payloadHash = anchor.slots["payload-hash"];
+  assert.match(signature, /^ml-dsa:[0-9a-f]{6000,}$/);
+  assert.match(payloadHash, /^sha3-256:[0-9a-f]{64}$/);
+
+  const verifiedSource = ANCHOR_SOURCE.replace("sha3-256:…", payloadHash).replace(
+    "ml-dsa:…",
+    signature
+  );
+  const verified = engine.verifyChain(verifiedSource, { keys: { alice: ML_DSA_SECRET } });
+  assert.equal(verified.ok, true, JSON.stringify(verified));
+  assert.equal(verified.anchors.length, 1);
+  assert.equal(verified.anchors[0].ok, true);
+
+  const tampered = verifiedSource.replace("Anchored clause.", "Tampered clause.");
+  const rejected = engine.verifyChain(tampered, { keys: { alice: ML_DSA_SECRET } });
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.diagnostics[0].code, "SG-Security-007");
 
   const error = engine.protect(plain, { nope: true });
   assert.equal(error.ok, false);

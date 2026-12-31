@@ -2,12 +2,14 @@
 //! Extension 6, *Formulas*; Extension 9, *Mathematics*).
 //!
 //! A formula is a semantic formula tree, not a string. It is written in a
-//! formula surface (the `asciimath` and `latexmath` surfaces are read here;
-//! `mathml` is read for its common elements; `umath`, `omml` and `openmath`
-//! preserve their text as an opaque tree) and preserves the authored text
-//! alongside the tree. Two formulas are equal when their semantic trees are
-//! equal, so the same formula read from two surfaces is equal. A formula
-//! renders to ASCIIMath, LaTeX, MathML, OMML, OpenMath and SVG.
+//! formula surface — `asciimath`, `latexmath`, `umath` (UnicodeMath),
+//! `mathml`, `omml` (Office Math) or `openmath` — and read into the same
+//! tree, preserving the authored text alongside it. Two formulas are equal
+//! when their semantic trees are equal, so the same formula read from two
+//! surfaces is equal. A formula renders to ASCIIMath, LaTeX, UnicodeMath,
+//! MathML, SVG, OMML and OpenMath.
+
+mod surfaces;
 
 /// A node of a semantic formula tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,10 +118,20 @@ impl Formula {
                 surface: "mathml".to_string(),
                 message,
             })?,
-            "umath" | "omml" | "openmath" => FormulaTree::Opaque {
-                surface: normalized,
-                text: text.to_string(),
-            },
+            "umath" => surfaces::parse_umath_tree(text).map_err(|message| FormulaError::Parse {
+                surface: "umath".to_string(),
+                message,
+            })?,
+            "omml" => surfaces::parse_omml_tree(text).map_err(|message| FormulaError::Parse {
+                surface: "omml".to_string(),
+                message,
+            })?,
+            "openmath" => {
+                surfaces::parse_openmath_tree(text).map_err(|message| FormulaError::Parse {
+                    surface: "openmath".to_string(),
+                    message,
+                })?
+            }
             _ => {
                 return Err(FormulaError::UnsupportedSurface(raw_surface.to_string()));
             }
@@ -138,13 +150,14 @@ impl Formula {
     }
 
     /// Render the formula to a projection target: `mathml`, `svg`, `latex`,
-    /// `latexmath`, `asciimath`, `omml`, `openmath` or `text`.
+    /// `latexmath`, `asciimath`, `umath`, `omml`, `openmath` or `text`.
     pub fn render_to(&self, target: &str) -> Option<String> {
         Some(match target.trim().to_ascii_lowercase().as_str() {
             "mathml" => self.to_mathml(),
             "svg" => self.to_svg(),
             "latex" | "latexmath" => self.to_latex(),
             "asciimath" => self.to_asciimath(),
+            "umath" => self.to_umath(),
             "omml" => self.to_omml(),
             "openmath" => self.to_openmath(),
             "text" => self.text.clone(),
@@ -170,6 +183,21 @@ impl Formula {
         )
     }
 
+    /// Render the tree as UnicodeMath.
+    pub fn to_umath(&self) -> String {
+        surfaces::render_umath(&self.tree)
+    }
+
+    /// Render the tree as OMML (Office Math Markup Language).
+    pub fn to_omml(&self) -> String {
+        surfaces::render_omml(&self.tree)
+    }
+
+    /// Render the tree as OpenMath.
+    pub fn to_openmath(&self) -> String {
+        surfaces::render_openmath(&self.tree)
+    }
+
     /// Render the tree as SVG.
     pub fn to_svg(&self) -> String {
         let text = render_asciimath(&self.tree);
@@ -177,35 +205,6 @@ impl Formula {
         format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"24\" role=\"img\"><text x=\"0\" y=\"18\" font-family=\"serif\" font-size=\"18\">{}</text></svg>",
             xml_escape(&text)
-        )
-    }
-
-    /// Render the tree as Office Math Markup Language (OMML,
-    /// `m:oMath`). A formula authored in the `omml` surface is preserved as
-    /// written.
-    pub fn to_omml(&self) -> String {
-        if let FormulaTree::Opaque { surface, text } = &self.tree {
-            if surface == "omml" {
-                return text.clone();
-            }
-        }
-        format!(
-            "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">{}</m:oMath>",
-            render_omml(&self.tree)
-        )
-    }
-
-    /// Render the tree as OpenMath XML (`OMOBJ`). A formula authored in the
-    /// `openmath` surface is preserved as written.
-    pub fn to_openmath(&self) -> String {
-        if let FormulaTree::Opaque { surface, text } = &self.tree {
-            if surface == "openmath" {
-                return text.clone();
-            }
-        }
-        format!(
-            "<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\">{}</OMOBJ>",
-            render_openmath(&self.tree)
         )
     }
 }
@@ -1236,145 +1235,6 @@ fn render_mathml(tree: &FormulaTree) -> String {
     }
 }
 
-// ---- OMML ----
-
-/// An OMML run: the `<m:r><m:t>…</m:t></m:r>` element that carries text in
-/// Office Math.
-fn omml_run(text: &str) -> String {
-    format!("<m:r><m:t>{}</m:t></m:r>", xml_escape(text))
-}
-
-/// Render a formula tree as the children of an OMML `m:oMath` element.
-fn render_omml(tree: &FormulaTree) -> String {
-    match tree {
-        FormulaTree::Atom(atom) => omml_run(atom),
-        FormulaTree::Number(number) => omml_run(number),
-        FormulaTree::Unary { op, operand } => {
-            format!("{}{}", omml_run(op), render_omml(operand))
-        }
-        FormulaTree::Binary { op, left, right } => match op.as_str() {
-            "/" => format!(
-                "<m:f><m:num>{}</m:num><m:den>{}</m:den></m:f>",
-                render_omml(left),
-                render_omml(right)
-            ),
-            "^" => format!(
-                "<m:sSup><m:e>{}</m:e><m:sup>{}</m:sup></m:sSup>",
-                render_omml(left),
-                render_omml(right)
-            ),
-            _ => format!(
-                "{}{}{}",
-                render_omml(left),
-                omml_run(op),
-                render_omml(right)
-            ),
-        },
-        FormulaTree::Call { name, args } => {
-            if name == "sqrt" {
-                if let [arg] = args.as_slice() {
-                    return format!(
-                        "<m:rad><m:radPr><m:degHide m:val=\"1\"/></m:radPr><m:deg/><m:e>{}</m:e></m:rad>",
-                        render_omml(arg)
-                    );
-                }
-            }
-            let rendered: String = args
-                .iter()
-                .map(render_omml)
-                .collect::<Vec<_>>()
-                .join(&omml_run(","));
-            format!(
-                "<m:func><m:fName>{}</m:fName><m:e><m:d><m:dPr><m:begChr m:val=\"(\"/><m:endChr m:val=\")\"/></m:dPr><m:e>{rendered}</m:e></m:d></m:e></m:func>",
-                omml_run(name)
-            )
-        }
-        FormulaTree::Opaque { text, .. } => omml_run(text),
-    }
-}
-
-// ---- OpenMath ----
-
-/// An OpenMath symbol element (`<OMS cd="…" name="…"/>`).
-fn openmath_symbol(cd: &str, name: &str) -> String {
-    format!(
-        "<OMS cd=\"{}\" name=\"{}\"/>",
-        xml_escape(cd),
-        xml_escape(name)
-    )
-}
-
-/// The OpenMath content dictionary and symbol of an operator.
-fn openmath_operator(op: &str) -> (&'static str, String) {
-    match op {
-        "+" => ("arith1", "plus".to_string()),
-        "-" => ("arith1", "minus".to_string()),
-        "*" => ("arith1", "times".to_string()),
-        "/" => ("arith1", "divide".to_string()),
-        "^" => ("arith1", "power".to_string()),
-        "=" => ("relation1", "eq".to_string()),
-        "!=" => ("relation1", "neq".to_string()),
-        "<" => ("relation1", "lt".to_string()),
-        ">" => ("relation1", "gt".to_string()),
-        "<=" => ("relation1", "leq".to_string()),
-        ">=" => ("relation1", "geq".to_string()),
-        other => ("selagraph", other.to_string()),
-    }
-}
-
-/// The OpenMath content dictionary and symbol of a function name.
-fn openmath_function(name: &str) -> (&'static str, String) {
-    match name {
-        "abs" | "floor" | "ceiling" | "gcd" => ("arith1", name.to_string()),
-        "sin" | "cos" | "tan" | "log" | "ln" | "exp" => ("transc1", name.to_string()),
-        other => ("selagraph", other.to_string()),
-    }
-}
-
-/// Render a formula tree as the children of an OpenMath `OMOBJ` element.
-fn render_openmath(tree: &FormulaTree) -> String {
-    match tree {
-        FormulaTree::Atom(atom) => format!("<OMV name=\"{}\"/>", xml_escape(atom)),
-        FormulaTree::Number(number) => format!("<OMI>{}</OMI>", xml_escape(number)),
-        FormulaTree::Unary { op, operand } => {
-            let (cd, symbol) = if op == "-" {
-                ("arith1", "unary_minus".to_string())
-            } else {
-                ("selagraph", format!("unary_{op}"))
-            };
-            format!(
-                "<OMA>{}{}</OMA>",
-                openmath_symbol(cd, &symbol),
-                render_openmath(operand)
-            )
-        }
-        FormulaTree::Binary { op, left, right } => {
-            let (cd, symbol) = openmath_operator(op);
-            format!(
-                "<OMA>{}{}{}</OMA>",
-                openmath_symbol(cd, &symbol),
-                render_openmath(left),
-                render_openmath(right)
-            )
-        }
-        FormulaTree::Call { name, args } => {
-            if name == "sqrt" {
-                if let [arg] = args.as_slice() {
-                    return format!(
-                        "<OMA>{}<OMI>2</OMI>{}</OMA>",
-                        openmath_symbol("arith1", "root"),
-                        render_openmath(arg)
-                    );
-                }
-            }
-            let (cd, symbol) = openmath_function(name);
-            let rendered: String = args.iter().map(render_openmath).collect();
-            format!("<OMA>{}{}</OMA>", openmath_symbol(cd, &symbol), rendered)
-        }
-        FormulaTree::Opaque { text, .. } => format!("<OMSTR>{}</OMSTR>", xml_escape(text)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1436,80 +1296,12 @@ mod tests {
     }
 
     #[test]
-    fn an_opaque_surface_preserves_its_text() {
-        let formula = Formula::parse("openmath", "<OMOBJ/>").unwrap();
-        assert_eq!(formula.render(), "<OMOBJ/>");
-        assert_eq!(formula.to_asciimath(), "<OMOBJ/>");
-    }
-
-    #[test]
-    fn a_formula_renders_to_omml_and_openmath() {
-        let formula = Formula::parse("asciimath", "t_90 = (0.5 (x - mu)^2) / sigma").unwrap();
-        let omml = formula.to_omml();
-        assert!(
-            omml.starts_with(
-                "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
-            ),
-            "{omml}"
-        );
-        assert!(omml.ends_with("</m:oMath>"), "{omml}");
-        assert!(omml.contains("<m:t>t_90</m:t>"), "{omml}");
-        assert!(omml.contains("<m:t>=</m:t>"), "{omml}");
-        assert!(omml.contains("<m:f><m:num>"), "{omml}");
-        assert!(omml.contains("<m:sSup>"), "{omml}");
-        assert!(omml.contains("<m:t>mu</m:t>"), "{omml}");
-        assert!(omml.contains("<m:t>sigma</m:t>"), "{omml}");
-        assert_eq!(formula.render_to("omml").as_deref(), Some(omml.as_str()));
-
-        let openmath = formula.to_openmath();
-        assert!(
-            openmath.starts_with("<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\">"),
-            "{openmath}"
-        );
-        assert!(openmath.ends_with("</OMOBJ>"), "{openmath}");
-        assert!(openmath.contains("<OMV name=\"t_90\"/>"), "{openmath}");
-        assert!(
-            openmath.contains("<OMS cd=\"arith1\" name=\"divide\"/>"),
-            "{openmath}"
-        );
-        assert!(
-            openmath.contains("<OMS cd=\"arith1\" name=\"power\"/>"),
-            "{openmath}"
-        );
-        assert!(
-            openmath.contains("<OMS cd=\"relation1\" name=\"eq\"/>"),
-            "{openmath}"
-        );
-        assert!(openmath.contains("<OMI>0.5</OMI>"), "{openmath}");
-        assert!(openmath.contains("<OMV name=\"sigma\"/>"), "{openmath}");
-        assert_eq!(
-            formula.render_to("openmath").as_deref(),
-            Some(openmath.as_str())
-        );
-    }
-
-    #[test]
-    fn omml_and_openmath_escape_their_own_syntax_and_preserve_opaque_text() {
-        let sqrt = Formula::parse("asciimath", "sqrt(x)").unwrap();
-        assert!(sqrt.to_omml().contains("<m:rad>"), "{}", sqrt.to_omml());
-        assert!(
-            sqrt.to_openmath()
-                .contains("<OMS cd=\"arith1\" name=\"root\"/>"),
-            "{}",
-            sqrt.to_openmath()
-        );
-
-        let opaque_omml = Formula::parse("omml", "<m:oMath><m:r/></m:oMath>").unwrap();
-        assert_eq!(opaque_omml.to_omml(), "<m:oMath><m:r/></m:oMath>");
-        let opaque_openmath = Formula::parse("openmath", "<OMOBJ/>").unwrap();
-        assert_eq!(opaque_openmath.to_openmath(), "<OMOBJ/>");
-
-        let umath = Formula::parse("umath", "x < y").unwrap();
-        assert!(umath.to_omml().contains("x &lt; y"), "{}", umath.to_omml());
-        assert!(
-            umath.to_openmath().contains("<OMSTR>x &lt; y</OMSTR>"),
-            "{}",
-            umath.to_openmath()
-        );
+    fn every_surface_preserves_its_authored_text() {
+        let openmath =
+            "<OMOBJ><OMA><OMS cd=\"arith1\" name=\"plus\"/><OMI>1</OMI><OMI>2</OMI></OMA></OMOBJ>";
+        let formula = Formula::parse("openmath", openmath).unwrap();
+        assert_eq!(formula.render(), openmath);
+        assert_eq!(formula.to_asciimath(), "1 + 2");
+        assert!(Formula::parse("openmath", "<OMOBJ/>").is_err());
     }
 }

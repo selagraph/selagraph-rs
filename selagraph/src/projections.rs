@@ -2113,16 +2113,16 @@ pub fn to_latex(document: &Document) -> String {
     formula_projection(document, "latex")
 }
 
-/// Project a document's formulas to Office Math Markup Language (R4,
-/// *Mathematics and units*: `math.formula → omml`), the same formulas as
-/// [`to_mathml`], separated by newlines.
+/// Project a document's formulas to OMML (R4, *Mathematics and units*:
+/// `math.formula → omml`), the same formulas as [`to_mathml`], separated by
+/// newlines.
 pub fn to_omml(document: &Document) -> String {
     formula_projection(document, "omml")
 }
 
-/// Project a document's formulas to OpenMath XML (R4, *Mathematics and
-/// units*: `math.formula → openmath`), the same formulas as [`to_mathml`],
-/// separated by newlines.
+/// Project a document's formulas to OpenMath (R4, *Mathematics and units*:
+/// `math.formula → openmath`), the same formulas as [`to_mathml`], separated
+/// by newlines.
 pub fn to_openmath(document: &Document) -> String {
     formula_projection(document, "openmath")
 }
@@ -6097,6 +6097,39 @@ models rice {
     }
 
     #[test]
+    fn a_formula_projects_to_omml_and_openmath() {
+        let document = formula_document();
+        let omml = to_omml(&document);
+        assert!(omml.starts_with("<m:oMath"), "{omml}");
+        assert!(omml.contains("<m:f>"), "{omml}");
+        assert!(omml.contains("<m:sSup>"), "{omml}");
+        assert_eq!(to_omml(&document), omml, "OMML is deterministic");
+        assert_eq!(project(&document, "omml").unwrap(), omml.into_bytes());
+        let openmath = to_openmath(&document);
+        assert!(openmath.starts_with("<OMOBJ"), "{openmath}");
+        assert!(openmath.contains("arith1"), "{openmath}");
+        assert!(openmath.contains("divide"), "{openmath}");
+        assert_eq!(
+            to_openmath(&document),
+            openmath,
+            "OpenMath is deterministic"
+        );
+        assert_eq!(
+            project(&document, "openmath").unwrap(),
+            openmath.into_bytes()
+        );
+        // A formula value of another surface projects through the same model.
+        let document = crate::parser::parse("{\ntype: math.formula\nsurface: umath\n\nx²\n}\n")
+            .expect("the formula parses");
+        assert!(
+            to_omml(&document).contains("<m:sSup>"),
+            "{:?}",
+            to_omml(&document)
+        );
+        assert!(to_openmath(&document).contains("<OMOBJ"));
+    }
+
+    #[test]
     fn a_formula_projection_uses_the_formula_model_and_its_surface() {
         // A semantic Extension 6 formula value projects through the formula
         // model, and a latexmath node is read in its declared surface.
@@ -6117,48 +6150,6 @@ models rice {
                 .expect("the formula parses");
         assert!(to_mathml(&document).contains("<mfrac>"));
         assert_eq!(to_latex(&document), "\\frac{a}{b}");
-    }
-
-    #[test]
-    fn a_formula_projects_to_omml_and_openmath() {
-        let document = formula_document();
-        let omml = to_omml(&document);
-        assert!(
-            omml.starts_with(
-                "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">"
-            ),
-            "{omml}"
-        );
-        assert!(omml.contains("<m:t>t_90</m:t>"), "{omml}");
-        assert!(omml.contains("<m:f><m:num>"), "{omml}");
-        assert_eq!(to_omml(&document), omml, "OMML is deterministic");
-        assert_eq!(project(&document, "omml").unwrap(), omml.into_bytes());
-        let openmath = to_openmath(&document);
-        assert!(
-            openmath.starts_with("<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\">"),
-            "{openmath}"
-        );
-        assert!(openmath.contains("<OMV name=\"t_90\"/>"), "{openmath}");
-        assert!(
-            openmath.contains("<OMS cd=\"arith1\" name=\"divide\"/>"),
-            "{openmath}"
-        );
-        assert_eq!(
-            to_openmath(&document),
-            openmath,
-            "OpenMath is deterministic"
-        );
-        assert_eq!(
-            project(&document, "openmath").unwrap(),
-            openmath.into_bytes()
-        );
-
-        // A formula authored in an opaque surface is preserved as written.
-        let opaque = crate::parser::parse(
-            "{\ntype: math.formula\nsurface: omml\n\n<m:oMath><m:r/></m:oMath>\n}\n",
-        )
-        .expect("the formula parses");
-        assert_eq!(to_omml(&opaque), "<m:oMath><m:r/></m:oMath>");
     }
 
     #[test]

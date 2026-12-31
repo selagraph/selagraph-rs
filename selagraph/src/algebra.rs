@@ -14,4 +14,4 @@ pub mod version;
 
 pub use formula::{Formula, FormulaError, FormulaTree};
 pub use temporal::{Date, DateTime, Duration, Era, Interval, Temporal, Time};
-pub use version::{Version, VersionComponents, VersionError};
+pub use version::{Version, VersionComponents, VersionError, VersionRegistry, VersionScheme};

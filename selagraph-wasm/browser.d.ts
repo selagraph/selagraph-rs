@@ -201,6 +201,12 @@ export interface SecurityOptions {
   view?: "full" | "protected" | "sanitized";
   holder?: string;
   capabilities?: Record<string, string | string[]> | string[];
+  /**
+   * Key material by name. Content keys are passphrases; signing and
+   * verification keys are `selagraph-secret-v1:<algorithm>:<base64>` or
+   * `selagraph-public-v1:<algorithm>:<base64>` envelopes (algorithm `ml-dsa`
+   * or `composite-ed25519-ml-dsa`).
+   */
   keys?: Record<string, string>;
   now?: string;
 }
@@ -341,9 +347,9 @@ export interface SelagraphEngine {
     target: string,
     options?: RenderOptions | string | null
   ): RenderResult;
-  /** Run the Extension 7 protection pipeline (SG-Security-010 on wasm). */
+  /** Run the Extension 7 protection pipeline. */
   protect(source: string, options?: ProtectOptions | string | null): ProtectResult;
-  /** Verify the chain anchors of a document (SG-Security-010 on wasm). */
+  /** Verify the chain anchors of a document. */
   verifyChain(
     source: string,
     options?: VerifyChainOptions | string | null

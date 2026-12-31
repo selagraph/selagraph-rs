@@ -263,9 +263,9 @@ char *selagraph_render(const char *source, const char *target,
  * "diagnostics":[…]} when the document does not parse or evaluate, a security
  * declaration fails validation, key material is missing (SG-Security-011) or
  * the target is unknown; NULL when `source` or a non-NULL `options_json` is
- * NULL or not valid UTF-8. On WebAssembly targets the cryptographic pipeline
- * returns SG-Security-010 for a document with security declarations, as the
- * engine's security stubs do. Free the result with selagraph_string_free. */
+ * NULL or not valid UTF-8. WebAssembly targets run the same pipeline with a
+ * pure-Rust cryptographic backend (key envelopes are documented in the
+ * engine's security module). Free the result with selagraph_string_free. */
 char *selagraph_protect(const char *source, const char *options_json);
 
 /* Verify the chain anchors of a document (Extension 7): parents, signer,
@@ -278,9 +278,9 @@ char *selagraph_protect(const char *source, const char *options_json);
  * Returns {"ok":true,"anchors":[{id, path, ok, reason}, …]} (empty when the
  * document carries no chain anchor) or {"ok":false,"diagnostics":[…SG-
  * Security-007…]} when an anchor fails verification; NULL when `source` or a
- * non-NULL `options_json` is NULL or not valid UTF-8. On WebAssembly targets
- * verification returns SG-Security-010 for a document with security
- * declarations. Free the result with selagraph_string_free. */
+ * non-NULL `options_json` is NULL or not valid UTF-8. WebAssembly targets
+ * verify with the same pure-Rust backend. Free the result with
+ * selagraph_string_free. */
 char *selagraph_verify_chain(const char *source, const char *options_json);
 
 /* Resolve the model imports of a document into the lockfile content the CLI
