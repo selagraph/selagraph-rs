@@ -6,15 +6,20 @@
 //! passes a document, receives a JSON result and frees it. No runtime
 //! re-implements a rule of the language — Rust-first.
 //!
-//! The ABI is tracked in selagraph/selagraph#15. Today it exposes the engine
-//! version, the parse, check, evaluate, project and format entry points, and
-//! the conformance runner (the verbs of Selagraph G5, *The toolchain*).
+//! The ABI is tracked in selagraph/selagraph#15. It exposes the engine
+//! version, the parse, check, evaluate, project, format, diff, merge, review,
+//! convert, render, protect, verify-chain, lock, materialize and conformance
+//! entry points (the verbs of Selagraph G5, *The toolchain*).
 
 use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr, CString};
 use std::path::{Path, PathBuf};
 
+use serde_json::{json, Map as JsonMap, Value as Json};
+
+use selagraph::change::MergePolicy;
 use selagraph::core::Diagnostic;
+use selagraph::projections::{HtmlOptions, ProjectOptions, Theme};
 
 /// The base directory the C ABI resolves relative model imports against: the
 /// working directory. On targets without a filesystem (the wasm build) the
@@ -127,39 +132,66 @@ pub unsafe extern "C" fn selagraph_check(source: *const c_char) -> *mut c_char {
 
 /// Evaluate a Selagraph document and return its evaluated model graph as JSON.
 ///
-/// `options_json` reserves the evaluation options; pass null. Returns
-/// `{"ok":true,"graph":{…}}` or `{"ok":false,"diagnostics":[…]}`, or null
-/// when `source` is null or not valid UTF-8.
+/// `options_json` is optional: null (or an omitted pointer) evaluates with the
+/// engine defaults. Otherwise it is a JSON object with the optional fields
+/// `limits` (an object of numeric budgets `steps`, `iterations`, `depth` and
+/// `output`, the baseline a `limits { … }` node of the document overrides, as
+/// the engine's evaluator takes them) and `inputs` (an object of external
+/// input name to JSON value: null, boolean, number, string, array and object
+/// become the corresponding model values; objects are maps). A locale is not
+/// an evaluation option: the document's own `locale` selects the message
+/// locale, and diagnostics carry the engine's locale-neutral fields.
+///
+/// Returns `{"ok":true,"graph":{…}}` or `{"ok":false,"diagnostics":[…]}`;
+/// `{"ok":false,"error":"…"}` when `options_json` is not a JSON object of
+/// recognized options; and null when `source` (or a non-null `options_json`)
+/// is null or not valid UTF-8.
 ///
 /// # Safety
 ///
-/// `source` must be a valid, null-terminated UTF-8 string or null.
+/// `source` must be a valid, null-terminated UTF-8 string; `options_json`
+/// must be null or a valid, null-terminated UTF-8 string.
 #[no_mangle]
 pub unsafe extern "C" fn selagraph_evaluate(
     source: *const c_char,
-    _options_json: *const c_char,
+    options_json: *const c_char,
 ) -> *mut c_char {
-    if source.is_null() {
+    let Some(text) = text_arg(source) else {
         return std::ptr::null_mut();
-    }
-    let text = match CStr::from_ptr(source).to_str() {
-        Ok(text) => text,
-        Err(_) => return std::ptr::null_mut(),
+    };
+    let options_text = if options_json.is_null() {
+        None
+    } else {
+        match text_arg(options_json) {
+            Some(options) => Some(options),
+            None => return std::ptr::null_mut(),
+        }
+    };
+    let parsed_options = match options_text.map(parse_evaluate_options).transpose() {
+        Ok(options) => options,
+        Err(message) => return result_string(error_result(&message)),
     };
     let result = match parse_document(text) {
         Err(diagnostics) => diagnostics_result(&diagnostics),
-        Ok(document) => match selagraph::eval::evaluate(&document) {
-            Ok(evaluated) => format!(
-                "{{\"ok\":true,\"graph\":{}}}",
-                selagraph::projections::to_json(&evaluated)
-            ),
-            Err(diagnostics) => diagnostics_result(&diagnostics),
-        },
+        Ok(document) => {
+            let evaluated = match &parsed_options {
+                Some(options) => selagraph::eval::evaluate_with_inputs_and_limits(
+                    &document,
+                    &options.inputs,
+                    &options.limits,
+                ),
+                None => selagraph::eval::evaluate(&document),
+            };
+            match evaluated {
+                Ok(evaluated) => format!(
+                    "{{\"ok\":true,\"graph\":{}}}",
+                    selagraph::projections::to_json(&evaluated)
+                ),
+                Err(diagnostics) => diagnostics_result(&diagnostics),
+            }
+        }
     };
-    match CString::new(result) {
-        Ok(text) => text.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
+    result_string(result)
 }
 
 /// Project a Selagraph document to a target (`json` today).
@@ -581,6 +613,1238 @@ pub unsafe extern "C" fn selagraph_materialize(
         },
     };
     result_string(result)
+}
+
+/// Compute the semantic diff of two Selagraph documents (Extension 10, *The
+/// diff*).
+///
+/// Nodes are matched by identity and slots by name; every change is one
+/// operation in the canonical order of Extension 10. Returns a JSON object the
+/// caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"equal":true,"diff":[]}` when the two graphs are equal,
+/// `{"ok":true,"equal":false,"diff":[{"kind":"slot-changed","target":…,
+/// "slot":…,"from":…,"to":…}, …]}` when they differ (the `diff` list of the
+/// canonical diff form, deterministic), `{"ok":false,"diagnostics":[…]}` when
+/// a document does not parse or the two graphs do not share a root type
+/// (`SG-Diff-004`), and null when `base` or `source` is null or not valid
+/// UTF-8.
+///
+/// # Safety
+///
+/// `base` and `source` must be valid, null-terminated UTF-8 strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_diff(base: *const c_char, source: *const c_char) -> *mut c_char {
+    let Some(base_text) = text_arg(base) else {
+        return std::ptr::null_mut();
+    };
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let base_document = match parse_document(base_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let source_document = match parse_document(source_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let result = match selagraph::change::diff(&base_document, &source_document) {
+        Ok(changes) => json!({
+            "ok": true,
+            "equal": changes.is_empty(),
+            "diff": changes_json(&changes),
+        })
+        .to_string(),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    result_string(result)
+}
+
+/// Merge two Selagraph documents, `ours` and `theirs`, against a common
+/// `base` (Extension 10, *Three-way merge*).
+///
+/// `policy` is optional: null (or an empty string) leaves every conflict
+/// unresolved; `ours`, `theirs` or `both` resolves each conflict with that
+/// side's value, the other side's value, or both values (a slot conflict
+/// becomes the list of both values, a content conflict the concatenation, a
+/// removal conflict keeps the changed node). An unknown policy returns
+/// `{"ok":false,"error":"…"}`.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// * a clean or policy-resolved merge: `{"ok":true,"conflicts":[{id, target,
+///   slot, ours, theirs, resolution}, …],"text":"…","document":{…}}` — the
+///   conflicts (including resolved ones, `resolution` a policy name or null),
+///   the graph's text projection, and the merged graph as the canonical graph
+///   JSON object;
+/// * unresolved conflicts: `{"ok":false,"diagnostics":[…SG-Diff-002…],
+///   "conflicts":[{…}]}` — one diagnostic per unresolved conflict naming both
+///   sides, and the unresolved conflicts; no merged document is returned;
+/// * a document that does not parse, a side whose root type differs from the
+///   base (`SG-Diff-004`): `{"ok":false,"diagnostics":[…]}`;
+/// * null when `base`, `ours`, `theirs`, or a non-null `policy` is null or not
+///   valid UTF-8.
+///
+/// # Safety
+///
+/// `base`, `ours`, `theirs` and `policy` must be valid, null-terminated UTF-8
+/// strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_merge(
+    base: *const c_char,
+    ours: *const c_char,
+    theirs: *const c_char,
+    policy: *const c_char,
+) -> *mut c_char {
+    let Some(base_text) = text_arg(base) else {
+        return std::ptr::null_mut();
+    };
+    let Some(ours_text) = text_arg(ours) else {
+        return std::ptr::null_mut();
+    };
+    let Some(theirs_text) = text_arg(theirs) else {
+        return std::ptr::null_mut();
+    };
+    let policy = if policy.is_null() {
+        None
+    } else {
+        let Some(name) = text_arg(policy) else {
+            return std::ptr::null_mut();
+        };
+        match name.trim() {
+            "" => None,
+            "ours" => Some(MergePolicy::Ours),
+            "theirs" => Some(MergePolicy::Theirs),
+            "both" => Some(MergePolicy::Both),
+            other => {
+                return result_string(error_result(&format!(
+                    "unknown merge policy `{other}` (expected ours, theirs or both)"
+                )))
+            }
+        }
+    };
+    let base_document = match parse_document(base_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let ours_document = match parse_document(ours_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let theirs_document = match parse_document(theirs_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    // A side whose root type differs cannot be compared against the base and
+    // the merge would drop it silently; compare first, as the CLI does.
+    for side in [&ours_document, &theirs_document] {
+        if let Err(diagnostics) = selagraph::change::diff(&base_document, side) {
+            return result_string(diagnostics_result(&diagnostics));
+        }
+    }
+    let result = selagraph::change::merge(&base_document, &ours_document, &theirs_document, policy);
+    let conflicts: Json = Json::Array(result.conflicts.iter().map(conflict_json).collect());
+    let unresolved: Vec<&selagraph::change::Conflict> = result
+        .conflicts
+        .iter()
+        .filter(|conflict| conflict.resolution.is_none())
+        .collect();
+    if !unresolved.is_empty() {
+        let diagnostics: Vec<Diagnostic> = unresolved
+            .iter()
+            .map(|conflict| Diagnostic {
+                code: "SG-Diff-002".to_string(),
+                path: conflict.target.clone(),
+                slot: conflict.slot.clone(),
+                value: Some(conflict.id.clone()),
+                message: format!(
+                    "the merge conflict `{}` at `{}` is unresolved: ours {}, theirs {}",
+                    conflict.id,
+                    conflict.target,
+                    selagraph::change::value_json(&conflict.ours),
+                    selagraph::change::value_json(&conflict.theirs)
+                ),
+                span: None,
+            })
+            .collect();
+        let unresolved_json: Json = Json::Array(
+            unresolved
+                .iter()
+                .map(|conflict| conflict_json(conflict))
+                .collect(),
+        );
+        return result_string(
+            json!({
+                "ok": false,
+                "diagnostics": diagnostics_array(&diagnostics),
+                "conflicts": unresolved_json,
+            })
+            .to_string(),
+        );
+    }
+    let canonical = selagraph::canonical::canonical(&result.document);
+    let document: Json = serde_json::from_str(&canonical).unwrap_or(Json::Null);
+    result_string(
+        json!({
+            "ok": true,
+            "conflicts": conflicts,
+            "text": selagraph::projections::to_text(&result.document),
+            "document": document,
+        })
+        .to_string(),
+    )
+}
+
+/// List the review annotations of a document (Extension 10, *Review
+/// annotation*).
+///
+/// `source` is the reviewed document; `base` is an optional baseline
+/// document. When both are given, the result also carries the semantic diff
+/// from `base` to `source` (`equal` and `diff`, as [`selagraph_diff`] reports
+/// it) so a review of a revision can be read beside its changes. When
+/// `source` is null and `base` is not, `base` is reviewed alone (and no diff
+/// is computed). Both null returns null.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"reviews":[{path, reviewer, date, target, state, text}, …]}`
+/// (a missing field is null), with `equal` and `diff` added when a baseline
+/// was given; `{"ok":false,"diagnostics":[…],"reviews":[…],"diff":[…]}`
+/// where a review annotation's state is missing or outside `open`, `accepted`,
+/// `rejected` and `resolved` (`SG-Diff-003`), or where a document does not
+/// parse or the baseline and the source do not share a root type
+/// (`SG-Diff-004`); and null when a required pointer is null or not valid
+/// UTF-8.
+///
+/// # Safety
+///
+/// `base` and `source` must be valid, null-terminated UTF-8 strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_review(
+    base: *const c_char,
+    source: *const c_char,
+) -> *mut c_char {
+    let (reviewed_text, baseline_text) = if !source.is_null() {
+        let Some(reviewed) = text_arg(source) else {
+            return std::ptr::null_mut();
+        };
+        let baseline = if base.is_null() {
+            None
+        } else {
+            match text_arg(base) {
+                Some(text) => Some(text),
+                None => return std::ptr::null_mut(),
+            }
+        };
+        (reviewed, baseline)
+    } else if !base.is_null() {
+        let Some(reviewed) = text_arg(base) else {
+            return std::ptr::null_mut();
+        };
+        (reviewed, None)
+    } else {
+        return std::ptr::null_mut();
+    };
+    let reviewed = match parse_document(reviewed_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let annotations = selagraph::change::review_annotations(&reviewed);
+    let reviews = reviews_json(&annotations);
+    let mut result = JsonMap::new();
+    if let Some(baseline_text) = baseline_text {
+        let baseline = match parse_document(baseline_text) {
+            Ok(document) => document,
+            Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+        };
+        match selagraph::change::diff(&baseline, &reviewed) {
+            Ok(changes) => {
+                result.insert("equal".to_string(), Json::Bool(changes.is_empty()));
+                result.insert("diff".to_string(), changes_json(&changes));
+            }
+            Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+        }
+    }
+    let diagnostics = selagraph::change::validate_review_annotations(&reviewed);
+    result.insert("ok".to_string(), Json::Bool(diagnostics.is_empty()));
+    result.insert("reviews".to_string(), reviews);
+    if !diagnostics.is_empty() {
+        result.insert("diagnostics".to_string(), diagnostics_array(&diagnostics));
+    }
+    result_string(Json::Object(result).to_string())
+}
+
+/// Convert a document between surfaces (Extension 2, *Surfaces and data*):
+/// the engine's `selagraph convert` verb.
+///
+/// `from_surface` and `to_surface` name a surface: `sel`, `asciidoc` (`adoc`),
+/// `markdown` (`md`) or `pandoc-json` (`pandoc`). Importing (`--from
+/// asciidoc|markdown|pandoc-json`, `--to sel`) produces a Selagraph document;
+/// projecting (`--from sel --to asciidoc|markdown`) projects the model graph
+/// back to the surface. `to_surface` may be null or empty, defaulting to
+/// `sel` as the CLI does. An unknown surface returns `{"ok":false,
+/// "error":"…"}`.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"text":"…","losses":[{"path","reason"}, …],"diagnostics":[…]}` —
+/// the converted text, the loss report of the conversion and any diagnostics
+/// the source parse recovered from; `{"ok":false,"diagnostics":[…]}` when the
+/// conversion fails; and null when `source` or `from_surface` (or a non-null
+/// `to_surface`) is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source`, `from_surface` and `to_surface` must be valid, null-terminated
+/// UTF-8 strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_convert(
+    source: *const c_char,
+    from_surface: *const c_char,
+    to_surface: *const c_char,
+) -> *mut c_char {
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let Some(from_name) = text_arg(from_surface) else {
+        return std::ptr::null_mut();
+    };
+    let Some(from) = selagraph::interop::Surface::parse_name(from_name) else {
+        return result_string(error_result(&format!(
+            "unknown surface `{from_name}` (expected sel, asciidoc, markdown or pandoc-json)"
+        )));
+    };
+    let to = if to_surface.is_null() {
+        selagraph::interop::Surface::Sel
+    } else {
+        let Some(to_name) = text_arg(to_surface) else {
+            return std::ptr::null_mut();
+        };
+        if to_name.trim().is_empty() {
+            selagraph::interop::Surface::Sel
+        } else {
+            match selagraph::interop::Surface::parse_name(to_name) {
+                Some(surface) => surface,
+                None => {
+                    return result_string(error_result(&format!(
+                    "unknown surface `{to_name}` (expected sel, asciidoc, markdown or pandoc-json)"
+                )))
+                }
+            }
+        }
+    };
+    let result = match selagraph::interop::convert_with_base(
+        source_text,
+        from,
+        to,
+        Some(Path::new(WORKING_BASE)),
+    ) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(output) => {
+            let losses: Json = Json::Array(
+                output
+                    .losses
+                    .iter()
+                    .map(|loss| json!({"path": loss.path, "reason": loss.reason}))
+                    .collect(),
+            );
+            json!({
+                "ok": true,
+                "text": output.text,
+                "losses": losses,
+                "diagnostics": diagnostics_array(&output.diagnostics),
+            })
+            .to_string()
+        }
+    };
+    result_string(result)
+}
+
+/// Render a Selagraph document to a projection target with the options of the
+/// CLI's `selagraph render` verb.
+///
+/// `target` names a projection target (`json`, `yaml`, `xml`, `csv`, `text`,
+/// `jsonld`, `html`, `pdf`, `svg`). `options_json` is optional: null renders
+/// with the defaults. Otherwise it is a JSON object with any of:
+///
+/// * `theme` — `default`, `light`, `dark` or `print`: the stylesheet the
+///   `html` target embeds (an unknown name is an error);
+/// * `highlight` — boolean: syntax-highlight code blocks in the `html` target;
+/// * `stream` — boolean: project as a stream of chunks (the concatenated
+///   output equals the batch projection); the result also carries `chunks`;
+/// * `source_map` — boolean: include the projection's source map as
+///   `source_map` (the shape `SourceMap::to_json` writes); it cannot be
+///   combined with `stream`;
+/// * `locale` — a locale tag: localize diagnostic messages in that catalogue
+///   (`en`, `ja`, `fr`); without it diagnostic messages are the engine's;
+/// * `view` — `full`, `protected` or `sanitized`: apply a security
+///   materialization view (any of `view`, `holder`, `capabilities`, `keys`,
+///   `now` makes the view explicit and defaults it to `protected`, as the CLI
+///   does);
+/// * `holder` — the active holder; `capabilities` — an object of capability
+///   name to holder or holders (`{"reader":["alice"]}`) or an array of
+///   `role=holder` strings; `keys` — an object of key name to key material;
+///   `now` — the evaluation instant (ISO date or RFC 3339).
+///
+/// Unknown options and malformed option values return
+/// `{"ok":false,"error":"…"}`. Returns a JSON object the caller frees with
+/// [`selagraph_string_free`]:
+/// `{"ok":true,"output":"…","losses":[{"path","reason"}, …]}` — the projected
+/// output text when the bytes are valid UTF-8 (otherwise `output` is null and
+/// `output_hex` is the lowercase hex of the bytes), and the loss report
+/// (empty for a lossless target) — with `source_map` or `chunks` where
+/// requested; `{"ok":false,"diagnostics":[…]}` when a document does not parse
+/// or evaluate, the target is unknown (`SG-Unresolved-006`), or a view fails;
+/// and null when `source`, `target`, or a non-null `options_json` is null or
+/// not valid UTF-8.
+///
+/// # Safety
+///
+/// `source`, `target` and `options_json` must be valid, null-terminated UTF-8
+/// strings or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_render(
+    source: *const c_char,
+    target: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let Some(target_text) = text_arg(target) else {
+        return std::ptr::null_mut();
+    };
+    let options_text = if options_json.is_null() {
+        None
+    } else {
+        match text_arg(options_json) {
+            Some(text) => Some(text),
+            None => return std::ptr::null_mut(),
+        }
+    };
+    let render = match parse_render_options(options_text) {
+        Ok(render) => render,
+        Err(message) => return result_string(error_result(&message)),
+    };
+    if render.stream && render.source_map {
+        return result_string(error_result(
+            "the render option `stream` cannot be combined with `source_map`",
+        ));
+    }
+    let locale = render.locale.as_deref();
+    let document = match parse_document(source_text) {
+        Ok(document) => document,
+        Err(diagnostics) => {
+            return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+        }
+    };
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+        }
+    };
+    let viewed = if render.security.explicit {
+        let view = render
+            .security
+            .view
+            .unwrap_or(selagraph::security::View::Protected);
+        match selagraph::security::materialize_view(&evaluated, view, &render.security.options) {
+            Ok(viewed) => viewed,
+            Err(diagnostics) => {
+                return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+            }
+        }
+    } else {
+        evaluated
+    };
+    let losses = match selagraph::projections::loss_report(&viewed, target_text) {
+        Ok(losses) => losses,
+        Err(diagnostics) => {
+            return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+        }
+    };
+    let options = ProjectOptions {
+        html: HtmlOptions {
+            theme: render.theme,
+            highlight: render.highlight,
+        },
+    };
+    let mut result = JsonMap::new();
+    result.insert("ok".to_string(), Json::Bool(true));
+    result.insert(
+        "losses".to_string(),
+        Json::Array(
+            losses
+                .iter()
+                .map(|loss| json!({"path": loss.path, "reason": loss.reason}))
+                .collect(),
+        ),
+    );
+    if render.stream {
+        let stream = match selagraph::projections::project_stream_with_options(
+            &viewed,
+            target_text,
+            &options,
+        ) {
+            Ok(stream) => stream,
+            Err(diagnostics) => {
+                return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+            }
+        };
+        let mut output = String::new();
+        let mut chunks = Vec::new();
+        for event in stream {
+            let (kind, span) = match &event {
+                selagraph::projections::StreamEvent::Start(_) => ("start", None),
+                selagraph::projections::StreamEvent::Node(chunk) => ("node", chunk.span.as_ref()),
+                selagraph::projections::StreamEvent::End(_) => ("end", None),
+            };
+            output.push_str(event.chunk());
+            chunks.push(json!({
+                "event": kind,
+                "path": event.path(),
+                "span": span.map(span_json),
+                "chunk": event.chunk(),
+            }));
+        }
+        result.insert("output".to_string(), Json::String(output));
+        result.insert("chunks".to_string(), Json::Array(chunks));
+    } else if render.source_map {
+        let (bytes, map) = match selagraph::projections::project_with_options_and_map(
+            &viewed,
+            target_text,
+            &options,
+        ) {
+            Ok(projected) => projected,
+            Err(diagnostics) => {
+                return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+            }
+        };
+        let map_value: Json = serde_json::from_str(&map.to_json()).unwrap_or(Json::Null);
+        insert_output(&mut result, &bytes);
+        result.insert("source_map".to_string(), map_value);
+    } else {
+        let bytes =
+            match selagraph::projections::project_with_options(&viewed, target_text, &options) {
+                Ok(bytes) => bytes,
+                Err(diagnostics) => {
+                    return result_string(diagnostics_result_with_locale(locale, &diagnostics))
+                }
+            };
+        insert_output(&mut result, &bytes);
+    }
+    result_string(Json::Object(result).to_string())
+}
+
+/// Protect a document (Extension 7): classify its nodes, encrypt protected
+/// content, mute muted content into the declared store and sign its chain
+/// anchors — the engine's `selagraph protect` verb.
+///
+/// `options_json` is optional: null protects with the defaults. Otherwise it
+/// is a JSON object with any of `holder` (the active holder), `capabilities`
+/// (an object of capability name to holder or holders, or an array of
+/// `role=holder` strings), `keys` (an object of key name to key material),
+/// `now` (the evaluation instant, ISO date or RFC 3339) and `target` (the
+/// projection target of the protected document, `json` by default). Unknown
+/// options return `{"ok":false,"error":"…"}`.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"target":"…","output":"…","classifications":{path: level},
+/// "anchors":[{"id","path","ok","reason"}, …],"muted":{path: address},
+/// "protected":[path, …]}` where `output` is the protected document projected
+/// to `target` (output text when the bytes are valid UTF-8, otherwise
+/// `output` is null and `output_hex` holds the lowercase hex of the bytes);
+/// `{"ok":false,"diagnostics":[…]}` when the
+/// document does not parse or evaluate, a security declaration fails
+/// validation, a key is missing (`SG-Security-011`) or the target is unknown;
+/// and null when `source` (or a non-null `options_json`) is null or not valid
+/// UTF-8.
+///
+/// On WebAssembly targets the cryptographic pipeline reports
+/// `SG-Security-010` when the document carries security declarations, as the
+/// engine's security stubs do; classification remains available.
+///
+/// # Safety
+///
+/// `source` and `options_json` must be valid, null-terminated UTF-8 strings or
+/// null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_protect(
+    source: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let options_text = if options_json.is_null() {
+        None
+    } else {
+        match text_arg(options_json) {
+            Some(text) => Some(text),
+            None => return std::ptr::null_mut(),
+        }
+    };
+    let object = match options_object(options_text, "protect") {
+        Ok(object) => object,
+        Err(message) => return result_string(error_result(&message)),
+    };
+    let parsed = match security_options(&object, "protect", false, true) {
+        Ok(parsed) => parsed,
+        Err(message) => return result_string(error_result(&message)),
+    };
+    let target = match object.get("target") {
+        Some(Json::String(target)) => target.clone(),
+        Some(other) => {
+            return result_string(error_result(&format!(
+                "the protect option `target` must be a string, got {}",
+                json_kind(other)
+            )))
+        }
+        None => "json".to_string(),
+    };
+    let document = match parse_document(source_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let protected = match selagraph::security::protect(&evaluated, &parsed.options) {
+        Ok(protected) => protected,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let bytes = match selagraph::projections::project(&protected.document, &target) {
+        Ok(bytes) => bytes,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let classifications: JsonMap<String, Json> = protected
+        .classifications
+        .iter()
+        .map(|(path, level)| (path.clone(), Json::String(level.as_str().to_string())))
+        .collect();
+    let anchors: Json = Json::Array(
+        protected
+            .anchors
+            .iter()
+            .map(|anchor| {
+                json!({
+                    "id": anchor.id,
+                    "path": anchor.path,
+                    "ok": anchor.ok,
+                    "reason": anchor.reason,
+                })
+            })
+            .collect(),
+    );
+    let muted: JsonMap<String, Json> = protected
+        .muted
+        .iter()
+        .map(|(path, address)| (path.clone(), Json::String(address.clone())))
+        .collect();
+    let mut result = JsonMap::new();
+    result.insert("ok".to_string(), Json::Bool(true));
+    result.insert("target".to_string(), Json::String(target));
+    insert_output(&mut result, &bytes);
+    result.insert("classifications".to_string(), Json::Object(classifications));
+    result.insert("anchors".to_string(), anchors);
+    result.insert("muted".to_string(), Json::Object(muted));
+    result.insert(
+        "protected".to_string(),
+        Json::Array(
+            protected
+                .protected
+                .iter()
+                .cloned()
+                .map(Json::String)
+                .collect(),
+        ),
+    );
+    result_string(Json::Object(result).to_string())
+}
+
+/// Verify the chain anchors of a document (Extension 7): parents, signer,
+/// payload hash, signature and monotonic timestamps — the engine's
+/// `selagraph verify-chain` verb.
+///
+/// `options_json` is optional: null verifies with the defaults. Otherwise it
+/// is a JSON object with any of `holder`, `capabilities`, `keys` and `now`, in
+/// the shape [`selagraph_protect`] documents. Unknown options return
+/// `{"ok":false,"error":"…"}`.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"anchors":[{"id","path","ok":true,"reason":null}, …]}` (an
+/// empty array when the document carries no chain anchor);
+/// `{"ok":false,"diagnostics":[…SG-Security-007…]}` when an anchor fails
+/// verification; and null when `source` (or a non-null `options_json`) is
+/// null or not valid UTF-8.
+///
+/// On WebAssembly targets the cryptographic verification reports
+/// `SG-Security-010` when the document carries security declarations, as the
+/// engine's security stubs do.
+///
+/// # Safety
+///
+/// `source` and `options_json` must be valid, null-terminated UTF-8 strings or
+/// null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_verify_chain(
+    source: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let options_text = if options_json.is_null() {
+        None
+    } else {
+        match text_arg(options_json) {
+            Some(text) => Some(text),
+            None => return std::ptr::null_mut(),
+        }
+    };
+    let object = match options_object(options_text, "verify_chain") {
+        Ok(object) => object,
+        Err(message) => return result_string(error_result(&message)),
+    };
+    let parsed = match security_options(&object, "verify_chain", false, false) {
+        Ok(parsed) => parsed,
+        Err(message) => return result_string(error_result(&message)),
+    };
+    let document = match parse_document(source_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    match selagraph::security::verify_chain(&evaluated, &parsed.options) {
+        Ok(statuses) => {
+            let anchors: Json = Json::Array(
+                statuses
+                    .iter()
+                    .map(|status| {
+                        json!({
+                            "id": status.id,
+                            "path": status.path,
+                            "ok": status.ok,
+                            "reason": status.reason,
+                        })
+                    })
+                    .collect(),
+            );
+            result_string(json!({"ok": true, "anchors": anchors}).to_string())
+        }
+        Err(diagnostics) => result_string(diagnostics_result(&diagnostics)),
+    }
+}
+
+/// Resolve the model imports of a document into the lockfile content the CLI
+/// `selagraph lock` verb would write, without writing any file.
+///
+/// The document is parsed (its model imports resolved against the working
+/// directory; the installed virtual files on a target without a filesystem),
+/// an existing `selagraph.lock` in the working directory is read when present
+/// and its entries are verified against the resolved models, and the new
+/// entries are rendered as the deterministic lockfile text. Nothing is
+/// written: the caller receives the lockfile content and the entries, so the
+/// engine stays free of side effects and works on WebAssembly.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"lock":"<yaml>","entries":{<module>:{"version","location",
+/// "checksum"}, …}}`; `{"ok":false,"diagnostics":[…]}` when the document does
+/// not parse, a model does not resolve or verify against the lockfile
+/// (`SG-Model-*`, `SG-IO-*`), or the existing lockfile is malformed
+/// (`SG-IO-003`); and null when `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_lock(source: *const c_char) -> *mut c_char {
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let document = match parse_document(source_text) {
+        Ok(document) => document,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let base = Path::new(WORKING_BASE);
+    let mut diagnostics = Vec::new();
+    let existing = selagraph::registry::read_lockfile_for(Some(base), &mut diagnostics);
+    if !diagnostics.is_empty() {
+        return result_string(diagnostics_result(&diagnostics));
+    }
+    let entries = match selagraph::registry::resolve_lock_entries(Some(base), &document, &existing)
+    {
+        Ok(entries) => entries,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let lock_path = selagraph::registry::lockfile_path(base);
+    let lock = match selagraph::registry::lockfile_text(&lock_path, &entries) {
+        Ok(text) => text,
+        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    };
+    let entry_json: JsonMap<String, Json> = entries
+        .iter()
+        .map(|(module, entry)| {
+            (
+                module.clone(),
+                json!({
+                    "version": entry.version,
+                    "location": entry.location,
+                    "checksum": entry.checksum,
+                }),
+            )
+        })
+        .collect();
+    result_string(
+        json!({
+            "ok": true,
+            "lock": lock,
+            "entries": Json::Object(entry_json),
+        })
+        .to_string(),
+    )
+}
+
+struct EvaluateOptions {
+    limits: selagraph::eval::Limits,
+    inputs: BTreeMap<String, selagraph::core::Value>,
+}
+
+fn parse_evaluate_options(text: &str) -> Result<EvaluateOptions, String> {
+    let object = options_object(Some(text), "evaluate")?;
+    check_options(&object, &["limits", "inputs"], "evaluate")?;
+    let mut limits = selagraph::eval::Limits::default();
+    let mut inputs = BTreeMap::new();
+    for (key, value) in &object {
+        match key.as_str() {
+            "limits" => limits = parse_limits(value)?,
+            "inputs" => inputs = parse_inputs(value)?,
+            _ => unreachable!("the option keys were checked above"),
+        }
+    }
+    Ok(EvaluateOptions { limits, inputs })
+}
+
+fn parse_limits(value: &Json) -> Result<selagraph::eval::Limits, String> {
+    let Json::Object(object) = value else {
+        return Err(format!(
+            "the evaluate option `limits` must be a JSON object of numeric budgets, got {}",
+            json_kind(value)
+        ));
+    };
+    let mut limits = selagraph::eval::Limits::default();
+    for (key, value) in object {
+        let Some(number) = value.as_u64() else {
+            return Err(format!(
+                "the evaluate option `limits.{key}` must be a non-negative integer, got {}",
+                json_kind(value)
+            ));
+        };
+        let number = usize::try_from(number).map_err(|_| {
+            format!("the evaluate option `limits.{key}` is out of range for this target")
+        })?;
+        match key.as_str() {
+            "steps" => limits.steps = number,
+            "iterations" => limits.iterations = number,
+            "depth" => limits.depth = number,
+            "output" => limits.output = number,
+            other => return Err(format!("unknown evaluation limit `{other}`")),
+        }
+    }
+    Ok(limits)
+}
+
+fn parse_inputs(value: &Json) -> Result<BTreeMap<String, selagraph::core::Value>, String> {
+    let Json::Object(object) = value else {
+        return Err(format!(
+            "the evaluate option `inputs` must be a JSON object of input name to JSON value, got {}",
+            json_kind(value)
+        ));
+    };
+    Ok(object
+        .iter()
+        .map(|(name, value)| (name.clone(), json_to_value(value)))
+        .collect())
+}
+
+fn json_to_value(value: &Json) -> selagraph::core::Value {
+    match value {
+        Json::Null => selagraph::core::Value::Nil,
+        Json::Bool(flag) => selagraph::core::Value::Boolean(*flag),
+        Json::Number(number) => selagraph::core::Value::Number(number.as_f64().unwrap_or(0.0)),
+        Json::String(text) => selagraph::core::Value::Text(text.clone()),
+        Json::Array(items) => {
+            selagraph::core::Value::List(items.iter().map(json_to_value).collect())
+        }
+        Json::Object(map) => selagraph::core::Value::Map(
+            map.iter()
+                .map(|(key, item)| (key.clone(), json_to_value(item)))
+                .collect(),
+        ),
+    }
+}
+
+#[derive(Default)]
+struct SecurityJson {
+    view: Option<selagraph::security::View>,
+    options: selagraph::security::SecurityOptions,
+    explicit: bool,
+}
+
+struct RenderJson {
+    theme: Theme,
+    highlight: bool,
+    stream: bool,
+    source_map: bool,
+    locale: Option<String>,
+    security: SecurityJson,
+}
+
+fn parse_render_options(text: Option<&str>) -> Result<RenderJson, String> {
+    let object = options_object(text, "render")?;
+    check_options(
+        &object,
+        &[
+            "theme",
+            "highlight",
+            "stream",
+            "source_map",
+            "locale",
+            "view",
+            "holder",
+            "capabilities",
+            "keys",
+            "now",
+        ],
+        "render",
+    )?;
+    let mut render = RenderJson {
+        theme: Theme::Default,
+        highlight: false,
+        stream: false,
+        source_map: false,
+        locale: None,
+        security: SecurityJson::default(),
+    };
+    for (key, value) in &object {
+        match key.as_str() {
+            "theme" => {
+                let name = string_option(value, "render", "theme")?;
+                render.theme = Theme::from_name(&name).ok_or_else(|| {
+                    format!("unknown theme `{name}` (expected default, light, dark or print)")
+                })?;
+            }
+            "highlight" => render.highlight = bool_option(value, "render", "highlight")?,
+            "stream" => render.stream = bool_option(value, "render", "stream")?,
+            "source_map" => render.source_map = bool_option(value, "render", "source_map")?,
+            "locale" => render.locale = Some(string_option(value, "render", "locale")?),
+            _ => {
+                parse_security_field(&mut render.security, key, value, "render")?;
+            }
+        }
+    }
+    Ok(render)
+}
+
+fn security_options(
+    object: &JsonMap<String, Json>,
+    verb: &str,
+    allow_view: bool,
+    allow_target: bool,
+) -> Result<SecurityJson, String> {
+    let mut allowed = vec!["holder", "capabilities", "keys", "now"];
+    if allow_view {
+        allowed.push("view");
+    }
+    if allow_target {
+        allowed.push("target");
+    }
+    check_options(object, &allowed, verb)?;
+    let mut parsed = SecurityJson::default();
+    for (key, value) in object {
+        parse_security_field(&mut parsed, key, value, verb)?;
+    }
+    Ok(parsed)
+}
+
+fn parse_security_field(
+    parsed: &mut SecurityJson,
+    key: &str,
+    value: &Json,
+    verb: &str,
+) -> Result<bool, String> {
+    match key {
+        "holder" => {
+            parsed.options.holder = Some(string_option(value, verb, "holder")?);
+            parsed.explicit = true;
+            Ok(true)
+        }
+        "capabilities" => {
+            apply_capabilities(&mut parsed.options.capabilities, value, verb)?;
+            parsed.explicit = true;
+            Ok(true)
+        }
+        "keys" => {
+            apply_keys(&mut parsed.options.keys, value, verb)?;
+            parsed.explicit = true;
+            Ok(true)
+        }
+        "now" => {
+            parsed.options.now = Some(string_option(value, verb, "now")?);
+            parsed.explicit = true;
+            Ok(true)
+        }
+        "view" => {
+            let name = string_option(value, verb, "view")?;
+            let view = selagraph::security::View::parse(&name).ok_or_else(|| {
+                format!("unknown view `{name}` for {verb} (expected full, protected or sanitized)")
+            })?;
+            parsed.view = Some(view);
+            parsed.explicit = true;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn apply_capabilities(
+    capabilities: &mut BTreeMap<String, Vec<String>>,
+    value: &Json,
+    verb: &str,
+) -> Result<(), String> {
+    match value {
+        Json::Object(map) => {
+            for (role, holders) in map {
+                let entry = capabilities.entry(role.clone()).or_default();
+                match holders {
+                    Json::String(holder) => entry.push(holder.clone()),
+                    Json::Array(items) => {
+                        for item in items {
+                            let Some(holder) = item.as_str() else {
+                                return Err(format!(
+                                    "the {verb} option `capabilities.{role}` must be a string or an array of strings, got {} in the array",
+                                    json_kind(item)
+                                ));
+                            };
+                            entry.push(holder.to_string());
+                        }
+                    }
+                    other => {
+                        return Err(format!(
+                            "the {verb} option `capabilities.{role}` must be a string or an array of strings, got {}",
+                            json_kind(other)
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        }
+        Json::Array(items) => {
+            for item in items {
+                let Some(spec) = item.as_str() else {
+                    return Err(format!(
+                        "the {verb} option `capabilities` array must hold `role=holder` strings, got {}",
+                        json_kind(item)
+                    ));
+                };
+                let Some((role, holder)) = spec.split_once('=') else {
+                    return Err(format!(
+                        "the {verb} capability `{spec}` needs <role>=<holder>"
+                    ));
+                };
+                capabilities
+                    .entry(role.to_string())
+                    .or_default()
+                    .push(holder.to_string());
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "the {verb} option `capabilities` must be an object of role to holder or holders, or an array of `role=holder` strings, got {}",
+            json_kind(other)
+        )),
+    }
+}
+
+fn apply_keys(keys: &mut BTreeMap<String, String>, value: &Json, verb: &str) -> Result<(), String> {
+    let Json::Object(map) = value else {
+        return Err(format!(
+            "the {verb} option `keys` must be a JSON object of key name to key material, got {}",
+            json_kind(value)
+        ));
+    };
+    for (name, material) in map {
+        let Some(material) = material.as_str() else {
+            return Err(format!(
+                "the {verb} option `keys.{name}` must be a string, got {}",
+                json_kind(material)
+            ));
+        };
+        keys.insert(name.clone(), material.to_string());
+    }
+    Ok(())
+}
+
+fn options_object(text: Option<&str>, verb: &str) -> Result<JsonMap<String, Json>, String> {
+    let Some(text) = text else {
+        return Ok(JsonMap::new());
+    };
+    match serde_json::from_str::<Json>(text) {
+        Ok(Json::Object(object)) => Ok(object),
+        Ok(other) => Err(format!(
+            "the {verb} options must be a JSON object, got {}",
+            json_kind(&other)
+        )),
+        Err(error) => Err(format!("the {verb} options are not valid JSON: {error}")),
+    }
+}
+
+fn check_options(
+    object: &JsonMap<String, Json>,
+    allowed: &[&str],
+    verb: &str,
+) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("unknown {verb} option `{key}`"));
+        }
+    }
+    Ok(())
+}
+
+fn string_option(value: &Json, verb: &str, key: &str) -> Result<String, String> {
+    value.as_str().map(str::to_string).ok_or_else(|| {
+        format!(
+            "the {verb} option `{key}` must be a string, got {}",
+            json_kind(value)
+        )
+    })
+}
+
+fn bool_option(value: &Json, verb: &str, key: &str) -> Result<bool, String> {
+    value.as_bool().ok_or_else(|| {
+        format!(
+            "the {verb} option `{key}` must be a boolean, got {}",
+            json_kind(value)
+        )
+    })
+}
+
+fn json_kind(value: &Json) -> &'static str {
+    match value {
+        Json::Null => "null",
+        Json::Bool(_) => "a boolean",
+        Json::Number(_) => "a number",
+        Json::String(_) => "a string",
+        Json::Array(_) => "an array",
+        Json::Object(_) => "an object",
+    }
+}
+
+fn error_result(message: &str) -> String {
+    json!({"ok": false, "error": message}).to_string()
+}
+
+fn changes_json(changes: &[selagraph::change::Change]) -> Json {
+    let canonical: Json =
+        serde_json::from_str(&selagraph::change::canonical_diff(changes, None, None))
+            .unwrap_or(Json::Null);
+    canonical
+        .get("diff")
+        .cloned()
+        .unwrap_or_else(|| Json::Array(Vec::new()))
+}
+
+fn conflict_json(conflict: &selagraph::change::Conflict) -> Json {
+    json!({
+        "id": conflict.id,
+        "target": conflict.target,
+        "slot": conflict.slot,
+        "ours": selagraph::change::value_json(&conflict.ours),
+        "theirs": selagraph::change::value_json(&conflict.theirs),
+        "resolution": conflict.resolution.map(MergePolicy::as_str),
+    })
+}
+
+fn reviews_json(annotations: &[selagraph::change::ReviewAnnotation]) -> Json {
+    Json::Array(
+        annotations
+            .iter()
+            .map(|annotation| {
+                json!({
+                    "path": annotation.path,
+                    "reviewer": annotation.reviewer,
+                    "date": annotation.date,
+                    "target": annotation.target,
+                    "state": annotation.state,
+                    "text": annotation.text,
+                })
+            })
+            .collect(),
+    )
+}
+
+fn diagnostics_array(diagnostics: &[Diagnostic]) -> Json {
+    Json::Array(diagnostics.iter().map(diagnostic_value).collect())
+}
+
+fn diagnostic_value(diagnostic: &Diagnostic) -> Json {
+    let mut object = JsonMap::new();
+    object.insert("code".to_string(), Json::String(diagnostic.code.clone()));
+    object.insert("path".to_string(), Json::String(diagnostic.path.clone()));
+    if let Some(slot) = &diagnostic.slot {
+        object.insert("slot".to_string(), Json::String(slot.clone()));
+    }
+    if let Some(value) = &diagnostic.value {
+        object.insert("value".to_string(), Json::String(value.clone()));
+    }
+    object.insert(
+        "message".to_string(),
+        Json::String(diagnostic.message.clone()),
+    );
+    Json::Object(object)
+}
+
+fn diagnostics_result_with_locale(locale: Option<&str>, diagnostics: &[Diagnostic]) -> String {
+    match locale {
+        Some(locale) if !locale.trim().is_empty() => {
+            let localized = selagraph::locales::localize_all(locale, diagnostics);
+            diagnostics_result(&localized)
+        }
+        _ => diagnostics_result(diagnostics),
+    }
+}
+
+fn span_json(span: &selagraph::core::Span) -> Json {
+    json!({
+        "start": span.start,
+        "end": span.end,
+        "line": span.line,
+        "column": span.column,
+    })
+}
+
+fn insert_output(object: &mut JsonMap<String, Json>, bytes: &[u8]) {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            object.insert("output".to_string(), Json::String(text.to_string()));
+        }
+        Err(_) => {
+            object.insert("output".to_string(), Json::Null);
+            object.insert("output_hex".to_string(), Json::String(hex_encode(bytes)));
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn parse_document(text: &str) -> Result<selagraph::core::Document, Vec<Diagnostic>> {
@@ -1175,5 +2439,505 @@ mod tests {
         assert_eq!(matrix, serde_json::json!({"ok": true, "matrix": []}));
         // SAFETY: null is admitted and returns null.
         assert!(unsafe { selagraph_matrix(std::ptr::null()) }.is_null());
+    }
+
+    fn parsed(raw: *mut c_char) -> serde_json::Value {
+        serde_json::from_str(&take(raw)).expect("the engine result is JSON")
+    }
+
+    #[test]
+    fn a_diff_reports_equal_and_changed_graphs() {
+        let left =
+            CString::new("{\ntype: probe.clause\nid: clause-7\nobligation: recommended\n}\n")
+                .unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let equal = parsed(unsafe { selagraph_diff(left.as_ptr(), left.as_ptr()) });
+        assert_eq!(
+            equal,
+            serde_json::json!({"ok": true, "equal": true, "diff": []})
+        );
+
+        let right = CString::new("{\ntype: probe.clause\nid: clause-7\nobligation: normative\n}\n")
+            .unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let changed = parsed(unsafe { selagraph_diff(left.as_ptr(), right.as_ptr()) });
+        assert_eq!(changed["ok"], true);
+        assert_eq!(changed["equal"], false);
+        assert_eq!(changed["diff"][0]["kind"], "slot-changed");
+        assert_eq!(changed["diff"][0]["target"], "document.#clause-7");
+        assert_eq!(changed["diff"][0]["slot"], "obligation");
+        assert_eq!(changed["diff"][0]["from"], "recommended");
+        assert_eq!(changed["diff"][0]["to"], "normative");
+
+        let broken = CString::new("{\ntype: note\n").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let diagnosed = parsed(unsafe { selagraph_diff(left.as_ptr(), broken.as_ptr()) });
+        assert_eq!(diagnosed["ok"], false);
+        assert_eq!(diagnosed["diagnostics"][0]["code"], "SG-Lex-002");
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_diff(std::ptr::null(), left.as_ptr()) }.is_null());
+    }
+
+    #[test]
+    fn a_merge_resolves_or_reports_conflicts() {
+        let base =
+            CString::new("{\ntype: probe.clause\nid: clause-7\nobligation: recommended\n}\n")
+                .unwrap();
+        let ours = CString::new("{\ntype: probe.clause\nid: clause-7\nobligation: normative\n}\n")
+            .unwrap();
+        let theirs =
+            CString::new("{\ntype: probe.clause\nid: clause-7\nobligation: may\n}\n").unwrap();
+
+        // A one-sided change applies cleanly.
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let clean = parsed(unsafe {
+            selagraph_merge(
+                base.as_ptr(),
+                ours.as_ptr(),
+                base.as_ptr(),
+                std::ptr::null(),
+            )
+        });
+        assert_eq!(clean["ok"], true);
+        assert_eq!(clean["conflicts"], serde_json::json!([]));
+        assert!(clean["text"].as_str().unwrap().contains("normative"));
+        assert_eq!(
+            clean["document"]["content"][0]["slots"]["obligation"],
+            "normative"
+        );
+
+        // Both sides changed the same slot: a conflict with both sides.
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let conflicted = parsed(unsafe {
+            selagraph_merge(
+                base.as_ptr(),
+                ours.as_ptr(),
+                theirs.as_ptr(),
+                std::ptr::null(),
+            )
+        });
+        assert_eq!(conflicted["ok"], false);
+        assert_eq!(conflicted["diagnostics"][0]["code"], "SG-Diff-002");
+        assert_eq!(conflicted["conflicts"][0]["id"], "conflict-1");
+        assert_eq!(conflicted["conflicts"][0]["target"], "document.#clause-7");
+        assert_eq!(conflicted["conflicts"][0]["slot"], "obligation");
+        assert_eq!(conflicted["conflicts"][0]["ours"], "normative");
+        assert_eq!(conflicted["conflicts"][0]["theirs"], "may");
+        assert_eq!(
+            conflicted["conflicts"][0]["resolution"],
+            serde_json::Value::Null
+        );
+
+        // A policy resolves the conflict and records the resolution.
+        let policy = CString::new("theirs").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let resolved = parsed(unsafe {
+            selagraph_merge(
+                base.as_ptr(),
+                ours.as_ptr(),
+                theirs.as_ptr(),
+                policy.as_ptr(),
+            )
+        });
+        assert_eq!(resolved["ok"], true);
+        assert_eq!(resolved["conflicts"][0]["resolution"], "theirs");
+        assert!(resolved["text"].as_str().unwrap().contains("may"));
+
+        let unknown = CString::new("mine").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let error = parsed(unsafe {
+            selagraph_merge(
+                base.as_ptr(),
+                ours.as_ptr(),
+                theirs.as_ptr(),
+                unknown.as_ptr(),
+            )
+        });
+        assert_eq!(error["ok"], false);
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown merge policy"));
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe {
+            selagraph_merge(
+                std::ptr::null(),
+                ours.as_ptr(),
+                theirs.as_ptr(),
+                std::ptr::null(),
+            )
+        }
+        .is_null());
+    }
+
+    #[test]
+    fn a_review_lists_annotations_and_validates_their_state() {
+        let source = CString::new(
+            "review(name: ISO, date: 20170101) {\n  target: #change-1\n  state: open\n  text: A note.\n}\n",
+        )
+        .unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_review(std::ptr::null(), source.as_ptr()) });
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["reviews"][0]["reviewer"], "ISO");
+        assert_eq!(value["reviews"][0]["date"], "20170101");
+        assert_eq!(value["reviews"][0]["target"], "#change-1");
+        assert_eq!(value["reviews"][0]["state"], "open");
+        assert_eq!(value["reviews"][0]["text"], "A note.");
+
+        let invalid = CString::new(
+            "{\ntype: review\nid: review-1\ntarget: #change-1\nstate: pending\ntext: A note.\n}\n",
+        )
+        .unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_review(std::ptr::null(), invalid.as_ptr()) });
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["diagnostics"][0]["code"], "SG-Diff-003");
+        assert_eq!(value["diagnostics"][0]["value"], "pending");
+        assert_eq!(value["reviews"][0]["state"], "pending");
+
+        // With a baseline the result also carries the diff from base to source.
+        let base = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_review(base.as_ptr(), source.as_ptr()) });
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["equal"], false);
+        assert!(value["diff"].is_array());
+        assert!(!value["diff"].as_array().unwrap().is_empty());
+
+        // A single document in the base position is reviewed alone.
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_review(source.as_ptr(), std::ptr::null()) });
+        assert_eq!(value["ok"], true);
+        assert!(value.get("diff").is_none());
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_review(std::ptr::null(), std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn a_convert_imports_and_projects_surfaces() {
+        let markdown = CString::new("# Title\n\nBody.\n").unwrap();
+        let from = CString::new("markdown").unwrap();
+        // SAFETY: all are valid/null strings; the result is freed.
+        let imported = parsed(unsafe {
+            selagraph_convert(markdown.as_ptr(), from.as_ptr(), std::ptr::null())
+        });
+        assert_eq!(imported["ok"], true);
+        assert!(!imported["text"].as_str().unwrap().is_empty());
+        assert!(imported["losses"].is_array());
+        assert!(imported["diagnostics"].is_array());
+
+        let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n").unwrap();
+        let sel = CString::new("sel").unwrap();
+        let to = CString::new("markdown").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let projected =
+            parsed(unsafe { selagraph_convert(source.as_ptr(), sel.as_ptr(), to.as_ptr()) });
+        assert_eq!(projected["ok"], true);
+        assert!(projected["text"].as_str().unwrap().contains("Body"));
+
+        let unknown = CString::new("nope").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let error = parsed(unsafe {
+            selagraph_convert(source.as_ptr(), unknown.as_ptr(), std::ptr::null())
+        });
+        assert_eq!(error["ok"], false);
+        assert!(error["error"].as_str().unwrap().contains("unknown surface"));
+
+        let pandoc = CString::new("pandoc-json").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let unsupported =
+            parsed(unsafe { selagraph_convert(source.as_ptr(), sel.as_ptr(), pandoc.as_ptr()) });
+        assert_eq!(unsupported["ok"], false);
+        assert_eq!(unsupported["diagnostics"][0]["code"], "SG-Unresolved-006");
+        // SAFETY: null is admitted and returns null.
+        assert!(
+            unsafe { selagraph_convert(std::ptr::null(), sel.as_ptr(), to.as_ptr()) }.is_null()
+        );
+    }
+
+    #[test]
+    fn a_render_serves_options_stream_and_source_map() {
+        let source = CString::new(
+            "~~ Code\ntype: iso-standard.section.scope\n\n{\ntype: code\nsurface: ruby\n\nputs \"Hello\"\n}\n",
+        )
+        .unwrap();
+        let json_target = CString::new("json").unwrap();
+        // SAFETY: all are valid/null strings; the result is freed.
+        let plain = parsed(unsafe {
+            selagraph_render(source.as_ptr(), json_target.as_ptr(), std::ptr::null())
+        });
+        assert_eq!(plain["ok"], true);
+        assert!(plain["output"]
+            .as_str()
+            .unwrap()
+            .contains("iso-standard.section.scope"));
+        assert_eq!(plain["losses"], serde_json::json!([]));
+
+        let html = CString::new("html").unwrap();
+        let dark = CString::new("{\"theme\":\"dark\",\"highlight\":true}").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let styled =
+            parsed(unsafe { selagraph_render(source.as_ptr(), html.as_ptr(), dark.as_ptr()) });
+        let output = styled["output"].as_str().unwrap();
+        assert_eq!(styled["ok"], true, "{styled}");
+        assert!(output.contains("<style"), "{output}");
+        assert!(output.contains("color-scheme: dark"), "{output}");
+        assert!(output.contains("tok-"), "{output}");
+
+        let stream_options =
+            CString::new("{\"stream\":true,\"theme\":\"dark\",\"highlight\":true}").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let streamed = parsed(unsafe {
+            selagraph_render(source.as_ptr(), html.as_ptr(), stream_options.as_ptr())
+        });
+        assert_eq!(streamed["ok"], true, "{streamed}");
+        assert_eq!(streamed["output"], styled["output"]);
+        let chunks = streamed["chunks"].as_array().unwrap();
+        assert!(!chunks.is_empty());
+        assert!(chunks.iter().all(|chunk| chunk["event"].is_string()));
+
+        let map_options = CString::new("{\"source_map\":true}").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let mapped = parsed(unsafe {
+            selagraph_render(source.as_ptr(), html.as_ptr(), map_options.as_ptr())
+        });
+        assert_eq!(mapped["ok"], true, "{mapped}");
+        assert_eq!(mapped["source_map"]["target"], "html");
+        assert!(!mapped["source_map"]["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        let both = CString::new("{\"stream\":true,\"source_map\":true}").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let error =
+            parsed(unsafe { selagraph_render(source.as_ptr(), html.as_ptr(), both.as_ptr()) });
+        assert_eq!(error["ok"], false);
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be combined"));
+
+        let unknown_option = CString::new("{\"nope\":true}").unwrap();
+        let unknown_theme = CString::new("{\"theme\":\"neon\"}").unwrap();
+        let unknown_target = CString::new("rxl").unwrap();
+        // SAFETY: all are valid null-terminated strings; the results are freed.
+        let (option_error, theme_error, target_error) = unsafe {
+            (
+                parsed(selagraph_render(
+                    source.as_ptr(),
+                    html.as_ptr(),
+                    unknown_option.as_ptr(),
+                )),
+                parsed(selagraph_render(
+                    source.as_ptr(),
+                    html.as_ptr(),
+                    unknown_theme.as_ptr(),
+                )),
+                parsed(selagraph_render(
+                    source.as_ptr(),
+                    unknown_target.as_ptr(),
+                    std::ptr::null(),
+                )),
+            )
+        };
+        assert!(option_error["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown render option"));
+        assert!(theme_error["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown theme"));
+        assert_eq!(target_error["ok"], false);
+        assert_eq!(target_error["diagnostics"][0]["code"], "SG-Unresolved-006");
+
+        let pdf = CString::new("pdf").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let binary =
+            parsed(unsafe { selagraph_render(source.as_ptr(), pdf.as_ptr(), std::ptr::null()) });
+        assert_eq!(binary["ok"], true);
+        let pdf_text = binary["output"]
+            .as_str()
+            .expect("the PDF bytes of the sample are valid UTF-8");
+        assert!(pdf_text.starts_with("%PDF-1.4"), "{pdf_text}");
+
+        // A locale localizes diagnostics without changing their stable fields.
+        let broken = CString::new("{\ntype: note\n").unwrap();
+        let french = CString::new("{\"locale\":\"fr\"}").unwrap();
+        // SAFETY: all are valid null-terminated strings; the results are freed.
+        let (english, localized) = unsafe {
+            (
+                parsed(selagraph_render(
+                    broken.as_ptr(),
+                    json_target.as_ptr(),
+                    std::ptr::null(),
+                )),
+                parsed(selagraph_render(
+                    broken.as_ptr(),
+                    json_target.as_ptr(),
+                    french.as_ptr(),
+                )),
+            )
+        };
+        assert_eq!(english["diagnostics"][0]["code"], "SG-Lex-002");
+        assert_eq!(localized["diagnostics"][0]["code"], "SG-Lex-002");
+        assert_ne!(
+            english["diagnostics"][0]["message"],
+            localized["diagnostics"][0]["message"]
+        );
+        // SAFETY: null is admitted and returns null.
+        assert!(
+            unsafe { selagraph_render(std::ptr::null(), html.as_ptr(), std::ptr::null()) }
+                .is_null()
+        );
+    }
+
+    #[test]
+    fn an_evaluate_applies_inputs_and_limits() {
+        let source =
+            CString::new("~~ Scope\ntype: iso-standard.section.scope\n\nvalue: = name\n").unwrap();
+        let options = CString::new("{\"inputs\":{\"name\":\"World\"}}").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_evaluate(source.as_ptr(), options.as_ptr()) });
+        assert_eq!(value["ok"], true, "{value}");
+        assert!(value["graph"].to_string().contains("World"), "{value}");
+
+        let source =
+            CString::new("~~ Scope\ntype: iso-standard.section.scope\n\n{ count(sections) }\n")
+                .unwrap();
+        let options = CString::new("{\"limits\":{\"steps\":1}}").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_evaluate(source.as_ptr(), options.as_ptr()) });
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["diagnostics"][0]["code"], "SG-Eval-001");
+
+        let bad = CString::new("{\"nope\":true}").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_evaluate(source.as_ptr(), bad.as_ptr()) });
+        assert_eq!(value["ok"], false);
+        assert!(value["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown evaluate option"));
+    }
+
+    #[test]
+    fn protect_and_verify_chain_use_security_options() {
+        let muted = CString::new(
+            "{\ntype: draft-note\nid: note-1\nsecurity.muted: true\n\nThe note is preserved and produces no output.\n}\n",
+        )
+        .unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let value = parsed(unsafe { selagraph_protect(muted.as_ptr(), std::ptr::null()) });
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["classifications"]["document"], "public");
+        assert_eq!(value["anchors"], serde_json::json!([]));
+        let muted_map = value["muted"].as_object().unwrap();
+        assert_eq!(muted_map.len(), 1);
+        assert_eq!(
+            muted_map.values().next().unwrap().as_str().unwrap().len(),
+            64
+        );
+        assert!(!value["output"].as_str().unwrap().contains("preserved"));
+
+        let protected = CString::new(
+            "security.cert {\n  name: alice\n  sha3-256: \"…\"\n}\n\n{\ntype: clause\nid: clause-1\nclassification: confidential\nsecurity.protected {\n  recipients: [alice]\n  algorithm: aes-256-gcm\n}\n\nThe moisture content shall not exceed 15 %.\n}\n",
+        )
+        .unwrap();
+        let options = CString::new(
+            "{\"holder\":\"alice\",\"capabilities\":{\"reader\":[\"alice\"]},\"keys\":{\"alice\":\"correct horse battery staple\"},\"now\":\"2026-01-01\"}",
+        )
+        .unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let value = parsed(unsafe { selagraph_protect(protected.as_ptr(), options.as_ptr()) });
+        assert_eq!(value["ok"], true, "{value}");
+        assert!(value["protected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path.as_str().unwrap().ends_with("#clause-1")));
+        assert!(!value["output"].as_str().unwrap().contains("moisture"));
+
+        // Without key material the protection reports SG-Security-011.
+        // SAFETY: the source is valid and the result is freed.
+        let missing = parsed(unsafe { selagraph_protect(protected.as_ptr(), std::ptr::null()) });
+        assert_eq!(missing["ok"], false);
+        assert_eq!(missing["diagnostics"][0]["code"], "SG-Security-011");
+
+        let bad = CString::new("{\"view\":\"full\"}").unwrap();
+        // SAFETY: both are valid null-terminated strings; the result is freed.
+        let error = parsed(unsafe { selagraph_protect(muted.as_ptr(), bad.as_ptr()) });
+        assert_eq!(error["ok"], false);
+        assert!(error["error"]
+            .as_str()
+            .unwrap()
+            .contains("unknown protect option"));
+
+        let plain = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let verified = parsed(unsafe { selagraph_verify_chain(plain.as_ptr(), std::ptr::null()) });
+        assert_eq!(verified, serde_json::json!({"ok": true, "anchors": []}));
+
+        let anchored = CString::new(
+            "security.cert {\n  name: alice\n  sha3-256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n}\n\n{\ntype: clause\nid: clause-1\n\nAnchored clause.\n}\n\nsecurity.chain-anchor {\n  id: anchor-1\n  parents: []\n  signer: alice\n  timestamp: 2026-12-27T10:00:00Z\n  payload-hash: \"sha3-256:0000000000000000000000000000000000000000000000000000000000000000\"\n  signature: \"ml-dsa:00\"\n}\n",
+        )
+        .unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let failed = parsed(unsafe { selagraph_verify_chain(anchored.as_ptr(), std::ptr::null()) });
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["diagnostics"][0]["code"], "SG-Security-007");
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_protect(std::ptr::null(), std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn a_lock_resolves_imports_in_memory() {
+        let _guard = VFS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let files_json =
+            CString::new(serde_json::json!({ "models/m.selm": MODEL }).to_string()).unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let installed = take(unsafe { selagraph_install_files(files_json.as_ptr()) });
+        assert_eq!(installed, "{\"ok\":true,\"files\":1}");
+
+        let source = CString::new(MODEL_SOURCE).unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let value = parsed(unsafe { selagraph_lock(source.as_ptr()) });
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["entries"]["m"]["version"], "0.0.0");
+        assert_eq!(value["entries"]["m"]["location"], "models/m.selm");
+        assert_eq!(
+            value["entries"]["m"]["checksum"],
+            selagraph::registry::checksum_of(MODEL.as_bytes())
+        );
+        let lock = value["lock"].as_str().unwrap();
+        assert!(lock.contains("m:"), "{lock}");
+        assert!(lock.contains("location: models/m.selm"), "{lock}");
+        assert!(lock.contains("sha3-256:"), "{lock}");
+
+        let empty = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let value = parsed(unsafe { selagraph_lock(empty.as_ptr()) });
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["entries"], serde_json::json!({}));
+
+        let clear = CString::new("{}").unwrap();
+        // SAFETY: the map is valid and the result is freed.
+        let _ = take(unsafe { selagraph_install_files(clear.as_ptr()) });
+        // SAFETY: the source is valid and the result is freed.
+        let missing = parsed(unsafe { selagraph_lock(source.as_ptr()) });
+        assert_eq!(missing["ok"], false);
+        assert!(
+            missing["diagnostics"][0]["code"]
+                .as_str()
+                .unwrap()
+                .starts_with("SG-IO-00"),
+            "{missing}"
+        );
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_lock(std::ptr::null()) }.is_null());
     }
 }

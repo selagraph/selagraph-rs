@@ -102,12 +102,12 @@ pub fn read_lockfile(path: &Path) -> Result<BTreeMap<String, LockEntry>, Vec<Dia
     parse_lockfile(path, &text)
 }
 
-/// Write a lockfile at `path` and return its text.
-///
-/// Entries are sorted by module name and each entry writes the fields in the
-/// order `version`, `location`, `checksum`, so the same entries always produce
-/// the same bytes.
-pub fn write_lockfile(
+/// The lockfile text for `entries`: a YAML mapping from module name to its
+/// `version`, `location` and `checksum`, entries sorted by module name and the
+/// fields in the order `version`, `location`, `checksum`, ending with a
+/// newline. The same entries always produce the same text; `path` is named in
+/// a serialization diagnostic.
+pub fn lockfile_text(
     path: &Path,
     entries: &BTreeMap<String, LockEntry>,
 ) -> Result<String, Vec<Diagnostic>> {
@@ -140,11 +140,23 @@ pub fn write_lockfile(
             ),
         )]
     })?;
-    let text = if text.ends_with('\n') {
+    Ok(if text.ends_with('\n') {
         text
     } else {
         format!("{text}\n")
-    };
+    })
+}
+
+/// Write a lockfile at `path` and return its text.
+///
+/// Entries are sorted by module name and each entry writes the fields in the
+/// order `version`, `location`, `checksum`, so the same entries always produce
+/// the same bytes.
+pub fn write_lockfile(
+    path: &Path,
+    entries: &BTreeMap<String, LockEntry>,
+) -> Result<String, Vec<Diagnostic>> {
+    let text = lockfile_text(path, entries)?;
     std::fs::write(path, &text).map_err(|error| {
         vec![lock_diagnostic(
             path,
@@ -278,6 +290,44 @@ pub(crate) fn resolve_import_with_registry(
     }
 }
 
+/// Resolve every model import the document declares into lockfile entries,
+/// verifying them against `existing`, without reading or writing a lockfile.
+///
+/// The entries are keyed by module name, sorted by the map. A resolution
+/// failure or a checksum mismatch is reported as the diagnostic of the import
+/// (`SG-Model-*`, `SG-IO-*`, `SG-Unresolved-*`) and the result is `Err` with
+/// every diagnostic of the document's imports; a declaration that resolves to
+/// nothing (`ImportResolution::Skipped`) contributes no entry.
+pub fn resolve_lock_entries(
+    base: Option<&Path>,
+    document: &Document,
+    existing: &BTreeMap<String, LockEntry>,
+) -> Result<BTreeMap<String, LockEntry>, Vec<Diagnostic>> {
+    let mut entries = BTreeMap::new();
+    let mut diagnostics = Vec::new();
+    for statement in lml::collect_use_statements(&document.root) {
+        match resolve_import(&statement, base, existing) {
+            Ok(ImportResolution::Resolved(model)) => {
+                entries.insert(
+                    statement.module.clone(),
+                    LockEntry {
+                        version: model.version,
+                        location: model.location,
+                        checksum: model.checksum,
+                    },
+                );
+            }
+            Ok(ImportResolution::Skipped) => {}
+            Err(diagnostic) => diagnostics.push(diagnostic),
+        }
+    }
+    if diagnostics.is_empty() {
+        Ok(entries)
+    } else {
+        Err(diagnostics)
+    }
+}
+
 /// Resolve every model import the document declares, verify the existing
 /// lockfile entries, and write `selagraph.lock` in `base`.
 ///
@@ -296,30 +346,13 @@ pub fn lock(base: &Path, document: &Document, diagnostics: &mut Vec<Diagnostic>)
             }
         }
     }
-    let mut entries = BTreeMap::new();
-    let mut failed = false;
-    for statement in lml::collect_use_statements(&document.root) {
-        match resolve_import(&statement, Some(base), &existing) {
-            Ok(ImportResolution::Resolved(model)) => {
-                entries.insert(
-                    statement.module.clone(),
-                    LockEntry {
-                        version: model.version,
-                        location: model.location,
-                        checksum: model.checksum,
-                    },
-                );
-            }
-            Ok(ImportResolution::Skipped) => {}
-            Err(diagnostic) => {
-                diagnostics.push(diagnostic);
-                failed = true;
-            }
+    let entries = match resolve_lock_entries(Some(base), document, &existing) {
+        Ok(entries) => entries,
+        Err(errors) => {
+            diagnostics.extend(errors);
+            return;
         }
-    }
-    if failed {
-        return;
-    }
+    };
     if let Err(errors) = write_lockfile(&lock_path, &entries) {
         diagnostics.extend(errors);
     }
@@ -1016,6 +1049,32 @@ mod tests {
         assert!(!version_matches("1.2", "1.3.0"));
         assert!(!version_matches("2", "1.9.9"));
         assert!(version_matches("^1.2", "1.2.3"));
+    }
+
+    #[test]
+    fn resolve_lock_entries_resolves_without_writing_a_lockfile() {
+        let dir = temp_dir("resolve-entries");
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        let model_path = models.join("m.lml");
+        std::fs::write(&model_path, MODEL).unwrap();
+        let source = "use m from \"models/m.lml\"\n";
+        let document =
+            crate::parser::parse_with_base(source, Some(&dir)).expect("the document parses");
+        let entries = resolve_lock_entries(Some(&dir), &document, &BTreeMap::new())
+            .expect("the entries resolve");
+        assert_eq!(entries["m"].location, "models/m.lml");
+        assert_eq!(
+            entries["m"].checksum,
+            checksum_of(&std::fs::read(&model_path).unwrap())
+        );
+        assert!(!dir.join("selagraph.lock").exists());
+        let text = lockfile_text(&dir.join("selagraph.lock"), &entries)
+            .expect("the lockfile text renders");
+        assert!(text.contains("m:"), "{text}");
+        assert!(text.contains("location: models/m.lml"), "{text}");
+        assert!(!dir.join("selagraph.lock").exists());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
