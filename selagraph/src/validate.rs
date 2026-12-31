@@ -11,7 +11,7 @@
 //!   header row;
 //! * `SG-Ref-003` — two nodes carry the same identifier;
 //! * `SG-Ref-004` — two attachments carry the same resource identifier (the
-//!   resource groups are checked by [`crate::surface::validate_surfaces`]);
+//!   resource groups are checked by `crate::surface::validate_surfaces`);
 //! * `SG-Ref-005` — a reference names a node of a type the reference does not
 //!   admit;
 //! * `SG-Unresolved-007` — a CURIE names a prefix with no binding;
@@ -276,7 +276,7 @@ impl Validator<'_> {
 
     /// Duplicate attachment resource identifiers (`SG-Ref-004`, R3). The
     /// `resource <id>` groups are checked by
-    /// [`crate::surface::validate_surfaces`]; an attachment is a resource too
+    /// `crate::surface::validate_surfaces`; an attachment is a resource too
     /// and carries its identifier in `id`.
     fn check_resource(&mut self, node: &Node, path: &str) {
         let Some(id) = resource_identifier(node) else {
@@ -592,7 +592,7 @@ fn collect_references(value: &Value, out: &mut Vec<String>) {
 }
 
 /// The identifier an attachment carries (`id`); the `resource <name>` groups
-/// are checked by [`crate::surface::validate_surfaces`].
+/// are checked by `crate::surface::validate_surfaces`.
 fn resource_identifier(node: &Node) -> Option<String> {
     if type_leaf(node) != "attachment" {
         return None;
