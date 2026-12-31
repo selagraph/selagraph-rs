@@ -169,7 +169,8 @@ profile m {
     assert!(canonical.contains("require \"selm/1.0\""), "{canonical}");
     assert!(canonical.contains("selm::Region"), "{canonical}");
     assert!(canonical.contains("selm::ProfileBlock"), "{canonical}");
-    let parsed = CanonicalLml::parse(&canonical).expect("the canonical profile parses");
+    let parsed = CanonicalLml::parse(&canonical)
+        .unwrap_or_else(|errors| panic!("the canonical profile parses: {errors:?}\n{canonical}"));
     assert!(parsed.is_fixed_point(), "{canonical}");
     let round_trip = selm_profile::round_trip(source).expect("the selm model round-trips");
     assert!(round_trip.fixed_point);
@@ -366,7 +367,7 @@ fn the_selm_profile_model_is_published_and_valid() {
     assert_eq!(model, profile::SELM_PROFILE_MODEL);
     assert_eq!(
         selagraph::registry::checksum_of(profile::SELM_PROFILE_MODEL.as_bytes()),
-        "sha3-256:94ae4bc9db8c555b5428ece79814ed2ee1cc71b8b241b1b75ffcc1df009bc387"
+        "sha3-256:4294a48d68c7adf4707907d9b5a3ba1a7ccb83e20b8f75ff87431a1144437788"
     );
     let info = selm_profile::selm_profile_info();
     assert_eq!(info["profile"]["namespace"], "selm");
@@ -520,7 +521,8 @@ profile m {
 }
 "#;
     let canonical = selm_profile::selm_to_canonical(source).expect("the selm lens compiles");
-    let parsed = CanonicalLml::parse(&canonical).expect("the canonical lens parses");
+    let parsed = CanonicalLml::parse(&canonical)
+        .unwrap_or_else(|errors| panic!("the canonical lens parses: {errors:?}\n{canonical}"));
     assert!(parsed.is_fixed_point(), "{canonical}");
     let graph = parsed.graph_json();
     let contract = selm_model_contract();

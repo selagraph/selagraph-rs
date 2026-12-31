@@ -351,7 +351,7 @@ fn encode_profile(profile: &ProfileDecl) -> LmlInstance {
         attributes.push(child_attr("function", encode_function(function)));
     }
     for template in &profile.templates {
-        attributes.push(child_attr("template", encode_template(template)));
+        attributes.push(child_attr("template_decl", encode_template(template)));
     }
     for view in &profile.views {
         attributes.push(child_attr("view", encode_view(view)));
@@ -693,7 +693,7 @@ fn decode_profile(instance: &LmlInstance) -> ProfileDecl {
     for child in child_instances(instance, "function") {
         profile.functions.push(decode_function(child));
     }
-    for child in child_instances(instance, "template") {
+    for child in child_instances(instance, "template_decl") {
         profile.templates.push(decode_template(child));
     }
     for child in child_instances(instance, "view") {
