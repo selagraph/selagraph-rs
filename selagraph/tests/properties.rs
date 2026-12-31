@@ -302,13 +302,12 @@ fn expected_loss_paths(node: &Node, path: &str, target: &str, out: &mut Vec<Stri
                 out.push(path.to_string());
             }
         }
-        "rxl" => {
+        "rxl"
             if node.type_value != "relaton.bibliographic-item"
                 && leaf != "bibliographic-item"
-                && leaf != "bibdata"
-            {
-                out.push(path.to_string());
-            }
+                && leaf != "bibdata" =>
+        {
+            out.push(path.to_string());
         }
         _ => {}
     }
