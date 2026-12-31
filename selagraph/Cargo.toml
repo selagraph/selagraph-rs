@@ -15,6 +15,7 @@ hex = "0.4"
 regex = "1"
 serde_json = "1"
 serde_yaml_ng = "0.10"
+toml = "1"
 sha3 = "0.10"
 
 # Unix builds librnp (and its Botan) from source through rnp-src's vendored

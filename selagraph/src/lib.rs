@@ -88,6 +88,7 @@ pub mod projections;
 pub mod registry;
 pub mod schema;
 pub mod security;
+pub mod surface;
 pub mod vfs;
 
 pub use canonical::canonical;

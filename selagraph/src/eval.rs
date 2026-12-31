@@ -504,6 +504,12 @@ fn context_for_traced<'a>(
     for (name, value) in inputs {
         context.bindings.insert(name.clone(), value.clone());
     }
+    // The data declarations of the document bind the data their files carry
+    // (Extension 2, *Data from a file*); a `let` binding of the same name
+    // shadows one.
+    for (name, value) in crate::data::data_bindings(&document.root) {
+        context.bindings.insert(name, value);
+    }
     let mut let_nodes: Vec<(&Node, Option<String>, Option<String>)> = Vec::new();
     if incremental.is_some() {
         collect_let_sites(&document.root, "document", "document", &mut let_nodes);
