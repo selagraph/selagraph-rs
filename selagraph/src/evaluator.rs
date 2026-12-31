@@ -669,11 +669,28 @@ pub fn confinement_violation(path: &Path, roots: &[PathBuf]) -> Option<Diagnosti
 }
 
 fn resolve_path(path: &Path) -> PathBuf {
-    let resolved = match path.canonicalize() {
-        Ok(resolved) => resolved,
-        Err(_) => normalize_lexically(path),
-    };
-    simplify_verbatim(resolved)
+    if let Ok(resolved) = path.canonicalize() {
+        return simplify_verbatim(resolved);
+    }
+    // A missing path: canonicalize the nearest existing ancestor (resolving
+    // Windows short names and symlinks) and re-append the remaining
+    // components.
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut current = path;
+    while let Some(parent) = current.parent() {
+        if let Some(name) = current.file_name() {
+            suffix.push(name.to_os_string());
+        }
+        if let Ok(resolved) = parent.canonicalize() {
+            let mut out = simplify_verbatim(resolved);
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return simplify_verbatim(out);
+        }
+        current = parent;
+    }
+    simplify_verbatim(normalize_lexically(path))
 }
 
 /// Strip the Windows verbatim path prefix (`\\?\`) so canonicalized
