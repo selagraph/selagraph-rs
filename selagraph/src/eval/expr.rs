@@ -11,6 +11,11 @@ use std::rc::Rc;
 
 use super::incremental::Dependency;
 use super::templates::{self, Templates};
+use crate::algebra::formula::{Formula, FormulaError};
+use crate::algebra::temporal::{self, Interval, Temporal};
+use crate::algebra::translit::{self, TransliterationError};
+use crate::algebra::units::{self, UnitError};
+use crate::algebra::version::{self, Version, VersionError};
 use crate::core::{child_path, node_path, Diagnostic, Document, Node, Quantity, Value};
 
 /// An expression of Core I.
@@ -21,6 +26,12 @@ pub enum Expr {
     /// A quantity literal: a number with a unit (Core I, *Quantities and
     /// units*).
     Quantity(Quantity),
+    /// A temporal literal: a date, time, datetime or duration (Core I,
+    /// *Dates, times and intervals*).
+    Temporal(Box<Temporal>),
+    /// An interval literal: two temporal values separated by a slash
+    /// (Extension 6, *An interval*).
+    Interval(Box<Interval>),
     /// A literal string.
     Text(String),
     /// A literal boolean.
@@ -641,6 +652,8 @@ enum Token {
     Name(String),
     Number(f64),
     Quantity(Quantity),
+    Temporal(Temporal),
+    Interval(Interval),
     Text(String),
     Reference(String),
     And,
@@ -698,6 +711,11 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
         let character = chars[index];
         if character.is_whitespace() {
             index += 1;
+            continue;
+        }
+        if let Some((token, end)) = lex_temporal(&chars, index) {
+            tokens.push(token);
+            index = end;
             continue;
         }
         if character == '"' || character == '\'' {
@@ -829,6 +847,156 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
         index += length;
     }
     Ok(tokens)
+}
+
+/// Read a temporal literal or an interval at `start`, where one begins
+/// there: a date (`2016-05-01`), a datetime (`2016-05-01T09:00:00Z`), a time
+/// (`09:00`), a duration (`P30D`) or an interval (`2016-01-01/P1Y`).
+fn lex_temporal(chars: &[char], start: usize) -> Option<(Token, usize)> {
+    let first = *chars.get(start)?;
+    if first == 'P' {
+        let (duration, end) = scan_duration(chars, start)?;
+        return Some((Token::Temporal(Temporal::Duration(duration)), end));
+    }
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let (temporal, end) = scan_temporal_at(chars, start)?;
+    if chars.get(end) == Some(&'/') {
+        if let Some((right, end2)) = scan_duration(chars, end + 1)
+            .map(|(duration, end)| (Temporal::Duration(duration), end))
+            .or_else(|| scan_temporal_at(chars, end + 1))
+        {
+            if let Some(interval) = Interval::new(temporal.clone(), right) {
+                return Some((Token::Interval(interval), end2));
+            }
+        }
+    }
+    Some((Token::Temporal(temporal), end))
+}
+
+fn scan_digits(chars: &[char], start: usize, count: usize) -> Option<usize> {
+    let end = start + count;
+    if end <= chars.len()
+        && chars[start..end]
+            .iter()
+            .all(|character| character.is_ascii_digit())
+    {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn scan_temporal_at(chars: &[char], start: usize) -> Option<(Temporal, usize)> {
+    // A datetime or a date: `YYYY-MM` or `YYYY-MM-DD`.
+    if let Some(after_year) = scan_digits(chars, start, 4) {
+        if chars.get(after_year) == Some(&'-') {
+            if let Some(after_month) = scan_digits(chars, after_year + 1, 2) {
+                let mut end = after_month;
+                let mut is_datetime = false;
+                if chars.get(end) == Some(&'-') {
+                    if let Some(after_day) = scan_digits(chars, end + 1, 2) {
+                        end = after_day;
+                        if matches!(chars.get(end), Some('T') | Some('t')) {
+                            if let Some(after_time) = scan_time_at(chars, end + 1) {
+                                end = after_time;
+                                is_datetime = true;
+                            }
+                        }
+                    }
+                }
+                if chars
+                    .get(end)
+                    .is_some_and(|character| character.is_alphanumeric() || *character == '_')
+                {
+                    return None;
+                }
+                let text: String = chars[start..end].iter().collect();
+                if is_datetime {
+                    let datetime = temporal::parse_datetime(&text)?;
+                    return Some((Temporal::DateTime(datetime), end));
+                }
+                let date = temporal::parse_date(&text)?;
+                return Some((Temporal::Date(date), end));
+            }
+        }
+    }
+    // A standalone time: `HH:MM`, optionally with seconds, fraction and
+    // offset.
+    let end = scan_time_at(chars, start)?;
+    if chars
+        .get(end)
+        .is_some_and(|character| character.is_alphanumeric() || *character == '_')
+    {
+        return None;
+    }
+    let text: String = chars[start..end].iter().collect();
+    temporal::parse_time(&text).map(|time| (Temporal::Time(time), end))
+}
+
+fn scan_time_at(chars: &[char], start: usize) -> Option<usize> {
+    let after_hour = scan_digits(chars, start, 2)?;
+    if chars.get(after_hour) != Some(&':') {
+        return None;
+    }
+    let mut end = scan_digits(chars, after_hour + 1, 2)?;
+    if chars.get(end) == Some(&':') {
+        if let Some(after_seconds) = scan_digits(chars, end + 1, 2) {
+            end = after_seconds;
+            if chars.get(end) == Some(&'.') {
+                let mut cursor = end + 1;
+                let digits_start = cursor;
+                while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                    cursor += 1;
+                }
+                if cursor > digits_start {
+                    end = cursor;
+                }
+            }
+        }
+    }
+    match chars.get(end) {
+        Some('Z') | Some('z') => {
+            end += 1;
+        }
+        Some('+') | Some('-') => {
+            if let Some(after_offset_hour) = scan_digits(chars, end + 1, 2) {
+                if chars.get(after_offset_hour) == Some(&':') {
+                    if let Some(after_offset_minute) = scan_digits(chars, after_offset_hour + 1, 2)
+                    {
+                        end = after_offset_minute;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(end)
+}
+
+fn scan_duration(chars: &[char], start: usize) -> Option<(temporal::Duration, usize)> {
+    if chars.get(start) != Some(&'P') {
+        return None;
+    }
+    let mut end = start + 1;
+    while end < chars.len()
+        && (chars[end].is_ascii_digit()
+            || matches!(
+                chars[end],
+                'P' | 'Y' | 'M' | 'W' | 'D' | 'T' | 'H' | 'S' | '.' | ','
+            ))
+    {
+        end += 1;
+    }
+    if chars
+        .get(end)
+        .is_some_and(|character| character.is_alphanumeric() || *character == '_')
+    {
+        return None;
+    }
+    let text: String = chars[start..end].iter().collect();
+    temporal::parse_duration(&text).map(|duration| (duration, end))
 }
 
 /// Read a quantity after a number: an optional uncertainty `± number` and a
@@ -1381,6 +1549,8 @@ impl Parser {
         match self.bump() {
             Some(Token::Number(number)) => Ok(Expr::Number(number)),
             Some(Token::Quantity(quantity)) => Ok(Expr::Quantity(quantity)),
+            Some(Token::Temporal(temporal)) => Ok(Expr::Temporal(Box::new(temporal))),
+            Some(Token::Interval(interval)) => Ok(Expr::Interval(Box::new(interval))),
             Some(Token::Text(text)) => Ok(Expr::Text(text)),
             Some(Token::True) => Ok(Expr::Boolean(true)),
             Some(Token::False) => Ok(Expr::Boolean(false)),
@@ -1595,7 +1765,23 @@ impl Expr {
     fn evaluate_inner(&self, context: &Context<'_>) -> Result<Value, Diagnostic> {
         match self {
             Expr::Number(number) => Ok(Value::Number(*number)),
-            Expr::Quantity(quantity) => Ok(Value::Quantity(quantity.clone())),
+            Expr::Quantity(quantity) => {
+                if let Some(unit) = units::unknown_unit(&quantity.unit, context.document) {
+                    return Err(Diagnostic {
+                        code: "SG-Unresolved-004".to_string(),
+                        path: context.path.clone(),
+                        slot: None,
+                        value: Some(unit.clone()),
+                        message: format!(
+                            "the unit `{unit}` resolves to no unit of the units model"
+                        ),
+                        span: None,
+                    });
+                }
+                Ok(Value::Quantity(quantity.clone()))
+            }
+            Expr::Temporal(temporal) => Ok(Value::Temporal(temporal.clone())),
+            Expr::Interval(interval) => Ok(Value::Interval(interval.clone())),
             Expr::Text(text) => Ok(Value::Text(text.clone())),
             Expr::Boolean(boolean) => Ok(Value::Boolean(*boolean)),
             Expr::Nil => Ok(Value::Nil),
@@ -1735,6 +1921,17 @@ fn evaluate_call(
                 return evaluate_xref(args, context);
             }
         }
+        if block.is_none()
+            && matches!(name.as_str(), "transliterate" | "version" | "math")
+            && context.templates.template(name).is_none()
+            && !context.functions.contains_key(name)
+        {
+            return match name.as_str() {
+                "transliterate" => evaluate_transliterate(args, context),
+                "version" => evaluate_version(args, context),
+                _ => evaluate_math(args, context),
+            };
+        }
         let has_lambda = args
             .iter()
             .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
@@ -1864,6 +2061,8 @@ pub fn render_expression(expr: &Expr) -> String {
     match expr {
         Expr::Number(number) => super::render_value(&Value::Number(*number)),
         Expr::Quantity(quantity) => quantity.render(),
+        Expr::Temporal(temporal) => temporal.render(),
+        Expr::Interval(interval) => interval.render(),
         Expr::Text(text) => format!("{text:?}"),
         Expr::Boolean(boolean) => boolean.to_string(),
         Expr::Nil => "nil".to_string(),
@@ -2037,6 +2236,10 @@ pub fn render_trace_value(value: &Value) -> String {
         },
         Value::Reference(reference) => format!("#{reference}"),
         Value::Expression(text) => format!("= {text}"),
+        Value::Temporal(temporal) => temporal.render(),
+        Value::Interval(interval) => interval.render(),
+        Value::Version(version) => version.render(),
+        Value::Formula(formula) => formula.render(),
         Value::Number(_) | Value::Quantity(_) | Value::Boolean(_) => super::render_value(value),
     }
 }
@@ -2061,6 +2264,15 @@ fn describe(value: &Value) -> &'static str {
         Value::Map(_) => "a map",
         Value::Reference(_) => "a reference",
         Value::Expression(_) => "an expression",
+        Value::Temporal(temporal) => match temporal.as_ref() {
+            Temporal::Date(_) => "a date",
+            Temporal::Time(_) => "a time",
+            Temporal::DateTime(_) => "a datetime",
+            Temporal::Duration(_) => "a duration",
+        },
+        Value::Interval(_) => "an interval",
+        Value::Version(_) => "a version",
+        Value::Formula(_) => "a formula",
         Value::Node(_) => "a node",
     }
 }
@@ -2286,6 +2498,226 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
     Ok(description)
 }
 
+/// The string form of a function argument: a text literal, a bare name (a
+/// scheme or a script) or an expression evaluating to text.
+fn argument_string(argument: &Argument, context: &Context<'_>) -> Result<String, Diagnostic> {
+    match &argument.value {
+        Expr::Text(text) => Ok(text.clone()),
+        Expr::Name(name) => Ok(name.clone()),
+        other => match other.evaluate(context)? {
+            Value::Text(text) => Ok(text),
+            Value::Number(number) => Ok(format!("{number}")),
+            value => Err(diagnostic(
+                "SG-Eval-005",
+                format!("expected a text argument, got {}", describe(&value)),
+            )),
+        },
+    }
+}
+
+fn positional_argument(args: &[Argument]) -> Option<&Argument> {
+    args.iter().find(|argument| argument.name.is_none())
+}
+
+fn named_argument<'a>(args: &'a [Argument], name: &str) -> Option<&'a Argument> {
+    args.iter()
+        .find(|argument| argument.name.as_deref() == Some(name))
+}
+
+/// Evaluate the builtin `transliterate(text, to: "<script>", scheme:
+/// "<conversion system>")` (Extension 6, *Transliteration*): convert `text`
+/// by the named conversion system of the ISO 24229 register. An unknown
+/// scheme is `SG-Unresolved-005`; a target the system does not convert to is
+/// `SG-Eval-005`.
+fn evaluate_transliterate(
+    arguments: &[Argument],
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    let Some(positional) = positional_argument(arguments) else {
+        return Err(set_error("transliterate", "a text, `to:` and `scheme:`"));
+    };
+    let value = positional.value.evaluate(context)?;
+    let Value::Text(text) = value else {
+        return Err(set_error("transliterate", "a text, `to:` and `scheme:`"));
+    };
+    let Some(to) = named_argument(arguments, "to") else {
+        return Err(set_error("transliterate", "a `to:` target script"));
+    };
+    let to = argument_string(to, context)?;
+    let Some(scheme) = named_argument(arguments, "scheme") else {
+        return Err(set_error("transliterate", "a `scheme:` conversion system"));
+    };
+    let scheme = argument_string(scheme, context)?;
+    match translit::transliterate(&text, &to, &scheme) {
+        Ok(converted) => Ok(Value::Text(converted)),
+        Err(TransliterationError::UnknownScheme { scheme, register }) => Err(Diagnostic {
+            code: "SG-Unresolved-005".to_string(),
+            path: context.path.clone(),
+            slot: None,
+            value: Some(scheme.clone()),
+            message: format!(
+                "the scheme `{scheme}` resolves to no conversion system; registered conversion systems: {register}"
+            ),
+            span: None,
+        }),
+        Err(TransliterationError::UnsupportedTarget {
+            scheme,
+            target,
+            supported,
+        }) => Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "the conversion system `{scheme}` does not convert to the target script `{target}` (it converts to: {supported})"
+            ),
+        )),
+    }
+}
+
+/// Evaluate the builtin `version(value[, scheme: "<scheme>"])` (Extension 6,
+/// *Versions*): parse a version under its scheme. An unknown scheme is
+/// `SG-Unresolved-005`; a value that does not parse under the scheme is
+/// `SG-Type-005`.
+fn evaluate_version(arguments: &[Argument], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let Some(positional) = positional_argument(arguments) else {
+        return Err(set_error(
+            "version",
+            "a version string and an optional scheme",
+        ));
+    };
+    let value = positional.value.evaluate(context)?;
+    let Value::Text(value) = value else {
+        return Err(set_error(
+            "version",
+            "a version string and an optional scheme",
+        ));
+    };
+    let scheme = match named_argument(arguments, "scheme") {
+        Some(argument) => argument_string(argument, context)?,
+        None => "semver".to_string(),
+    };
+    match Version::parse(&scheme, &value) {
+        Ok(version) => Ok(Value::Version(Box::new(version))),
+        Err(VersionError::UnknownScheme(scheme)) => Err(Diagnostic {
+            code: "SG-Unresolved-005".to_string(),
+            path: context.path.clone(),
+            slot: None,
+            value: Some(scheme.clone()),
+            message: format!(
+                "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
+                version::register_listing()
+            ),
+            span: None,
+        }),
+        Err(VersionError::Invalid {
+            scheme,
+            value,
+            reason,
+        }) => Err(Diagnostic {
+            code: "SG-Type-005".to_string(),
+            path: context.path.clone(),
+            slot: None,
+            value: Some(value.clone()),
+            message: format!(
+                "the version string `{value}` does not parse under the `{scheme}` scheme: {reason}"
+            ),
+            span: None,
+        }),
+    }
+}
+
+/// The diagnostic of a formula that cannot be read from its surface.
+fn formula_error(error: FormulaError) -> Diagnostic {
+    match error {
+        FormulaError::UnsupportedSurface(surface) => Diagnostic {
+            code: "SG-Unresolved-008".to_string(),
+            path: String::new(),
+            slot: Some("surface".to_string()),
+            value: Some(surface.clone()),
+            message: format!(
+                "the surface `{surface}` resolves to no surface of the math model: {}",
+                crate::algebra::formula::FORMULA_SURFACES.join(", ")
+            ),
+            span: None,
+        },
+        FormulaError::Parse { surface, message } => Diagnostic {
+            code: "SG-Surface-001".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(surface.clone()),
+            message: format!("the `{surface}` surface cannot parse the formula: {message}"),
+            span: None,
+        },
+    }
+}
+
+/// Evaluate the builtin `math(text[, surface: "<surface>"])` (Core I,
+/// *Formulas*; Extension 6, *Formulas*): read a formula from its surface
+/// into its semantic tree.
+fn evaluate_math(arguments: &[Argument], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let Some(positional) = positional_argument(arguments) else {
+        return Err(set_error("math", "a formula text and an optional surface"));
+    };
+    let value = positional.value.evaluate(context)?;
+    let Value::Text(text) = value else {
+        return Err(set_error("math", "a formula text and an optional surface"));
+    };
+    let surface = match named_argument(arguments, "surface") {
+        Some(argument) => argument_string(argument, context)?,
+        None => "asciimath".to_string(),
+    };
+    Formula::parse(&surface, &text)
+        .map(|formula| Value::Formula(Box::new(formula)))
+        .map_err(formula_error)
+}
+
+/// Read the formula a `math.formula` node carries: its `surface` slot and
+/// its content text.
+fn formula_from_node(node: &Node) -> Result<Formula, Diagnostic> {
+    let surface = match node.slots.get("surface") {
+        Some(Value::Text(surface)) => surface.clone(),
+        _ => "asciimath".to_string(),
+    };
+    let text = node
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            Value::Text(text) => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    Formula::parse(&surface, &text).map_err(formula_error)
+}
+
+/// Project a formula value or a formula node to a formula target (MathML,
+/// SVG, LaTeX or ASCIIMath).
+fn project_formula(value: &Value, target: &str) -> Result<Value, Diagnostic> {
+    let rendered = match value {
+        Value::Formula(formula) => formula.render_to(target),
+        Value::Node(node)
+            if node.type_value == "math.formula" || node.type_value.ends_with(".formula") =>
+        {
+            formula_from_node(node)?.render_to(target)
+        }
+        other => {
+            return Err(diagnostic(
+                "SG-Eval-005",
+                format!(
+                    "project with target `{target}` takes a formula, got {}",
+                    describe(other)
+                ),
+            ))
+        }
+    };
+    rendered.map(Value::Text).ok_or_else(|| {
+        diagnostic(
+            "SG-Unresolved-006",
+            format!("the formula target `{target}` is not a projection target"),
+        )
+    })
+}
+
 /// Evaluate the builtin `xref(#id[, locality: …, style: …])`: the
 /// cross-reference placeholder the presentation projections resolve with the
 /// numbering pass (selagraph/selagraph#70). A reference that names no node is
@@ -2398,6 +2830,7 @@ fn evaluate_project(arguments: &[Argument], context: &Context<'_>) -> Result<Val
     let value = argument.value.evaluate(context)?;
     match target.as_str() {
         "json-schema" => project_json_schema(&value, context),
+        "mathml" | "svg" | "latex" | "latexmath" | "asciimath" => project_formula(&value, &target),
         other => Err(crate::projections::unknown_target_diagnostic(
             context.document,
             other,
@@ -2607,10 +3040,17 @@ fn evaluate_binary(
                     Value::Text(needle) => text.contains(needle.as_str()),
                     _ => false,
                 },
+                Value::Interval(interval) => match &left {
+                    Value::Temporal(temporal) => interval.contains(temporal),
+                    _ => false,
+                },
                 other => {
                     return Err(diagnostic(
                         "SG-Eval-005",
-                        format!("`in` looks in a list or a text, not {}", describe(other)),
+                        format!(
+                            "`in` looks in a list, a text or an interval, not {}",
+                            describe(other)
+                        ),
                     ))
                 }
             };
@@ -2631,7 +3071,7 @@ fn evaluate_binary(
                 | BinaryOperator::Le
                 | BinaryOperator::Gt
                 | BinaryOperator::Ge => {
-                    let ordering = compare(&left_value, &right_value)?;
+                    let ordering = compare(&left_value, &right_value, context.document)?;
                     let result = match operator {
                         BinaryOperator::Lt => ordering.is_lt(),
                         BinaryOperator::Le => ordering.is_le(),
@@ -2644,16 +3084,16 @@ fn evaluate_binary(
                     (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a + b)),
                     (Value::Text(a), Value::Text(b)) => Ok(Value::Text(a + &b)),
                     (Value::Quantity(a), Value::Quantity(b)) => {
-                        combine_quantities(&a, &b, |a, b| a + b, "+")
+                        combine_quantities(&a, &b, |a, b| a + b, "+", context.document)
                     }
-                    (a, b) => Err(arithmetic_error("+", &a, &b)),
+                    (a, b) => temporal_add(&a, &b),
                 },
                 BinaryOperator::Subtract => match (left_value, right_value) {
                     (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a - b)),
                     (Value::Quantity(a), Value::Quantity(b)) => {
-                        combine_quantities(&a, &b, |a, b| a - b, "-")
+                        combine_quantities(&a, &b, |a, b| a - b, "-", context.document)
                     }
-                    (a, b) => Err(arithmetic_error("-", &a, &b)),
+                    (a, b) => temporal_subtract(&a, &b),
                 },
                 BinaryOperator::Multiply => match (left_value, right_value) {
                     (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a * b)),
@@ -2670,15 +3110,16 @@ fn evaluate_binary(
                     (Value::Quantity(a), Value::Number(b)) => {
                         Ok(Value::Quantity(scale_quantity(&a, b, |a, b| a / b)))
                     }
-                    (Value::Quantity(a), Value::Quantity(b)) => match convert_quantity(&b, &a.unit)
-                    {
-                        Ok(b) => Ok(Value::Number(a.number / b.number)),
-                        Err(_) => Err(arithmetic_error(
-                            "/",
-                            &Value::Quantity(a),
-                            &Value::Quantity(b),
-                        )),
-                    },
+                    (Value::Quantity(a), Value::Quantity(b)) => {
+                        match convert_quantity(&b, &a.unit, context.document) {
+                            Ok(b) => Ok(Value::Number(a.number / b.number)),
+                            Err(_) => Err(arithmetic_error(
+                                "/",
+                                &Value::Quantity(a),
+                                &Value::Quantity(b),
+                            )),
+                        }
+                    }
                     (a, b) => Err(arithmetic_error("/", &a, &b)),
                 },
                 BinaryOperator::Modulo => match (left_value, right_value) {
@@ -2690,17 +3131,24 @@ fn evaluate_binary(
                     (a, b) => Err(arithmetic_error("^", &a, &b)),
                 },
                 BinaryOperator::Range | BinaryOperator::RangeExclusive => {
+                    let exclusive = operator == BinaryOperator::RangeExclusive;
+                    if let (Value::Temporal(start), Value::Temporal(end)) =
+                        (&left_value, &right_value)
+                    {
+                        if let (Temporal::Date(start), Temporal::Date(end)) =
+                            (start.as_ref(), end.as_ref())
+                        {
+                            return date_range_value(start, end, exclusive, context);
+                        }
+                    }
                     match (&left_value, &right_value) {
-                        (Value::Number(start), Value::Number(end)) => range_value(
-                            *start,
-                            *end,
-                            operator == BinaryOperator::RangeExclusive,
-                            context,
-                        ),
+                        (Value::Number(start), Value::Number(end)) => {
+                            range_value(*start, *end, exclusive, context)
+                        }
                         (left, right) => Err(diagnostic(
                             "SG-Eval-005",
                             format!(
-                                "`{}` takes a number at each end, not {} and {}",
+                                "`{}` takes a number or a date at each end, not {} and {}",
                                 operator_symbol(operator),
                                 describe(left),
                                 describe(right)
@@ -2774,6 +3222,155 @@ fn range_value(
     Ok(Value::List(items))
 }
 
+/// The values of a date range `start..end` (inclusive) or `start..<end`
+/// (exclusive) (Core I, *Ranges*): a sequence of dates stepping at the
+/// precision of the start date, bounded by the output budget (`SG-Eval-001`).
+fn date_range_value(
+    start: &temporal::Date,
+    end: &temporal::Date,
+    exclusive: bool,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    let limit = context.limits.output;
+    let Some(dates) = temporal::date_range(start, end, exclusive, limit) else {
+        return Err(context.budget_error("output", limit.saturating_add(1), limit));
+    };
+    context.produce(dates.len())?;
+    Ok(Value::List(
+        dates
+            .into_iter()
+            .map(|date| Value::Temporal(Box::new(Temporal::Date(date))))
+            .collect(),
+    ))
+}
+
+/// The date arithmetic the value algebra defines on temporal values: a date
+/// or datetime plus or minus a duration, two durations combined, and the
+/// difference of two dates or datetimes as a duration.
+fn temporal_add(left: &Value, right: &Value) -> Result<Value, Diagnostic> {
+    let (Value::Temporal(temporal_left), Value::Temporal(temporal_right)) = (left, right) else {
+        return Err(arithmetic_error("+", left, right));
+    };
+    let (temporal_left, temporal_right) = (temporal_left.as_ref(), temporal_right.as_ref());
+    let result = match (temporal_left, temporal_right) {
+        (start @ (Temporal::Date(_) | Temporal::DateTime(_)), Temporal::Duration(duration)) => {
+            start
+                .add_duration(duration)
+                .map(|temporal| Value::Temporal(Box::new(temporal)))
+        }
+        (Temporal::Duration(duration), start @ (Temporal::Date(_) | Temporal::DateTime(_))) => {
+            start
+                .add_duration(duration)
+                .map(|temporal| Value::Temporal(Box::new(temporal)))
+        }
+        (Temporal::Duration(left_duration), Temporal::Duration(right_duration)) => {
+            Some(Value::Temporal(Box::new(Temporal::Duration(
+                duration_combine(left_duration, right_duration, true),
+            ))))
+        }
+        _ => None,
+    };
+    result.ok_or_else(|| {
+        diagnostic(
+            "SG-Eval-005",
+            format!("`+` cannot add {} and {}", describe(left), describe(right)),
+        )
+    })
+}
+
+fn temporal_subtract(left: &Value, right: &Value) -> Result<Value, Diagnostic> {
+    let (Value::Temporal(temporal_left), Value::Temporal(temporal_right)) = (left, right) else {
+        return Err(arithmetic_error("-", left, right));
+    };
+    let (temporal_left, temporal_right) = (temporal_left.as_ref(), temporal_right.as_ref());
+    let result = match (temporal_left, temporal_right) {
+        (start @ (Temporal::Date(_) | Temporal::DateTime(_)), Temporal::Duration(duration)) => {
+            start
+                .subtract_duration(duration)
+                .map(|temporal| Value::Temporal(Box::new(temporal)))
+        }
+        (Temporal::Duration(left_duration), Temporal::Duration(right_duration)) => {
+            if left_duration >= right_duration {
+                Some(Value::Temporal(Box::new(Temporal::Duration(
+                    duration_combine(left_duration, right_duration, false),
+                ))))
+            } else {
+                None
+            }
+        }
+        (Temporal::Date(left_date), Temporal::Date(right_date)) => {
+            let difference = left_date.day_number() - right_date.day_number();
+            (difference >= 0).then(|| {
+                Value::Temporal(Box::new(Temporal::Duration(temporal::Duration {
+                    years: 0,
+                    months: 0,
+                    weeks: 0,
+                    days: difference as u32,
+                    hours: 0,
+                    minutes: 0,
+                    seconds: 0.0,
+                    has_time_component: false,
+                })))
+            })
+        }
+        (Temporal::DateTime(left_datetime), Temporal::DateTime(right_datetime)) => {
+            let difference = left_datetime.nominal_seconds() - right_datetime.nominal_seconds();
+            (difference >= 0.0).then(|| {
+                Value::Temporal(Box::new(Temporal::Duration(temporal::Duration {
+                    years: 0,
+                    months: 0,
+                    weeks: 0,
+                    days: 0,
+                    hours: 0,
+                    minutes: 0,
+                    seconds: difference,
+                    has_time_component: true,
+                })))
+            })
+        }
+        _ => None,
+    };
+    result.ok_or_else(|| {
+        diagnostic(
+            "SG-Eval-005",
+            format!(
+                "`-` cannot subtract {} from {}",
+                describe(right),
+                describe(left)
+            ),
+        )
+    })
+}
+
+fn duration_combine(
+    left: &temporal::Duration,
+    right: &temporal::Duration,
+    add: bool,
+) -> temporal::Duration {
+    let combine = |a: u32, b: u32| if add { a + b } else { a.saturating_sub(b) };
+    temporal::Duration {
+        years: combine(left.years, right.years),
+        months: combine(left.months, right.months),
+        weeks: combine(left.weeks, right.weeks),
+        days: combine(left.days, right.days),
+        hours: combine(left.hours, right.hours),
+        minutes: combine(left.minutes, right.minutes),
+        seconds: if add {
+            left.seconds + right.seconds
+        } else {
+            left.seconds - right.seconds
+        },
+        has_time_component: left.has_time_component
+            || right.has_time_component
+            || left.hours != 0
+            || right.hours != 0
+            || left.minutes != 0
+            || right.minutes != 0
+            || left.seconds != 0.0
+            || right.seconds != 0.0,
+    }
+}
+
 fn scale_quantity(quantity: &Quantity, by: f64, operation: impl Fn(f64, f64) -> f64) -> Quantity {
     Quantity {
         number: operation(quantity.number, by),
@@ -2788,25 +3385,30 @@ fn scale_quantity(quantity: &Quantity, by: f64, operation: impl Fn(f64, f64) -> 
 /// Combine two quantities of compatible dimensions (Extension 6, *Numbers and
 /// quantities*): a unit differs only in scale (metres and centimetres), so the
 /// right-hand value is converted to the unit of the left-hand value before
-/// the operation. Units of incompatible dimensions (mass and length) or a
-/// unit outside the unit table are `SG-Eval-005`.
+/// the operation. Units of incompatible dimensions (mass and length) are
+/// `SG-Eval-005`.
 fn combine_quantities(
     left: &Quantity,
     right: &Quantity,
     operation: impl Fn(f64, f64) -> f64,
     symbol: &str,
+    document: &Document,
 ) -> Result<Value, Diagnostic> {
     let right = if left.unit.trim() == right.unit.trim() {
         right.clone()
     } else {
-        convert_quantity(right, &left.unit).map_err(|_| {
-            diagnostic(
-                "SG-Eval-005",
-                format!(
-                    "`{symbol}` cannot combine quantities of incompatible units `{}` and `{}`",
-                    left.unit, right.unit
-                ),
-            )
+        convert_quantity(right, &left.unit, document).map_err(|error| {
+            if error.code == "SG-Unresolved-004" {
+                error
+            } else {
+                diagnostic(
+                    "SG-Eval-005",
+                    format!(
+                        "`{symbol}` cannot combine quantities of incompatible units `{}` and `{}`",
+                        left.unit, right.unit
+                    ),
+                )
+            }
         })?
     };
     let uncertainty = match (left.uncertainty, right.uncertainty) {
@@ -2822,7 +3424,11 @@ fn combine_quantities(
     }))
 }
 
-fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, Diagnostic> {
+fn compare(
+    left: &Value,
+    right: &Value,
+    document: &Document,
+) -> Result<std::cmp::Ordering, Diagnostic> {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => {
             Ok(a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
@@ -2831,15 +3437,19 @@ fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, Diagnostic
             let b_number = if a.unit.trim() == b.unit.trim() {
                 b.number
             } else {
-                convert_quantity(b, &a.unit)
-                    .map_err(|_| {
-                        diagnostic(
-                            "SG-Eval-005",
-                            format!(
-                                "cannot order quantities of incompatible units `{}` and `{}`",
-                                a.unit, b.unit
-                            ),
-                        )
+                convert_quantity(b, &a.unit, document)
+                    .map_err(|error| {
+                        if error.code == "SG-Unresolved-004" {
+                            error
+                        } else {
+                            diagnostic(
+                                "SG-Eval-005",
+                                format!(
+                                    "cannot order quantities of incompatible units `{}` and `{}`",
+                                    a.unit, b.unit
+                                ),
+                            )
+                        }
                     })?
                     .number
             };
@@ -2848,6 +3458,21 @@ fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, Diagnostic
                 .unwrap_or(std::cmp::Ordering::Equal))
         }
         (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
+        (Value::Temporal(a), Value::Temporal(b)) => a.compare(b).ok_or_else(|| {
+            diagnostic(
+                "SG-Eval-005",
+                format!("cannot order {} and {}", describe(left), describe(right)),
+            )
+        }),
+        (Value::Version(a), Value::Version(b)) => a.compare(b).ok_or_else(|| {
+            diagnostic(
+                "SG-Eval-005",
+                format!(
+                    "cannot order a version of scheme `{}` and a version of scheme `{}`",
+                    a.scheme, b.scheme
+                ),
+            )
+        }),
         _ => Err(diagnostic(
             "SG-Eval-005",
             format!("cannot order {} and {}", describe(left), describe(right)),
@@ -3017,7 +3642,7 @@ fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<V
         ("exists", [Value::List(items)]) => Ok(Value::Boolean(!items.is_empty())),
         ("empty", [Value::List(items)]) => Ok(Value::Boolean(items.is_empty())),
         ("convert", [Value::Quantity(quantity), Value::Text(target)]) => {
-            convert_quantity(quantity, target).map(Value::Quantity)
+            convert_quantity(quantity, target, context.document).map(Value::Quantity)
         }
         ("convert", _) => Err(set_error("convert", "a quantity and a target unit")),
         ("backrefs", [Value::Node(node)]) => {
@@ -3200,6 +3825,14 @@ fn bind_function_arguments(
     Ok(bindings)
 }
 
+/// Whether `value` is a temporal value the predicate accepts.
+fn is_temporal(value: &Value, predicate: impl Fn(&Temporal) -> bool) -> bool {
+    match value {
+        Value::Temporal(temporal) => predicate(temporal.as_ref()),
+        _ => false,
+    }
+}
+
 /// Coerce a declaration's text value to the declared scalar type where the
 /// engine stores slot values as text: a quantity slot written `2.5 µg` binds
 /// a quantity in a function body.
@@ -3234,6 +3867,49 @@ fn coerce_argument_value(type_name: &str, value: &Value) -> Value {
                 "false" => return Value::Boolean(false),
                 _ => {}
             }
+        }
+    } else if let Value::Text(text) = value {
+        let trimmed = text.trim();
+        let lower = base.to_ascii_lowercase();
+        match lower.as_str() {
+            "date" => {
+                if let Some(temporal) = temporal::parse_temporal(trimmed) {
+                    if matches!(temporal, Temporal::Date(_)) {
+                        return Value::Temporal(Box::new(temporal));
+                    }
+                }
+            }
+            "time" => {
+                if let Some(time) = temporal::parse_time(trimmed) {
+                    return Value::Temporal(Box::new(Temporal::Time(time)));
+                }
+            }
+            "datetime" | "date_time" => {
+                if let Some(datetime) = temporal::parse_datetime(trimmed) {
+                    return Value::Temporal(Box::new(Temporal::DateTime(datetime)));
+                }
+            }
+            "duration" | "day_time_duration" | "year_month_duration" => {
+                if let Some(duration) = temporal::parse_duration(trimmed) {
+                    return Value::Temporal(Box::new(Temporal::Duration(duration)));
+                }
+            }
+            "interval" => {
+                if let Some(interval) = temporal::parse_interval(trimmed) {
+                    return Value::Interval(Box::new(interval));
+                }
+            }
+            "version" => {
+                if let Ok(version) = Version::parse("semver", trimmed) {
+                    return Value::Version(Box::new(version));
+                }
+            }
+            "formula" => {
+                if let Ok(formula) = Formula::parse("asciimath", trimmed) {
+                    return Value::Formula(Box::new(formula));
+                }
+            }
+            _ => {}
         }
     }
     value.clone()
@@ -3271,10 +3947,27 @@ pub(crate) fn value_matches_type_name(
         };
     }
     match base.to_ascii_lowercase().as_str() {
-        "string" | "str" | "text" | "uri" | "token" | "date" | "time" | "datetime"
-        | "date_time" | "email" | "symbol" | "email_address" => {
+        "string" | "str" | "text" | "uri" | "token" | "email" | "symbol" | "email_address" => {
             matches!(value, Value::Text(_) | Value::Localized(_))
         }
+        "date" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+                || is_temporal(value, |temporal| matches!(temporal, Temporal::Date(_)))
+        }
+        "time" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+                || is_temporal(value, |temporal| matches!(temporal, Temporal::Time(_)))
+        }
+        "datetime" | "date_time" | "date_with_timezone" | "date_time_with_timezone" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+                || is_temporal(value, |temporal| matches!(temporal, Temporal::DateTime(_)))
+        }
+        "duration" | "day_time_duration" | "year_month_duration" => {
+            is_temporal(value, |temporal| matches!(temporal, Temporal::Duration(_)))
+        }
+        "interval" => matches!(value, Value::Interval(_)),
+        "version" => matches!(value, Value::Version(_)),
+        "formula" => matches!(value, Value::Formula(_)),
         "number" | "integer" | "int" | "float" | "double" | "decimal" | "rational" => {
             matches!(value, Value::Number(_))
         }
@@ -3300,70 +3993,46 @@ pub(crate) fn value_matches_type_name(
 
 /// Convert a quantity to the unit `target` (Extension 6, *Quantities and
 /// units*): an explicit conversion names its target unit; a conversion
-/// between dimensions is `SG-Eval-005`. The base factors cover the common SI
-/// units, the mass and length prefixes and the time and volume units the
-/// domain models use.
-fn convert_quantity(quantity: &Quantity, target: &str) -> Result<Quantity, Diagnostic> {
-    let target = target.trim();
-    if quantity.unit.trim() == target {
-        return Ok(quantity.clone());
-    }
-    let Some((source_base, source_factor)) = unit_base_factor(&quantity.unit) else {
-        return Err(diagnostic(
-            "SG-Eval-005",
-            format!("cannot convert from the unit `{}`", quantity.unit),
-        ));
-    };
-    let Some((target_base, target_factor)) = unit_base_factor(target) else {
-        return Err(diagnostic(
-            "SG-Eval-005",
-            format!("cannot convert to the unit `{target}`"),
-        ));
-    };
-    if source_base != target_base {
-        return Err(diagnostic(
+/// between dimensions is `SG-Eval-005` and an unknown unit is
+/// `SG-Unresolved-004`. The significant figures of the input are preserved.
+fn convert_quantity(
+    quantity: &Quantity,
+    target: &str,
+    document: &Document,
+) -> Result<Quantity, Diagnostic> {
+    match units::convert(
+        quantity.number,
+        quantity.uncertainty,
+        &quantity.unit,
+        target,
+        document,
+    ) {
+        Ok((number, uncertainty)) => Ok(Quantity {
+            number,
+            unit: target.trim().to_string(),
+            uncertainty,
+            significant_figures: quantity.significant_figures,
+        }),
+        Err(UnitError::UnknownUnit(unit)) => Err(Diagnostic {
+            code: "SG-Unresolved-004".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(unit.clone()),
+            message: format!("the unit `{unit}` resolves to no unit of the units model"),
+            span: None,
+        }),
+        Err(UnitError::Incompatible {
+            from,
+            to,
+            from_dimension,
+            to_dimension,
+        }) => Err(diagnostic(
             "SG-Eval-005",
             format!(
-                "cannot convert the unit `{}` to `{target}`: incompatible dimensions",
-                quantity.unit
+                "cannot convert the unit `{from}` to `{to}`: {from_dimension} and {to_dimension} are incompatible dimensions"
             ),
-        ));
+        )),
     }
-    let scale = source_factor / target_factor;
-    Ok(Quantity {
-        number: quantity.number * scale,
-        unit: target.to_string(),
-        uncertainty: quantity.uncertainty.map(|uncertainty| uncertainty * scale),
-        significant_figures: quantity.significant_figures,
-    })
-}
-
-fn unit_base_factor(unit: &str) -> Option<(&'static str, f64)> {
-    Some(match unit.trim() {
-        "kg" => ("g", 1000.0),
-        "g" => ("g", 1.0),
-        "mg" => ("g", 1e-3),
-        "µg" | "μg" | "ug" => ("g", 1e-6),
-        "ng" => ("g", 1e-9),
-        "t" | "tonne" => ("g", 1e6),
-        "km" => ("m", 1000.0),
-        "m" => ("m", 1.0),
-        "cm" => ("m", 0.01),
-        "mm" => ("m", 0.001),
-        "µm" | "μm" | "um" => ("m", 1e-6),
-        "nm" => ("m", 1e-9),
-        "s" => ("s", 1.0),
-        "ms" => ("s", 1e-3),
-        "min" => ("s", 60.0),
-        "h" => ("s", 3600.0),
-        "d" => ("s", 86400.0),
-        "L" | "l" => ("L", 1.0),
-        "mL" | "ml" => ("L", 1e-3),
-        "µL" | "μL" | "uL" => ("L", 1e-6),
-        "%" => ("%", 1.0),
-        "1" | "" => ("1", 1.0),
-        _ => return None,
-    })
 }
 
 /// The root name of a dotted callee (`rice.fn.percent` → `rice`).
@@ -3809,5 +4478,289 @@ mod tests {
             parse("1 m / 100 cm").unwrap().evaluate(&context).unwrap(),
             Value::Number(1.0)
         );
+    }
+
+    #[test]
+    fn temporal_literals_parse_compare_and_keep_their_precision() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        let date = value("2016-05-01");
+        assert!(matches!(
+            &date,
+            Value::Temporal(temporal) if temporal.render() == "2016-05-01"
+        ));
+        assert_eq!(
+            value("2016-05-01 == 2016-05-01T00:00:00Z"),
+            Value::Boolean(false)
+        );
+        assert_eq!(value("2016-05-01 < 2016-06-01"), Value::Boolean(true));
+        assert_eq!(crate::eval::render_value(&value("P30D")), "P30D");
+        assert_eq!(
+            crate::eval::render_value(&value("2016-05-01 + P1Y")),
+            "2017-05-01"
+        );
+        assert_eq!(
+            value("2016-05-01 in 2016-01-01/2017-01-01"),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            value("2016-01-01/P1Y == 2016-01-01/2017-01-01"),
+            Value::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn a_date_range_steps_by_days_and_respects_the_output_budget() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let Value::List(dates) = parse("2016-01-01..2016-01-03")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("a date range is a list");
+        };
+        assert_eq!(dates.len(), 3);
+        assert_eq!(render_trace_value(&dates[2]), "2016-01-03");
+        let Value::List(dates) = parse("2016-01-01..<2016-01-03")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("a date range is a list");
+        };
+        assert_eq!(dates.len(), 2);
+        let limited = document_from("limits {\n  output: 2\n}\n");
+        let context = Context::new(&limited);
+        let error = parse("2016-01-01..2016-01-03")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Eval-001");
+    }
+
+    #[test]
+    fn durations_and_datetimes_parse_as_values() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        assert_eq!(crate::eval::render_value(&value("P30D")), "P30D");
+        assert_eq!(crate::eval::render_value(&value("PT2H30M")), "PT2H30M");
+        assert_eq!(
+            crate::eval::render_value(&value("2016-05-01T09:00:00Z")),
+            "2016-05-01T09:00:00Z"
+        );
+        assert_eq!(value("P30D < P1Y"), Value::Boolean(true));
+        assert_eq!(
+            value("2016-05-01T23:30:00Z + PT2H"),
+            value("2016-05-02T01:30:00Z")
+        );
+        let error = parse("2016-05-01 < 2016-05-01T00:00:00Z")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+    }
+
+    #[test]
+    fn versions_parse_compare_and_report_unknown_schemes() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        assert_eq!(
+            parse("version(\"1.2.3\") < version(\"1.3.0\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            parse("version(\"1.2.3\") == version(\"1.2.3\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            crate::eval::render_value(
+                &parse("version(\"1.2.3\")")
+                    .unwrap()
+                    .evaluate(&context)
+                    .unwrap()
+            ),
+            "1.2.3"
+        );
+        let invalid = parse("version(\"one.two.three\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(invalid.code, "SG-Type-005");
+        let unknown = parse("version(\"1.2.3\", scheme: \"nosuch\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(unknown.code, "SG-Unresolved-005");
+        assert!(unknown.message.contains("semver"), "{}", unknown.message);
+    }
+
+    #[test]
+    fn transliteration_uses_the_conversion_system_register() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        assert_eq!(
+            parse("transliterate(\"東京\", to: \"Latn\", scheme: \"US:ja-Jpan:ja-Latn:2010\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            Value::Text("Tōkyō".to_string())
+        );
+        assert_eq!(
+            parse("transliterate(\"東京\", to: \"Latn\", scheme: \"UN:ja-Jpan:Latn:2017\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            Value::Text("Tōkyō".to_string())
+        );
+        let unknown =
+            parse("transliterate(\"東京\", to: \"Latn\", scheme: \"XX:ja-Jpan:Latn:2000\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap_err();
+        assert_eq!(unknown.code, "SG-Unresolved-005");
+        assert!(unknown.message.contains("US:ja-Jpan:ja-Latn:2010"));
+        let target =
+            parse("transliterate(\"東京\", to: \"Cyrl\", scheme: \"US:ja-Jpan:ja-Latn:2010\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap_err();
+        assert_eq!(target.code, "SG-Eval-005");
+    }
+
+    #[test]
+    fn formulas_have_semantic_equality_rendering_and_projections() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        assert_eq!(
+            parse("math(\"t_90 = x\") == math(\"t_90 = x\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            parse("math(\"a / b\") == math(\"\\\\frac{a}{b}\", surface: \"latexmath\")")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            crate::eval::render_value(
+                &parse("math(\"t_90\")").unwrap().evaluate(&context).unwrap()
+            ),
+            "t_90"
+        );
+        let mathml = parse("project(math(\"a / b\"), target: mathml)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(
+            matches!(&mathml, Value::Text(text) if text.contains("<mfrac>")),
+            "{mathml:?}"
+        );
+        let latex = parse("project(math(\"a / b\"), target: latex)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(matches!(&latex, Value::Text(text) if text.contains("\\frac")));
+        let svg = parse("project(math(\"t_90\"), target: svg)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(matches!(&svg, Value::Text(text) if text.contains("<svg")));
+        let error = parse("math(\"(\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Surface-001");
+    }
+
+    #[test]
+    fn a_formula_node_projects_to_mathml() {
+        let document =
+            document_from("{\ntype: math.formula\nid: eq-1\nsurface: asciimath\n\nx = 1\n}\n");
+        let context = Context::new(&document);
+        let projected = parse("project(#eq-1, target: mathml)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(
+            matches!(&projected, Value::Text(text) if text.contains("<math")),
+            "{projected:?}"
+        );
+    }
+
+    #[test]
+    fn unknown_units_are_sg_unresolved_004() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let error = parse("5 blorps").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Unresolved-004");
+        let error = parse("convert(2.5 µg, to: \"blorps\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Unresolved-004");
+    }
+
+    #[test]
+    fn the_specification_units_convert_by_dimension() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let Value::Quantity(celsius) = parse("25 °C").unwrap().evaluate(&context).unwrap() else {
+            panic!("a quantity");
+        };
+        assert_eq!(celsius.unit, "°C");
+        let Value::Quantity(kelvin) = parse("convert(25 °C, to: \"K\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("a quantity");
+        };
+        assert!((kelvin.number - 298.15).abs() < 1e-9, "{kelvin:?}");
+        let Value::Quantity(gravity) = parse("9.80665 m/s²").unwrap().evaluate(&context).unwrap()
+        else {
+            panic!("a quantity");
+        };
+        assert_eq!(gravity.unit, "m/s²");
+        let Value::Quantity(centimetres) = parse("convert(9.80665 m/s², to: \"cm/s²\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("a quantity");
+        };
+        assert!(
+            (centimetres.number - 980.665).abs() < 1e-9,
+            "{centimetres:?}"
+        );
+        let Value::Quantity(percent) = parse("convert(100 mg/kg, to: \"%\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("a quantity");
+        };
+        assert!((percent.number - 0.01).abs() < 1e-12, "{percent:?}");
+        let Value::Quantity(sum) = parse("100 mg/kg + 50 mg/kg")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("a quantity");
+        };
+        assert_eq!(sum.unit, "mg/kg");
+        assert!((sum.number - 150.0).abs() < 1e-9);
     }
 }
