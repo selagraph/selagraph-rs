@@ -1323,6 +1323,15 @@ fn describe_value(value: &Value) -> &'static str {
         Value::Map(_) => "a map",
         Value::Reference(_) => "a reference",
         Value::Expression(_) => "an expression",
+        Value::Temporal(temporal) => match temporal.as_ref() {
+            crate::algebra::Temporal::Date(_) => "a date",
+            crate::algebra::Temporal::Time(_) => "a time",
+            crate::algebra::Temporal::DateTime(_) => "a datetime",
+            crate::algebra::Temporal::Duration(_) => "a duration",
+        },
+        Value::Interval(_) => "an interval",
+        Value::Version(_) => "a version",
+        Value::Formula(_) => "a formula",
         Value::Node(_) => "a node",
     }
 }
@@ -1468,6 +1477,14 @@ fn value_to_payload(value: &Value) -> Json {
         }
         Value::Reference(id) => json!({"t": "reference", "v": id}),
         Value::Expression(expression) => json!({"t": "expression", "v": expression}),
+        Value::Temporal(temporal) => json!({"t": "temporal", "v": temporal.render()}),
+        Value::Interval(interval) => json!({"t": "interval", "v": interval.render()}),
+        Value::Version(version) => {
+            json!({"t": "version", "scheme": version.scheme, "v": version.value})
+        }
+        Value::Formula(formula) => {
+            json!({"t": "formula", "surface": formula.surface, "v": formula.text})
+        }
         Value::Node(node) => {
             let mut slots = serde_json::Map::new();
             for (key, item) in &node.slots {
@@ -1569,6 +1586,38 @@ fn value_from_payload(json: &Json) -> Result<Value, String> {
                 .unwrap_or_default()
                 .to_string(),
         )),
+        "temporal" => {
+            let text = object.get("v").and_then(Json::as_str).unwrap_or_default();
+            crate::algebra::temporal::parse_temporal(text)
+                .map(|temporal| Value::Temporal(Box::new(temporal)))
+                .ok_or_else(|| format!("the temporal payload `{text}` does not parse"))
+        }
+        "interval" => {
+            let text = object.get("v").and_then(Json::as_str).unwrap_or_default();
+            crate::algebra::temporal::parse_interval(text)
+                .map(|interval| Value::Interval(Box::new(interval)))
+                .ok_or_else(|| format!("the interval payload `{text}` does not parse"))
+        }
+        "version" => {
+            let scheme = object
+                .get("scheme")
+                .and_then(Json::as_str)
+                .unwrap_or("semver");
+            let value = object.get("v").and_then(Json::as_str).unwrap_or_default();
+            crate::algebra::Version::parse(scheme, value)
+                .map(|version| Value::Version(Box::new(version)))
+                .map_err(|error| format!("the version payload does not parse: {error:?}"))
+        }
+        "formula" => {
+            let surface = object
+                .get("surface")
+                .and_then(Json::as_str)
+                .unwrap_or("asciimath");
+            let text = object.get("v").and_then(Json::as_str).unwrap_or_default();
+            crate::algebra::Formula::parse(surface, text)
+                .map(|formula| Value::Formula(Box::new(formula)))
+                .map_err(|error| format!("the formula payload does not parse: {error:?}"))
+        }
         "node" => {
             let mut node = Node::new(
                 object

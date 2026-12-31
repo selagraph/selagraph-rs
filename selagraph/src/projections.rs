@@ -832,6 +832,10 @@ fn write_json_value(
         }
         Value::Reference(id) => write_json_string(out, &format!("#{id}")),
         Value::Expression(text) => write_json_string(out, &format!("= {text}")),
+        Value::Temporal(temporal) => write_json_string(out, &temporal.render()),
+        Value::Interval(interval) => write_json_string(out, &interval.render()),
+        Value::Version(version) => write_json_string(out, &version.render()),
+        Value::Formula(formula) => write_json_string(out, &formula.render()),
         Value::Node(node) => {
             let child = child_path(path, node);
             write_json_node(out, node, &child, map);
@@ -1122,6 +1126,10 @@ fn value_json(value: &Value) -> Json {
         ),
         Value::Reference(id) => Json::String(format!("#{id}")),
         Value::Expression(text) => Json::String(format!("= {text}")),
+        Value::Temporal(temporal) => Json::String(temporal.render()),
+        Value::Interval(interval) => Json::String(interval.render()),
+        Value::Version(version) => Json::String(version.render()),
+        Value::Formula(formula) => Json::String(formula.render()),
         Value::Node(node) => node_json(node),
     }
 }
@@ -1149,6 +1157,10 @@ fn value_inline(value: &Value) -> String {
             .join("; "),
         Value::Reference(id) => format!("#{id}"),
         Value::Expression(text) => format!("= {text}"),
+        Value::Temporal(temporal) => temporal.render(),
+        Value::Interval(interval) => interval.render(),
+        Value::Version(version) => version.render(),
+        Value::Formula(formula) => formula.render(),
         Value::List(_) | Value::Map(_) | Value::Node(_) => {
             serde_json::to_string(&value_json(value)).unwrap_or_default()
         }
@@ -1263,6 +1275,30 @@ fn write_xml_value(out: &mut String, value: &Value, indent: usize) {
                 xml_text(text)
             ));
         }
+        Value::Temporal(temporal) => {
+            out.push_str(&format!(
+                "{pad}<temporal>{}</temporal>\n",
+                xml_text(&temporal.render())
+            ));
+        }
+        Value::Interval(interval) => {
+            out.push_str(&format!(
+                "{pad}<interval>{}</interval>\n",
+                xml_text(&interval.render())
+            ));
+        }
+        Value::Version(version) => {
+            out.push_str(&format!(
+                "{pad}<version>{}</version>\n",
+                xml_text(&version.render())
+            ));
+        }
+        Value::Formula(formula) => {
+            out.push_str(&format!(
+                "{pad}<formula>{}</formula>\n",
+                xml_text(&formula.render())
+            ));
+        }
         Value::Node(node) => write_xml_node(out, node, indent),
     }
 }
@@ -1330,7 +1366,11 @@ fn collect_value_nodes<'a>(value: &'a Value, out: &mut Vec<&'a Node>) {
         | Value::Nil
         | Value::Localized(_)
         | Value::Reference(_)
-        | Value::Expression(_) => {}
+        | Value::Expression(_)
+        | Value::Temporal(_)
+        | Value::Interval(_)
+        | Value::Version(_)
+        | Value::Formula(_) => {}
     }
 }
 
@@ -1624,6 +1664,18 @@ impl<'a> TextRender<'a> {
                 self.push_text("reference", path, span, start, out.len());
             }
             Value::Expression(text) => out.push_str(&format!("{pad}expression: = {text}\n")),
+            Value::Temporal(temporal) => {
+                out.push_str(&format!("{pad}temporal: {}\n", temporal.render()));
+            }
+            Value::Interval(interval) => {
+                out.push_str(&format!("{pad}interval: {}\n", interval.render()));
+            }
+            Value::Version(version) => {
+                out.push_str(&format!("{pad}version: {}\n", version.render()));
+            }
+            Value::Formula(formula) => {
+                out.push_str(&format!("{pad}formula: {}\n", formula.render()));
+            }
             Value::Node(node) => {
                 let child = child_path(path, node);
                 if let Some(xref) = numbering::xref_parts(node) {
@@ -3023,6 +3075,10 @@ impl<'a> HtmlRender<'a> {
             Value::Expression(text) => {
                 out.push_str(&format!("<code{attrs}>= {}</code>", html_escape(text)));
             }
+            Value::Temporal(temporal) => out.push_str(&html_escape(&temporal.render())),
+            Value::Interval(interval) => out.push_str(&html_escape(&interval.render())),
+            Value::Version(version) => out.push_str(&html_escape(&version.render())),
+            Value::Formula(formula) => out.push_str(&html_escape(&formula.render())),
             Value::Node(node) => {
                 let child = child_path(path, node);
                 if out.is_streaming() {
