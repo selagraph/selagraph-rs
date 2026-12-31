@@ -46,6 +46,12 @@ impl Quantity {
         self
     }
 
+    /// The same quantity with `significant_figures` significant figures.
+    pub fn with_significant_figures(mut self, significant_figures: usize) -> Self {
+        self.significant_figures = Some(significant_figures);
+        self
+    }
+
     /// The canonical text of the quantity: `30 %`, `2.5 ± 0.1 µg`.
     pub fn render(&self) -> String {
         match self.uncertainty {

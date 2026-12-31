@@ -248,6 +248,7 @@ mod tests {
         "SG-Type-010",
         "SG-Type-011",
         "SG-Type-012",
+        "SG-Type-013",
         "SG-Type-014",
         "SG-Ref-001",
         "SG-Unresolved-001",
@@ -263,6 +264,7 @@ mod tests {
         "SG-Eval-003",
         "SG-Eval-004",
         "SG-Eval-005",
+        "SG-Eval-006",
         "SG-IO-001",
         "SG-IO-002",
         "SG-IO-003",
@@ -276,8 +278,12 @@ mod tests {
         "SG-Schema-001",
         "SG-Schema-002",
         "SG-Schema-003",
+        "SG-Surface-002",
+        "SG-Surface-003",
         "SG-Collection-001",
+        "SG-Collection-002",
         "SG-Collection-003",
+        "SG-Collection-004",
         "SG-Diff-001",
         "SG-Diff-002",
         "SG-Diff-003",
@@ -513,6 +519,24 @@ mod tests {
             localize_for_document(&output.document, &diagnostics),
             localized
         );
+    }
+
+    #[test]
+    fn the_gap_codes_have_a_template_in_each_shipped_locale() {
+        for code in [
+            "SG-Type-013",
+            "SG-Eval-006",
+            "SG-Surface-002",
+            "SG-Surface-003",
+            "SG-Collection-002",
+            "SG-Collection-004",
+        ] {
+            let english = template("en", code).unwrap_or_else(|| panic!("en lacks {code}"));
+            let japanese = template("ja", code).unwrap_or_else(|| panic!("ja lacks {code}"));
+            let french = template("fr", code).unwrap_or_else(|| panic!("fr lacks {code}"));
+            assert_ne!(english, japanese, "{code}");
+            assert_ne!(english, french, "{code}");
+        }
     }
 
     #[test]

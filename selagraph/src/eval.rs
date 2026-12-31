@@ -1851,6 +1851,23 @@ mod tests {
     }
 
     #[test]
+    fn a_for_loop_iterates_a_range() {
+        let document =
+            document_from("for i in 1..3 {\n  {\n  type: note\n  index: { i }\n  }\n}\n");
+        let evaluated = evaluate(&document).unwrap();
+        assert_eq!(evaluated.root.content.len(), 3);
+        for (position, value) in evaluated.root.content.iter().enumerate() {
+            let Value::Node(node) = value else {
+                panic!("expected a node, got {value:?}")
+            };
+            assert_eq!(
+                node.slots.get("index"),
+                Some(&Value::Number((position + 1) as f64))
+            );
+        }
+    }
+
+    #[test]
     fn a_repeat_loop_expands_its_loop_object() {
         let document =
             document_from("repeat 3 as i {\n  {\n  type: note\n  index: { i.index }\n  }\n}\n");
