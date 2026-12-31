@@ -583,7 +583,11 @@ mod tests {
     #[test]
     fn a_buffered_target_streams_as_one_chunk() {
         let document = document_from(SAMPLE);
-        for target in ["json", "yaml", "xml", "csv", "jsonld", "svg"] {
+        for target in TARGETS
+            .iter()
+            .copied()
+            .filter(|target| !STREAM_TARGETS.contains(target))
+        {
             let batch = crate::projections::project(&document, target).expect("the batch");
             let stream = project_stream(&document, target).expect("the stream");
             let events: Vec<StreamEvent> = stream.collect();

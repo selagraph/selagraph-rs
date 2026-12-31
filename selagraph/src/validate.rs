@@ -201,31 +201,10 @@ impl Validator<'_> {
         path: &str,
         span: Option<Span>,
     ) {
-        let register = if error.field == "language" {
-            "ISO 639"
-        } else {
-            "ISO 15924"
-        };
-        let candidates = if error.field == "language" {
-            registers::language_code_candidates()
-        } else {
-            registers::script_code_candidates()
-        };
-        let suggestion = nearest_candidate(&error.code, candidates.iter().copied())
-            .map(|nearest| format!("Use \"{nearest}\"."));
-        self.diagnostics.push(Diagnostic {
-            constraint: Some(format!("{}: {register} code", error.field)),
-            suggestion,
-            code: "SG-Unresolved-009".to_string(),
-            path: path.to_string(),
-            slot: Some(slot.to_string()),
-            value: Some(error.code.clone()),
-            message: format!(
-                "the {} code `{}` is not in the {register} register",
-                error.field, error.code
-            ),
-            span,
-        });
+        self.diagnostics
+            .push(registers::unregistered_code_diagnostic(
+                error, slot, path, span,
+            ));
     }
 
     /// Check a slot text for a CURIE whose prefix has no binding

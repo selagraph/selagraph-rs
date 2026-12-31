@@ -5473,6 +5473,18 @@ mod tests {
             .evaluate(&context)
             .unwrap();
         assert!(matches!(&svg, Value::Text(text) if text.contains("<svg")));
+        let omml = parse("project(math(\"a / b\"), target: omml)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(matches!(&omml, Value::Text(text) if text.contains("<m:f>")));
+        let openmath = parse("project(math(\"a / b\"), target: openmath)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(
+            matches!(&openmath, Value::Text(text) if text.contains("<OMS cd=\"arith1\" name=\"divide\"/>"))
+        );
         let error = parse("math(\"(\")")
             .unwrap()
             .evaluate(&context)
