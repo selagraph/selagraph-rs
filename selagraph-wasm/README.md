@@ -122,10 +122,20 @@ return
 `verifyChain(source, options?)` (alias `verify_chain`) returns `{ ok: true,
 anchors }`. The options are `holder`, `capabilities` (an object of role to
 holder or holders, or an array of `role=holder` strings), `keys` (key name to
-key material), `now` and (for `protect`) `target`. On the wasm build the
-cryptographic calls return `SG-Security-010` when the document carries security
-declarations, as the engine's security stubs do; a document without security
-declarations classifies and verifies cleanly.
+key material), `now` and (for `protect`) `target`. On the wasm build the full
+protection pipeline runs on the pure-Rust cryptographic backend: content
+encryption and decryption (AES-256-GCM, AES-256-SIV, AES-256-GCM-SIV and their
+deterministic modes), key derivation, the three materialization views, muted
+content by content address, and chain anchor signing and verification.
+Passphrases work as on native targets; signing key material uses the
+single-line `selagraph-secret-v1:<algorithm>:<base64>` and
+`selagraph-public-v1:<algorithm>:<base64>` envelopes (algorithm `ml-dsa` or
+`composite-ed25519-ml-dsa`) rather than native PEM keys. A secret envelope's
+public key is derived deterministically from its payload, so a secret envelope
+also serves wherever a verification key is named. See the engine's `security`
+module (`wasm_backend.rs`) for the exact payload layout. Content ciphertexts
+and PHC extfields are byte-compatible with the native build; keys are not
+interchangeable between the PEM and the envelope forms.
 
 `lock(source)` resolves the document's model imports — against the installed
 file map on wasm — and returns `{ ok: true, lock, entries }`, the deterministic
