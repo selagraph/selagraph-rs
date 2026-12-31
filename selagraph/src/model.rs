@@ -245,6 +245,9 @@ pub struct ProfileClassDecl {
     /// The natures the class declares with `nature: enum(a, b, c)`, where
     /// declared.
     pub nature: Option<Vec<String>>,
+    /// The layers the class declares with `layer: enum(a, b, c)`, where
+    /// declared.
+    pub layer: Option<Vec<String>>,
     /// The attribute declarations of an annotation profile class
     /// (`cases: [string]`), by attribute name.
     pub attributes: BTreeMap<String, String>,
@@ -2756,7 +2759,7 @@ impl<'a> Parser<'a> {
                     index = next;
                 }
                 "class" => {
-                    let (member, next) = self.parse_profile_class(index, end, docs);
+                    let (member, next) = self.parse_profile_class(index, end, docs, name);
                     if let Some(member) = member {
                         declaration.classes.push(member);
                     }
@@ -2975,6 +2978,7 @@ impl<'a> Parser<'a> {
         start: usize,
         end: usize,
         docs: Documentation,
+        profile_name: &str,
     ) -> (Option<ProfileClassDecl>, usize) {
         let keyword_span = self.tokens[start].span;
         let mut index = self.skip_newlines(start + 1, end);
@@ -3030,6 +3034,7 @@ impl<'a> Parser<'a> {
         let mut content = None;
         let mut kind = None;
         let mut nature = None;
+        let mut layer = None;
         let mut attributes = BTreeMap::new();
         let mut inner = brace_index + 1;
         while inner < close_index {
@@ -3080,10 +3085,21 @@ impl<'a> Parser<'a> {
                     }
                     inner = next_inner;
                 }
+                "layer" => {
+                    let (values, next_inner) =
+                        self.parse_enum_member(inner, close_index, &name, "layer");
+                    if let Some(values) = values {
+                        layer = Some(values);
+                    }
+                    inner = next_inner;
+                }
                 other => {
-                    let annotation_profile = parent
-                        .as_deref()
-                        .is_some_and(|parent| parent.contains("annotation"));
+                    let profile_context = profile_name.to_ascii_lowercase().contains("annotation")
+                        || profile_name.to_ascii_lowercase().contains("cham");
+                    let annotation_profile = profile_context
+                        || parent.as_deref().is_some_and(|parent| {
+                            parent.to_ascii_lowercase().contains("annotation")
+                        });
                     if annotation_profile {
                         let (attribute, next_inner) =
                             self.parse_profile_attribute(inner, close_index, &name);
@@ -3116,6 +3132,7 @@ impl<'a> Parser<'a> {
                 content,
                 kind,
                 nature,
+                layer,
                 attributes,
                 documentation: docs,
             }),

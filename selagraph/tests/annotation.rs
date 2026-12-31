@@ -314,6 +314,127 @@ fn a_domain_profile_declares_its_own_kinds() {
 }
 
 #[test]
+fn a_profile_only_model_synthesizes_its_classes_and_slots() {
+    let dir = temp_dir("profile-only");
+    fs::create_dir_all(dir.join("models")).expect("the models directory is created");
+    // The model has no `models` block: every class of the profile is
+    // synthesized from the profile declaration, with its `kind`, `nature`,
+    // `layer` and attribute slots (Extension 8, *Declaring a new profile*).
+    let model = "lml \"1.0\"\n\nnamespace legal_annotation {\n  prefix legal_annotation\n  uri \"https://example.org/ns/legal#\"\n}\n\nprofile legal-annotation {\n  class Annotation < annotation.entry {\n    kind: enum(order, precedent, dissent, holding)\n    layer: enum(author, editor)\n  }\n  class Section < annotation.annotation-section {\n    nature: enum(holding, dissent)\n  }\n  class Registry < annotation.registry {\n    cases: [string]\n  }\n  class Note {\n    text: [string]\n  }\n}\n";
+    fs::write(dir.join("models/legal.selm"), model).expect("the model file is written");
+
+    let valid = "use legal-annotation from \"models/legal.selm\"\n\n{\ntype: legal-annotation.annotation\nkind: holding\nlayer: editor\n}\n\n{\ntype: legal-annotation.section\nnature: dissent\n}\n\n{\ntype: legal-annotation.registry\nkinds: [holding]\nnames: [Brown]\ncases: [Brown, Marbury]\n}\n\n{\ntype: legal-annotation.note\ntext: [a, b]\n}\n";
+    let output = parse_recovering(
+        valid,
+        &ParseOptions {
+            base: Some(&dir),
+            ..ParseOptions::default()
+        },
+    )
+    .expect("the document recovers");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let checked = selagraph::check::check(&output.document);
+    assert!(checked.is_empty(), "{:?}", checked);
+
+    let invalid = "use legal-annotation from \"models/legal.selm\"\n\n{\ntype: legal-annotation.annotation\nkind: nosuchkind\n}\n\n{\ntype: legal-annotation.section\nnature: nosuchnature\n}\n\n{\ntype: legal-annotation.annotation\nkind: holding\nlayer: nosuchlayer\n}\n";
+    let output = parse_recovering(
+        invalid,
+        &ParseOptions {
+            base: Some(&dir),
+            ..ParseOptions::default()
+        },
+    )
+    .expect("the document recovers");
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SG-Unresolved-008" && d.value.as_deref() == Some("nosuchkind")),
+        "{:?}",
+        output.diagnostics
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SG-Unresolved-008" && d.value.as_deref() == Some("nosuchnature")),
+        "{:?}",
+        output.diagnostics
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.value.as_deref() == Some("nosuchlayer")),
+        "{:?}",
+        output.diagnostics
+    );
+    // A registry of the profile declares kinds of that profile: a CHAM kind
+    // is not a kind of the legal-annotation profile.
+    let bad_registry = "use legal-annotation from \"models/legal.selm\"\n\n{\ntype: legal-annotation.registry\nkinds: [nosuchkind]\ncases: [x]\n}\n";
+    let output = parse_recovering(
+        bad_registry,
+        &ParseOptions {
+            base: Some(&dir),
+            ..ParseOptions::default()
+        },
+    )
+    .expect("the document recovers");
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SG-Unresolved-008" && d.value.as_deref() == Some("nosuchkind")),
+        "{:?}",
+        output.diagnostics
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_profile_only_model_with_no_models_block_or_header_loads() {
+    let dir = temp_dir("profile-bare");
+    fs::create_dir_all(dir.join("models")).expect("the models directory is created");
+    // A profile-only `.selm`: no `lml` header, no `models` block, no
+    // `namespace` block. The profile classes are the module's classes.
+    let model =
+        "profile legal {\n  class Annotation < annotation.entry {\n    kind: enum(a, b)\n  }\n}\n";
+    fs::write(dir.join("models/legal.selm"), model).expect("the model file is written");
+
+    let valid = "use legal from \"models/legal.selm\"\n\n{\ntype: legal.annotation\nkind: a\n}\n";
+    let output = parse_recovering(
+        valid,
+        &ParseOptions {
+            base: Some(&dir),
+            ..ParseOptions::default()
+        },
+    )
+    .expect("the document recovers");
+    assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+    let checked = selagraph::check::check(&output.document);
+    assert!(checked.is_empty(), "{:?}", checked);
+
+    let invalid = "use legal from \"models/legal.selm\"\n\n{\ntype: legal.annotation\nkind: c\n}\n";
+    let output = parse_recovering(
+        invalid,
+        &ParseOptions {
+            base: Some(&dir),
+            ..ParseOptions::default()
+        },
+    )
+    .expect("the document recovers");
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "SG-Unresolved-008" && d.value.as_deref() == Some("c")),
+        "{:?}",
+        output.diagnostics
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn the_annotation_diagnostics_have_templates_in_every_shipped_locale() {
     for locale in selagraph::locales::supported_locales() {
         let lex = selagraph::locales::template(locale, "SG-Lex-006")

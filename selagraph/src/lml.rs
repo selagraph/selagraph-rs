@@ -863,6 +863,222 @@ fn profile_class_by_path<'a>(module: &'a ModuleSchema, path: &str) -> Option<&'a
         .find(|class| class_path(&class.name) == path)
 }
 
+/// The type value a profile class's `parent` name names, resolved in the
+/// loaded vocabulary where the parent is a class of this or another module.
+fn resolve_profile_parent(
+    vocabulary: &Vocabulary,
+    module_name: &str,
+    parent: &str,
+) -> Option<String> {
+    let trimmed = parent.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((prefix, rest)) = trimmed.split_once('.') {
+        if let Some(path) = vocabulary
+            .module(prefix)
+            .and_then(|module| module.class_path_for(rest))
+        {
+            return Some(format!("{prefix}.{path}"));
+        }
+        return Some(trimmed.to_string());
+    }
+    let module = vocabulary.module(module_name)?;
+    let path = module
+        .class_path_for(trimmed)
+        .unwrap_or_else(|| class_path(trimmed));
+    Some(format!("{module_name}.{path}"))
+}
+
+/// The enum values a profile class declares for the member `slot` (`kind`,
+/// `nature` or `layer`), following the profile class and model class parent
+/// chains; a class's own declaration overrides an inherited one.
+pub(crate) fn profile_enum_value(
+    vocabulary: &Vocabulary,
+    type_value: &str,
+    slot: &str,
+) -> Option<Vec<String>> {
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut current = Some(type_value.to_string());
+    while let Some(current_type) = current {
+        if !seen.insert(current_type.clone()) {
+            break;
+        }
+        let Some((module_name, path)) = current_type.split_once('.') else {
+            break;
+        };
+        let Some(module) = vocabulary.module(module_name) else {
+            break;
+        };
+        if let Some(class) = profile_class_by_path(module, path) {
+            let own = match slot {
+                "kind" => class.kind.as_ref(),
+                "nature" => class.nature.as_ref(),
+                "layer" => class.layer.as_ref(),
+                _ => None,
+            };
+            if let Some(values) = own {
+                return Some(values.clone());
+            }
+            current = class
+                .parent
+                .as_deref()
+                .and_then(|parent| resolve_profile_parent(vocabulary, module_name, parent));
+            continue;
+        }
+        if let Some(class) = module.class(path) {
+            current = class
+                .parent
+                .as_deref()
+                .and_then(|parent| resolve_profile_parent(vocabulary, module_name, parent));
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+/// Every type value of the loaded vocabulary whose profile class declares (or
+/// inherits) an enum for `slot` (`kind` or `nature`), with its values.
+pub(crate) fn profile_enums(vocabulary: &Vocabulary, slot: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (module_name, module) in &vocabulary.modules {
+        let mut paths: BTreeSet<String> = module.classes.keys().cloned().collect();
+        for profile in &module.profiles {
+            for class in &profile.classes {
+                paths.insert(class_path(&class.name));
+            }
+        }
+        for path in paths {
+            let type_value = format!("{module_name}.{path}");
+            if let Some(values) = profile_enum_value(vocabulary, &type_value, slot) {
+                out.insert(type_value, values);
+            }
+        }
+    }
+    out
+}
+
+/// A slot declared by an annotation profile class attribute (`cases:
+/// [string]`): leading `[T]` or trailing `T[]` declares a collection.
+fn profile_type_slot(name: &str, type_text: &str) -> SlotSchema {
+    let trimmed = type_text.trim();
+    let (collection, inner) = if let Some(inner) = trimmed
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        (true, inner.trim())
+    } else if let Some(inner) = trimmed.strip_suffix("[]") {
+        (true, inner.trim())
+    } else {
+        (false, trimmed)
+    };
+    let type_name = (!inner.is_empty()).then(|| inner.to_string());
+    SlotSchema {
+        name: name.to_string(),
+        type_name,
+        required: false,
+        collection,
+        cardinality: collection.then(|| Cardinality {
+            min: Some("0".to_string()),
+            max: Some("n".to_string()),
+        }),
+        default: None,
+        values: Vec::new(),
+        pattern: None,
+        description: None,
+        deprecation: None,
+        derive: None,
+        bounds: SlotBounds::default(),
+        const_value: None,
+    }
+}
+
+fn add_profile_slot(class: &mut ClassSchema, name: &str, slot: SlotSchema) {
+    class.slots.insert(name.to_string(), slot);
+    if !class.slot_order.iter().any(|candidate| candidate == name) {
+        class.slot_order.push(name.to_string());
+    }
+}
+
+/// Merge a profile class declaration into its model class: the attributes
+/// become slots, and `kind`, `nature` and `layer` enums close the slots of
+/// the same name. A declaration of the same slot overrides the earlier one
+/// (profile inheritance and overrides).
+fn merge_profile_class_decl(class: &mut ClassSchema, declaration: &ProfileClassDecl) {
+    if let Some(values) = &declaration.kind {
+        let mut slot = class
+            .slots
+            .get("kind")
+            .cloned()
+            .unwrap_or_else(|| profile_type_slot("kind", "String"));
+        slot.name = "kind".to_string();
+        slot.values = values.clone();
+        add_profile_slot(class, "kind", slot);
+    }
+    if let Some(values) = &declaration.nature {
+        let mut slot = class
+            .slots
+            .get("nature")
+            .cloned()
+            .unwrap_or_else(|| profile_type_slot("nature", "String"));
+        slot.name = "nature".to_string();
+        slot.values = values.clone();
+        add_profile_slot(class, "nature", slot);
+    }
+    if let Some(values) = &declaration.layer {
+        let mut slot = class
+            .slots
+            .get("layer")
+            .cloned()
+            .unwrap_or_else(|| profile_type_slot("layer", "String"));
+        slot.name = "layer".to_string();
+        slot.values = values.clone();
+        add_profile_slot(class, "layer", slot);
+    }
+    for (name, type_text) in &declaration.attributes {
+        add_profile_slot(class, name, profile_type_slot(name, type_text));
+    }
+}
+
+/// Synthesize the classes an annotation profile declares without a
+/// corresponding LML `models` class (Extension 8, *Declaring a new profile*):
+/// a profile class block becomes a class of the module, with the `kind`,
+/// `nature`, `layer` and attribute declarations merged into its slots. A
+/// profile class that does name a model class merges its declarations into
+/// that class instead; declared parent classes are resolved by inheritance.
+fn synthesize_profile_classes(schema: &mut ModuleSchema) {
+    let module = schema.name.clone();
+    let profiles = schema.profiles.clone();
+    for profile in &profiles {
+        for declaration in &profile.classes {
+            let path = class_path(&declaration.name);
+            let type_value = format!("{module}.{path}");
+            let class = schema.classes.entry(path).or_insert_with(|| ClassSchema {
+                name: declaration.name.clone(),
+                type_value: type_value.clone(),
+                parent: declaration.parent.clone(),
+                is_abstract: false,
+                slots: BTreeMap::new(),
+                slot_order: Vec::new(),
+                field_mappings: Vec::new(),
+                description: declaration.documentation.description.clone(),
+                deprecation: declaration.documentation.deprecated.clone(),
+                instances: BTreeMap::new(),
+                annotations: Vec::new(),
+            });
+            if class.type_value.is_empty() {
+                class.type_value = type_value;
+            }
+            if declaration.parent.is_some() {
+                class.parent = declaration.parent.clone();
+            }
+            merge_profile_class_decl(class, declaration);
+        }
+    }
+    resolve_local_inheritance(&mut schema.classes);
+}
+
 /// The class path of a profile class's `parent` name within its module.
 fn profile_parent_path(module: &ModuleSchema, parent: &str) -> String {
     let trimmed = parent.trim();
@@ -1870,15 +2086,16 @@ fn load_module(
         &model_file.documentation,
         &model_file.constructs,
     );
-    let construct_diagnostics = validate_constructs(&schema, &model_file.constructs, location);
-    if !construct_diagnostics.is_empty() {
-        return Err(construct_diagnostics);
-    }
     let profile = model_file.document_profile();
     schema.profiles = profile.profiles;
     schema.regions = profile.regions;
     schema.class_title_regions = profile.class_title_regions;
     schema.original_source = Some(text.to_string());
+    synthesize_profile_classes(&mut schema);
+    let construct_diagnostics = validate_constructs(&schema, &model_file.constructs, location);
+    if !construct_diagnostics.is_empty() {
+        return Err(construct_diagnostics);
+    }
     Ok(schema)
 }
 
@@ -2417,6 +2634,11 @@ fn validate_slots(
         if is_annotation_nature_slot(class, slot) {
             continue;
         }
+        // A profile-declared kind enum is checked by the annotation profile
+        // as `SG-Unresolved-008` (Extension 8, *Kinds: an open enumeration*).
+        if is_profile_kind_slot(class, slot, vocabulary) {
+            continue;
+        }
         // A bracket annotation entry (`{1|kind|…}`) carries its kind for the
         // annotation profile to validate as `SG-Unresolved-008`.
         if slot.name == "kind"
@@ -2684,8 +2906,16 @@ fn check_bounds_value(
 fn is_annotation_nature_slot(class: &ClassSchema, slot: &SlotSchema) -> bool {
     slot.name == "nature"
         && (class.type_value.ends_with(".annotation-section")
+            || class.type_value.ends_with(".section")
             || class.type_value == "annotation.section"
             || class.type_value == "annotation.annotation-section")
+}
+
+/// Whether a slot is the kind of an annotation class whose profile declares a
+/// kind enum: the annotation profile reports a value outside the enum
+/// (`SG-Unresolved-008`), so the plain enum check does not repeat it.
+fn is_profile_kind_slot(class: &ClassSchema, slot: &SlotSchema, vocabulary: &Vocabulary) -> bool {
+    slot.name == "kind" && profile_enum_value(vocabulary, &class.type_value, "kind").is_some()
 }
 
 /// The structural kind of a node for the role check and the content model:

@@ -539,6 +539,15 @@ fn cham_module() -> BuiltinModule {
             slot("target", "String", false),
         ],
     );
+    let subordinate = class(
+        "Subordinate",
+        "cham.subordinate",
+        &[
+            slot("title", "String", false),
+            slot("part", "String", false),
+            slot("number", "String", false),
+        ],
+    );
     let text_block = class(
         "TextBlock",
         "cham.text-block",
@@ -558,6 +567,7 @@ fn cham_module() -> BuiltinModule {
         reference,
         registry,
         marker,
+        subordinate,
         text_block,
     ]);
     let mut enums = BTreeMap::new();
@@ -684,6 +694,7 @@ mod tests {
                 "cham.piece",
                 "cham.reference",
                 "cham.registry",
+                "cham.subordinate",
                 "cham.text-block",
                 "rice.definition",
                 "rice.note",

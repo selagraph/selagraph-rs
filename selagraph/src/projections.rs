@@ -2711,12 +2711,15 @@ struct TextRender<'a> {
     map: Option<MapBuilder>,
 }
 
-/// Whether a node is an annotation marker node (`annotation.marker` or
-/// `cham.marker`).
+/// Whether a node is an annotation marker node (`annotation.marker`,
+/// `cham.marker` or a domain profile's `*.marker`).
 fn is_annotation_marker_node(node: &Node) -> bool {
     let leaf = type_segment(&node.type_value);
     leaf == "marker"
-        && (node.type_value.starts_with("annotation.") || node.type_value.starts_with("cham."))
+        && (node.type_value.starts_with("annotation.")
+            || node.type_value.starts_with("cham.")
+            || node.slots.contains_key("target")
+            || node.slots.contains_key("text"))
 }
 
 /// Whether a node is an annotation entry or annotation node
@@ -2728,13 +2731,26 @@ fn is_annotation_entry_node(node: &Node) -> bool {
         .split_once('.')
         .map(|(m, _)| m)
         .unwrap_or("");
-    (leaf == "entry" || leaf == "annotation") && matches!(module, "annotation" | "cham")
+    (leaf == "entry" || leaf == "annotation")
+        && (matches!(module, "annotation" | "cham") || node.slots.contains_key("kind"))
 }
 
 fn annotation_marker_parts(node: &Node) -> (String, String) {
     let target = match node.slots.get("target") {
         Some(Value::Text(text)) => text.clone(),
-        _ => node.id.clone().unwrap_or_default(),
+        _ => node
+            .id
+            .as_deref()
+            .map(|id| match id.strip_prefix('m') {
+                Some(rest)
+                    if !rest.is_empty()
+                        && rest.chars().all(|character| character.is_ascii_digit()) =>
+                {
+                    rest.to_string()
+                }
+                _ => id.to_string(),
+            })
+            .unwrap_or_default(),
     };
     let text = match node.slots.get("text") {
         Some(Value::Text(text)) => text.clone(),
