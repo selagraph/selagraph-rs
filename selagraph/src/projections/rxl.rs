@@ -43,7 +43,7 @@ pub(crate) fn to_rxl(document: &Document) -> String {
 /// The bibliographic records of the document: the nodes of its `bibdata` slot
 /// or its `bibdata` content nodes; else its `relaton.bibliographic-item`
 /// nodes; else none.
-fn records<'a>(root: &'a Node) -> Vec<&'a Node> {
+fn records(root: &Node) -> Vec<&Node> {
     let mut records = Vec::new();
     if let Some(value) = root.slots.get("bibdata") {
         record_values(value, &mut records);
