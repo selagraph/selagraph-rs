@@ -560,6 +560,35 @@ test("lock resolves model imports in memory", () => {
   assert.deepEqual(empty.entries, {});
 });
 
+test("canonical LML, profiles and the evaluator boundary are exposed", () => {
+  const lml = 'lml "1.0"\n\nclass Sample {\n  attribute name, String\n}\n';
+  const imported = engine.importLml(lml);
+  assert.equal(imported.ok, true, JSON.stringify(imported));
+  assert.equal(imported.fixed_point, true, JSON.stringify(imported));
+  assert.equal(imported.coverage.classes, 1);
+  assert.equal(typeof engine.import_lml, "function");
+
+  const exported = engine.exportLml("~~ Scope\ntype: iso-standard.section.scope\n");
+  assert.equal(exported.ok, true, JSON.stringify(exported));
+  assert.equal(exported.fixed_point, true, JSON.stringify(exported));
+  assert.ok(exported.output.includes("iso-standard.section.scope"));
+
+  const info = engine.profileInfo("primmel");
+  assert.equal(info.ok, true, JSON.stringify(info));
+  assert.equal(info.profile.namespace, "primmel");
+  assert.equal(info.capabilities.delegated, true);
+
+  const validated = engine.profileValidate(
+    'lml "1.0"\n\nselm::Profile {\n  name = "selagraph"\n  version = "1.0"\n  namespace = "selm"\n  uri = "https://www.selagraph.org/ns/selm#"\n  evaluator = "selagraph"\n  constructs = ["regions"]\n}\n'
+  );
+  assert.equal(validated.ok, true, JSON.stringify(validated));
+
+  const outcome = engine.evaluatorCheck(lml, { query: "check", provider: "external:unconfigured" });
+  assert.equal(outcome.results, null);
+  assert.ok(["degraded", "error"].includes(outcome.status), JSON.stringify(outcome));
+  assert.ok(["SG-Evaluator-001", "SG-Evaluator-002"].includes(outcome.diagnostics[0].code));
+});
+
 test("the conformance suite passes in memory", () => {
   const files = suiteFiles(join(repoRoot, "testsuite"));
   const report = engine.testFiles(files);

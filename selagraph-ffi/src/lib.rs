@@ -1949,6 +1949,236 @@ pub unsafe extern "C" fn selagraph_free(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Parse canonical LML 1.0 text and return its canonical interchange report.
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"canonical":"…","is_canonical":bool,"fixed_point":bool,
+/// "coverage":{…},"requires":[…],"namespaces":[…],"diagnostics":[…]}` or
+/// `{"ok":false,"diagnostics":[…]}` when the text does not parse; null when
+/// `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_import_lml(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match selagraph::canonical_lml::CanonicalLml::parse(text) {
+        Ok(parsed) => parsed.report().to_string(),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    result_string(result)
+}
+
+/// Export a Selagraph document to canonical LML text (load → dump fixed point).
+///
+/// Returns a JSON object the caller frees with [`selagraph_string_free`]:
+/// `{"ok":true,"output":"…","fixed_point":bool}` or
+/// `{"ok":false,"diagnostics":[…]}`; null when `source` is null or not valid
+/// UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_export_lml(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match parse_document(text) {
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+        Ok(document) => match selagraph::eval::evaluate(&document) {
+            Err(diagnostics) => diagnostics_result(&diagnostics),
+            Ok(evaluated) => {
+                let canonical = selagraph::canonical_lml::to_canonical_lml(&evaluated);
+                let fixed_point = selagraph::canonical_lml::fixed_point_of(&canonical);
+                format!(
+                    "{{\"ok\":true,\"output\":{},\"fixed_point\":{fixed_point}}}",
+                    json_string(&canonical)
+                )
+            }
+        },
+    };
+    result_string(result)
+}
+
+/// Verify a canonical LML load → dump → load round-trip.
+///
+/// Returns `{"ok":true,"canonical":"…","fixed_point":bool,
+/// "graph_preserved":bool}` or `{"ok":false,"diagnostics":[…]}`; null when
+/// `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_lml_round_trip(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match selagraph::canonical_lml::round_trip(text) {
+        Ok(round_trip) => format!(
+            "{{\"ok\":true,\"canonical\":{},\"fixed_point\":{},\"graph_preserved\":{}}}",
+            json_string(&round_trip.canonical),
+            round_trip.fixed_point,
+            round_trip.graph_preserved
+        ),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    result_string(result)
+}
+
+/// Inspect a built-in canonical LML profile (`selm` or `primmel`): manifest,
+/// manifest LML, model LML and capabilities.
+///
+/// Returns `{"ok":true,"profile":{…},"manifest_lml":"…","model_lml":"…",
+/// "capabilities":{…}}` or `{"ok":false,"diagnostics":[…]}`; null when `name`
+/// is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `name` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_profile_info(name: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(name) else {
+        return std::ptr::null_mut();
+    };
+    let result = match selagraph::profile::profile_info(text) {
+        Some(info) => {
+            let mut object = match info {
+                Json::Object(object) => object,
+                _ => JsonMap::new(),
+            };
+            object.insert("ok".to_string(), json!(true));
+            object.insert("diagnostics".to_string(), json!([]));
+            Json::Object(object).to_string()
+        }
+        None => {
+            let diagnostic = Diagnostic {
+                constraint: Some("canonical LML profile contract".to_string()),
+                suggestion: None,
+                code: "SG-Profile-003".to_string(),
+                path: "profile".to_string(),
+                slot: Some("name".to_string()),
+                value: Some(text.to_string()),
+                message: format!("unknown profile `{text}` (expected selm or primmel)"),
+                span: None,
+            };
+            diagnostics_result(&[diagnostic])
+        }
+    };
+    result_string(result)
+}
+
+/// Validate a canonical LML profile manifest or profile-aware document.
+///
+/// Returns the JSON validation report or `{"ok":false,"diagnostics":[…]}`;
+/// null when `source` is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_profile_validate(source: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let result = match selagraph::profile::validate_text(text) {
+        Ok(report) => report.to_string(),
+        Err(diagnostics) => diagnostics_result(&diagnostics),
+    };
+    result_string(result)
+}
+
+/// Delegate check/coverage/verdict/evaluation to the external evaluator.
+///
+/// `options_json` is optional (null for defaults): a JSON object with
+/// `query` (`check`, `coverage`, `verdict`, `evaluate`), `provider`
+/// (`external:primmel` by default), `subject`, and `roots` (an array of root
+/// directories for path confinement). Returns the structured evaluator outcome
+/// (`{ok, status, provider, query, results, diagnostics, provenance}`),
+/// including the explicit degraded diagnostic `SG-Evaluator-001` when the
+/// evaluator is unavailable; null when `source` or a non-null `options_json`
+/// is null or not valid UTF-8.
+///
+/// # Safety
+///
+/// `source` and `options_json` must be valid, null-terminated UTF-8 strings or
+/// null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_evaluator_check(
+    source: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(text) = text_arg(source) else {
+        return std::ptr::null_mut();
+    };
+    let options: Json = if options_json.is_null() {
+        json!({})
+    } else {
+        let Some(options_text) = text_arg(options_json) else {
+            return std::ptr::null_mut();
+        };
+        match serde_json::from_str(options_text) {
+            Ok(value) => value,
+            Err(_) => return std::ptr::null_mut(),
+        }
+    };
+    let query = options
+        .get("query")
+        .and_then(Json::as_str)
+        .unwrap_or("check");
+    let provider = options
+        .get("provider")
+        .and_then(Json::as_str)
+        .unwrap_or(selagraph::profile::PRIMMEL_EVALUATOR);
+    let subject = options
+        .get("subject")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let roots: Vec<PathBuf> = options
+        .get("roots")
+        .and_then(Json::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Json::as_str)
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(query) = selagraph::evaluator::EvaluatorQuery::parse(query) else {
+        let diagnostic = Diagnostic {
+            constraint: Some("evaluator protocol".to_string()),
+            suggestion: None,
+            code: "SG-Evaluator-002".to_string(),
+            path: "evaluator".to_string(),
+            slot: Some("query".to_string()),
+            value: Some(query.to_string()),
+            message: format!("unknown evaluator query `{query}`"),
+            span: None,
+        };
+        return result_string(diagnostics_result(&[diagnostic]));
+    };
+    let adapter = selagraph::evaluator::EvaluatorAdapter {
+        provider: provider.to_string(),
+        program: None,
+        roots: roots.clone(),
+        timeout: std::time::Duration::from_secs(selagraph::evaluator::EVALUATOR_TIMEOUT_SECS),
+    };
+    let outcome = adapter.invoke(&selagraph::evaluator::EvaluatorRequest {
+        provider: provider.to_string(),
+        query: query.as_str().to_string(),
+        source: text.to_string(),
+        subject,
+        path: None,
+        roots,
+    });
+    result_string(outcome.to_json().to_string())
+}
+
 /// Free a string the engine returned.
 ///
 /// # Safety
@@ -3032,5 +3262,85 @@ mod tests {
         );
         // SAFETY: null is admitted and returns null.
         assert!(unsafe { selagraph_lock(std::ptr::null()) }.is_null());
+    }
+    #[test]
+    fn the_lml_interchange_verbs_return_canonical_reports() {
+        let lml =
+            CString::new("lml \"1.0\"\n\nclass Sample {\n  attribute name, String\n}\n").unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let value = parsed(unsafe { selagraph_import_lml(lml.as_ptr()) });
+        assert_eq!(value["ok"], true, "{value}");
+        assert_eq!(value["fixed_point"], true, "{value}");
+        assert!(
+            value["canonical"]
+                .as_str()
+                .unwrap()
+                .contains("class Sample"),
+            "{value}"
+        );
+        // SAFETY: the source is valid and the result is freed.
+        let round_trip = parsed(unsafe { selagraph_lml_round_trip(lml.as_ptr()) });
+        assert_eq!(round_trip["ok"], true, "{round_trip}");
+        assert_eq!(round_trip["graph_preserved"], true, "{round_trip}");
+
+        let document = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let exported = parsed(unsafe { selagraph_export_lml(document.as_ptr()) });
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert_eq!(exported["fixed_point"], true, "{exported}");
+        assert!(
+            exported["output"]
+                .as_str()
+                .unwrap()
+                .contains("iso-standard.section.scope"),
+            "{exported}"
+        );
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_import_lml(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn the_profile_verbs_inspect_and_validate_the_builtin_profiles() {
+        let name = CString::new("selm").unwrap();
+        // SAFETY: the name is valid and the result is freed.
+        let info = parsed(unsafe { selagraph_profile_info(name.as_ptr()) });
+        assert_eq!(info["ok"], true, "{info}");
+        assert_eq!(info["profile"]["namespace"], "selm", "{info}");
+        assert!(info["model_lml"].as_str().unwrap().contains("class Region"));
+
+        let unknown = CString::new("nope").unwrap();
+        // SAFETY: the name is valid and the result is freed.
+        let missing = parsed(unsafe { selagraph_profile_info(unknown.as_ptr()) });
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert_eq!(missing["diagnostics"][0]["code"], "SG-Profile-003");
+
+        let manifest = CString::new(
+            "lml \"1.0\"\n\nselm::Profile {\n  name = \"selagraph\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"regions\"]\n}\n",
+        )
+        .unwrap();
+        // SAFETY: the source is valid and the result is freed.
+        let valid = parsed(unsafe { selagraph_profile_validate(manifest.as_ptr()) });
+        assert_eq!(valid["ok"], true, "{valid}");
+        assert_eq!(valid["manifest"]["namespace"], "selm", "{valid}");
+    }
+
+    #[test]
+    fn the_evaluator_verb_reports_degraded_when_no_evaluator_is_configured() {
+        let source =
+            CString::new("lml \"1.0\"\n\nprimmel::Requirement \"r1\" {\n  title = \"x\"\n}\n")
+                .unwrap();
+        let options =
+            CString::new("{\"query\":\"check\",\"provider\":\"external:unconfigured\"}").unwrap();
+        // SAFETY: both are valid and the result is freed.
+        let outcome =
+            parsed(unsafe { selagraph_evaluator_check(source.as_ptr(), options.as_ptr()) });
+        assert_eq!(outcome["ok"], false, "{outcome}");
+        assert_eq!(outcome["status"], "degraded", "{outcome}");
+        assert_eq!(outcome["results"], serde_json::Value::Null);
+        assert_eq!(outcome["diagnostics"][0]["code"], "SG-Evaluator-001");
+        // SAFETY: null options are admitted.
+        let defaults =
+            parsed(unsafe { selagraph_evaluator_check(source.as_ptr(), std::ptr::null()) });
+        assert!(defaults["provider"].as_str().is_some(), "{defaults}");
     }
 }

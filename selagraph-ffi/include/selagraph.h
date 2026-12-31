@@ -299,6 +299,32 @@ char *selagraph_verify_chain(const char *source, const char *options_json);
  * selagraph_string_free. */
 char *selagraph_lock(const char *source);
 
+/* Canonical LML 1.0 interchange, canonical LML profiles and the external
+ * evaluator boundary (selagraph/selagraph-rs#161-#165).
+ *
+ * selagraph_import_lml parses canonical LML text through lutaml-rs and returns
+ * the canonical interchange report {ok, canonical, is_canonical, fixed_point,
+ * coverage, requires, namespaces, diagnostics}; selagraph_export_lml exports a
+ * Selagraph document to canonical LML text {ok, output, fixed_point};
+ * selagraph_lml_round_trip verifies load -> dump -> load {ok, canonical,
+ * fixed_point, graph_preserved}. selagraph_profile_info inspects a built-in
+ * profile (selm, primmel) and returns {ok, profile, manifest_lml, model_lml,
+ * capabilities, diagnostics}; selagraph_profile_validate validates a profile
+ * manifest or profile-aware canonical LML document. selagraph_evaluator_check
+ * delegates check/coverage/verdict/evaluate to the external Primmel evaluator
+ * (configured by SELAGRAPH_PRIMMEL_EVALUATOR or SELAGRAPH_EVALUATOR); its
+ * options_json is optional and names query, provider, subject and roots, and
+ * the outcome carries the degraded diagnostic SG-Evaluator-001 when the
+ * evaluator is unavailable. Every function returns null when a required string
+ * argument is null or not valid UTF-8; free every result with
+ * selagraph_string_free. */
+char *selagraph_import_lml(const char *source);
+char *selagraph_export_lml(const char *source);
+char *selagraph_lml_round_trip(const char *source);
+char *selagraph_profile_info(const char *name);
+char *selagraph_profile_validate(const char *source);
+char *selagraph_evaluator_check(const char *source, const char *options_json);
+
 /* Free a string the engine returned. Null is admitted. */
 void selagraph_string_free(char *text);
 

@@ -500,6 +500,11 @@ impl Server {
             "selagraph_verify_chain" => self.tool_verify_chain(arguments),
             "selagraph_describe" => self.tool_describe(arguments),
             "selagraph_types" => self.tool_types(arguments),
+            "selagraph_import_lml" => self.tool_import_lml(arguments),
+            "selagraph_export_lml" => self.tool_export_lml(arguments),
+            "selagraph_profile_info" => self.tool_profile_info(arguments),
+            "selagraph_profile_validate" => self.tool_profile_validate(arguments),
+            "selagraph_evaluator_check" => self.tool_evaluator_check(arguments),
             other => Err(ToolError::Params(format!("unknown tool `{other}`"))),
         }
     }
@@ -1455,6 +1460,157 @@ impl Server {
         })
     }
 
+    fn tool_import_lml(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
+        let source = self.load_source(arguments)?;
+        Ok(
+            match selagraph::canonical_lml::CanonicalLml::parse(&source.text) {
+                Ok(parsed) => ToolOutcome {
+                    result: parsed.report(),
+                    is_error: false,
+                },
+                Err(diagnostics) => failed(&source.file, &diagnostics, false),
+            },
+        )
+    }
+
+    fn tool_export_lml(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
+        let source = self.load_source(arguments)?;
+        let document =
+            match selagraph::parser::parse_with_base(&source.text, source.base.as_deref()) {
+                Ok(document) => document,
+                Err(diagnostics) => return Ok(failed(&source.file, &diagnostics, false)),
+            };
+        let evaluated = match selagraph::eval::evaluate(&document) {
+            Ok(evaluated) => evaluated,
+            Err(diagnostics) => return Ok(failed(&source.file, &diagnostics, false)),
+        };
+        let output = selagraph::canonical_lml::to_canonical_lml(&evaluated);
+        let fixed_point = selagraph::canonical_lml::fixed_point_of(&output);
+        Ok(ToolOutcome {
+            result: json!({
+                "ok": true,
+                "output": output,
+                "fixed_point": fixed_point,
+                "diagnostics": []
+            }),
+            is_error: false,
+        })
+    }
+
+    fn tool_profile_info(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
+        let Some(name) = string_argument(arguments, "name")? else {
+            return Err(ToolError::Params(
+                "selagraph_profile_info needs a `name` argument".to_string(),
+            ));
+        };
+        match selagraph::profile::profile_info(&name) {
+            Some(info) => {
+                let mut object = match info {
+                    Json::Object(object) => object,
+                    _ => Map::new(),
+                };
+                object.insert("ok".to_string(), json!(true));
+                object.insert("diagnostics".to_string(), json!([]));
+                Ok(ToolOutcome {
+                    result: Json::Object(object),
+                    is_error: false,
+                })
+            }
+            None => Ok(failed(
+                "<profile>",
+                &[Diagnostic {
+                    constraint: Some("canonical LML profile contract".to_string()),
+                    suggestion: None,
+                    code: "SG-Profile-003".to_string(),
+                    path: "profile".to_string(),
+                    slot: Some("name".to_string()),
+                    value: Some(name.clone()),
+                    message: format!("unknown profile `{name}` (expected selm or primmel)"),
+                    span: None,
+                }],
+                false,
+            )),
+        }
+    }
+
+    fn tool_profile_validate(
+        &self,
+        arguments: &Map<String, Json>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let source = self.load_source(arguments)?;
+        Ok(match selagraph::profile::validate_text(&source.text) {
+            Ok(report) => ToolOutcome {
+                result: report,
+                is_error: false,
+            },
+            Err(diagnostics) => failed(&source.file, &diagnostics, false),
+        })
+    }
+
+    fn tool_evaluator_check(
+        &self,
+        arguments: &Map<String, Json>,
+    ) -> Result<ToolOutcome, ToolError> {
+        let source = self.load_source(arguments)?;
+        let query = string_argument(arguments, "query")?.unwrap_or_else(|| "check".to_string());
+        let Some(query) = selagraph::evaluator::EvaluatorQuery::parse(&query) else {
+            return Err(ToolError::Params(format!(
+                "unknown evaluator query `{query}` (expected check, coverage, verdict or evaluate)"
+            )));
+        };
+        let provider = string_argument(arguments, "provider")?
+            .unwrap_or_else(|| selagraph::profile::PRIMMEL_EVALUATOR.to_string());
+        let subject = string_argument(arguments, "subject")?;
+        let roots: Vec<PathBuf> = arguments
+            .get("roots")
+            .and_then(Json::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Json::as_str)
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let canonical = match selagraph::canonical_lml::CanonicalLml::parse(&source.text) {
+            Ok(parsed) => parsed.canonical,
+            Err(_) => {
+                let document = match selagraph::parser::parse_with_base(
+                    &source.text,
+                    source.base.as_deref(),
+                ) {
+                    Ok(document) => document,
+                    Err(diagnostics) => {
+                        return Ok(failed(&source.file, &diagnostics, false));
+                    }
+                };
+                let evaluated = match selagraph::eval::evaluate(&document) {
+                    Ok(evaluated) => evaluated,
+                    Err(diagnostics) => return Ok(failed(&source.file, &diagnostics, false)),
+                };
+                selagraph::canonical_lml::to_canonical_lml(&evaluated)
+            }
+        };
+        let adapter = selagraph::evaluator::EvaluatorAdapter {
+            provider: provider.clone(),
+            program: None,
+            roots: roots.clone(),
+            timeout: std::time::Duration::from_secs(selagraph::evaluator::EVALUATOR_TIMEOUT_SECS),
+        };
+        let outcome = adapter.invoke(&selagraph::evaluator::EvaluatorRequest {
+            provider,
+            query: query.as_str().to_string(),
+            source: canonical,
+            subject,
+            path: None,
+            roots,
+        });
+        Ok(ToolOutcome {
+            result: outcome.to_json(),
+            is_error: false,
+        })
+    }
+
     // --- sources ----------------------------------------------------------------
 
     fn load_source(&self, arguments: &Map<String, Json>) -> Result<Source, ToolError> {
@@ -2305,6 +2461,62 @@ mod tests {
             json!({"files": {"cases/x.yaml": "cases: []\n"}}),
         );
         assert_eq!(report["ok"], true, "{report}");
+    }
+
+    #[test]
+    fn lml_profile_and_evaluator_tools_round_trip() {
+        let server = Server::default();
+        let lml = "lml \"1.0\"\n\nclass Sample {\n  attribute name, String\n}\n";
+        let imported = tool_structured(&server, "selagraph_import_lml", json!({"text": lml}));
+        assert_eq!(imported["ok"], true, "{imported}");
+        assert_eq!(imported["fixed_point"], true, "{imported}");
+        assert_eq!(imported["coverage"]["classes"], 1, "{imported}");
+
+        let exported = tool_structured(
+            &server,
+            "selagraph_export_lml",
+            json!({"text": "~~ Scope\ntype: iso-standard.section.scope\n"}),
+        );
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert_eq!(exported["fixed_point"], true, "{exported}");
+        assert!(exported["output"]
+            .as_str()
+            .unwrap()
+            .contains("iso-standard.section.scope"));
+
+        let info = tool_structured(
+            &server,
+            "selagraph_profile_info",
+            json!({"name": "primmel"}),
+        );
+        assert_eq!(info["ok"], true, "{info}");
+        assert_eq!(info["profile"]["namespace"], "primmel", "{info}");
+        assert_eq!(info["capabilities"]["delegated"], true, "{info}");
+
+        let manifest = "lml \"1.0\"\n\nselm::Profile {\n  name = \"selagraph\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"regions\"]\n}\n";
+        let validated = tool_structured(
+            &server,
+            "selagraph_profile_validate",
+            json!({"text": manifest}),
+        );
+        assert_eq!(validated["ok"], true, "{validated}");
+        assert_eq!(validated["manifest"]["namespace"], "selm", "{validated}");
+
+        let outcome = tool_structured(
+            &server,
+            "selagraph_evaluator_check",
+            json!({"text": lml, "query": "check", "provider": "external:unconfigured"}),
+        );
+        assert_eq!(outcome["results"], json!(null), "{outcome}");
+        assert!(
+            outcome["status"] == "degraded" || outcome["status"] == "error",
+            "{outcome}"
+        );
+        assert!(
+            outcome["diagnostics"][0]["code"] == "SG-Evaluator-001"
+                || outcome["diagnostics"][0]["code"] == "SG-Evaluator-002",
+            "{outcome}"
+        );
     }
 
     #[test]

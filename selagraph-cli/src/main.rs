@@ -71,6 +71,10 @@ pub(crate) const VERBS: &[&str] = &[
     "explain",
     "new",
     "completions",
+    "import",
+    "export",
+    "profile",
+    "evaluator",
     "help",
 ];
 
@@ -118,6 +122,10 @@ fn main() -> ExitCode {
         Some("explain") => explain::run(&args[1..]),
         Some("new") => run_new(&args[1..]),
         Some("completions") => completions::run(&args[1..]),
+        Some("import") => run_import(&args[1..]),
+        Some("export") => run_export(&args[1..]),
+        Some("profile") => run_profile(&args[1..]),
+        Some("evaluator") => run_evaluator(&args[1..]),
         _ => {
             print_help();
             ExitCode::from(0)
@@ -2171,6 +2179,329 @@ fn run_verify_chain(args: &[String]) -> ExitCode {
     }
 }
 
+/// Canonical LML import: `selagraph import <file> [--canonical] [--json]`.
+fn run_import(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph import <file> [--json]";
+    let mut file: Option<String> = None;
+    let mut json_out = false;
+    for argument in args {
+        match argument.as_str() {
+            "--json" | "--canonical" => json_out |= argument == "--json",
+            other if other.starts_with("--") => return usage(USAGE),
+            other if file.is_none() => file = Some(other.to_string()),
+            _ => return usage(USAGE),
+        }
+    }
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let canonical = if path.extension().and_then(|e| e.to_str()) == Some("selm") {
+        selagraph::selm_profile::selm_to_canonical(&source)
+    } else {
+        selagraph::canonical_lml::canonicalize(&source)
+    };
+    match canonical {
+        Ok(text) => {
+            if json_out {
+                match selagraph::canonical_lml::CanonicalLml::parse(&text) {
+                    Ok(parsed) => println!("{}", parsed.report()),
+                    Err(diagnostics) => {
+                        print_errors(path, &diagnostics);
+                        return ExitCode::from(1);
+                    }
+                }
+            } else {
+                print!("{text}");
+            }
+            ExitCode::from(0)
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Canonical LML export: `selagraph export <file> [--json]`.
+fn run_export(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph export <file> [--json]";
+    let mut file: Option<String> = None;
+    let mut json_out = false;
+    for argument in args {
+        match argument.as_str() {
+            "--json" => json_out = true,
+            other if other.starts_with("--") => return usage(USAGE),
+            other if file.is_none() => file = Some(other.to_string()),
+            _ => return usage(USAGE),
+        }
+    }
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    let canonical = match extension {
+        "selm" => selagraph::selm_profile::selm_to_canonical(&source),
+        "lml" => selagraph::canonical_lml::canonicalize(&source),
+        _ => match load(path) {
+            Ok((_, document)) => {
+                let evaluated = match selagraph::eval::evaluate(&document) {
+                    Ok(evaluated) => evaluated,
+                    Err(diagnostics) => {
+                        print_errors(path, &diagnostics);
+                        return ExitCode::from(1);
+                    }
+                };
+                Ok(selagraph::canonical_lml::to_canonical_lml(&evaluated))
+            }
+            Err(diagnostics) => {
+                print_errors(path, &diagnostics);
+                return ExitCode::from(1);
+            }
+        },
+    };
+    match canonical {
+        Ok(text) => {
+            if json_out {
+                let fixed_point = selagraph::canonical_lml::fixed_point_of(&text);
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": fixed_point,
+                        "canonical": text,
+                        "fixed_point": fixed_point,
+                    })
+                );
+            } else {
+                print!("{text}");
+            }
+            ExitCode::from(0)
+        }
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Profile inspection: `selagraph profile <list|info|validate|model|manifest>`.
+fn run_profile(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph profile <list|info <name>|validate <file>|model <name>|manifest <name>> [--json]";
+    let mut positional: Vec<&str> = Vec::new();
+    let mut json_out = false;
+    for argument in args {
+        match argument.as_str() {
+            "--json" => json_out = true,
+            other if other.starts_with("--") => return usage(USAGE),
+            other => positional.push(other),
+        }
+    }
+    let Some(command) = positional.first().copied() else {
+        return usage(USAGE);
+    };
+    let _ = json_out;
+    match command {
+        "list" => {
+            println!("{}", selagraph::profile::list_json());
+            ExitCode::from(0)
+        }
+        "info" => {
+            let Some(name) = positional.get(1) else {
+                return usage(USAGE);
+            };
+            match selagraph::profile::profile_info(name) {
+                Some(info) => {
+                    println!("{info}");
+                    ExitCode::from(0)
+                }
+                None => {
+                    eprintln!("selagraph profile: unknown profile `{name}`");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "model" => {
+            let Some(name) = positional.get(1) else {
+                return usage(USAGE);
+            };
+            match selagraph::profile::model_for(name) {
+                Some(model) => {
+                    print!("{model}");
+                    ExitCode::from(0)
+                }
+                None => {
+                    eprintln!("selagraph profile: unknown profile `{name}`");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "manifest" => {
+            let Some(name) = positional.get(1) else {
+                return usage(USAGE);
+            };
+            match selagraph::profile::registry().manifest(name) {
+                Some(manifest) => {
+                    print!("{}", manifest.to_lml());
+                    ExitCode::from(0)
+                }
+                None => {
+                    eprintln!("selagraph profile: unknown profile `{name}`");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "validate" => {
+            let Some(file) = positional.get(1) else {
+                return usage(USAGE);
+            };
+            let path = Path::new(file);
+            let source = match fs::read_to_string(path) {
+                Ok(source) => source,
+                Err(error) => {
+                    eprintln!("{}: {error}", path.display());
+                    return ExitCode::from(1);
+                }
+            };
+            match selagraph::profile::validate_text(&source) {
+                Ok(report) => {
+                    let ok = report
+                        .get("ok")
+                        .and_then(|value| value.as_bool())
+                        .unwrap_or(false);
+                    println!("{report}");
+                    ExitCode::from(if ok { 0 } else { 1 })
+                }
+                Err(diagnostics) => {
+                    print_errors(path, &diagnostics);
+                    ExitCode::from(1)
+                }
+            }
+        }
+        _ => usage(USAGE),
+    }
+}
+
+/// External evaluator delegation: `selagraph evaluator <query> [--root <dir>]... <file>`.
+fn run_evaluator(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph evaluator <check|coverage|verdict|evaluate> [--provider <provider>] [--root <dir>]... <file>";
+    let mut query: Option<String> = None;
+    let mut file: Option<String> = None;
+    let mut provider: Option<String> = None;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--root" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            roots.push(PathBuf::from(value));
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--root=") {
+            roots.push(PathBuf::from(value));
+            index += 1;
+        } else if argument == "--provider" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            provider = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--provider=") {
+            provider = Some(value.to_string());
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else if query.is_none() {
+            query = Some(argument.to_string());
+            index += 1;
+        } else if file.is_none() {
+            file = Some(argument.to_string());
+            index += 1;
+        } else {
+            return usage(USAGE);
+        }
+    }
+    let (Some(query), Some(file)) = (query, file) else {
+        return usage(USAGE);
+    };
+    let Some(evaluator_query) = selagraph::evaluator::EvaluatorQuery::parse(&query) else {
+        return usage(USAGE);
+    };
+    let path = Path::new(&file);
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or("");
+    let canonical = match extension {
+        "selm" => selagraph::selm_profile::selm_to_canonical(&source),
+        "lml" => selagraph::canonical_lml::canonicalize(&source),
+        _ => match load(path) {
+            Ok((_, document)) => match selagraph::eval::evaluate(&document) {
+                Ok(evaluated) => Ok(selagraph::canonical_lml::to_canonical_lml(&evaluated)),
+                Err(diagnostics) => Err(diagnostics),
+            },
+            Err(diagnostics) => Err(diagnostics),
+        },
+    };
+    let source = match canonical {
+        Ok(text) => text,
+        Err(diagnostics) => {
+            print_errors(path, &diagnostics);
+            return ExitCode::from(1);
+        }
+    };
+    let roots = if roots.is_empty() {
+        vec![path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))]
+    } else {
+        roots
+    };
+    let adapter = selagraph::evaluator::EvaluatorAdapter {
+        provider: provider.unwrap_or_else(|| selagraph::profile::PRIMMEL_EVALUATOR.to_string()),
+        program: None,
+        roots,
+        timeout: std::time::Duration::from_secs(selagraph::evaluator::EVALUATOR_TIMEOUT_SECS),
+    };
+    let outcome = adapter.invoke(&selagraph::evaluator::EvaluatorRequest {
+        provider: adapter.provider.clone(),
+        query: evaluator_query.as_str().to_string(),
+        source,
+        subject: None,
+        path: Some(path.to_path_buf()),
+        roots: adapter.roots.clone(),
+    });
+    println!("{}", outcome.to_json());
+    ExitCode::from(if outcome.ok { 0 } else { 1 })
+}
+
 /// Print the help of a verb: `selagraph help <verb>`.
 fn run_help(args: &[String]) -> ExitCode {
     match args {
@@ -2203,6 +2534,43 @@ fn print_verb_help(verb: &str) -> ExitCode {
 /// The usage page of a verb.
 fn verb_help(verb: &str) -> Option<&'static str> {
     Some(match verb {
+        "import" => {
+            "\
+selagraph import <file> [--json]
+
+Parse a canonical LML model or instance document through lutaml-rs and print
+its deterministic canonical form. With --json print the structured interchange
+report (coverage, requirements, namespaces, diagnostics, fixed point).
+"
+        }
+        "export" => {
+            "\
+selagraph export <file> [--json]
+
+Export a Selagraph document (.sel), a Selagraph model file (.selm) or a canonical
+LML file (.lml) to canonical LML text. With --json include the fixed-point report.
+"
+        }
+        "profile" => {
+            "\
+selagraph profile <list|info <name>|validate <file>|model <name>|manifest <name>> [--json]
+
+Inspect and validate canonical LML profiles. The engine ships the Selagraph
+profile (`selm`, https://www.selagraph.org/ns/selm#) and the embedded Primmel
+profile (`primmel`, urn:primmel:vocab:).
+"
+        }
+        "evaluator" => {
+            "\
+selagraph evaluator <check|coverage|verdict|evaluate> [--provider <provider>] [--root <dir>]... <file>
+
+Delegate check/coverage/verdict/evaluation of a canonical LML package to the
+external Primmel evaluator. The evaluator is configured with
+SELAGRAPH_PRIMMEL_EVALUATOR or SELAGRAPH_EVALUATOR (or a `primmel` executable on
+PATH). When it is unavailable the result is degraded with SG-Evaluator-001 and
+no verdict is fabricated. --root confines the package path to the named roots.
+"
+        }
         "parse" => {
             "\
 selagraph parse [--locale <tag>] <file>
@@ -2543,6 +2911,12 @@ fn print_help() {
         "  round-trip <file>            format, reparse and report every difference of the graphs"
     );
     println!("  lock <file>                  resolve model imports and write selagraph.lock");
+    println!("  import <file> [--json]        parse canonical LML (or a .selm profile) and print its canonical form");
+    println!(
+        "  export <file> [--json]        export a document, model or profile to canonical LML"
+    );
+    println!("  profile <list|info|validate|model|manifest> [name|file]  inspect and validate canonical LML profiles");
+    println!("  evaluator <check|coverage|verdict|evaluate> [--root <dir>]... <file>  delegate to an external evaluator");
     println!();
     println!("Authoring:");
     println!("  new <dir> [--model]          scaffold a new Selagraph project");

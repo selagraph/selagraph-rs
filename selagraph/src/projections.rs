@@ -1478,200 +1478,18 @@ fn toml_inline(value: &Json) -> String {
 
 // --- LML --------------------------------------------------------------------
 
-/// Serialize a document's graph to LutaML (LML) instance text: the node as
-/// an `instance <type>` block whose slots are `name = value` assignments and
-/// whose nested nodes are nested `instance` values. Compound values are LML
-/// map, list and string literals; a list whose items are all nodes is a list
-/// of instances.
-///
-/// The output is deterministic and escapes strings for LML quoted strings
-/// (`\\`, `\"`, `\n`, `\t`, `\r`).
-pub fn to_lml(document: &Document) -> String {
-    let mut out = String::new();
-    write_lml_node(&mut out, &document.root, 0, &document.vocabulary, "");
-    out
-}
-
-fn write_lml_node(
-    out: &mut String,
-    node: &Node,
-    indent: usize,
-    vocabulary: &Vocabulary,
-    prefix: &str,
-) {
-    let pad = "  ".repeat(indent);
-    let inner = "  ".repeat(indent + 1);
-    let bare_type = is_lml_word(&node.type_value);
-    if bare_type {
-        out.push_str(&format!("{pad}{prefix}instance {}", node.type_value));
-        if let Some(id) = &node.id {
-            out.push_str(&format!(" {}", lml_quote(id)));
-        }
-    } else {
-        // An LML instance header reads the type as a word without hyphens; a
-        // Selagraph kebab-case type name is carried as the quoted instance
-        // name instead, and the node's identifier becomes an `id` slot.
-        out.push_str(&format!(
-            "{pad}{prefix}instance {}",
-            lml_quote(&node.type_value)
-        ));
-    }
-    out.push_str(" {\n");
-    if !bare_type {
-        if let Some(id) = &node.id {
-            out.push_str(&format!("{inner}id = {}\n", lml_quote(id)));
-        }
-    }
-    for slot in lml_slot_order(node, vocabulary) {
-        let Some(value) = node.slots.get(&slot) else {
-            continue;
-        };
-        match value {
-            Value::Node(child) => {
-                write_lml_node(
-                    out,
-                    child,
-                    indent + 1,
-                    vocabulary,
-                    &format!("{} = ", lml_key(&slot)),
-                );
-            }
-            Value::List(items)
-                if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Node(_))) =>
-            {
-                out.push_str(&format!("{inner}{} = [\n", lml_key(&slot)));
-                for item in items {
-                    if let Value::Node(child) = item {
-                        write_lml_node(out, child, indent + 2, vocabulary, "");
-                    }
-                }
-                out.push_str(&format!("{inner}]\n"));
-            }
-            other => {
-                out.push_str(&format!(
-                    "{inner}{} = {}\n",
-                    lml_key(&slot),
-                    lml_literal(other)
-                ));
-            }
-        }
-    }
-    for value in &node.content {
-        match value {
-            Value::Text(text) => {
-                out.push_str(&format!("{inner}content = {}\n", lml_quote(text)));
-            }
-            Value::Node(child) => {
-                write_lml_node(out, child, indent + 1, vocabulary, "content = ");
-            }
-            Value::List(items)
-                if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Node(_))) =>
-            {
-                out.push_str(&format!("{inner}content = [\n"));
-                for item in items {
-                    if let Value::Node(child) = item {
-                        write_lml_node(out, child, indent + 2, vocabulary, "");
-                    }
-                }
-                out.push_str(&format!("{inner}]\n"));
-            }
-            other => {
-                out.push_str(&format!("{inner}content = {}\n", lml_literal(other)));
-            }
-        }
-    }
-    out.push_str(&format!("{pad}}}\n"));
-}
-
-/// The slots of a node in LML order: the class's declared slot order, then
-/// the remaining slots by name.
-fn lml_slot_order(node: &Node, vocabulary: &Vocabulary) -> Vec<String> {
-    let mut order = Vec::new();
-    let mut seen = BTreeSet::new();
-    if let Some(class) = vocabulary.class(&node.type_value) {
-        for slot in &class.slot_order {
-            if node.slots.contains_key(slot) && seen.insert(slot.clone()) {
-                order.push(slot.clone());
-            }
-        }
-    }
-    for slot in node.slots.keys() {
-        if seen.insert(slot.clone()) {
-            order.push(slot.clone());
-        }
-    }
-    order
-}
-
-fn lml_key(key: &str) -> String {
-    if is_lml_word(key) {
-        key.to_string()
-    } else {
-        lml_quote(key)
-    }
-}
-
-/// Whether a name can be written as a bare word in LML: non-empty and made of
-/// the characters the LML reader's word rule accepts.
-fn is_lml_word(text: &str) -> bool {
-    !text.is_empty()
-        && text
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
-}
-
+/// Quote a scalar for LML text (the canonical LML quoting rule).
 fn lml_quote(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
+    lutaml_rs::lml::quote_always(text)
 }
 
-fn lml_literal(value: &Value) -> String {
-    match value {
-        Value::Text(text) => lml_quote(text),
-        Value::Number(number) => number_text(*number),
-        Value::Quantity(quantity) => lml_quote(&quantity.render()),
-        Value::Boolean(flag) => flag.to_string(),
-        Value::Nil => "null".to_string(),
-        Value::Localized(map) => format!(
-            "{{ {} }}",
-            map.iter()
-                .map(|(locale, text)| format!("{} = {}", lml_quote(locale), lml_quote(text)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::List(items) => format!(
-            "[{}]",
-            items.iter().map(lml_literal).collect::<Vec<_>>().join(", ")
-        ),
-        Value::Map(map) => format!(
-            "{{ {} }}",
-            map.iter()
-                .map(|(key, value)| format!("{} = {}", lml_key(key), lml_literal(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        Value::Reference(id) => lml_quote(&format!("#{id}")),
-        Value::Expression(text) => lml_quote(&format!("= {text}")),
-        Value::Temporal(temporal) => lml_quote(&temporal.render()),
-        Value::Interval(interval) => lml_quote(&interval.render()),
-        Value::Version(version) => lml_quote(&version.render()),
-        Value::Formula(formula) => lml_quote(&formula.render()),
-        Value::Node(node) => {
-            lml_quote(&serde_json::to_string(&node_json(node)).unwrap_or_default())
-        }
-    }
+/// Serialize a document's graph to canonical LML text: the node as an LML
+/// instance whose slots are assignments and whose nested nodes are nested
+/// instances, with compound values as LML literals. The output is the
+/// deterministic canonical LML form (`lutaml-rs::lml::format_canonical`) and
+/// load → dump → load is a fixed point ([`crate::canonical_lml`]).
+pub fn to_lml(document: &Document) -> String {
+    crate::canonical_lml::to_canonical_lml(document)
 }
 
 // --- URN --------------------------------------------------------------------
@@ -5990,7 +5808,10 @@ models rice {
     fn a_document_projects_to_lml_instance_text() {
         let document = scope_document();
         let lml = to_lml(&document);
-        assert!(lml.starts_with("instance document {\n"), "{lml}");
+        assert!(
+            lml.starts_with("lml \"1.0\"\n\ninstance document {\n"),
+            "{lml}"
+        );
         assert!(
             lml.contains("instance \"iso-standard.section.scope\" {"),
             "{lml}"
@@ -6022,9 +5843,19 @@ models rice {
             vocabulary: Vocabulary::default(),
         };
         let lml = to_lml(&document);
-        assert!(lml.contains("note = \"a \\\"b\\\"\\nc\""), "{lml}");
+        let expected = "note = \"a \\\"b\\\"\nc\"";
+        assert!(lml.contains(expected), "{lml}");
         assert!(lml.contains("tags = [\"x\"]"), "{lml}");
-        assert!(lml.contains("instance demo.sample \"s\\\"1\" {"), "{lml}");
+        // The identifier is an `id` attribute so the nested-assignment reader
+        // accepts the canonical form (lutaml/lutaml-rs#205).
+        assert!(lml.contains("instance demo.sample {"), "{lml}");
+        assert!(lml.contains("id = \"s\\\"1\""), "{lml}");
+        assert!(
+            crate::canonical_lml::CanonicalLml::parse(&lml)
+                .map(|parsed| parsed.is_fixed_point())
+                .unwrap_or(false),
+            "{lml}"
+        );
     }
 
     #[test]

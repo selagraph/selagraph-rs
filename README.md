@@ -216,6 +216,61 @@ char *result = selagraph_parse("~~ Scope\ntype: iso-standard.section.scope\n");
 selagraph_string_free(result);
 ```
 
+## Canonical LML, profiles and Primmel delegation
+
+Canonical LML 1.0 (RS 3001/3010) is the interchange interface. The LML core
+parser and canonical formatter stay in [`lutaml-rs`](https://github.com/lutaml/lutaml-rs)
+(coordination: lutaml/lutaml-rs#205); Selagraph does not hand-roll a parser.
+The engine adds:
+
+- **Canonical LML interchange** (`selagraph::canonical_lml`) — parse through
+  `lutaml-rs`, construct coverage (classes, attributes including defaults,
+  render-nil and cardinality, enums including `member_fields`/`from_table`,
+  data types, primitives, associations, operations, constraints, instances,
+  collections, templates, namespaces, XML/key-value mappings, views, grammar
+  lenses, include/require, `string_format`), structured diagnostics with source
+  spans (`SG-Lml-001`, `SG-Lml-002`), canonical fixed-point verification, and
+  the canonical `lml` projection of a model graph (`project --target lml`).
+- **Canonical LML profiles** (`selagraph::profile`, `selagraph::selm_profile`)
+  — a profile model is a canonical LML model in its own namespace; a profile
+  manifest is a canonical LML instance of `<prefix>::Profile` (`name`,
+  `version`, `namespace`, `uri`, `evaluator`, `constructs`); documents declare
+  the `namespace` and `require "<profile>/<version>"`. Built-in profiles:
+  `selm` (`https://www.selagraph.org/ns/selm#`) and `primmel`
+  (`urn:primmel:vocab:`). The `.selm` authoring lens compiles to `selm::*`
+  canonical LML instances and back without semantic loss; foreign profiles are
+  preserved losslessly and delegated with `SG-Profile-001`.
+- **Primmel embedding** (`selagraph::primmel`) — the canonical LML Primmel
+  profile model is embedded as a built-in external model library (`use
+  primmel`, or `use primmel from "…primmel.lml"`), so its classes appear in
+  the vocabulary, `types.available` and `model.describe`. Primmel-only
+  constructs are preserved with provenance; executable constructs report
+  `SG-Profile-004` and are delegated, never reimplemented or fabricated.
+  Lockfile pins carry the profile, edition and source hash.
+- **Evaluator adapter** (`selagraph::evaluator`) — delegates `check`,
+  `coverage`, `verdict` and `evaluate` on canonical LML to an external Primmel
+  kernel (configured by `SELAGRAPH_PRIMMEL_EVALUATOR` or `SELAGRAPH_EVALUATOR`,
+  or a `primmel` executable on `PATH`) over the versioned
+  `selagraph-evaluator/1` JSON protocol. When unavailable the outcome is
+  explicitly degraded (`SG-Evaluator-001`) with no fabricated verdict;
+  `SG-Evaluator-002` reports evaluator failures and `SG-Evaluator-003` path
+  confinement violations.
+- **Surface** — CLI verbs `import`, `export`, `profile
+  list|info|validate|model|manifest`, `evaluator check|coverage|verdict|evaluate`;
+  C ABI `selagraph_import_lml`, `selagraph_export_lml`,
+  `selagraph_lml_round_trip`, `selagraph_profile_info`,
+  `selagraph_profile_validate`, `selagraph_evaluator_check`; the same verbs in
+  the wasm browser entry (`selagraph-wasm/browser.mjs`, `browser.d.ts`); MCP
+  tools `selagraph_import_lml`, `selagraph_export_lml`,
+  `selagraph_profile_info`, `selagraph_profile_validate`,
+  `selagraph_evaluator_check` and resources `selagraph://profiles`,
+  `selagraph://profiles/<profile>`, `selagraph://profiles/<profile>/model`.
+
+Runtime parity: every runtime (Python, Ruby, TypeScript) binds the C ABI /
+wasm surface above, so canonical LML import/export, profile inspection and
+validation and evaluator delegation behave identically across runtimes; no
+runtime re-implements LML parsing, profile validation or Primmel semantics.
+
 ## Layout
 
 - `selagraph/` — the engine crate (`core`, `parser`, `eval`, `projections`) and
@@ -356,6 +411,7 @@ no runtime re-implements a rule of the language.
 
 - [x] Parser: the edition-5 grammar and its sealed artifact — selagraph/selagraph#16
 - [x] LML and schema import through lutaml-rs — selagraph/selagraph#17
+- [x] Canonical LML 1.0 exchange, Selagraph and Primmel canonical LML profiles, the evaluator adapter and the CLI/C ABI/wasm/MCP surface — selagraph/selagraph#38, selagraph/selagraph-rs#161–#165
 - [x] Evaluator — selagraph/selagraph#18
 - [x] Templates and views — selagraph/selagraph#19
 - [x] Projections and flattening — selagraph/selagraph#20
