@@ -73,5 +73,8 @@
   "SG-Security-007": "{detail}",
   "SG-Security-009": "{detail}",
   "SG-Security-010": "cryptographic protection is not available in this build",
-  "SG-Security-011": "{detail}"
+  "SG-Security-011": "{detail}",
+  "SG-Type-015": "a derived slot depends on itself: {detail}",
+  "SG-Unresolved-013": "the transform `{value}` resolves to no declared transform",
+  "SG-Unresolved-014": "the named instance `{value}` resolves to no instance of its class"
 }

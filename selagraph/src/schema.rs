@@ -102,6 +102,30 @@ pub fn describe(vocabulary: &Vocabulary, type_value: &str) -> Json {
             description.insert("description".to_string(), Json::String(text.clone()));
         }
         insert_deprecation(&mut description, class.deprecation.as_ref());
+        if !class.instances.is_empty() {
+            let mut instances = JsonMap::new();
+            for (name, instance) in &class.instances {
+                let mut slots = JsonMap::new();
+                for (slot, value) in &instance.slots {
+                    slots.insert(slot.clone(), value_to_json(value));
+                }
+                instances.insert(name.clone(), Json::Object(slots));
+            }
+            description.insert("instances".to_string(), Json::Object(instances));
+        }
+        if !class.annotations.is_empty() {
+            description.insert(
+                "annotations".to_string(),
+                Json::Array(
+                    class
+                        .annotations
+                        .iter()
+                        .cloned()
+                        .map(Json::String)
+                        .collect(),
+                ),
+            );
+        }
         if let Some(role) = vocabulary.class_role(type_value) {
             description.insert("role".to_string(), Json::String(role));
         }
@@ -199,6 +223,9 @@ fn slot_detail(vocabulary: &Vocabulary, module: &str, slot: &SlotSchema) -> Json
     }
     if let Some(default) = &slot.default {
         detail.insert("default".to_string(), value_to_json(default));
+    }
+    if let Some(derive) = &slot.derive {
+        detail.insert("derive".to_string(), Json::String(derive.clone()));
     }
     if let Some(text) = &slot.description {
         detail.insert("description".to_string(), Json::String(text.clone()));

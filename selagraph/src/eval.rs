@@ -395,6 +395,7 @@ fn collect_interpolations_in_node_at(
         trace: context.trace.clone(),
         trace_path: context.trace_path.clone(),
         incremental: context.incremental.clone(),
+        derived: Rc::clone(&context.derived),
     };
     for (slot, value) in &node.slots {
         let base = format!("{}.{}", node_context.path, slot);
@@ -757,6 +758,7 @@ fn evaluate_node_body(
         trace: context.trace.clone(),
         trace_path: None,
         incremental: context.incremental.clone(),
+        derived: Rc::clone(&context.derived),
     };
     let keys: Vec<String> = node.slots.keys().cloned().collect();
     for key in keys {
@@ -787,6 +789,10 @@ fn evaluate_node_body(
         errors,
         location,
     );
+    // A node that declares `transform: <name>` carries the instances the
+    // declared transform names: the node itself where it is a source
+    // instance, its descendant source instances otherwise.
+    crate::transform::apply_inline_declarations(context.document, node, errors);
 }
 
 /// Resolve a date expressed in an era against the era model (Extension 6,
