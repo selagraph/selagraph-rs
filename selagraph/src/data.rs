@@ -201,6 +201,8 @@ fn read_data_block(
     let normalized = format.to_ascii_lowercase();
     if !is_supported_data_format(&normalized) {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Surface-002".to_string(),
             path: String::new(),
             slot: Some("format".to_string()),
@@ -416,6 +418,8 @@ fn read_data_statement(
     };
     let Some(statement) = parse_data_statement(&text) else {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-IO-001".to_string(),
             path: String::new(),
             slot: Some("source".to_string()),
@@ -434,6 +438,8 @@ fn read_data_statement(
         Some(format) if is_supported_data_format(&format) => format.to_ascii_lowercase(),
         Some(format) => {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-002".to_string(),
                 path: String::new(),
                 slot: Some("format".to_string()),
@@ -455,6 +461,8 @@ fn read_data_statement(
                 .unwrap_or("")
                 .to_string();
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-002".to_string(),
                 path: String::new(),
                 slot: Some("format".to_string()),
@@ -471,6 +479,8 @@ fn read_data_statement(
     let resolved = crate::vfs::resolve_path(node.base.as_deref().or(options.base), &statement.path);
     let Some(file_text) = crate::vfs::read_text(&resolved) else {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-IO-001".to_string(),
             path: String::new(),
             slot: Some("source".to_string()),
@@ -507,6 +517,8 @@ fn read_data_statement(
                 );
             }
             Err(error) => diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-001".to_string(),
                 path: String::new(),
                 slot: None,
@@ -554,6 +566,8 @@ fn read_data_statement(
         }
         Err(error) => {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-001".to_string(),
                 path: String::new(),
                 slot: None,
@@ -769,6 +783,8 @@ fn read_table_block(node: &mut Node, vocabulary: &Vocabulary, diagnostics: &mut 
         let column = table_header_slot(class, &cell.text);
         if column.is_none() && !cell.text.trim().is_empty() {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-003".to_string(),
                 path: String::new(),
                 slot: None,
@@ -815,6 +831,8 @@ fn read_table_block(node: &mut Node, vocabulary: &Vocabulary, diagnostics: &mut 
         }
         for slot in &missing {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Eval-006".to_string(),
                 path: String::new(),
                 slot: Some(slot.clone()),
@@ -871,6 +889,8 @@ fn report_unmapped_wire(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     diagnostics.push(Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Surface-003".to_string(),
         path: String::new(),
         slot: None,
@@ -909,6 +929,8 @@ fn data_content_span(node: &Node) -> Option<Span> {
 
 fn data_diagnostic(message: String, span: Option<Span>) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Surface-001".to_string(),
         path: String::new(),
         slot: None,
@@ -1085,6 +1107,8 @@ fn validate_schema(
     let schema_span = node.slot_span("schema");
     if !is_declared_schema(schema, options.schemas) {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Schema-003".to_string(),
             path: String::new(),
             slot: Some("schema".to_string()),
@@ -1098,6 +1122,8 @@ fn validate_schema(
     }
     let Some(base) = node.base.as_deref().or(options.base) else {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Schema-002".to_string(),
             path: String::new(),
             slot: Some("schema".to_string()),
@@ -1117,6 +1143,8 @@ fn validate_schema(
         Ok(text) => text,
         Err(error) => {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Schema-002".to_string(),
                 path: String::new(),
                 slot: Some("schema".to_string()),
@@ -1152,6 +1180,8 @@ fn validate_schema(
                     .or(raw_span)
                     .or(node.span);
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Schema-001".to_string(),
                     path: String::new(),
                     slot: violation.slot,
@@ -1162,6 +1192,8 @@ fn validate_schema(
             }
         }
         Err(message) => diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Schema-002".to_string(),
             path: String::new(),
             slot: Some("schema".to_string()),

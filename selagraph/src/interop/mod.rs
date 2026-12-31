@@ -313,6 +313,8 @@ pub fn convert_with_base(
 
 fn unsupported_target(target: &str) -> Vec<Diagnostic> {
     vec![Diagnostic {
+        constraint: Some("target: an export surface, not an import surface".to_string()),
+        suggestion: None,
         code: "SG-Unresolved-006".to_string(),
         path: "document".to_string(),
         slot: None,
@@ -352,6 +354,8 @@ pub fn import_to_sel(source: &str, surface: Surface) -> Result<ConvertOutput, Ve
         Surface::PandocJson => match pandoc::parse(source) {
             Ok(doc) => Ok(render_import(&doc)),
             Err(message) => Err(vec![Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-001".to_string(),
                 path: "document".to_string(),
                 slot: None,

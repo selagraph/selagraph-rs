@@ -238,6 +238,8 @@ fn resolve_include(
         Some(Value::Text(text)) => text.clone(),
         _ => {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-IO-002".to_string(),
                 path: String::new(),
                 slot: None,
@@ -250,6 +252,8 @@ fn resolve_include(
     };
     let Some(spec) = parse_include_spec(&text) else {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-IO-002".to_string(),
             path: String::new(),
             slot: None,
@@ -262,6 +266,8 @@ fn resolve_include(
     let resolved = normalize_path(&crate::vfs::resolve_path(base, &spec.path));
     if stack.contains(&resolved) {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Surface-004".to_string(),
             path: String::new(),
             slot: None,
@@ -273,6 +279,8 @@ fn resolve_include(
     }
     let Some(source) = crate::vfs::read_text(&resolved) else {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-IO-002".to_string(),
             path: String::new(),
             slot: None,
@@ -361,6 +369,8 @@ fn resolve_include(
         if let Value::Node(node) = value {
             if !include_fits(parent, node, vocabulary) {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Surface-005".to_string(),
                     path: String::new(),
                     slot: None,
@@ -684,6 +694,8 @@ fn validate_node_surfaces(
         if let Some(id) = &node.id {
             if !resource_ids.insert(id.clone()) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some("resource id: unique in a document".to_string()),
+                    suggestion: Some("Rename one of the resource identifiers.".to_string()),
                     code: "SG-Ref-004".to_string(),
                     path: path.to_string(),
                     slot: Some("id".to_string()),
@@ -706,6 +718,8 @@ fn validate_node_surfaces(
     if let Some(Value::Text(identity)) = node.slots.get("identity") {
         if !identity_resolves(identity, &node.type_value) {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Surface-006".to_string(),
                 path: format!("{path}.identity"),
                 slot: Some("identity".to_string()),
@@ -719,6 +733,8 @@ fn validate_node_surfaces(
         if let Some(Value::Text(identifier)) = node.slots.get("identifier") {
             if !is_pubid(identifier) {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Surface-006".to_string(),
                     path: format!("{path}.identifier"),
                     slot: Some("identifier".to_string()),
@@ -784,6 +800,8 @@ fn validate_path_slot(
     };
     if raw.is_empty() {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-IO-003".to_string(),
             path: path.to_string(),
             slot: Some("path".to_string()),
@@ -796,6 +814,8 @@ fn validate_path_slot(
     let resolved = crate::vfs::resolve_path(base, &raw);
     if !crate::vfs::path_exists(&resolved) {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-IO-003".to_string(),
             path: path.to_string(),
             slot: Some("path".to_string()),

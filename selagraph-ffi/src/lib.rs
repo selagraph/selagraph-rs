@@ -752,6 +752,8 @@ pub unsafe extern "C" fn selagraph_merge(
         let diagnostics: Vec<Diagnostic> = unresolved
             .iter()
             .map(|conflict| Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Diff-002".to_string(),
                 path: conflict.target.clone(),
                 slot: conflict.slot.clone(),
@@ -1800,10 +1802,16 @@ fn diagnostic_value(diagnostic: &Diagnostic) -> Json {
     if let Some(value) = &diagnostic.value {
         object.insert("value".to_string(), Json::String(value.clone()));
     }
+    if let Some(constraint) = &diagnostic.constraint {
+        object.insert("constraint".to_string(), Json::String(constraint.clone()));
+    }
     object.insert(
         "message".to_string(),
         Json::String(diagnostic.message.clone()),
     );
+    if let Some(suggestion) = &diagnostic.suggestion {
+        object.insert("suggestion".to_string(), Json::String(suggestion.clone()));
+    }
     Json::Object(object)
 }
 
@@ -1961,8 +1969,18 @@ fn diagnostic_json(diagnostic: &Diagnostic) -> String {
         .as_deref()
         .map(|value| format!(",\"value\":{}", json_string(value)))
         .unwrap_or_default();
+    let constraint = diagnostic
+        .constraint
+        .as_deref()
+        .map(|constraint| format!(",\"constraint\":{}", json_string(constraint)))
+        .unwrap_or_default();
+    let suggestion = diagnostic
+        .suggestion
+        .as_deref()
+        .map(|suggestion| format!(",\"suggestion\":{}", json_string(suggestion)))
+        .unwrap_or_default();
     format!(
-        "{{\"code\":{},\"path\":{}{slot}{value},\"message\":{}}}",
+        "{{\"code\":{},\"path\":{}{slot}{value}{constraint},\"message\":{}{suggestion}}}",
         json_string(&diagnostic.code),
         json_string(&diagnostic.path),
         json_string(&diagnostic.message)
@@ -2048,6 +2066,77 @@ mod tests {
         let text = unsafe { CStr::from_ptr(raw) }.to_str().unwrap().to_string();
         unsafe { selagraph_string_free(raw) };
         assert_eq!(text, "{\"ok\":true,\"diagnostics\":[]}");
+    }
+
+    #[test]
+    fn a_diagnostic_json_carries_constraint_and_suggestion() {
+        let diagnostic = Diagnostic {
+            constraint: Some(
+                "iso-standard.requirement.obligation: enum(normative, informative)".to_string(),
+            ),
+            suggestion: Some("Use \"normative\".".to_string()),
+            code: "SG-Type-004".to_string(),
+            path: "document.requirement.obligation".to_string(),
+            slot: Some("obligation".to_string()),
+            value: Some("shall".to_string()),
+            message: "The value \"shall\" is not an obligation of iso-standard.requirement."
+                .to_string(),
+            span: None,
+        };
+        assert_eq!(
+            diagnostic_json(&diagnostic),
+            r#"{"code":"SG-Type-004","path":"document.requirement.obligation","slot":"obligation","value":"shall","constraint":"iso-standard.requirement.obligation: enum(normative, informative)","message":"The value \"shall\" is not an obligation of iso-standard.requirement.","suggestion":"Use \"normative\"."}"#
+        );
+        let bare = Diagnostic {
+            constraint: None,
+            suggestion: None,
+            code: "SG-Lex-002".to_string(),
+            path: "document".to_string(),
+            slot: None,
+            value: None,
+            message: "an unclosed block".to_string(),
+            span: None,
+        };
+        assert_eq!(
+            diagnostic_json(&bare),
+            r#"{"code":"SG-Lex-002","path":"document","message":"an unclosed block"}"#
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_value_carries_constraint_and_suggestion() {
+        let diagnostic = Diagnostic {
+            constraint: Some(
+                "iso-standard.requirement.obligation: enum(normative, informative)".to_string(),
+            ),
+            suggestion: Some("Use \"normative\".".to_string()),
+            code: "SG-Type-004".to_string(),
+            path: "document.requirement.obligation".to_string(),
+            slot: Some("obligation".to_string()),
+            value: Some("shall".to_string()),
+            message: "The value \"shall\" is not an obligation of iso-standard.requirement."
+                .to_string(),
+            span: None,
+        };
+        let value = diagnostic_value(&diagnostic);
+        assert_eq!(
+            value["constraint"],
+            "iso-standard.requirement.obligation: enum(normative, informative)"
+        );
+        assert_eq!(value["suggestion"], "Use \"normative\".");
+        let bare = Diagnostic {
+            constraint: None,
+            suggestion: None,
+            code: "SG-Lex-002".to_string(),
+            path: "document".to_string(),
+            slot: None,
+            value: None,
+            message: "an unclosed block".to_string(),
+            span: None,
+        };
+        let value = diagnostic_value(&bare);
+        assert!(value.get("constraint").is_none());
+        assert!(value.get("suggestion").is_none());
     }
 
     #[test]

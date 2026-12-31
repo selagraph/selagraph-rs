@@ -355,9 +355,11 @@ pub struct Document {
     pub vocabulary: Vocabulary,
 }
 
-/// A diagnostic: a stable code, the path of the node, the slot and the value
-/// it names, a message (R3, *Diagnostics catalogue*) and, where the source is
-/// known, the span of the offending text.
+/// A diagnostic: a stable code, the path of the node, the slot, the value and
+/// the constraint it names, a message, the first candidate that would satisfy
+/// the constraint (Extension 5, *The fields of a diagnostic*; R3,
+/// *Diagnostics catalogue*) and, where the source is known, the span of the
+/// offending text.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Diagnostic {
     /// The stable code of the diagnostic.
@@ -368,23 +370,80 @@ pub struct Diagnostic {
     pub slot: Option<String>,
     /// The value the diagnostic names, where it names one.
     pub value: Option<String>,
+    /// The constraint the value violates, where the diagnostic names one:
+    /// the rule, the permitted value set, the pattern or the cardinality the
+    /// model declares.
+    pub constraint: Option<String>,
     /// The message.
     pub message: String,
+    /// The first candidate that would satisfy the constraint, where one
+    /// exists (Extension 5, *The fields of a diagnostic*).
+    pub suggestion: Option<String>,
     /// The source span the diagnostic points at, where it carries one.
     pub span: Option<Span>,
 }
 
 impl Diagnostic {
-    /// A diagnostic of `code` and `message` with no path, slot, value or
-    /// span.
+    /// A diagnostic of `code` and `message` with no path, slot, value,
+    /// constraint, suggestion or span.
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Diagnostic {
             code: code.into(),
             path: String::new(),
             slot: None,
             value: None,
+            constraint: None,
             message: message.into(),
+            suggestion: None,
             span: None,
+        }
+    }
+
+    /// The same diagnostic carrying `constraint` where it carries none.
+    pub fn with_constraint(mut self, constraint: impl Into<String>) -> Self {
+        if self.constraint.is_none() {
+            self.constraint = Some(constraint.into());
+        }
+        self
+    }
+
+    /// The same diagnostic carrying `suggestion` where it carries none.
+    pub fn with_suggestion(mut self, suggestion: impl Into<String>) -> Self {
+        if self.suggestion.is_none() {
+            self.suggestion = Some(suggestion.into());
+        }
+        self
+    }
+
+    /// The same diagnostic carrying `constraint` where it carries none and
+    /// `constraint` is present.
+    pub fn with_constraint_option(mut self, constraint: Option<String>) -> Self {
+        if self.constraint.is_none() && constraint.is_some() {
+            self.constraint = constraint;
+        }
+        self
+    }
+
+    /// The same diagnostic carrying `suggestion` where it carries none and
+    /// `suggestion` is present.
+    pub fn with_suggestion_option(mut self, suggestion: Option<String>) -> Self {
+        if self.suggestion.is_none() && suggestion.is_some() {
+            self.suggestion = suggestion;
+        }
+        self
+    }
+
+    /// Set the constraint of the diagnostic where it names none.
+    pub fn set_constraint(&mut self, constraint: impl Into<String>) {
+        if self.constraint.is_none() {
+            self.constraint = Some(constraint.into());
+        }
+    }
+
+    /// Set the suggestion of the diagnostic where it carries none.
+    pub fn set_suggestion(&mut self, suggestion: impl Into<String>) {
+        if self.suggestion.is_none() {
+            self.suggestion = Some(suggestion.into());
         }
     }
 
@@ -400,6 +459,64 @@ impl Diagnostic {
     pub fn set_span(&mut self, span: Option<Span>) {
         if self.span.is_none() {
             self.span = span;
+        }
+    }
+}
+
+/// The candidate of `candidates` nearest to `value` by case-insensitive edit
+/// distance: the first candidate that would satisfy a diagnostic's constraint
+/// where one is close to the written value. An equal distance keeps the
+/// earlier candidate.
+pub fn nearest_candidate<'a>(
+    value: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Option<&'a str> {
+    let written = value.trim().to_lowercase();
+    let mut best: Option<(usize, &'a str)> = None;
+    for candidate in candidates {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let distance = edit_distance(&written, &trimmed.to_lowercase());
+        if best.is_none_or(|(nearest, _)| distance < nearest) {
+            best = Some((distance, trimmed));
+        }
+    }
+    best.map(|(_, candidate)| candidate)
+}
+
+/// The Levenshtein edit distance between two strings, by characters.
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0; right.len() + 1];
+    for (i, left_char) in left.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, right_char) in right.iter().enumerate() {
+            let substitution = previous[j] + usize::from(left_char != right_char);
+            let insertion = current[j] + 1;
+            let deletion = previous[j + 1] + 1;
+            current[j + 1] = substitution.min(insertion).min(deletion);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
+/// A suggestion naming the candidates that would satisfy a constraint:
+/// `Use "normative" or "informative".` (Extension 5, *The fields of a
+/// diagnostic*).
+pub fn use_candidates(candidates: &[&str]) -> String {
+    match candidates {
+        [] => "Use a permitted value.".to_string(),
+        [only] => format!("Use \"{only}\"."),
+        [first, second] => format!("Use \"{first}\" or \"{second}\"."),
+        many => {
+            let (last, rest) = many.split_last().expect("more than two candidates");
+            let quoted: Vec<String> = rest.iter().map(|value| format!("\"{value}\"")).collect();
+            format!("Use {} or \"{last}\".", quoted.join(", "))
         }
     }
 }

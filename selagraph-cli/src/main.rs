@@ -166,6 +166,8 @@ fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
 /// The `SG-IO-001` diagnostic of a file that cannot be read.
 fn io_diagnostic(path: &Path, error: &std::io::Error) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-IO-001".to_string(),
         path: path.display().to_string(),
         slot: None,
