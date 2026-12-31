@@ -8,7 +8,7 @@
 //! and the typed annotation nodes. [`import`] reads a CHAM text through the
 //! surface — it checks the annotation markup for malformed surface text
 //! (`SG-Surface-001`, R3) and ensures the CHAM profile is imported with
-//! `use cham` — and [`write`] projects a model graph back to CHAM text.
+//! `use cham` — and [`write()`] projects a model graph back to CHAM text.
 
 use std::fmt::Write as _;
 
