@@ -24,7 +24,7 @@ use serde_json::{json, Value as Json};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::canonical;
-use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Span, Value};
 use crate::{eval, projections};
 
 /// The classification levels, in ascending order (Extension 7, *Levels and
@@ -357,7 +357,11 @@ fn classify_node(
         .and_then(|text| {
             let level = Classification::parse(text);
             if level.is_none() {
+                let suggestion = nearest_candidate(text, LEVELS.iter().copied())
+                    .map(|nearest| format!("Use \"{nearest}\"."));
                 report.diagnostics.push(Diagnostic {
+                    constraint: Some(format!("classification: enum({})", LEVELS.join(", "))),
+                    suggestion,
                     code: "SG-Type-004".to_string(),
                     path: path.to_string(),
                     slot: Some("classification".to_string()),
@@ -380,6 +384,14 @@ fn classify_node(
     if let (Some(level), Some(parent)) = (declared, parent) {
         if level < parent {
             report.diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "classification: not lower than the parent's `{}`",
+                    parent.as_str()
+                )),
+                suggestion: Some(format!(
+                    "Use \"{}\" or a higher classification level.",
+                    parent.as_str()
+                )),
                 code: "SG-Type-009".to_string(),
                 path: path.to_string(),
                 slot: Some("classification".to_string()),
@@ -680,6 +692,8 @@ fn validate_slot(
                 }
                 if child.slots.get("holder").and_then(text_value).is_none() {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-009".to_string(),
                         path: slot_path.clone(),
                         slot: Some("holder".to_string()),
@@ -695,6 +709,8 @@ fn validate_slot(
                 match child.slots.get("time").and_then(text_value) {
                     Some(time) if parse_instant(time).is_some() => {}
                     Some(time) => diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-009".to_string(),
                         path: slot_path.clone(),
                         slot: Some("time".to_string()),
@@ -703,6 +719,8 @@ fn validate_slot(
                         span: child.slot_span("time"),
                     }),
                     None => diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-009".to_string(),
                         path: slot_path.clone(),
                         slot: Some("time".to_string()),
@@ -728,7 +746,14 @@ fn validate_slot(
                             .cloned()
                             .collect();
                         if !unknown.is_empty() {
+                            let suggestion = nearest_candidate(&unknown[0], LEVELS.iter().copied())
+                                .map(|nearest| format!("Use \"{nearest}\"."));
                             diagnostics.push(Diagnostic {
+                                constraint: Some(format!(
+                                    "security.levels: enum({})",
+                                    LEVELS.join(", ")
+                                )),
+                                suggestion,
                                 code: "SG-Type-004".to_string(),
                                 path: slot_path.clone(),
                                 slot: Some("levels".to_string()),
@@ -774,6 +799,8 @@ fn validate_protected(
             ));
         }
         None => diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Security-005".to_string(),
             path: path.to_string(),
             slot: Some("algorithm".to_string()),
@@ -794,7 +821,7 @@ fn validate_protected(
     if deterministic {
         if let Some(algorithm) = algorithm {
             if !SYNTHETIC_IV_ALGORITHMS.contains(&algorithm) {
-                diagnostics.push(Diagnostic {
+                diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                     code: "SG-Security-002".to_string(),
                     path: path.to_string(),
                     slot: Some("deterministic".to_string()),
@@ -843,6 +870,8 @@ fn validate_stored(node: &Node, child: &Node, path: &str, diagnostics: &mut Vec<
     if let Some(address) = child.slots.get("address").and_then(text_value) {
         if !is_content_address(address) {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Security-009".to_string(),
                 path: path.to_string(),
                 slot: Some("address".to_string()),
@@ -857,7 +886,7 @@ fn validate_stored(node: &Node, child: &Node, path: &str, diagnostics: &mut Vec<
         if !node.content.is_empty() && algorithm == "sha3-256" {
             let actual = content_address(&node.content);
             if actual != address {
-                diagnostics.push(Diagnostic {
+                diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                     code: "SG-Security-003".to_string(),
                     path: path.to_string(),
                     slot: Some("address".to_string()),
@@ -880,6 +909,8 @@ fn validate_key(
 ) {
     if child.slots.get("name").and_then(text_value).is_none() {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Security-009".to_string(),
             path: path.to_string(),
             slot: Some("name".to_string()),
@@ -891,6 +922,8 @@ fn validate_key(
     if let Some(method) = child.slots.get("method").and_then(text_value) {
         if !KEY_METHODS.contains(&method) {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Security-009".to_string(),
                 path: path.to_string(),
                 slot: Some("method".to_string()),
@@ -922,6 +955,8 @@ fn validate_cert(
     let name = child.slots.get("name").and_then(text_value);
     if name.is_none() {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Security-009".to_string(),
             path: path.to_string(),
             slot: Some("name".to_string()),
@@ -940,7 +975,7 @@ fn validate_cert(
                     None => sha3_hex(material.as_bytes()),
                 };
                 if actual != declared_hash {
-                    diagnostics.push(Diagnostic {
+                    diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                         code: "SG-Security-003".to_string(),
                         path: path.to_string(),
                         slot: Some("sha3-256".to_string()),
@@ -1001,6 +1036,8 @@ fn validate_threshold(
     match (k, n) {
         (Some(k), Some(n)) if k >= 1.0 && n >= k && n.fract() == 0.0 && k.fract() == 0.0 => {}
         _ => diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Security-009".to_string(),
             path: path.to_string(),
             slot: Some("k".to_string()),
@@ -1029,6 +1066,8 @@ fn validate_anchor(
         }
     } else {
         diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Security-009".to_string(),
             path: path.to_string(),
             slot: Some("signer".to_string()),
@@ -1040,6 +1079,8 @@ fn validate_anchor(
     if let Some(timestamp) = child.slots.get("timestamp").and_then(text_value) {
         if parse_instant(timestamp).is_none() {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Security-009".to_string(),
                 path: path.to_string(),
                 slot: Some("timestamp".to_string()),
@@ -1063,6 +1104,8 @@ fn validate_policies(
         for rule in slot_nodes(&policy, "rule") {
             let Some(when) = rule.slots.get("when").and_then(text_value) else {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Security-009".to_string(),
                     path: path.clone(),
                     slot: Some("when".to_string()),
@@ -1083,6 +1126,8 @@ fn validate_policies(
                         match eval::evaluate_expression(&temp, when) {
                             Ok(Value::Boolean(_)) => {}
                             Ok(other) => diagnostics.push(Diagnostic {
+                                constraint: None,
+                                suggestion: None,
                                 code: "SG-Type-010".to_string(),
                                 path: path.clone(),
                                 slot: Some("when".to_string()),
@@ -1338,6 +1383,8 @@ fn describe_value(value: &Value) -> &'static str {
 
 fn undeclared_key(path: &str, slot: &str, name: &str, span: Option<Span>) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Security-001".to_string(),
         path: path.to_string(),
         slot: Some(slot.to_string()),
@@ -1354,6 +1401,8 @@ fn inadmissible_algorithm(
     span: Option<Span>,
 ) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Security-005".to_string(),
         path: path.to_string(),
         slot: Some(slot.to_string()),
@@ -1922,7 +1971,7 @@ mod native {
             return;
         }
         if deterministic && !SYNTHETIC_IV_ALGORITHMS.contains(&algorithm.as_str()) {
-            diagnostics.push(Diagnostic {
+            diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                 code: "SG-Security-002".to_string(),
                 path: path.to_string(),
                 slot: Some("deterministic".to_string()),
@@ -1935,7 +1984,7 @@ mod native {
             return;
         }
         let Some((key_name, password)) = key_for(&spec, options) else {
-            diagnostics.push(Diagnostic {
+            diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                 code: "SG-Security-011".to_string(),
                 path: path.to_string(),
                 slot: Some("recipients".to_string()),
@@ -1962,6 +2011,8 @@ mod native {
                     Ok(encoded) => encoded,
                     Err(error) => {
                         diagnostics.push(Diagnostic {
+                            constraint: None,
+                            suggestion: None,
                             code: "SG-Security-011".to_string(),
                             path: path.to_string(),
                             slot: Some("security.protected".to_string()),
@@ -1990,6 +2041,8 @@ mod native {
                 node.content_spans = vec![None];
             }
             Err(error) => diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Security-011".to_string(),
                 path: path.to_string(),
                 slot: Some("security.protected".to_string()),
@@ -2040,7 +2093,7 @@ mod native {
                     if !node.content.is_empty() && is_content_address(address) {
                         let actual = content_address(&node.content);
                         if actual != address {
-                            diagnostics.push(Diagnostic {
+                            diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                                 code: "SG-Security-003".to_string(),
                                 path: path.to_string(),
                                 slot: Some("security.stored.address".to_string()),
@@ -2059,6 +2112,8 @@ mod native {
                                 }
                             }
                             Err(error) => diagnostics.push(Diagnostic {
+                                constraint: None,
+                                suggestion: None,
                                 code: "SG-Security-003".to_string(),
                                 path: path.to_string(),
                                 slot: Some("security.stored.address".to_string()),
@@ -2098,6 +2153,8 @@ mod native {
                 muted.insert(path.to_string(), address);
             }
             Err(error) => diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Security-011".to_string(),
                 path: path.to_string(),
                 slot: Some("security.stored".to_string()),
@@ -2351,6 +2408,8 @@ mod native {
             Ok(hash) => hash,
             Err(error) => {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Security-007".to_string(),
                     path: "document".to_string(),
                     slot: Some("security.chain-anchor".to_string()),
@@ -2365,6 +2424,8 @@ mod native {
             Ok(order) => order,
             Err(error) => {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Security-007".to_string(),
                     path: "document".to_string(),
                     slot: Some("security.chain-anchor".to_string()),
@@ -2394,6 +2455,8 @@ mod native {
                     Ok(value) => value,
                     Err(error) => {
                         diagnostics.push(Diagnostic {
+                            constraint: None,
+                            suggestion: None,
                             code: "SG-Security-007".to_string(),
                             path: path.clone(),
                             slot: Some("signer".to_string()),
@@ -2412,6 +2475,8 @@ mod native {
                 };
             let Some(priv_pem) = priv_pem else {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Security-007".to_string(),
                     path: path.clone(),
                     slot: Some("signer".to_string()),
@@ -2431,6 +2496,8 @@ mod native {
                 Ok(anchor) => anchor,
                 Err(error) => {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-007".to_string(),
                         path: path.clone(),
                         slot: Some("security.chain-anchor".to_string()),
@@ -2467,6 +2534,8 @@ mod native {
                 }
                 Err(error) => {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-007".to_string(),
                         path: path.clone(),
                         slot: Some("signature".to_string()),
@@ -2864,7 +2933,7 @@ mod native {
                     let algorithm = protected_algorithm(&spec);
                     let deterministic = protected_deterministic(&spec);
                     let Some((key_name, password)) = key_for(&spec, state.options) else {
-                        state.diagnostics.push(Diagnostic {
+                        state.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                             code: "SG-Security-011".to_string(),
                             path: path.to_string(),
                             slot: Some("recipients".to_string()),
@@ -2911,6 +2980,8 @@ mod native {
                             }
                         }
                         Err(error) => state.diagnostics.push(Diagnostic {
+                            constraint: None,
+                            suggestion: None,
                             code: "SG-Security-011".to_string(),
                             path: path.to_string(),
                             slot: Some("security.protected".to_string()),
@@ -2938,7 +3009,7 @@ mod native {
                         } else {
                             "SG-Security-006"
                         };
-                        state.diagnostics.push(Diagnostic {
+                        state.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                             code: code.to_string(),
                             path: path.to_string(),
                             slot: Some("security.protected".to_string()),
@@ -2955,7 +3026,7 @@ mod native {
                             span: spec.span,
                         });
                     } else if policy_requires_capability(&state.policy_rules, node, state) {
-                        state.diagnostics.push(Diagnostic {
+                        state.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                             code: "SG-Security-006".to_string(),
                             path: path.to_string(),
                             slot: Some("security.protected".to_string()),
@@ -2981,7 +3052,7 @@ mod native {
                     } else {
                         "SG-Security-006"
                     };
-                    state.diagnostics.push(Diagnostic {
+                    state.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                         code: code.to_string(),
                         path: path.to_string(),
                         slot: Some("security.protected".to_string()),
@@ -3000,7 +3071,7 @@ mod native {
                     return;
                 }
                 if policy_requires_capability(&state.policy_rules, node, state) {
-                    state.diagnostics.push(Diagnostic {
+                    state.diagnostics.push(Diagnostic { constraint: None, suggestion: None,
                         code: "SG-Security-006".to_string(),
                         path: path.to_string(),
                         slot: Some("security.protected".to_string()),
@@ -3014,6 +3085,8 @@ mod native {
                 }
                 let Some((_key_name, password)) = key_for(&spec, state.options) else {
                     state.diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-011".to_string(),
                         path: path.to_string(),
                         slot: Some("security.protected".to_string()),
@@ -3030,6 +3103,8 @@ mod native {
                     Ok(ciphertext) => ciphertext,
                     Err(error) => {
                         state.diagnostics.push(Diagnostic {
+                            constraint: None,
+                            suggestion: None,
                             code: "SG-Security-011".to_string(),
                             path: path.to_string(),
                             slot: Some("security.protected".to_string()),
@@ -3058,6 +3133,8 @@ mod native {
                             }
                         }
                         Err(error) => state.diagnostics.push(Diagnostic {
+                            constraint: None,
+                            suggestion: None,
                             code: "SG-Security-011".to_string(),
                             path: path.to_string(),
                             slot: Some("security.protected".to_string()),
@@ -3069,6 +3146,8 @@ mod native {
                         }),
                     },
                     Err(error) => state.diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-011".to_string(),
                         path: path.to_string(),
                         slot: Some("security.protected".to_string()),
@@ -3174,6 +3253,8 @@ mod native {
             Ok(order) => order,
             Err(error) => {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Security-007".to_string(),
                     path: "document".to_string(),
                     slot: Some("security.chain-anchor".to_string()),
@@ -3274,6 +3355,8 @@ mod native {
             } else {
                 for failure in failures {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-007".to_string(),
                         path: path.clone(),
                         slot: Some("security.chain-anchor".to_string()),
@@ -3366,6 +3449,8 @@ mod native {
         let deterministic = protected_deterministic(spec);
         let Some((key_name, password)) = key_for(spec, options) else {
             diagnostics.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Security-011".to_string(),
                 path: String::new(),
                 slot: Some("security.protected".to_string()),
@@ -3388,6 +3473,8 @@ mod native {
             Ok((ciphertext, extfields)) => {
                 let encoded = enprot::utils::base64_encode(&ciphertext).map_err(|error| {
                     diagnostics.push(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Security-011".to_string(),
                         path: String::new(),
                         slot: Some("security.protected".to_string()),
@@ -3409,6 +3496,8 @@ mod native {
             }
             Err(error) => {
                 diagnostics.push(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Security-011".to_string(),
                     path: String::new(),
                     slot: Some("security.protected".to_string()),

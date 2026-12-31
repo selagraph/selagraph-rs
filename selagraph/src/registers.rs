@@ -33,6 +33,17 @@ fn script_codes() -> &'static BTreeSet<String> {
     })
 }
 
+/// The ISO 639 language codes in register order, for diagnostic suggestions.
+pub fn language_code_candidates() -> Vec<&'static str> {
+    language_codes().iter().copied().collect()
+}
+
+/// The ISO 15924 script codes in register order and canonical case, for
+/// diagnostic suggestions.
+pub fn script_code_candidates() -> Vec<&'static str> {
+    ISO_15924.split_whitespace().collect()
+}
+
 /// Whether `code` is an ISO 639 language code.
 pub fn is_language_code(code: &str) -> bool {
     let code = code.trim();
@@ -76,15 +87,24 @@ pub(crate) fn unregistered_code_diagnostic(
     } else {
         "ISO 15924"
     };
+    let candidates = if error.field == "language" {
+        language_code_candidates()
+    } else {
+        script_code_candidates()
+    };
+    let suggestion = crate::core::nearest_candidate(&error.code, candidates.iter().copied())
+        .map(|nearest| format!("Use \"{nearest}\"."));
     Diagnostic {
         code: "SG-Unresolved-009".to_string(),
         path: path.to_string(),
         slot: Some(slot.to_string()),
         value: Some(error.code.clone()),
+        constraint: Some(format!("{}: {register} code", error.field)),
         message: format!(
             "the {} code `{}` is not in the {register} register",
             error.field, error.code
         ),
+        suggestion,
         span,
     }
 }

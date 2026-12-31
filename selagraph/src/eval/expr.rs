@@ -16,7 +16,9 @@ use crate::algebra::temporal::{self, Interval, Temporal};
 use crate::algebra::translit::{self, TransliterationError};
 use crate::algebra::units::{self, UnitError};
 use crate::algebra::version::{self, Version, VersionError};
-use crate::core::{child_path, node_path, Diagnostic, Document, Node, Quantity, Value};
+use crate::core::{
+    child_path, nearest_candidate, node_path, Diagnostic, Document, Node, Quantity, Value,
+};
 
 /// An expression of Core I.
 #[derive(Debug, Clone, PartialEq)]
@@ -620,6 +622,8 @@ impl<'a> Context<'a> {
     /// `SG-Eval-003` for a rule or a template recursing past the depth bound.
     pub fn depth_exceeded(&self, kind: &str, name: &str) -> Diagnostic {
         Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Eval-003".to_string(),
             path: self.path.clone(),
             slot: None,
@@ -634,6 +638,8 @@ impl<'a> Context<'a> {
 
     fn budget_error(&self, budget: &str, reached: usize, limit: usize) -> Diagnostic {
         Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Eval-001".to_string(),
             path: self.path.clone(),
             slot: None,
@@ -648,6 +654,8 @@ impl<'a> Context<'a> {
 
 fn diagnostic(code: &str, message: impl Into<String>) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: code.to_string(),
         path: String::new(),
         slot: None,
@@ -655,6 +663,135 @@ fn diagnostic(code: &str, message: impl Into<String>) -> Diagnostic {
         message: message.into(),
         span: None,
     }
+}
+
+/// The `SG-Lex-004` diagnostic of a brace span opened and not closed. Out of
+/// line so the interpolator's stack frame stays small on the recursive path.
+#[inline(never)]
+pub(crate) fn unterminated_span_diagnostic() -> Diagnostic {
+    diagnostic("SG-Lex-004", "a brace span is opened and not closed")
+}
+
+/// The identifiers of the nodes of the document, for a reference suggestion.
+fn document_ids(document: &Document) -> Vec<String> {
+    let mut ids = Vec::new();
+    collect_document_ids(&document.root, &mut ids);
+    ids
+}
+
+fn collect_document_ids(node: &Node, ids: &mut Vec<String>) {
+    if let Some(id) = &node.id {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    for value in &node.content {
+        collect_ids_in_value(value, ids);
+    }
+    for value in node.slots.values() {
+        collect_ids_in_value(value, ids);
+    }
+}
+
+fn collect_ids_in_value(value: &Value, ids: &mut Vec<String>) {
+    match value {
+        Value::Node(node) => collect_document_ids(node, ids),
+        Value::List(items) => {
+            for item in items {
+                collect_ids_in_value(item, ids);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_ids_in_value(item, ids);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A suggestion naming the nearest node identifier of the document.
+fn reference_suggestion(reference: &str, context: &Context<'_>) -> Option<String> {
+    let ids = document_ids(context.document);
+    nearest_candidate(reference, ids.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"#{nearest}\"."))
+}
+
+/// A suggestion naming the nearest class of a loaded model.
+fn type_value_suggestion(type_value: &str, context: &Context<'_>) -> Option<String> {
+    let candidates = context.document.vocabulary.type_values();
+    nearest_candidate(type_value, candidates.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+/// The slot names of `node` and its class: the candidates a
+/// `SG-Unresolved-002` suggestion names.
+fn slot_candidates_for(node: &Node, context: &Context<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    for slot in node.slots.keys() {
+        if !out.contains(slot) {
+            out.push(slot.clone());
+        }
+    }
+    if let Some(class) = context.document.vocabulary.class(&node.type_value) {
+        for slot in class.slots.keys() {
+            if !out.contains(slot) {
+                out.push(slot.clone());
+            }
+        }
+    }
+    out
+}
+
+fn slot_suggestion_for(name: &str, node: &Node, context: &Context<'_>) -> Option<String> {
+    let candidates = slot_candidates_for(node, context);
+    nearest_candidate(name, candidates.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+fn slot_constraint_for(node: &Node, context: &Context<'_>) -> String {
+    let candidates = slot_candidates_for(node, context);
+    format!("{}.slots: enum({})", node.type_value, candidates.join(", "))
+}
+
+/// The `SG-Unresolved-004` diagnostic of a quantity whose unit resolves to no
+/// unit of the units model. Out of line so the evaluator's stack frame stays
+/// small on the recursive path.
+#[inline(never)]
+fn unknown_unit_diagnostic(unit: &str, context: &Context<'_>) -> Diagnostic {
+    let candidates = units::unit_candidates(context.document);
+    let suggestion = nearest_candidate(unit, candidates.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."));
+    Diagnostic {
+        constraint: Some("unit: a unit symbol of the units model".to_string()),
+        suggestion,
+        code: "SG-Unresolved-004".to_string(),
+        path: context.path.clone(),
+        slot: None,
+        value: Some(unit.to_string()),
+        message: format!("the unit `{unit}` resolves to no unit of the units model"),
+        span: None,
+    }
+}
+
+/// The `SG-Unresolved-002` diagnostic of a name that resolves to no slot of the
+/// node in scope. Out of line so `resolve_name`'s stack frame stays small on
+/// the recursive path.
+#[inline(never)]
+fn unknown_slot_diagnostic(name: &str, context: &Context<'_>) -> Diagnostic {
+    let (constraint, suggestion) = match &context.this {
+        Some(Value::Node(node)) => (
+            slot_constraint_for(node, context),
+            slot_suggestion_for(name, node, context),
+        ),
+        _ => ("slot: a slot of the node in scope".to_string(), None),
+    };
+    diagnostic(
+        "SG-Unresolved-002",
+        format!("`{name}` resolves to no slot of the node's type"),
+    )
+    .with_constraint(constraint)
+    .with_suggestion_option(suggestion)
 }
 
 // ---- tokens ----
@@ -1779,16 +1916,7 @@ impl Expr {
             Expr::Number(number) => Ok(Value::Number(*number)),
             Expr::Quantity(quantity) => {
                 if let Some(unit) = units::unknown_unit(&quantity.unit, context.document) {
-                    return Err(Diagnostic {
-                        code: "SG-Unresolved-004".to_string(),
-                        path: context.path.clone(),
-                        slot: None,
-                        value: Some(unit.clone()),
-                        message: format!(
-                            "the unit `{unit}` resolves to no unit of the units model"
-                        ),
-                        span: None,
-                    });
+                    return Err(unknown_unit_diagnostic(&unit, context));
                 }
                 Ok(Value::Quantity(quantity.clone()))
             }
@@ -2056,10 +2184,16 @@ fn evaluate_step_call(
         }
         if let Some(root) = callee_root_name(callee) {
             if context.document.vocabulary.has_module(root) && !root_name_is_bound(context, root) {
+                let declared: Vec<&str> = context.functions.keys().map(String::as_str).collect();
+                let called = dotted.strip_prefix(&format!("{root}.")).unwrap_or(&dotted);
+                let suggestion = nearest_candidate(called, declared.iter().copied())
+                    .map(|nearest| format!("Use \"{root}.{nearest}\"."));
                 return Err(diagnostic(
                     "SG-Unresolved-010",
                     format!("`{dotted}` resolves to no function declared by the model `{root}`"),
-                ));
+                )
+                .with_constraint(format!("{root}.function: enum({})", declared.join(", ")))
+                .with_suggestion_option(suggestion));
             }
         }
     }
@@ -2316,7 +2450,9 @@ fn resolve_reference(reference: &str, context: &Context<'_>) -> Result<Value, Di
         None => Err(diagnostic(
             "SG-Ref-001",
             format!("the reference `#{reference}` names no node"),
-        )),
+        )
+        .with_constraint("reference: a node identifier of the document")
+        .with_suggestion_option(reference_suggestion(reference, context))),
     }
 }
 
@@ -2397,7 +2533,8 @@ fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> 
         return Err(diagnostic(
             "SG-Unresolved-002",
             format!("`{name}` resolves to no parameter of a pure model function"),
-        ));
+        )
+        .with_constraint("parameter: a parameter of the model function"));
     }
     match name {
         "this" | "self" => Ok(context.this.clone().unwrap_or(Value::Nil)),
@@ -2441,10 +2578,7 @@ fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> 
                     _ => {}
                 }
             }
-            Err(diagnostic(
-                "SG-Unresolved-002",
-                format!("`{name}` resolves to no slot of the node's type"),
-            ))
+            Err(unknown_slot_diagnostic(name, context))
         }
     }
 }
@@ -2561,10 +2695,20 @@ fn instance_value(args: &[Value], context: &Context<'_>) -> Result<Value, Diagno
         return Err(diagnostic(
             "SG-Unresolved-001",
             format!("the type value `{type_value}` resolves to no class of the loaded model"),
-        ));
+        )
+        .with_constraint("type: a class of a loaded model")
+        .with_suggestion_option(type_value_suggestion(type_value, context)));
     };
     let Some(instance) = class.instances.get(name) else {
+        let instances: Vec<&str> = class.instances.keys().map(String::as_str).collect();
+        let suggestion = nearest_candidate(name, instances.iter().copied())
+            .map(|nearest| format!("Use \"{nearest}\"."));
         return Err(Diagnostic {
+            constraint: Some(format!(
+                "{type_value}.instance: enum({})",
+                instances.join(", ")
+            )),
+            suggestion,
             code: "SG-Unresolved-014".to_string(),
             path: context.path.clone(),
             slot: None,
@@ -2593,7 +2737,9 @@ fn instances_value(args: &[Value], context: &Context<'_>) -> Result<Value, Diagn
         return Err(diagnostic(
             "SG-Unresolved-001",
             format!("the type value `{type_value}` resolves to no class of the loaded model"),
-        ));
+        )
+        .with_constraint("type: a class of a loaded model")
+        .with_suggestion_option(type_value_suggestion(type_value, context)));
     };
     context.depend(Dependency::Modules);
     Ok(Value::List(
@@ -2657,6 +2803,8 @@ pub(crate) fn derived_slot_value(
         .any(|entry| entry == &key)
     {
         return Err(Diagnostic {
+            constraint: Some(format!("{}.{name}: derived slot acyclic", class.type_value)),
+            suggestion: Some(format!("Break the cycle in the derived slot `{name}`.")),
             code: "SG-Type-015".to_string(),
             path: context.path.clone(),
             slot: Some(name.to_string()),
@@ -2716,6 +2864,8 @@ fn evaluate_derived_slot(
             .unwrap_or("");
         if !value_matches_type_name(&context.document.vocabulary, module, type_name, &value) {
             return Err(Diagnostic {
+                constraint: Some(format!("{}.{name}: {type_name}", class.type_value)),
+                suggestion: Some(format!("Evaluate the derived slot to a `{type_name}`.")),
                 code: "SG-Type-001".to_string(),
                 path: context.path.clone(),
                 slot: Some(name.to_string()),
@@ -2856,16 +3006,26 @@ fn evaluate_transliterate(
     let scheme = argument_string(scheme, context)?;
     match translit::transliterate(&text, &to, &scheme) {
         Ok(converted) => Ok(Value::Text(converted)),
-        Err(TransliterationError::UnknownScheme { scheme, register }) => Err(Diagnostic {
-            code: "SG-Unresolved-005".to_string(),
-            path: context.path.clone(),
-            slot: None,
-            value: Some(scheme.clone()),
-            message: format!(
-                "the scheme `{scheme}` resolves to no conversion system; registered conversion systems: {register}"
-            ),
-            span: None,
-        }),
+        Err(TransliterationError::UnknownScheme { scheme, register }) => {
+            let candidates: Vec<&str> = translit::CONVERSION_SYSTEMS
+                .iter()
+                .map(|system| system.code)
+                .collect();
+            let suggestion = nearest_candidate(&scheme, candidates.iter().copied())
+                .map(|nearest| format!("Use \"{nearest}\"."));
+            Err(Diagnostic {
+                constraint: Some(format!("scheme: enum({register})")),
+                suggestion,
+                code: "SG-Unresolved-005".to_string(),
+                path: context.path.clone(),
+                slot: None,
+                value: Some(scheme.clone()),
+                message: format!(
+                    "the scheme `{scheme}` resolves to no conversion system; registered conversion systems: {register}"
+                ),
+                span: None,
+            })
+        }
         Err(TransliterationError::UnsupportedTarget {
             scheme,
             target,
@@ -2903,22 +3063,31 @@ fn evaluate_version(arguments: &[Argument], context: &Context<'_>) -> Result<Val
     };
     match Version::parse(&scheme, &value) {
         Ok(version) => Ok(Value::Version(Box::new(version))),
-        Err(VersionError::UnknownScheme(scheme)) => Err(Diagnostic {
-            code: "SG-Unresolved-005".to_string(),
-            path: context.path.clone(),
-            slot: None,
-            value: Some(scheme.clone()),
-            message: format!(
-                "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
-                version::register_listing()
-            ),
-            span: None,
-        }),
+        Err(VersionError::UnknownScheme(scheme)) => {
+            let schemes = version::VERSION_SCHEMES;
+            let suggestion = nearest_candidate(&scheme, schemes.iter().copied())
+                .map(|nearest| format!("Use \"{nearest}\"."));
+            Err(Diagnostic {
+                constraint: Some(format!("scheme: enum({})", schemes.join(", "))),
+                suggestion,
+                code: "SG-Unresolved-005".to_string(),
+                path: context.path.clone(),
+                slot: None,
+                value: Some(scheme.clone()),
+                message: format!(
+                    "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
+                    version::register_listing()
+                ),
+                span: None,
+            })
+        }
         Err(VersionError::Invalid {
             scheme,
             value,
             reason,
         }) => Err(Diagnostic {
+            constraint: Some(format!("version({scheme})")),
+            suggestion: Some(format!("Correct the version: {reason}.")),
             code: "SG-Type-005".to_string(),
             path: context.path.clone(),
             slot: None,
@@ -2934,18 +3103,27 @@ fn evaluate_version(arguments: &[Argument], context: &Context<'_>) -> Result<Val
 /// The diagnostic of a formula that cannot be read from its surface.
 fn formula_error(error: FormulaError) -> Diagnostic {
     match error {
-        FormulaError::UnsupportedSurface(surface) => Diagnostic {
-            code: "SG-Unresolved-008".to_string(),
-            path: String::new(),
-            slot: Some("surface".to_string()),
-            value: Some(surface.clone()),
-            message: format!(
-                "the surface `{surface}` resolves to no surface of the math model: {}",
-                crate::algebra::formula::FORMULA_SURFACES.join(", ")
-            ),
-            span: None,
-        },
+        FormulaError::UnsupportedSurface(surface) => {
+            let surfaces = crate::algebra::formula::FORMULA_SURFACES;
+            let suggestion = nearest_candidate(&surface, surfaces.iter().copied())
+                .map(|nearest| format!("Use \"{nearest}\"."));
+            Diagnostic {
+                constraint: Some(format!("surface: enum({})", surfaces.join(", "))),
+                suggestion,
+                code: "SG-Unresolved-008".to_string(),
+                path: String::new(),
+                slot: Some("surface".to_string()),
+                value: Some(surface.clone()),
+                message: format!(
+                    "the surface `{surface}` resolves to no surface of the math model: {}",
+                    surfaces.join(", ")
+                ),
+                span: None,
+            }
+        }
         FormulaError::Parse { surface, message } => Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Surface-001".to_string(),
             path: String::new(),
             slot: None,
@@ -3017,10 +3195,15 @@ fn project_formula(value: &Value, target: &str) -> Result<Value, Diagnostic> {
         }
     };
     rendered.map(Value::Text).ok_or_else(|| {
+        let targets = crate::projections::TARGETS;
+        let suggestion = nearest_candidate(target, targets.iter().copied())
+            .map(|nearest| format!("Use \"{nearest}\"."));
         diagnostic(
             "SG-Unresolved-006",
             format!("the formula target `{target}` is not a projection target"),
         )
+        .with_constraint(format!("target: enum({})", targets.join(", ")))
+        .with_suggestion_option(suggestion)
     })
 }
 
@@ -3059,7 +3242,9 @@ fn evaluate_xref(arguments: &[Argument], context: &Context<'_>) -> Result<Value,
         return Err(diagnostic(
             "SG-Ref-001",
             format!("the reference `#{target}` names no node"),
-        ));
+        )
+        .with_constraint("reference: a node identifier of the document")
+        .with_suggestion_option(reference_suggestion(&target, context)));
     }
     let mut locality = None;
     let mut style = None;
@@ -3221,10 +3406,16 @@ fn step(value: &Value, name: &str, context: &Context<'_>) -> Result<Value, Diagn
                     if let Some(value) = derived_slot_value(context, node, name)? {
                         return Ok(value);
                     }
+                    let (constraint, suggestion) = (
+                        slot_constraint_for(node, context),
+                        slot_suggestion_for(name, node, context),
+                    );
                     Err(diagnostic(
                         "SG-Unresolved-002",
                         format!("`{name}` resolves to no slot of the node's type"),
-                    ))
+                    )
+                    .with_constraint(constraint)
+                    .with_suggestion_option(suggestion))
                 }
             }
         }
@@ -3974,7 +4165,8 @@ fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<V
         (other, _) => Err(diagnostic(
             "SG-Unresolved-010",
             format!("`{other}` resolves to no function"),
-        )),
+        )
+        .with_constraint("function: a builtin or a declared function")),
     }
 }
 
@@ -4009,6 +4201,8 @@ fn call_model_function(
             &result,
         ) {
             return Err(Diagnostic {
+                constraint: Some(format!("{}: returns {returns}", function.name)),
+                suggestion: Some(format!("Return a value of type `{returns}`.")),
                 code: "SG-Type-001".to_string(),
                 path: inner.path,
                 slot: None,
@@ -4037,6 +4231,8 @@ fn bind_function_arguments(
     let parameters = &function.parameters;
     if values.len() > parameters.len() {
         return Err(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Type-011".to_string(),
             path: String::new(),
             slot: None,
@@ -4060,6 +4256,8 @@ fn bind_function_arguments(
             Some(name) => {
                 if !parameters.iter().any(|(parameter, _)| parameter == name) {
                     return Err(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Type-011".to_string(),
                         path: String::new(),
                         slot: Some(name.clone()),
@@ -4081,6 +4279,8 @@ fn bind_function_arguments(
                 }
                 if positional >= parameters.len() {
                     return Err(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Type-011".to_string(),
                         path: String::new(),
                         slot: None,
@@ -4101,6 +4301,8 @@ fn bind_function_arguments(
     for (name, type_name) in parameters {
         let Some(value) = bindings.get(name).cloned() else {
             return Err(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Type-011".to_string(),
                 path: String::new(),
                 slot: Some(name.clone()),
@@ -4121,6 +4323,8 @@ fn bind_function_arguments(
                 &value,
             ) {
                 return Err(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Type-011".to_string(),
                     path: String::new(),
                     slot: Some(name.clone()),
@@ -4327,14 +4531,21 @@ fn convert_quantity(
             uncertainty,
             significant_figures: quantity.significant_figures,
         }),
-        Err(UnitError::UnknownUnit(unit)) => Err(Diagnostic {
-            code: "SG-Unresolved-004".to_string(),
-            path: String::new(),
-            slot: None,
-            value: Some(unit.clone()),
-            message: format!("the unit `{unit}` resolves to no unit of the units model"),
-            span: None,
-        }),
+        Err(UnitError::UnknownUnit(unit)) => {
+            let candidates = units::unit_candidates(document);
+            let suggestion = nearest_candidate(&unit, candidates.iter().map(String::as_str))
+                .map(|nearest| format!("Use \"{nearest}\"."));
+            Err(Diagnostic {
+                constraint: Some("unit: a unit symbol of the units model".to_string()),
+                suggestion,
+                code: "SG-Unresolved-004".to_string(),
+                path: String::new(),
+                slot: None,
+                value: Some(unit.clone()),
+                message: format!("the unit `{unit}` resolves to no unit of the units model"),
+                span: None,
+            })
+        }
         Err(UnitError::Incompatible {
             from,
             to,

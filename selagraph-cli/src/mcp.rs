@@ -341,6 +341,8 @@ fn load_source(arguments: &Map<String, Json>) -> Result<Source, ToolError> {
                 Err(error) => Err(ToolError::Io {
                     file: file.clone(),
                     diagnostic: Box::new(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-IO-001".to_string(),
                         path: file,
                         slot: None,

@@ -796,9 +796,11 @@ fn unresolved_font_diagnostic(family: &str, path: &str, span: Option<Span>) -> D
         path: path.to_string(),
         slot: Some("family".to_string()),
         value: Some(family.to_string()),
+        constraint: None,
         message: format!(
             "the font family `{family}` does not resolve; the font model resolves Helvetica, Times and Courier"
         ),
+        suggestion: None,
         span,
     }
 }

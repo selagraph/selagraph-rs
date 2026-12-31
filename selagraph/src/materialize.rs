@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lutaml_rs::lml::{LmlError, LmlRuntime, ModelFormat, ModelValue};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Value};
 use crate::lml::{ClassSchema, FieldMapping, Vocabulary};
 
 /// The wire formats a materialization writes: the formats a model's mappings
@@ -96,7 +96,11 @@ fn wire_format(format: &str) -> Option<WireFormat> {
 }
 
 fn unknown_format(format: &str) -> Diagnostic {
+    let suggestion = nearest_candidate(format, FORMATS.iter().copied())
+        .map(|nearest| format!("Use \"{nearest}\"."));
     Diagnostic {
+        constraint: Some(format!("format: enum({})", FORMATS.join(", "))),
+        suggestion,
         code: "SG-Unresolved-006".to_string(),
         path: String::new(),
         slot: None,
@@ -256,6 +260,8 @@ fn key_value_mappings(class: &ClassSchema) -> Vec<&FieldMapping> {
 
 fn no_key_value_mapping_diagnostic(node: &Node, path: &str) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Surface-007".to_string(),
         path: path.to_string(),
         slot: None,
@@ -543,30 +549,103 @@ fn number_text(number: f64) -> String {
 }
 
 /// The diagnostic of a model constraint failure: the R3 code for the failure
-/// the message names, the node's path and the slot the message names.
+/// the message names, the node's path and the slot the message names, the
+/// constraint the model declares and the first candidate that would satisfy
+/// it where one exists (Extension 5, *The fields of a diagnostic*).
 fn lml_diagnostic(error: &LmlError, node: &Node, path: &str) -> Diagnostic {
     let message = error.to_string();
+    let slot = slot_from_message(&message);
+    let head = match &slot {
+        Some(slot) => format!("{}.{}", node.type_value, slot),
+        None => node.type_value.clone(),
+    };
+    let constraint;
+    let mut suggestion = None;
+    let mut value = node.type_value.clone();
     let code = if message.contains("required attribute is missing") {
+        constraint = Some(format!("{head}: required"));
+        suggestion = slot_from_message(&message).map(|slot| format!("Add the slot `{slot}`."));
         "SG-Type-002"
     } else if message.contains("expected at least") || message.contains("expected at most") {
+        // `Class.slot: expected at least 1 value(s), found 0`
+        let expected = message
+            .split_once("expected ")
+            .map(|(_, rest)| {
+                rest.split_once(", found")
+                    .map(|(expected, _)| expected)
+                    .unwrap_or(rest)
+            })
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let found = message
+            .split_once(", found ")
+            .map(|(_, found)| found.trim().to_string());
+        constraint = Some(format!("{head}: cardinality({expected})"));
+        suggestion = Some(match found {
+            Some(found) => format!(
+                "Adjust the number of values to the cardinality: {expected}, found {found}."
+            ),
+            None => "Adjust the number of values to the cardinality.".to_string(),
+        });
         "SG-Type-003"
     } else if message.contains("is not one of") {
+        // `Class.slot: value "x" is not one of [a, b]`
+        let lexical = message
+            .split_once("value ")
+            .map(|(_, rest)| {
+                rest.split_once(" is not one of")
+                    .map(|(v, _)| v)
+                    .unwrap_or(rest)
+            })
+            .map(|lexical| lexical.trim().trim_matches('"').to_string());
+        let allowed: Vec<String> = message
+            .split_once('[')
+            .and_then(|(_, rest)| rest.rsplit_once(']'))
+            .map(|(inner, _)| inner.split(',').map(|v| v.trim().to_string()).collect())
+            .unwrap_or_default();
+        if let Some(lexical) = lexical.clone() {
+            value = lexical.clone();
+            let candidates: Vec<&str> = allowed.iter().map(String::as_str).collect();
+            suggestion = nearest_candidate(&lexical, candidates.iter().copied())
+                .map(|nearest| format!("Use \"{nearest}\"."));
+        }
+        constraint = Some(format!("{head}: enum({})", allowed.join(", ")));
         "SG-Type-004"
     } else if message.contains("does not match pattern") {
+        let lexical = message
+            .split_once("value ")
+            .map(|(_, rest)| {
+                rest.split_once(" does not match pattern")
+                    .map(|(v, _)| v)
+                    .unwrap_or(rest)
+            })
+            .map(|lexical| lexical.trim().trim_matches('"').to_string());
+        let pattern = message
+            .split_once("does not match pattern ")
+            .map(|(_, pattern)| pattern.trim().to_string())
+            .unwrap_or_default();
+        if let Some(lexical) = lexical {
+            value = lexical;
+        }
+        constraint = Some(format!("{head}: pattern({pattern})"));
+        suggestion = Some(format!("Match the pattern {pattern}."));
         "SG-Type-005"
     } else {
+        constraint = Some(format!("{head}: type"));
         "SG-Type-001"
     };
-    let slot = slot_from_message(&message);
     let span = slot
         .as_deref()
         .and_then(|slot| node.slot_spans.get(slot).copied())
         .or(node.type_span_or_span());
     Diagnostic {
+        constraint,
+        suggestion,
         code: code.to_string(),
         path: path.to_string(),
         slot,
-        value: Some(node.type_value.clone()),
+        value: Some(value),
         message,
         span,
     }
@@ -758,6 +837,88 @@ models M {
         let note = text.find("note:").expect("note is written");
         assert!(mass < moisture && moisture < note, "{text}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const CONSTRAINED_MODEL: &str = r#"lml "1.0"
+
+models C {
+  class Sample {
+    attribute mass, String { cardinality 1 }
+    attribute kind, String { values { general, special } }
+    attribute code, String { pattern /^REQ-[0-9]+$/ }
+    attribute tags, String { cardinality 1..2 }
+  }
+}
+"#;
+
+    fn constrained_diagnostics(source: &str) -> Vec<Diagnostic> {
+        let dir = temp_model(CONSTRAINED_MODEL, "c.lml");
+        let output = crate::parser::parse_recovering(
+            source,
+            &crate::parser::ParseOptions {
+                base: Some(&dir),
+                ..Default::default()
+            },
+        )
+        .expect("the document recovers");
+        let diagnostics =
+            materialize(&output.document, "json").expect_err("the model constraint fails");
+        std::fs::remove_dir_all(&dir).ok();
+        diagnostics
+    }
+
+    #[test]
+    fn a_model_enum_failure_is_sg_type_004_with_constraint_and_suggestion() {
+        let diagnostics = constrained_diagnostics(
+            "use c from \"models/c.lml\"\n\n{\ntype: c.sample\nmass: 1 kg\nkind: gentel\ncode: REQ-1\ntags: [a]\n}\n",
+        );
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Type-004")
+            .unwrap_or_else(|| panic!("expected SG-Type-004, got {diagnostics:?}"));
+        assert_eq!(
+            diagnostic.constraint.as_deref(),
+            Some("c.sample.kind: enum(general, special)")
+        );
+        assert_eq!(diagnostic.suggestion.as_deref(), Some("Use \"general\"."));
+    }
+
+    #[test]
+    fn a_model_pattern_failure_is_sg_type_005_with_constraint_and_suggestion() {
+        let diagnostics = constrained_diagnostics(
+            "use c from \"models/c.lml\"\n\n{\ntype: c.sample\nmass: 1 kg\nkind: general\ncode: ABC\ntags: [a]\n}\n",
+        );
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Type-005")
+            .unwrap_or_else(|| panic!("expected SG-Type-005, got {diagnostics:?}"));
+        assert_eq!(
+            diagnostic.constraint.as_deref(),
+            Some("c.sample.code: pattern(\"^REQ-[0-9]+$\")")
+        );
+        assert_eq!(
+            diagnostic.suggestion.as_deref(),
+            Some("Match the pattern \"^REQ-[0-9]+$\".")
+        );
+    }
+
+    #[test]
+    fn a_model_cardinality_failure_is_sg_type_003_with_constraint_and_suggestion() {
+        let diagnostics = constrained_diagnostics(
+            "use c from \"models/c.lml\"\n\n{\ntype: c.sample\nmass: 1 kg\nkind: general\ncode: REQ-1\ntags: [a, b, c]\n}\n",
+        );
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Type-003")
+            .unwrap_or_else(|| panic!("expected SG-Type-003, got {diagnostics:?}"));
+        assert_eq!(
+            diagnostic.constraint.as_deref(),
+            Some("c.sample.tags: cardinality(at most 2 value(s))")
+        );
+        assert_eq!(
+            diagnostic.suggestion.as_deref(),
+            Some("Adjust the number of values to the cardinality: at most 2 value(s), found 3.")
+        );
     }
 
     #[test]
