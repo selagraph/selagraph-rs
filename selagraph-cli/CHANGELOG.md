@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Expand the C ABI and browser bundle with the remaining CLI verbs ([#130](https://github.com/selagraph/selagraph-rs/pull/130))
+- Extension 6 value algebra ([#125](https://github.com/selagraph/selagraph-rs/pull/125))
+
+### Added
+
 - Conformance runner inputs, base diff and validation pipeline ([#122](https://github.com/selagraph/selagraph-rs/pull/122))
 
 ### Added
