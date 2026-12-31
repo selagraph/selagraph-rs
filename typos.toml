@@ -26,3 +26,9 @@ expr = "expr"
 ast = "ast"
 lexer = "lexer"
 memoization = "memoization"
+
+# Japanese romanization tokens in the transliteration register
+ba = "ba"
+myu = "myu"
+gya = "gya"
+fo = "fo"
