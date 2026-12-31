@@ -55,6 +55,7 @@
   "SG-Surface-004": "les inclusions forment un cycle",
   "SG-Surface-005": "la racine incluse ne convient pas à sa position",
   "SG-Surface-006": "l'identifiant `{value}` ne s'analyse pas selon sa variante",
+  "SG-Surface-007": "le nœud `{value}` ne déclare aucun mappage key_value",
   "SG-Collection-001": "le fichier membre `{value}` n'existe pas ou ne se lit pas comme un document",
   "SG-Collection-002": "deux membres portent le même identifiant `{value}`",
   "SG-Collection-003": "la référence inter-documents `{value}` nomme un membre que la collection ne déclare pas",

@@ -55,6 +55,7 @@
   "SG-Surface-004": "include が循環しています",
   "SG-Surface-005": "取り込まれたルートが位置に適合しません",
   "SG-Surface-006": "識別子 `{value}` がその形式で解析できません",
+  "SG-Surface-007": "ノード `{value}` は key_value マッピングを宣言していません",
   "SG-Collection-001": "メンバーのファイル `{value}` が存在しないか、文書として読み取れません",
   "SG-Collection-002": "2 つのメンバーが同じ識別子 `{value}` を持っています",
   "SG-Collection-003": "文書間参照 `{value}` が宣言されていないメンバーを指しています",

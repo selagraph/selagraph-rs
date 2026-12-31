@@ -55,6 +55,7 @@
   "SG-Surface-004": "includes form a cycle",
   "SG-Surface-005": "the included root does not fit its position",
   "SG-Surface-006": "the identifier `{value}` does not parse under its flavour",
+  "SG-Surface-007": "the node `{value}` declares no key_value mapping",
   "SG-Collection-001": "the member file `{value}` does not exist or does not read to a document",
   "SG-Collection-002": "two members carry the same identifier `{value}`",
   "SG-Collection-003": "the cross-document reference `{value}` names a member the collection does not declare",
