@@ -255,6 +255,8 @@ mod tests {
         "SG-Unresolved-001",
         "SG-Unresolved-002",
         "SG-Unresolved-003",
+        "SG-Unresolved-004",
+        "SG-Unresolved-005",
         "SG-Unresolved-006",
         "SG-Unresolved-008",
         "SG-Unresolved-010",

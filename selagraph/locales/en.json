@@ -22,6 +22,8 @@
   "SG-Unresolved-001": "the type value `{value}` resolves to no class of the loaded model",
   "SG-Unresolved-002": "a slot name resolves to no slot of the node's type",
   "SG-Unresolved-003": "{detail}",
+  "SG-Unresolved-004": "the unit `{value}` resolves to no unit of the units model",
+  "SG-Unresolved-005": "the scheme `{value}` resolves to no conversion system or version scheme",
   "SG-Unresolved-006": "the target `{value}` resolves to no projection",
   "SG-Unresolved-008": "{detail}",
   "SG-Unresolved-010": "{detail}",

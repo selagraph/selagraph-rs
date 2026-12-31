@@ -1098,6 +1098,25 @@ fn hash_value(value: &Value, h: &mut DefaultHasher) {
             h.write_u8(12);
             hash_node_fields(node, h);
         }
+        Value::Temporal(temporal) => {
+            h.write_u8(13);
+            temporal.render().hash(h);
+        }
+        Value::Interval(interval) => {
+            h.write_u8(14);
+            interval.start.render().hash(h);
+            interval.end.render().hash(h);
+        }
+        Value::Version(version) => {
+            h.write_u8(15);
+            version.scheme.hash(h);
+            version.value.hash(h);
+        }
+        Value::Formula(formula) => {
+            h.write_u8(16);
+            formula.surface.hash(h);
+            formula.text.hash(h);
+        }
     }
 }
 

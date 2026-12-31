@@ -49,6 +49,10 @@ fn text(node: &Node, slot: &str) -> String {
     match node.slots.get(slot) {
         Some(Value::Text(text)) => text.clone(),
         Some(Value::Reference(id)) => format!("#{id}"),
+        Some(Value::Temporal(temporal)) => temporal.render(),
+        Some(Value::Interval(interval)) => interval.render(),
+        Some(Value::Version(version)) => version.render(),
+        Some(Value::Formula(formula)) => formula.render(),
         Some(other) => panic!("the slot `{slot}` holds {other:?}"),
         None => panic!("the node carries no `{slot}` slot"),
     }

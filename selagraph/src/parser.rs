@@ -16,6 +16,7 @@ use std::path::Path;
 
 use serde_json::Value as Json;
 
+use crate::algebra::temporal;
 use crate::core::{Diagnostic, Document, Node, Span, Value};
 
 /// The options of a parse entry point.
@@ -1520,7 +1521,7 @@ fn fill(
                 let value = if trimmed.is_empty() {
                     Value::Boolean(true)
                 } else {
-                    parse_value(trimmed)
+                    parse_slot_value(key, trimmed)
                 };
                 let value_span = slot_value_span(trimmed, &value, *value_span, *key_span);
                 match key.as_str() {
@@ -1916,7 +1917,7 @@ fn attach_declaration(
         }
         "nesting" => {}
         _ => {
-            let parsed = parse_value(value);
+            let parsed = parse_slot_value(key, value);
             let span = slot_value_span(value, &parsed, value_span, key_span);
             insert_slot(node, key, parsed);
             node.slot_spans.entry(slot_name(key)).or_insert(span);
@@ -2079,12 +2080,50 @@ fn parse_value(raw: &str) -> Value {
     if text.starts_with('"') && text.ends_with('"') && text.len() >= 2 {
         return Value::Text(unescape(&text[1..text.len() - 1]));
     }
+    if let Some(value) = parse_temporal_value(text) {
+        return value;
+    }
     if let Ok(number) = text.parse::<f64>() {
         if number.is_finite() {
             return Value::Number(number);
         }
     }
     Value::Text(text.to_string())
+}
+
+/// Parse a temporal literal (`2016-05-01`, `2016-05-01T09:00:00Z`, `P30D`,
+/// `2016-01-01/2017-01-01`) from a phrase. A bare four-digit year is a date
+/// only where the key names a date; elsewhere `2016` stays a number.
+fn parse_temporal_value(text: &str) -> Option<Value> {
+    if let Some(interval) = temporal::parse_interval(text) {
+        return Some(Value::Interval(Box::new(interval)));
+    }
+    let temporal = temporal::parse_temporal(text)?;
+    if matches!(
+        &temporal,
+        temporal::Temporal::Date(date) if date.month.is_none()
+    ) {
+        return None;
+    }
+    Some(Value::Temporal(Box::new(temporal)))
+}
+
+/// Parse a slot value, where the slot key names a date and a bare year is a
+/// date at year precision (`year: 2016`, `date: 2009`).
+fn parse_slot_value(key: &str, raw: &str) -> Value {
+    let text = raw.trim();
+    let key = key.rsplit('.').next().unwrap_or(key);
+    if matches!(
+        key,
+        "date" | "revdate" | "created" | "updated" | "issued" | "year" | "period" | "interval"
+    ) && text.len() == 4
+        && text.chars().all(|character| character.is_ascii_digit())
+    {
+        if let Some(date) = temporal::parse_date(text) {
+            return Value::Temporal(Box::new(temporal::Temporal::Date(date)));
+        }
+    }
+    parse_value(raw)
 }
 
 fn unescape(text: &str) -> String {
@@ -2571,5 +2610,35 @@ mod tests {
     fn a_code_fence_is_not_a_preamble_marker() {
         let document = parse("```\nputs 1\n```\n").expect("the fence parses");
         assert_eq!(document.root.content.len(), 1);
+    }
+
+    #[test]
+    fn temporal_literals_are_read_from_slot_declarations() {
+        let document = parse(
+            "{\ntype: demo.sample\nrevdate: 2016-05-01\ncreated: 2016-05-01T09:00:00Z\nperiod: P30D\ninterval: 2016-01-01/P1Y\ndate: 2009\ncopyright-year: 2026\n}\n",
+        )
+        .expect("the document parses");
+        let sample = match &document.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        let render = |slot: &str| match sample.slots.get(slot) {
+            Some(Value::Temporal(temporal)) => temporal.render(),
+            Some(Value::Interval(interval)) => interval.render(),
+            other => panic!("expected a temporal value in `{slot}`, got {other:?}"),
+        };
+        assert_eq!(render("revdate"), "2016-05-01");
+        assert_eq!(render("created"), "2016-05-01T09:00:00Z");
+        assert_eq!(render("period"), "P30D");
+        assert_eq!(render("interval"), "2016-01-01/P1Y");
+        assert_eq!(render("date"), "2009");
+        assert_eq!(
+            sample.slots.get("copyright-year"),
+            Some(&Value::Number(2026.0)),
+            "a bare year outside a date slot stays a number"
+        );
+        let json = crate::projections::to_json(&document);
+        assert!(json.contains("\"revdate\":\"2016-05-01\""), "{json}");
+        assert!(json.contains("\"period\":\"P30D\""), "{json}");
     }
 }

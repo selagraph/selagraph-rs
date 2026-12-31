@@ -39,6 +39,10 @@ pub fn value_json(value: &Value) -> serde_json::Value {
         ),
         Value::Reference(id) => serde_json::Value::String(format!("#{id}")),
         Value::Expression(text) => serde_json::Value::String(format!("= {text}")),
+        Value::Temporal(temporal) => serde_json::Value::String(temporal.render()),
+        Value::Interval(interval) => serde_json::Value::String(interval.render()),
+        Value::Version(version) => serde_json::Value::String(version.render()),
+        Value::Formula(formula) => serde_json::Value::String(formula.render()),
         Value::Node(node) => {
             let mut object = serde_json::Map::new();
             object.insert(

@@ -130,6 +130,10 @@ fn write_value(out: &mut String, value: &Value, vocabulary: &Vocabulary) {
         }
         Value::Reference(id) => write_string(out, &format!("#{id}")),
         Value::Expression(text) => write_string(out, &format!("= {text}")),
+        Value::Temporal(temporal) => write_string(out, &temporal.render()),
+        Value::Interval(interval) => write_string(out, &interval.render()),
+        Value::Version(version) => write_string(out, &version.render()),
+        Value::Formula(formula) => write_string(out, &formula.render()),
         Value::Node(node) => write_node(out, node, vocabulary),
     }
 }
