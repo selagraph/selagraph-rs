@@ -263,6 +263,8 @@ impl Message {
 
 fn missing_other(key: &str) -> Diagnostic {
     Diagnostic {
+        constraint: Some("plural message: the `other` variant is required".to_string()),
+        suggestion: Some("Add the `other` variant.".to_string()),
         code: "SG-Type-002".to_string(),
         path: String::new(),
         slot: Some("other".to_string()),
@@ -311,6 +313,8 @@ fn evaluate_count(selector: &str, context: &Context<'_>) -> Result<f64, Diagnost
     match value {
         Value::Number(number) => Ok(number),
         Value::Text(text) => text.trim().parse::<f64>().map_err(|_| Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Type-011".to_string(),
             path: context.path.clone(),
             slot: None,
@@ -319,6 +323,8 @@ fn evaluate_count(selector: &str, context: &Context<'_>) -> Result<f64, Diagnost
             span: None,
         }),
         other => Err(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Type-011".to_string(),
             path: context.path.clone(),
             slot: None,
@@ -340,6 +346,8 @@ fn evaluate_key(selector: &str, context: &Context<'_>) -> Result<String, Diagnos
         Value::Number(number) => Ok(number_text(number)),
         Value::Boolean(flag) => Ok(flag.to_string()),
         other => Err(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Type-011".to_string(),
             path: context.path.clone(),
             slot: None,
@@ -437,6 +445,8 @@ impl Parser {
             .map(|character| start + character.len_utf8())
             .unwrap_or(start);
         Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: code.to_string(),
             path: String::new(),
             slot: None,
@@ -500,6 +510,8 @@ impl Parser {
         }
         if is_plural && !variants.contains_key("other") {
             return Err(Diagnostic {
+                constraint: Some("plural message: the `other` variant is required".to_string()),
+                suggestion: Some("Add the `other` variant.".to_string()),
                 code: "SG-Type-002".to_string(),
                 path: String::new(),
                 slot: Some("other".to_string()),

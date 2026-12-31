@@ -437,6 +437,8 @@ fn bind_template_arguments(
             }
             None => {
                 return Err(Diagnostic {
+                    constraint: None,
+                    suggestion: None,
                     code: "SG-Type-011".to_string(),
                     path: String::new(),
                     slot: None,
@@ -530,6 +532,8 @@ fn bind_parameters(
     let parameters = &template.parameters;
     if values.len() > parameters.len() {
         return Err(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Type-011".to_string(),
             path: String::new(),
             slot: None,
@@ -553,6 +557,8 @@ fn bind_parameters(
             Some(name) => {
                 if !parameters.iter().any(|parameter| &parameter.name == name) {
                     return Err(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Type-011".to_string(),
                         path: String::new(),
                         slot: Some(name.clone()),
@@ -574,6 +580,8 @@ fn bind_parameters(
                 }
                 if positional >= parameters.len() {
                     return Err(Diagnostic {
+                        constraint: None,
+                        suggestion: None,
                         code: "SG-Type-011".to_string(),
                         path: String::new(),
                         slot: None,
@@ -602,6 +610,8 @@ fn bind_parameters(
             bindings.insert(parameter.name.clone(), Value::Text(String::new()));
         } else {
             return Err(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Type-011".to_string(),
                 path: String::new(),
                 slot: Some(parameter.name.clone()),
@@ -662,6 +672,8 @@ fn type_error(
         other => expr::describe_value(other).to_string(),
     };
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Type-011".to_string(),
         path: String::new(),
         slot: Some(parameter.name.clone()),
@@ -754,6 +766,8 @@ fn check_body_slots(template: &Template, context: &Context<'_>) -> Result<(), Di
     for (key, _) in template.body_entries() {
         if !class.slots.contains_key(&key) {
             return Err(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Type-012".to_string(),
                 path: String::new(),
                 slot: Some(key.clone()),
@@ -1165,10 +1179,24 @@ designation: paddy
 
     #[test]
     fn a_recursive_template_is_bound_by_the_depth_budget() {
-        let document = document_from("template loop(x) -> demo.node {\n  { loop(x) }\n}\n");
-        let error = crate::eval::evaluate_expression(&document, "loop(1)").unwrap_err();
-        assert_eq!(error[0].code, "SG-Eval-003");
-        assert!(error[0].message.contains("loop"));
+        // The default depth bound is 64; in an unoptimized build that many
+        // recursive template frames need more stack than the test harness's
+        // default thread allows. Run it on a thread with the stack the
+        // conformance runner reserves for the same reason.
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let document =
+                        document_from("template loop(x) -> demo.node {\n  { loop(x) }\n}\n");
+                    let error = crate::eval::evaluate_expression(&document, "loop(1)").unwrap_err();
+                    assert_eq!(error[0].code, "SG-Eval-003");
+                    assert!(error[0].message.contains("loop"));
+                })
+                .expect("the test thread starts")
+                .join()
+                .expect("the depth bound is reported");
+        });
     }
 
     #[test]

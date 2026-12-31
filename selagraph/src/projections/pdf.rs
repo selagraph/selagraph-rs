@@ -769,7 +769,7 @@ fn parse_font_size(text: &str) -> Option<f64> {
 }
 
 fn unresolved_font_diagnostic(family: &str, span: Option<Span>) -> Diagnostic {
-    Diagnostic {
+    Diagnostic { constraint: None, suggestion: None,
         code: "SG-IO-004".to_string(),
         path: "document.output.pdf".to_string(),
         slot: Some("family".to_string()),
