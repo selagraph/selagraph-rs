@@ -1995,7 +1995,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "criterion",
  "enprot",
@@ -2011,7 +2011,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "selagraph",
  "serde_json",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "selagraph",
  "serde_json",
