@@ -669,10 +669,27 @@ pub fn confinement_violation(path: &Path, roots: &[PathBuf]) -> Option<Diagnosti
 }
 
 fn resolve_path(path: &Path) -> PathBuf {
-    match path.canonicalize() {
+    let resolved = match path.canonicalize() {
         Ok(resolved) => resolved,
         Err(_) => normalize_lexically(path),
+    };
+    simplify_verbatim(resolved)
+}
+
+/// Strip the Windows verbatim path prefix (`\\?\`) so canonicalized
+/// existing paths and lexically normalized missing paths compare under the
+/// same prefix.
+fn simplify_verbatim(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
     }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {
