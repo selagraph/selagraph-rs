@@ -290,7 +290,7 @@ fn encode_profile(profile: &ProfileDecl) -> LmlInstance {
         attributes.push(child_attr("function", encode_function(function)));
     }
     for template in &profile.templates {
-        attributes.push(child_attr("template_decl", encode_template(template)));
+        attributes.push(child_attr("template", encode_template(template)));
     }
     for view in &profile.views {
         attributes.push(child_attr("view", encode_view(view)));
@@ -429,7 +429,7 @@ fn encode_template(template: &TemplateDecl) -> LmlInstance {
 
 fn encode_view(view: &ViewDecl) -> LmlInstance {
     let mut attributes = vec![
-        string_attr("type_value", &view.type_value),
+        string_attr("name", &view.type_value),
         string_attr("show", &view.show),
     ];
     documentation_attrs(&view.documentation, &mut attributes);
@@ -605,7 +605,7 @@ fn decode_extension(instances: &[LmlInstance]) -> ModelExtension {
     for item in instances {
         let kind = item.r#type.as_deref().unwrap_or("");
         match kind {
-            "selm::ProfileBlock" | "selm::ProfileDecl" => {
+            "selm::ProfileBlock" => {
                 extension.profiles.push(decode_profile(item));
             }
             "selm::Region" => extension.regions.push(decode_region(item)),
@@ -636,12 +636,14 @@ fn decode_profile(instance: &LmlInstance) -> ProfileDecl {
     for child in child_instances(instance, "function") {
         profile.functions.push(decode_function(child));
     }
-    for child in child_instances(instance, "template_decl") {
+    for child in child_instances(instance, "template") {
         profile.templates.push(decode_template(child));
     }
     for child in child_instances(instance, "view") {
         profile.views.push(ViewDecl {
-            type_value: attr_string(child, "type_value").unwrap_or_default(),
+            type_value: attr_string(child, "name")
+                .or_else(|| attr_string(child, "type_value"))
+                .unwrap_or_default(),
             show: attr_string(child, "show").unwrap_or_default(),
             span: default_span(),
             documentation: documentation_of(child),

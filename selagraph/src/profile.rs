@@ -96,111 +96,532 @@ pub const PRIMMEL_PROFILE_VERSION: &str = "1.0";
 /// The evaluator the Primmel profile names: the external Primmel kernel.
 pub const PRIMMEL_EVALUATOR: &str = "external:primmel";
 
-/// The Selagraph profile model as canonical LML. It declares the classes and
-/// attributes of the Selagraph extension constructs (document graph, regions,
-/// profiles, types, templates, views, assertions, surfaces, data, security,
-/// evaluation and projection directives) in the `selm` namespace.
+/// The Selagraph profile model as canonical LML, byte-identical to the
+/// published model `registry/selm/1.0/model.selm` of
+/// `selagraph/selagraph-models`. It declares the `Profile` manifest, the
+/// Selagraph authoring-lens classes (`ProfileBlock`, `Class`, `ContentModel`,
+/// `Param`, `Function`, `Config`, `ConfigOption`, `Meta`, `MetaSlot`,
+/// `Shorthand`, `SurfaceMember`) and the shared extension classes (`Node`,
+/// `Slot`, `Region`, `Template`, `View`, `Rule`, `Assertion`, `Surface`,
+/// `Projection`, `Data`, `Security`, `Evaluation`, `Annotation`) in the
+/// `selm` namespace, together with the `ConstructKind` and `Role` enums.
 pub const SELM_PROFILE_MODEL: &str = r#"lml "1.0"
 
-models selm {
+models Selm version "1.0" {
   namespace selm {
     uri "https://www.selagraph.org/ns/selm#"
-    prefix "selm"
+    prefix selm
   }
 
   class Profile {
-    definition "The manifest of a canonical LML profile: its name, version, namespace, URI, evaluator and constructs."
-    attribute name, String
-    attribute version, String
-    attribute namespace, String
-    attribute uri, String
-    attribute evaluator, String
-    attribute constructs, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute version {
+      type String
+      cardinality 1
+    }
+
+    attribute namespace {
+      type String
+      cardinality 1
+    }
+
+    attribute uri {
+      type String
+      cardinality 1
+    }
+
+    attribute evaluator {
+      type String
+      cardinality 1
+    }
+
+    attribute constructs {
+      type ConstructKind
+      cardinality 0..n
+    }
   }
 
-  class DocumentGraph {
-    definition "A Selagraph document graph: the text model, imported models and their edges."
-    attribute root, String
-    attribute nodes, String
+  class ProfileBlock {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute projection {
+      type Projection
+      cardinality 0..n
+    }
+
+    attribute class {
+      type Class
+      cardinality 0..n
+    }
+
+    attribute function {
+      type Function
+      cardinality 0..n
+    }
+
+    attribute template {
+      type Template
+      cardinality 0..n
+    }
+
+    attribute view {
+      type View
+      cardinality 0..n
+    }
+
+    attribute assertion {
+      type Assertion
+      cardinality 0..n
+    }
+
+    attribute surface {
+      type Surface
+      cardinality 0..n
+    }
+
+    attribute config, Config
+
+    attribute meta, Meta
+
+    attribute shorthand {
+      type Shorthand
+      cardinality 0..n
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class Class {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute parent, String
+
+    attribute role, Role
+
+    attribute content, ContentModel
+
+    attribute kind {
+      type String
+      cardinality 0..n
+    }
+
+    attribute nature {
+      type String
+      cardinality 0..n
+    }
+
+    attribute layer {
+      type String
+      cardinality 0..n
+    }
+
+    attribute attributes, String
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class ContentModel {
+    attribute requires {
+      type String
+      cardinality 0..n
+    }
+
+    attribute allows {
+      type String
+      cardinality 0..n
+    }
+
+    attribute title, String
+  }
+
+  class Param {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute type_name, String
+
+    attribute default, String
+  }
+
+  class Function {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute body {
+      type String
+      cardinality 1
+    }
+
+    attribute returns, String
+
+    attribute param {
+      type Param
+      cardinality 0..n
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class Node {
+    attribute type {
+      type String
+      cardinality 1
+    }
+
+    attribute id, String
+
+    attribute title, String
+
+    attribute locale, String
+
+    attribute role, Role
+
+    attribute slots {
+      type Slot
+      cardinality 0..n
+    }
+
+    attribute parent, Node
+  }
+
+  class Slot {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute value, String
   }
 
   class Region {
-    definition "A localized title region a heading or class delegates to."
-    attribute name, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute title, String
+
+    attribute locale, String
+
     attribute titles, String
-  }
 
-  class ProfileDecl {
-    definition "A Selagraph document profile declaration."
-    attribute name, String
-    attribute projections, String
-    attribute classes, String
-    attribute functions, String
-    attribute templates, String
-    attribute views, String
-    attribute assertions, String
-    attribute surfaces, String
-    attribute config, String
-    attribute meta, String
-    attribute shorthands, String
-  }
+    attribute description, String
 
-  class TypeDecl {
-    definition "A Selagraph type declaration."
-    attribute name, String
-    attribute role, String
-    attribute kind, String
-    attribute nature, String
-    attribute layer, String
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
   }
 
   class Template {
-    definition "A Selagraph template declaration."
-    attribute name, String
-    attribute params, String
-    attribute returns, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute target, String
+
+    attribute slots {
+      type String
+      cardinality 0..n
+    }
+
     attribute body, String
+
+    attribute returns, String
+
+    attribute param {
+      type Param
+      cardinality 0..n
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
   }
 
   class View {
-    definition "A Selagraph view declaration."
-    attribute type_value, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
     attribute show, String
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class Rule {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute expression {
+      type String
+      cardinality 1
+    }
   }
 
   class Assertion {
-    definition "A Selagraph assertion declaration."
-    attribute expression, String
+    attribute expression {
+      type String
+      cardinality 1
+    }
+
+    attribute message, String
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
   }
 
   class Surface {
-    definition "A Selagraph surface declaration."
-    attribute name, String
-    attribute members, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute parse, String
+
+    attribute render, String
+
+    attribute member {
+      type SurfaceMember
+      cardinality 0..n
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
   }
 
-  class DataBlock {
-    definition "A Selagraph data block."
+  class SurfaceMember {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute value, String
+  }
+
+  class Projection {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute target {
+      type String
+      cardinality 1
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class Data {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
     attribute format, String
+
     attribute schema, String
+
+    attribute source, String
   }
 
-  class SecurityDirective {
-    definition "A Selagraph security directive."
-    attribute holder, String
-    attribute capabilities, String
+  class Security {
+    attribute classification, String
+
+    attribute algorithm, String
   }
 
-  class EvaluationDirective {
-    definition "A Selagraph evaluation directive."
-    attribute provider, String
-    attribute locale, String
+  class Evaluation {
+    attribute mode, String
+
+    attribute budget, String
   }
 
-  class ProjectionDirective {
-    definition "A Selagraph projection directive."
+  class Annotation {
     attribute target, String
-    attribute name, String
+
+    attribute kind, String
+
+    attribute text, String
+  }
+
+  class Config {
+    attribute option {
+      type ConfigOption
+      cardinality 0..n
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class ConfigOption {
+    attribute key {
+      type String
+      cardinality 1
+    }
+
+    attribute value, String
+
+    attribute default, String
+  }
+
+  class Meta {
+    attribute slot {
+      type MetaSlot
+      cardinality 0..n
+    }
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  class MetaSlot {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute type_name, String
+  }
+
+  class Shorthand {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute value, String
+
+    attribute description, String
+
+    attribute since, String
+
+    attribute deprecated_version, String
+
+    attribute deprecated_replacement, String
+  }
+
+  enum ConstructKind {
+    value document
+
+    value node
+
+    value slot
+
+    value region
+
+    value profile
+
+    value template
+
+    value view
+
+    value rule
+
+    value assertion
+
+    value surface
+
+    value projection
+
+    value data
+
+    value security
+
+    value evaluation
+
+    value annotation
+  }
+
+  enum Role {
+    value section
+
+    value block
+
+    value inline
+
+    value list
+
+    value table
+
+    value row
+
+    value cell
   }
 }
 "#;
