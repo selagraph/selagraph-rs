@@ -138,7 +138,11 @@ fn format_phc(alg: &str, params: &BTreeMap<String, usize>, salt: &[u8]) -> Resul
     Ok(format!("${alg}${body}${}", base64_encode(salt)?))
 }
 
-fn parse_phc(text: &str) -> Result<(String, BTreeMap<String, usize>, Vec<u8>), String> {
+/// The parsed PHC key derivation extfield: the algorithm name, its numeric
+/// parameters and the salt.
+type PhcParams = (String, BTreeMap<String, usize>, Vec<u8>);
+
+fn parse_phc(text: &str) -> Result<PhcParams, String> {
     let body = text
         .strip_prefix('$')
         .ok_or_else(|| "the pbkdf extfield is not a PHC string".to_string())?;
@@ -638,7 +642,7 @@ fn verify_ed25519(public: &[u8], message: &[u8], signature: &[u8]) -> Result<boo
     Ok(key.verify_strict(message, &signature).is_ok())
 }
 
-fn composite_legs<'a>(bytes: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+fn composite_legs(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     if bytes.len() < 4 {
         return None;
     }
