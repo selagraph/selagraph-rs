@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Conformance runner inputs, base diff and validation pipeline ([#122](https://github.com/selagraph/selagraph-rs/pull/122))
+- Ranges, deprecation, collection and data-block diagnostics ([#121](https://github.com/selagraph/selagraph-rs/pull/121))
+
+### Added
+
 - Apply the document-profile declarations in the engine ([#119](https://github.com/selagraph/selagraph-rs/pull/119))
 
 ### Added

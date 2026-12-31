@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Conformance runner inputs, base diff and validation pipeline ([#122](https://github.com/selagraph/selagraph-rs/pull/122))
+
+### Added
+
 - The protection pipeline delegating cryptography to enprot ([#113](https://github.com/selagraph/selagraph-rs/pull/113))
 
 ### Fixed
