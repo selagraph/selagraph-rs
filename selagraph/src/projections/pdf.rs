@@ -169,6 +169,10 @@ fn from_value(value: &Value) -> PdfDir {
         Value::Node(node) => PdfDir::Group(node_entries(node)),
         Value::Reference(reference) => PdfDir::Text(format!("#{reference}")),
         Value::Expression(text) => PdfDir::Text(text.clone()),
+        Value::Temporal(temporal) => PdfDir::Text(temporal.render()),
+        Value::Interval(interval) => PdfDir::Text(interval.render()),
+        Value::Version(version) => PdfDir::Text(version.render()),
+        Value::Formula(formula) => PdfDir::Text(formula.render()),
         Value::Nil => PdfDir::Text(String::new()),
     }
 }

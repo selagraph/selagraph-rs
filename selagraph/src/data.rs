@@ -2,11 +2,14 @@
 //! *Data with a schema*).
 //!
 //! A node declaring `format` has its content read in that format into its
-//! slots: JSON, YAML, XML and table data blocks are read here. A table block's
-//! header row names the slots (or the wire names) of its type and each row
-//! after it becomes an instance of the type: a header cell naming no slot is
-//! SG-Surface-003, a row lacking a field of its type is SG-Eval-006 and a
-//! format the engine does not support is SG-Surface-002 (R3).
+//! slots: JSON, YAML, XML, LML, TOML and table data blocks are read here. A
+//! table block's header row names the slots (or the wire names) of its type
+//! and each row after it becomes an instance of the type: a header cell
+//! naming no slot is SG-Surface-003, a row lacking a field of its type is
+//! SG-Eval-006 and a format the engine does not support is SG-Surface-002
+//! (R3). A `data <name> from "<path>"` declaration reads a file in the format
+//! its extension names into its node's slots or content, and reports a file
+//! that cannot be read as SG-IO-001.
 //! A block naming `schema` is validated against the JSON Schema or the XML
 //! Schema its schema path resolves to (SG-Schema-001); a schema the document
 //! does not declare is SG-Schema-003 and one that cannot be imported is
@@ -15,7 +18,7 @@
 pub mod schema;
 pub mod xml;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
@@ -30,6 +33,106 @@ use xml::Element;
 enum SchemaData<'a> {
     Json(&'a Json),
     Xml(&'a Element),
+}
+
+/// Whether `format` is a data format this engine reads (Extension 2, *Data
+/// blocks and formats*: JSON, YAML, LML, TOML and table; XML as the schema
+/// transfer format).
+pub(crate) fn is_supported_data_format(format: &str) -> bool {
+    matches!(
+        format.trim().to_ascii_lowercase().as_str(),
+        "json" | "yaml" | "xml" | "table" | "lml" | "toml"
+    )
+}
+
+/// The slots a `data` declaration carries as metadata around its loaded data:
+/// they are not values of the file.
+const DATA_CONTROL_SLOTS: &[&str] = &["name", "source", "format", "schema", "binding"];
+
+/// The expression bindings a document's `data` declarations define: the
+/// binding name and the value read from its file (Extension 2, *Data from a
+/// file*). A declaration whose file could not be read defines no binding.
+pub(crate) fn data_bindings(root: &Node) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    collect_data_bindings(root, &mut out);
+    out
+}
+
+fn collect_data_bindings(node: &Node, out: &mut Vec<(String, Value)>) {
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            if child.type_value == "data" {
+                if let Some(binding) = data_binding(child) {
+                    out.push(binding);
+                }
+            }
+            collect_data_bindings(child, out);
+        }
+    }
+    for value in node.slots.values() {
+        collect_data_bindings_in_value(value, out);
+    }
+}
+
+fn collect_data_bindings_in_value(value: &Value, out: &mut Vec<(String, Value)>) {
+    match value {
+        Value::Node(child) => collect_data_bindings(child, out),
+        Value::List(items) => {
+            for item in items {
+                collect_data_bindings_in_value(item, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_data_bindings_in_value(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The binding a `data` declaration defines: its binding name and the data
+/// read into the node's slots or content.
+fn data_binding(node: &Node) -> Option<(String, Value)> {
+    if node
+        .content
+        .iter()
+        .any(|value| matches!(value, Value::Text(_)))
+    {
+        // The declaration's statement line is preserved when the file could
+        // not be read: there is no value to bind.
+        return None;
+    }
+    let binding = ["binding", "name"]
+        .iter()
+        .find_map(|slot| match node.slots.get(*slot) {
+            Some(Value::Text(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            _ => None,
+        })?;
+    let mut map = BTreeMap::new();
+    for (name, value) in &node.slots {
+        if DATA_CONTROL_SLOTS.contains(&name.as_str()) {
+            continue;
+        }
+        map.insert(name.clone(), value.clone());
+    }
+    if !map.is_empty() {
+        return Some((binding, Value::Map(map)));
+    }
+    let values: Vec<Value> = node
+        .content
+        .iter()
+        .map(|value| match value {
+            Value::Node(row) => Value::Map(row.slots.clone()),
+            other => other.clone(),
+        })
+        .collect();
+    if !values.is_empty() {
+        return Some((binding, Value::List(values)));
+    }
+    // An empty object reads to an empty map; a failed declaration keeps its
+    // statement text and returned above.
+    Some((binding, Value::Map(BTreeMap::new())))
 }
 
 /// Read every data block of a document into the slots of its node and
@@ -54,6 +157,10 @@ fn read_node(
     }
     for value in node.content.iter_mut() {
         read_value(value, vocabulary, options, diagnostics);
+    }
+    if node.type_value == "data" {
+        read_data_statement(node, vocabulary, options, diagnostics);
+        return;
     }
     let format = match node.slots.get("format") {
         Some(Value::Text(format)) => format.trim().to_string(),
@@ -92,7 +199,7 @@ fn read_data_block(
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let normalized = format.to_ascii_lowercase();
-    if !matches!(normalized.as_str(), "json" | "yaml" | "xml" | "table") {
+    if !is_supported_data_format(&normalized) {
         diagnostics.push(Diagnostic {
             code: "SG-Surface-002".to_string(),
             path: String::new(),
@@ -117,8 +224,7 @@ fn read_data_block(
     match normalized.as_str() {
         "json" => match serde_json::from_str::<Json>(trimmed) {
             Ok(data) => {
-                apply_json(node, &data, class, "json", diagnostics, trimmed, raw_span);
-                node.content.clear();
+                apply_data_value(node, &data, class, "json", diagnostics, trimmed, raw_span);
                 validate_schema(
                     node,
                     SchemaData::Json(&data),
@@ -136,8 +242,7 @@ fn read_data_block(
         "yaml" => match serde_yaml_ng::from_str::<serde_yaml_ng::Value>(trimmed) {
             Ok(yaml) => match serde_json::to_value(&yaml) {
                 Ok(data) => {
-                    apply_json(node, &data, class, "yaml", diagnostics, trimmed, raw_span);
-                    node.content.clear();
+                    apply_data_value(node, &data, class, "yaml", diagnostics, trimmed, raw_span);
                     validate_schema(
                         node,
                         SchemaData::Json(&data),
@@ -175,8 +280,455 @@ fn read_data_block(
                 raw_span,
             )),
         },
+        "toml" => match parse_toml_data(trimmed) {
+            Ok(data) => {
+                apply_data_value(node, &data, class, "toml", diagnostics, trimmed, raw_span);
+                validate_schema(
+                    node,
+                    SchemaData::Json(&data),
+                    options,
+                    diagnostics,
+                    trimmed,
+                    raw_span,
+                );
+            }
+            Err(error) => diagnostics.push(data_diagnostic(
+                format!("the TOML data block does not read: {error}"),
+                raw_span,
+            )),
+        },
+        "lml" => match parse_lml_data(trimmed) {
+            Ok(data) => {
+                apply_data_value(node, &data, class, "lml", diagnostics, trimmed, raw_span);
+                validate_schema(
+                    node,
+                    SchemaData::Json(&data),
+                    options,
+                    diagnostics,
+                    trimmed,
+                    raw_span,
+                );
+            }
+            Err(error) => diagnostics.push(data_diagnostic(
+                format!("the LML data block does not read: {error}"),
+                raw_span,
+            )),
+        },
         _ => {}
     }
+}
+
+/// Parse TOML data into a JSON value.
+fn parse_toml_data(text: &str) -> Result<Json, String> {
+    let value: toml::Value = toml::from_str(text).map_err(|error| error.to_string())?;
+    Ok(toml_to_json(&value))
+}
+
+fn toml_to_json(value: &toml::Value) -> Json {
+    match value {
+        toml::Value::String(text) => Json::String(text.clone()),
+        toml::Value::Integer(number) => Json::Number((*number).into()),
+        toml::Value::Float(number) => serde_json::Number::from_f64(*number)
+            .map(Json::Number)
+            .unwrap_or(Json::Null),
+        toml::Value::Boolean(flag) => Json::Bool(*flag),
+        toml::Value::Datetime(datetime) => Json::String(datetime.to_string()),
+        toml::Value::Array(items) => Json::Array(items.iter().map(toml_to_json).collect()),
+        toml::Value::Table(table) => Json::Object(
+            table
+                .iter()
+                .map(|(key, value)| (key.clone(), toml_to_json(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// Parse LML data into a JSON value: the LML instance or instance collection
+/// the data block or file carries. A bare `name = value` body is wrapped in
+/// an instance declaration when it is not already an instance document.
+fn parse_lml_data(text: &str) -> Result<Json, String> {
+    use lutaml_rs::lml::parse_lml;
+    let document = parse_lml(text)
+        .map_err(|error| error.to_string())
+        .or_else(|first_error| {
+            let wrapped = format!("instance Data {{\n{text}\n}}\n");
+            parse_lml(&wrapped).map_err(|_| first_error)
+        })?;
+    if let Some(instance) = document.instance.as_deref() {
+        return Ok(lml_instance_to_json(instance));
+    }
+    if let Some(collection) = document.instances.as_ref() {
+        let instances: Vec<Json> = collection
+            .instances
+            .iter()
+            .map(lml_instance_to_json)
+            .collect();
+        if instances.len() == 1 {
+            return Ok(instances.into_iter().next().unwrap_or(Json::Null));
+        }
+        return Ok(Json::Array(instances));
+    }
+    Err("the LML data carries no instance".to_string())
+}
+
+fn lml_instance_to_json(instance: &lutaml_rs::lml::LmlInstance) -> Json {
+    let mut map = serde_json::Map::new();
+    for attribute in &instance.attributes {
+        let Some(name) = attribute.name.as_deref() else {
+            continue;
+        };
+        if name == "Comment" {
+            continue;
+        }
+        if let Some(value) = &attribute.value {
+            map.insert(name.to_string(), value.as_value().clone());
+        } else if let Some(definition) = &attribute.definition {
+            map.insert(name.to_string(), Json::String(definition.clone()));
+        } else if !attribute.attributes.is_empty() {
+            let mut nested = serde_json::Map::new();
+            for child in &attribute.attributes {
+                if let (Some(child_name), Some(child_value)) =
+                    (child.name.as_deref(), child.value.as_ref())
+                {
+                    nested.insert(child_name.to_string(), child_value.as_value().clone());
+                }
+            }
+            map.insert(name.to_string(), Json::Object(nested));
+        }
+    }
+    Json::Object(map)
+}
+
+/// Read a `data <name> from "<path>" [as <binding>]` declaration (Extension
+/// 2, *Data from a file*): resolve the path relative to the document, read
+/// the file in the format its extension names (or the declared `format`), and
+/// fill the node's slots or content as an inline data block would. A file
+/// that cannot be read is SG-IO-001; an unsupported format is SG-Surface-002.
+fn read_data_statement(
+    node: &mut Node,
+    vocabulary: &Vocabulary,
+    options: &ParseOptions<'_>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let text = match node.content.first() {
+        Some(Value::Text(text)) => text.clone(),
+        _ => return,
+    };
+    let Some(statement) = parse_data_statement(&text) else {
+        diagnostics.push(Diagnostic {
+            code: "SG-IO-001".to_string(),
+            path: String::new(),
+            slot: Some("source".to_string()),
+            value: None,
+            message: format!("the data declaration `{text}` does not name a file"),
+            span: node.content_span(0).or(node.span),
+        });
+        return;
+    };
+    let raw_span = node.content_span(0).or(node.span);
+    let format = statement
+        .format
+        .clone()
+        .or_else(|| format_from_path(&statement.path));
+    let format = match format {
+        Some(format) if is_supported_data_format(&format) => format.to_ascii_lowercase(),
+        Some(format) => {
+            diagnostics.push(Diagnostic {
+                code: "SG-Surface-002".to_string(),
+                path: String::new(),
+                slot: Some("format".to_string()),
+                value: Some(format.clone()),
+                message: format!(
+                    "the data block names the format `{format}`, which is not supported"
+                ),
+                span: node
+                    .content_span(0)
+                    .or(node.span)
+                    .or(node.slot_span("format")),
+            });
+            return;
+        }
+        None => {
+            let extension = Path::new(&statement.path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("")
+                .to_string();
+            diagnostics.push(Diagnostic {
+                code: "SG-Surface-002".to_string(),
+                path: String::new(),
+                slot: Some("format".to_string()),
+                value: Some(extension),
+                message: format!(
+                    "the data file `{}` names no format the engine reads",
+                    statement.path
+                ),
+                span: raw_span,
+            });
+            return;
+        }
+    };
+    let resolved = crate::vfs::resolve_path(options.base, &statement.path);
+    let Some(file_text) = crate::vfs::read_text(&resolved) else {
+        diagnostics.push(Diagnostic {
+            code: "SG-IO-001".to_string(),
+            path: String::new(),
+            slot: Some("source".to_string()),
+            value: Some(statement.path.clone()),
+            message: format!(
+                "the data file `{}` cannot be read: {}",
+                statement.path,
+                resolved.display()
+            ),
+            span: raw_span,
+        });
+        return;
+    };
+    let class = vocabulary.class(&node.type_value);
+    if format == "table" {
+        fill_table_text(node, file_text.trim());
+        apply_data_control_slots(node, &statement, &format);
+        return;
+    }
+    if format == "xml" {
+        match xml::parse(file_text.trim()) {
+            Ok(element) => {
+                apply_xml(node, &element, class, "xml", diagnostics, &file_text, None);
+                node.content.clear();
+                node.content_spans.clear();
+                apply_data_control_slots(node, &statement, &format);
+                validate_schema(
+                    node,
+                    SchemaData::Xml(&element),
+                    options,
+                    diagnostics,
+                    &file_text,
+                    None,
+                );
+            }
+            Err(error) => diagnostics.push(Diagnostic {
+                code: "SG-Surface-001".to_string(),
+                path: String::new(),
+                slot: None,
+                value: None,
+                message: format!("the XML data file does not read: {error}"),
+                span: raw_span,
+            }),
+        }
+        return;
+    }
+    let parsed = match format.as_str() {
+        "json" => serde_json::from_str::<Json>(file_text.trim()).map_err(|error| error.to_string()),
+        "yaml" => serde_yaml_ng::from_str::<serde_yaml_ng::Value>(file_text.trim())
+            .map_err(|error| error.to_string())
+            .and_then(|yaml| serde_json::to_value(&yaml).map_err(|error| error.to_string())),
+        "toml" => parse_toml_data(file_text.trim()),
+        "lml" => parse_lml_data(file_text.trim()),
+        _ => unreachable!("the format is checked above"),
+    };
+    match parsed {
+        Ok(data) => {
+            match &data {
+                Json::Object(_) => {
+                    apply_json(node, &data, class, &format, diagnostics, &file_text, None);
+                }
+                Json::Array(items) => {
+                    node.content = items.iter().map(json_to_value).collect();
+                    node.content_spans = vec![None; node.content.len()];
+                }
+                _ => {}
+            }
+            if !matches!(&data, Json::Array(_)) {
+                node.content.clear();
+                node.content_spans.clear();
+            }
+            apply_data_control_slots(node, &statement, &format);
+            validate_schema(
+                node,
+                SchemaData::Json(&data),
+                options,
+                diagnostics,
+                &file_text,
+                None,
+            );
+        }
+        Err(error) => {
+            diagnostics.push(Diagnostic {
+                code: "SG-Surface-001".to_string(),
+                path: String::new(),
+                slot: None,
+                value: None,
+                message: format!("the {format} data file does not read: {error}"),
+                span: raw_span,
+            });
+        }
+    }
+}
+
+fn apply_data_control_slots(node: &mut Node, statement: &DataStatement, format: &str) {
+    if let Some(span) = node.span {
+        node.slot_spans.entry("name".to_string()).or_insert(span);
+    }
+    node.slots
+        .insert("name".to_string(), Value::Text(statement.name.clone()));
+    node.slots
+        .insert("source".to_string(), Value::Text(statement.path.clone()));
+    node.slots
+        .insert("format".to_string(), Value::Text(format.to_string()));
+    if let Some(binding) = &statement.binding {
+        node.slots
+            .insert("binding".to_string(), Value::Text(binding.clone()));
+    }
+    if let Some(schema) = &statement.schema {
+        node.slots
+            .insert("schema".to_string(), Value::Text(schema.clone()));
+    }
+}
+
+struct DataStatement {
+    name: String,
+    path: String,
+    binding: Option<String>,
+    format: Option<String>,
+    schema: Option<String>,
+}
+
+/// Parse the rest of a `data` declaration: `<name> from "<path>" [as
+/// <binding>] [format: <format>] [schema: "<path>"]`.
+fn parse_data_statement(text: &str) -> Option<DataStatement> {
+    let tokens = statement_tokens(text);
+    if tokens.len() < 3 || !tokens[1].eq_ignore_ascii_case("from") {
+        return None;
+    }
+    let name = tokens[0].clone();
+    let path = tokens[2].clone();
+    let mut binding = None;
+    let mut format = None;
+    let mut schema = None;
+    let mut index = 3usize;
+    while index < tokens.len() {
+        let token = tokens[index].as_str();
+        let (key, inline_value) = match token.split_once(':') {
+            Some((key, value)) if !value.is_empty() => (key, Some(value.to_string())),
+            Some((key, _)) => (key, None),
+            None => (token, None),
+        };
+        match key {
+            "as" => {
+                index += 1;
+                binding = tokens.get(index).cloned();
+            }
+            "format" => {
+                index += 1;
+                format = inline_value.or_else(|| tokens.get(index).cloned());
+            }
+            "schema" => {
+                index += 1;
+                schema = inline_value.or_else(|| tokens.get(index).cloned());
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    Some(DataStatement {
+        name,
+        path,
+        binding,
+        format,
+        schema,
+    })
+}
+
+/// Split a statement's rest-of-line into tokens, keeping a quoted string as
+/// one token with the quotes removed.
+fn statement_tokens(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index].is_whitespace() {
+            index += 1;
+            continue;
+        }
+        if chars[index] == '"' || chars[index] == '\'' {
+            let quote = chars[index];
+            index += 1;
+            let mut token = String::new();
+            while index < chars.len() {
+                if chars[index] == '\\' && index + 1 < chars.len() {
+                    token.push(chars[index + 1]);
+                    index += 2;
+                    continue;
+                }
+                if chars[index] == quote {
+                    index += 1;
+                    break;
+                }
+                token.push(chars[index]);
+                index += 1;
+            }
+            tokens.push(token);
+            continue;
+        }
+        let mut token = String::new();
+        while index < chars.len() && !chars[index].is_whitespace() {
+            token.push(chars[index]);
+            index += 1;
+        }
+        tokens.push(token);
+    }
+    tokens
+}
+
+fn format_from_path(path: &str) -> Option<String> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())?
+        .to_ascii_lowercase();
+    Some(match extension.as_str() {
+        "json" => "json".to_string(),
+        "yaml" | "yml" => "yaml".to_string(),
+        "xml" => "xml".to_string(),
+        "lml" => "lml".to_string(),
+        "toml" => "toml".to_string(),
+        "table" | "tsv" | "csv" => "table".to_string(),
+        _ => return None,
+    })
+}
+
+/// Fill a data node's content with the rows of a table-format file: the
+/// header row names the slots of each row node.
+fn fill_table_text(node: &mut Node, text: &str) {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(header_line) = lines.first() else {
+        return;
+    };
+    let header = table_cells_with_spans(header_line.trim_start_matches('|'), None);
+    let columns: Vec<String> = header.into_iter().map(|cell| cell.text).collect();
+    let mut rows = Vec::new();
+    for line in lines.iter().skip(1) {
+        let cells = table_cells_with_spans(line.trim_start_matches('|'), None);
+        let mut row = Node::new(node.type_value.clone());
+        row.span = node.span;
+        for (index, column) in columns.iter().enumerate() {
+            if column.is_empty() {
+                continue;
+            }
+            if let Some(cell) = cells.get(index) {
+                if !cell.text.is_empty() {
+                    row.slots
+                        .insert(column.clone(), Value::Text(cell.text.clone()));
+                }
+            }
+        }
+        rows.push(Value::Node(Box::new(row)));
+    }
+    node.content = rows;
+    node.content_spans = vec![None; node.content.len()];
 }
 
 /// Read a `format: table` data block (Extension 2, *The table format*): the
@@ -355,7 +907,7 @@ fn data_content_span(node: &Node) -> Option<Span> {
 
 fn data_diagnostic(message: String, span: Option<Span>) -> Diagnostic {
     Diagnostic {
-        code: "SG-Lex-001".to_string(),
+        code: "SG-Surface-001".to_string(),
         path: String::new(),
         slot: None,
         value: None,
@@ -373,6 +925,44 @@ fn content_text(node: &Node) -> String {
         }
     }
     parts.join("\n")
+}
+
+/// Fill a data node from a parsed JSON value: an object fills its slots and
+/// an array of objects becomes one row node per object (an instance
+/// collection read from LML, or a JSON or TOML array of records).
+fn apply_data_value(
+    node: &mut Node,
+    data: &Json,
+    class: Option<&ClassSchema>,
+    format: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    raw: &str,
+    raw_span: Option<Span>,
+) {
+    match data {
+        Json::Array(items) if !items.is_empty() && items.iter().all(Json::is_object) => {
+            let mut rows = Vec::with_capacity(items.len());
+            let mut spans = Vec::with_capacity(items.len());
+            for item in items {
+                let mut row = Node::new(node.type_value.clone());
+                row.span = node.span;
+                apply_json(&mut row, item, class, format, diagnostics, raw, raw_span);
+                rows.push(Value::Node(Box::new(row)));
+                spans.push(node.span);
+            }
+            node.content = rows;
+            node.content_spans = spans;
+        }
+        Json::Object(_) => {
+            apply_json(node, data, class, format, diagnostics, raw, raw_span);
+            node.content.clear();
+            node.content_spans.clear();
+        }
+        _ => {
+            node.content.clear();
+            node.content_spans.clear();
+        }
+    }
 }
 
 fn apply_json(
@@ -826,6 +1416,208 @@ mod tests {
             block.slots.get("mass"),
             Some(&Value::Text("2.5 µg".to_string()))
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_toml_data_block_fills_the_slots_of_its_type() {
+        let source = "use rice\n\n{\ntype: rice.sample\nformat: toml\n\nmass = \"2.5 µg\"\nmoisture = \"15 %\"\n}\n";
+        let output = parsed(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let block = find_node(&output.document.root, "rice.sample").unwrap();
+        assert_eq!(
+            block.slots.get("mass"),
+            Some(&Value::Text("2.5 µg".to_string()))
+        );
+        assert_eq!(
+            block.slots.get("moisture"),
+            Some(&Value::Text("15 %".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_lml_data_block_fills_the_slots_of_its_type() {
+        let source = "use rice\n\n{\ntype: rice.sample\nformat: lml\n\ninstance Sample {\n  mass = \"2.5 µg\"\n  moisture = \"15 %\"\n}\n}\n";
+        let output = parsed(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let block = find_node(&output.document.root, "rice.sample").unwrap();
+        assert_eq!(
+            block.slots.get("mass"),
+            Some(&Value::Text("2.5 µg".to_string()))
+        );
+        assert_eq!(
+            block.slots.get("moisture"),
+            Some(&Value::Text("15 %".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_lml_data_block_accepts_a_bare_instance_body() {
+        let source = "use rice\n\n{\ntype: rice.sample\nformat: lml\n\nmass = \"2.5 µg\"\nmoisture = \"15 %\"\n}\n";
+        let output = parsed(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let block = find_node(&output.document.root, "rice.sample").unwrap();
+        assert_eq!(
+            block.slots.get("mass"),
+            Some(&Value::Text("2.5 µg".to_string()))
+        );
+    }
+
+    #[test]
+    fn an_lml_instance_collection_becomes_rows() {
+        let source = "use rice\n\n{\ntype: rice.sample\nformat: lml\n\ninstances {\n  instance Sample {\n    mass = \"2.5 µg\"\n    moisture = \"15 %\"\n  }\n  instance Sample {\n    mass = \"3.1 µg\"\n    moisture = \"14 %\"\n  }\n}\n}\n";
+        let output = parsed(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let block = find_node(&output.document.root, "rice.sample").unwrap();
+        assert_eq!(block.content.len(), 2, "one row node per instance");
+        let Value::Node(row) = &block.content[0] else {
+            panic!("a row is a node");
+        };
+        assert_eq!(
+            row.slots.get("mass"),
+            Some(&Value::Text("2.5 µg".to_string()))
+        );
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "selagraph-data-file-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("the temp directory creates");
+        dir
+    }
+
+    #[test]
+    fn a_data_file_binds_its_value_to_expressions() {
+        let dir = temp_dir("yaml");
+        std::fs::write(
+            dir.join("limits.yaml"),
+            "limits:\n  - defect: organic\n    milled-rice: 0.5\n",
+        )
+        .expect("the data file writes");
+        let source = "data limits from \"limits.yaml\" as limit-set\n";
+        let options = crate::parser::ParseOptions {
+            base: Some(&dir),
+            ..crate::parser::ParseOptions::default()
+        };
+        let output = crate::parser::parse_recovering(source, &options).expect("recovers");
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let block = find_node(&output.document.root, "data").expect("the data node");
+        assert_eq!(
+            block.slots.get("binding"),
+            Some(&Value::Text("limit-set".to_string()))
+        );
+        let value =
+            crate::eval::evaluate_expression(&output.document, "limit-set.limits[0].defect")
+                .expect("the data binding is in scope");
+        assert_eq!(value, Value::Text("organic".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_data_file_reads_each_supported_format() {
+        let dir = temp_dir("formats");
+        std::fs::write(
+            dir.join("sample.json"),
+            r#"{"mass": "2.5 µg", "moisture": "15 %"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sample.toml"),
+            "mass = \"2.5 µg\"\nmoisture = \"15 %\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sample.lml"),
+            "instance Sample {\n  mass = \"2.5 µg\"\n  moisture = \"15 %\"\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("sample.xml"),
+            "<sample><mass>2.5 µg</mass><moisture>15 %</moisture></sample>",
+        )
+        .unwrap();
+        for name in ["sample.json", "sample.toml", "sample.lml", "sample.xml"] {
+            let source = format!("data sample from \"{name}\"\n");
+            let options = crate::parser::ParseOptions {
+                base: Some(&dir),
+                ..crate::parser::ParseOptions::default()
+            };
+            let output = crate::parser::parse_recovering(&source, &options).expect("recovers");
+            assert!(
+                output.diagnostics.is_empty(),
+                "{name}: {:?}",
+                output.diagnostics
+            );
+            let value = crate::eval::evaluate_expression(&output.document, "sample.mass")
+                .unwrap_or_else(|diagnostics| panic!("{name}: {diagnostics:?}"));
+            assert_eq!(value, Value::Text("2.5 µg".to_string()), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_table_data_file_becomes_rows() {
+        let dir = temp_dir("table");
+        std::fs::write(
+            dir.join("rows.table"),
+            "| mass | moisture |\n| 2.5 µg | 15 % |\n",
+        )
+        .unwrap();
+        let source = "data rows from \"rows.table\"\n";
+        let options = crate::parser::ParseOptions {
+            base: Some(&dir),
+            ..crate::parser::ParseOptions::default()
+        };
+        let output = crate::parser::parse_recovering(source, &options).expect("recovers");
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let value = crate::eval::evaluate_expression(&output.document, "rows[0].mass")
+            .expect("the table row is bound");
+        assert_eq!(value, Value::Text("2.5 µg".to_string()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_data_file_validates_against_its_declared_schema() {
+        let dir = temp_dir("schema");
+        std::fs::write(dir.join("sample.json"), r#"{"mass": 15}"#).unwrap();
+        std::fs::write(
+            dir.join("sample.schema.json"),
+            r#"{"type":"object","properties":{"mass":{"type":"string"}}}"#,
+        )
+        .unwrap();
+        let source = "data sample from \"sample.json\" schema: \"sample.schema.json\"\n";
+        let schemas = vec!["sample.schema.json".to_string()];
+        let options = crate::parser::ParseOptions {
+            base: Some(&dir),
+            modules: &[],
+            schemas: &schemas,
+        };
+        let output = crate::parser::parse_recovering(source, &options).expect("recovers");
+        assert_eq!(codes(&output.diagnostics), vec!["SG-Schema-001"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_missing_data_file_is_sg_io_001_and_preserves_the_text() {
+        let dir = temp_dir("missing");
+        let source = "data limits from \"no-such-file.yaml\"\n";
+        let options = crate::parser::ParseOptions {
+            base: Some(&dir),
+            ..crate::parser::ParseOptions::default()
+        };
+        let output = crate::parser::parse_recovering(source, &options).expect("recovers");
+        assert_eq!(codes(&output.diagnostics), vec!["SG-IO-001"]);
+        let block = find_node(&output.document.root, "data").expect("the data node");
+        assert!(block
+            .content
+            .iter()
+            .any(|value| matches!(value, Value::Text(text) if text.contains("no-such-file.yaml"))));
         std::fs::remove_dir_all(&dir).ok();
     }
 

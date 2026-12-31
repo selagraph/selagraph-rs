@@ -277,6 +277,10 @@ fn content_text(content: &[Value]) -> String {
             Value::Node(node) => parts.push(content_text(&node.content)),
             Value::Quantity(quantity) => parts.push(quantity.render()),
             Value::Number(number) => parts.push(number_text(*number)),
+            Value::Temporal(temporal) => parts.push(temporal.render()),
+            Value::Interval(interval) => parts.push(interval.render()),
+            Value::Version(version) => parts.push(version.render()),
+            Value::Formula(formula) => parts.push(formula.render()),
             other => {
                 if let Value::Boolean(flag) = other {
                     parts.push(flag.to_string());
@@ -326,6 +330,10 @@ fn model_value(
         }
         Value::Reference(id) => ModelValue::string(format!("#{id}")),
         Value::Expression(expression) => ModelValue::string(expression.clone()),
+        Value::Temporal(temporal) => ModelValue::string(temporal.render()),
+        Value::Interval(interval) => ModelValue::string(interval.render()),
+        Value::Version(version) => ModelValue::string(version.render()),
+        Value::Formula(formula) => ModelValue::string(formula.render()),
         Value::Node(node) => match vocabulary.class(&node.type_value) {
             Some(class) => ModelValue::Map(instance_fields(document, node, class, vocabulary)?),
             None => ModelValue::string(node.type_value.clone()),

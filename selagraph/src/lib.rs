@@ -63,6 +63,7 @@
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod algebra;
 pub mod cache;
 pub mod canonical;
 pub mod change;
@@ -88,11 +89,13 @@ pub mod projections;
 pub mod registry;
 pub mod schema;
 pub mod security;
+pub mod surface;
 pub mod transform;
 pub mod vfs;
 
 pub use canonical::canonical;
 
+pub use algebra::{Date, DateTime, Duration, Era, Formula, Interval, Temporal, Time, Version};
 pub use core::{Diagnostic, Document, Node, Quantity, Span, TypeValue, Value};
 pub use eval::templates::{Parameter, Template, Templates, View};
 pub use lml::Vocabulary;

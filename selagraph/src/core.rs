@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::algebra::{Formula, Interval, Temporal, Version};
 use crate::lml::Vocabulary;
 
 /// A type value: a dotted name whose first segment names a model and whose
@@ -180,6 +181,18 @@ pub enum Value {
     /// An expression value: the expression of `key: = expr` (Core I,
     /// *Expression values*), evaluated by the evaluator.
     Expression(String),
+    /// A temporal value: a date, a time, a datetime or a duration (Core I,
+    /// *Dates, times and intervals*; Extension 6, *Dates, intervals and
+    /// eras*).
+    Temporal(Box<Temporal>),
+    /// An interval: a span between two temporal values (Extension 6, *An
+    /// interval*).
+    Interval(Box<Interval>),
+    /// A version: a version string parsed under its scheme (Extension 6,
+    /// *Versions*).
+    Version(Box<Version>),
+    /// A semantic formula value (Extension 6, *Formulas*).
+    Formula(Box<Formula>),
     /// A nested node.
     Node(Box<Node>),
 }
