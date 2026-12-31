@@ -819,7 +819,7 @@ fn test_runs_the_conformance_suite_by_class() {
         ("evaluator", 38),
         ("validator", 101),
         ("projector", 137),
-        ("engine", 485),
+        ("engine", 508),
     ] {
         let output = run(&["test", "--conformance", directory, "--class", class]);
         assert_eq!(
@@ -3690,7 +3690,7 @@ fn profile_lists_inspects_validates_and_publishes_the_profiles() {
     let manifest_path = document.directory.join("manifest.lml");
     fs::write(
         &manifest_path,
-        "lml \"1.0\"\n\nselm::Profile {\n  name = \"selagraph\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"regions\"]\n}\n",
+        "lml \"1.0\"\n\nselm::Profile {\n  name = \"selm\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"region\"]\n}\n",
     )
     .expect("the manifest writes");
     let validated = run(&["profile", "validate", manifest_path.to_str().unwrap()]);

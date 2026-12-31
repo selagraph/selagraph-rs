@@ -27,13 +27,17 @@
 //! Upstream gaps (for example a hyphenated instance type in `instance_header`,
 //! reported on lutaml/lutaml-rs#205) are handled at this boundary without
 //! duplicating the parser: a type value that is not an LML word is carried in
-//! the quoted instance name exactly as the LML text reader accepts it.
+//! the quoted instance name exactly as the LML text reader accepts it. The
+//! same boundary renders a key-value mapping (`mapping <format> { map <wire>
+//! to: <field> }`), which `lutaml-rs` parses into `wire_mappings` but its
+//! canonical formatter does not emit, through the equivalent serialization
+//! mapping rule before formatting (`format_document`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use lutaml_rs::lml::{
     format_canonical, parse_lml, LmlAttribute, LmlDocument, LmlError, LmlErrorKind, LmlInstance,
-    LmlLiteral,
+    LmlLiteral, LmlMappingRule, LmlPackage, LmlSerializationMapping, LmlUmlClass,
 };
 use serde_json::{json, Map as JsonMap, Value as Json};
 
@@ -61,7 +65,7 @@ impl CanonicalLml {
     /// (`SG-Lml-001`) with the source span `lutaml-rs` attached.
     pub fn parse(source: &str) -> Result<Self, Vec<Diagnostic>> {
         let document = parse_lml(source).map_err(|error| vec![lml_error_diagnostic(&error)])?;
-        let canonical = format_canonical(&document);
+        let canonical = format_document(&document);
         Ok(CanonicalLml {
             document,
             source: source.to_string(),
@@ -71,7 +75,7 @@ impl CanonicalLml {
 
     /// Build from an already parsed LML document.
     pub fn from_document(document: LmlDocument) -> Self {
-        let canonical = format_canonical(&document);
+        let canonical = format_document(&document);
         CanonicalLml {
             document,
             source: canonical.clone(),
@@ -193,6 +197,64 @@ impl CanonicalLml {
             "diagnostics": diagnostics.iter().map(diagnostic_json).collect::<Vec<_>>(),
             "ok": diagnostics.is_empty(),
         })
+    }
+}
+
+/// Format a canonical LML document through `lutaml-rs`'s canonical formatter.
+///
+/// `lutaml-rs` 0.1.8 parses a key-value class mapping (`mapping json { map
+/// weight to: mass }`) into `wire_mappings`, which its canonical formatter
+/// does not render; the equivalent serialization mapping rule is added to a
+/// copy of the graph before formatting so the mapping is emitted in canonical
+/// form (`mapping json { map "weight" mass }`) instead of being dropped
+/// (upstream gap, lutaml/lutaml-rs#205).
+fn format_document(document: &LmlDocument) -> String {
+    if !has_wire_mappings(document) {
+        return format_canonical(document);
+    }
+    let mut shaped = document.clone();
+    move_wire_mappings(&mut shaped.classes);
+    move_package_wire_mappings(&mut shaped.packages);
+    format_canonical(&shaped)
+}
+
+fn has_wire_mappings(document: &LmlDocument) -> bool {
+    document
+        .classes
+        .iter()
+        .any(|class| !class.wire_mappings.is_empty())
+        || document.packages.iter().any(package_has_wire_mappings)
+}
+
+fn package_has_wire_mappings(package: &LmlPackage) -> bool {
+    package
+        .classes
+        .iter()
+        .any(|class| !class.wire_mappings.is_empty())
+        || package.packages.iter().any(package_has_wire_mappings)
+}
+
+fn move_wire_mappings(classes: &mut [LmlUmlClass]) {
+    for class in classes {
+        for mapping in std::mem::take(&mut class.wire_mappings) {
+            class.serialization_mappings.push(LmlSerializationMapping {
+                format: mapping.format,
+                rules: vec![LmlMappingRule {
+                    kind: Some("map".to_string()),
+                    wire: mapping.wire,
+                    field: mapping.to,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        }
+    }
+}
+
+fn move_package_wire_mappings(packages: &mut [LmlPackage]) {
+    for package in packages {
+        move_wire_mappings(&mut package.classes);
+        move_package_wire_mappings(&mut package.packages);
     }
 }
 

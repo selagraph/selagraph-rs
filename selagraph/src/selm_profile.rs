@@ -95,7 +95,7 @@ pub fn round_trip(source: &str) -> Result<SelmRoundTrip, Vec<Diagnostic>> {
         return Err(vec![Diagnostic {
             constraint: Some("selm profile canonical round-trip".to_string()),
             suggestion: None,
-            code: "SG-Profile-002".to_string(),
+            code: "SG-Lml-002".to_string(),
             path: "selm".to_string(),
             slot: None,
             value: None,

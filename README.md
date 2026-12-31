@@ -23,7 +23,7 @@ or its WebAssembly build, and no runtime re-implements a rule of the language.
 
 **One conformance suite.** [selagraph/testsuite](https://github.com/selagraph/testsuite)
 is the suite every runtime runs, as the `testsuite/` submodule of this
-repository (485 cases at 0.0.19). A runtime conforms to a clause when every
+repository (508 cases at 0.0.19). A runtime conforms to a clause when every
 case of that clause passes.
 
 ## The organization
@@ -241,7 +241,11 @@ The engine adds:
   `selm` (`https://www.selagraph.org/ns/selm#`) and `primmel`
   (`urn:primmel:vocab:`). The `.selm` authoring lens compiles to `selm::*`
   canonical LML instances and back without semantic loss; foreign profiles are
-  preserved losslessly and delegated with `SG-Profile-001`.
+  preserved losslessly and their semantics are refused (`SG-Profile-003`), a
+  malformed manifest is `SG-Profile-001`, and a requirement the manifest
+  version does not satisfy is `SG-Profile-002`. The conformance runner
+  executes the canonical LML interchange cases (`kind: canonical`, profile
+  manifests, capability outcomes and the `interchange` document).
 - **Primmel embedding** (`selagraph::primmel`) — the canonical LML Primmel
   profile model is embedded as a built-in external model library (`use
   primmel`, or `use primmel from "…primmel.lml"`), so its classes appear in
@@ -407,7 +411,7 @@ reads the sealed grammar artifact, LML and schema import runs through
 lutaml-rs, the evaluator covers expressions, rules, templates and views, the
 projections and flattening serve every target, the security pipeline (including
 its pure-Rust WebAssembly cryptography backend) is implemented, and the
-conformance runner runs the 485-case suite. The Ruby, Python and TypeScript
+conformance runner runs the 508-case suite. The Ruby, Python and TypeScript
 runtimes bind the same engine through `selagraph-ffi` or its WebAssembly build;
 no runtime re-implements a rule of the language.
 

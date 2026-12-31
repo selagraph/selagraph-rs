@@ -32,8 +32,8 @@ use serde_json::{json, Value as Json};
 use crate::core::{Diagnostic, Document, Node, Value};
 use crate::lml::{ModuleSchema, Vocabulary};
 use crate::profile::{
-    ProfileManifest, PRIMMEL_EVALUATOR, PRIMMEL_PROFILE_NAME, PRIMMEL_PROFILE_PREFIX,
-    PRIMMEL_PROFILE_URI, PRIMMEL_PROFILE_VERSION,
+    ProfileManifest, PRIMMEL_EVALUATOR, PRIMMEL_PROFILE_CONSTRUCTS, PRIMMEL_PROFILE_NAME,
+    PRIMMEL_PROFILE_PREFIX, PRIMMEL_PROFILE_URI, PRIMMEL_PROFILE_VERSION,
 };
 
 /// The canonical LML Primmel profile model embedded by the engine.
@@ -194,27 +194,10 @@ pub fn manifest() -> ProfileManifest {
         namespace: PRIMMEL_PROFILE_PREFIX.to_string(),
         uri: PRIMMEL_PROFILE_URI.to_string(),
         evaluator: PRIMMEL_EVALUATOR.to_string(),
-        constructs: [
-            "classes",
-            "enums",
-            "instances",
-            "expressions",
-            "requirements",
-            "limits",
-            "ocl-constraints",
-            "conformance-tests",
-            "verdicts",
-            "evidence",
-            "processes",
-            "state-machines",
-            "forms",
-            "subjects",
-            "fragments",
-            "passports",
-        ]
-        .iter()
-        .map(|name| name.to_string())
-        .collect(),
+        constructs: PRIMMEL_PROFILE_CONSTRUCTS
+            .iter()
+            .map(|name| name.to_string())
+            .collect(),
     }
 }
 
