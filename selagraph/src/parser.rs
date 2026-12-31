@@ -141,6 +141,11 @@ pub fn parse_recovering(
                 .or_insert_with(|| schema.clone());
         }
     }
+    // An annotation profile extends the base annotation model: the profile's
+    // classes inherit the base classes even when the document does not name
+    // `annotation` in a `use` of its own (Extension 8, *The extension
+    // contract*: the profile reuses the classes of the base model).
+    activate_annotation_base(&library, &mut document.vocabulary);
     document.vocabulary.resolve_inheritance();
     crate::lml::resolve_slot_components(&mut document);
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
@@ -180,6 +185,55 @@ fn active_modules(
         }
     }
     active
+}
+
+/// The built-in modules a loaded model depends on: an annotation profile
+/// class names its parent in the base annotation model (`annotation.entry`,
+/// `annotation.registry`), and a CHAM profile is a profile of the same base
+/// model. Activate the built-in base module so the profile classes inherit
+/// its slots and the base type values resolve.
+fn activate_annotation_base(
+    library: &crate::modules::ModuleLibrary,
+    vocabulary: &mut crate::lml::Vocabulary,
+) {
+    if vocabulary.has_module("annotation") || !library.has_module("annotation") {
+        return;
+    }
+    let needs_base = vocabulary.modules.values().any(|module| {
+        let cham_shape = module.class("annotation").is_some()
+            && (module.class("piece").is_some()
+                || module.class("book").is_some()
+                || module.class("frontmatter").is_some()
+                || module.class("annotation-section").is_some());
+        let profile_class = module.profiles.iter().any(|profile| {
+            profile.classes.iter().any(|class| {
+                class.kind.is_some()
+                    || class.nature.is_some()
+                    || class.layer.is_some()
+                    || !class.attributes.is_empty()
+                    || class
+                        .parent
+                        .as_deref()
+                        .is_some_and(|parent| parent.trim().starts_with("annotation"))
+            })
+        });
+        let base_parent = module.classes.values().any(|class| {
+            class
+                .parent
+                .as_deref()
+                .is_some_and(|parent| parent.trim().starts_with("annotation."))
+        });
+        cham_shape || profile_class || base_parent
+    });
+    if needs_base {
+        if let Some(builtin) = library.module("annotation") {
+            if let Some(schema) = &builtin.schema {
+                vocabulary
+                    .modules
+                    .insert("annotation".to_string(), schema.clone());
+            }
+        }
+    }
 }
 
 fn collect_use_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {

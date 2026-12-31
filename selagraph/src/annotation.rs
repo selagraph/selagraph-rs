@@ -70,8 +70,9 @@ pub const CHAM_HIERARCHY: &[&str] = &["book", "piece", "part", "subordinate"];
 /// The reference kinds of the CHAM profile.
 pub const CHAM_REFERENCE_KINDS: &[&str] = &["see-also", "see", "compare"];
 
-/// The kinds whose first parameter names an entity of a registry.
-const NAMED_KINDS: &[&str] = &["person", "place", "event", "date", "allusion"];
+/// The kinds whose parameters name an entity of a registry (`speaker` names a
+/// person; `collation` witnesses are checked separately).
+const NAMED_KINDS: &[&str] = &["person", "place", "event", "date", "allusion", "speaker"];
 
 /// The kind names of the CHAM profile.
 pub fn cham_kind_names() -> Vec<&'static str> {
@@ -313,12 +314,20 @@ fn is_marker_id(text: &str) -> bool {
 }
 
 /// A closed marker span of a text block: the target text between `{N}` and
-/// `{/N}` and the character offsets of the tokens in the block.
+/// `{/N}`, the character offsets of the tokens in the block and the range of
+/// the target in the plain text of the block.
+///
+/// Marker ranges may nest and overlap (`{1}奈{2}若何{/2}{/1}`,
+/// `{1}力拔{2}山兮{/1}氣蓋{/2}`): the text of a range is the plain text
+/// between its markers with the nested marker syntax removed, and `offset`
+/// and `length` are the zero-based character position and length in the
+/// plain text of the block after all marker syntax is removed (Extension 8,
+/// *Text blocks and markers* and *Markers and targets*).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerSpan {
     /// The marker identifier (`1`).
     pub id: String,
-    /// The text between the opening and the closing marker.
+    /// The plain text between the opening and the closing marker.
     pub text: String,
     /// Character offset of the opening `{`.
     pub open_start: usize,
@@ -332,6 +341,11 @@ pub struct MarkerSpan {
     pub close_start: usize,
     /// Character offset after the closing `}`.
     pub close_end: usize,
+    /// Zero-based character offset of the target in the plain text of the
+    /// block (the block text with all marker and entry syntax removed).
+    pub offset: usize,
+    /// Character length of the target in the plain text of the block.
+    pub length: usize,
 }
 
 /// A text block of an annotation text: a run of text separated by blank
@@ -361,6 +375,8 @@ pub fn read_text_blocks(source: &str) -> Result<Vec<TextBlock>, Vec<Diagnostic>>
         let chars: Vec<char> = paragraph.chars().collect();
         let tokens = scan_tokens(&chars);
         let (markers, issues, _) = pair_markers(&chars, &tokens);
+        let (plain_chars, _) = plain_text_with_map(&chars, &tokens);
+        let plain: String = plain_chars.iter().collect();
         let entries = tokens
             .iter()
             .filter_map(|token| match &token.kind {
@@ -368,35 +384,6 @@ pub fn read_text_blocks(source: &str) -> Result<Vec<TextBlock>, Vec<Diagnostic>>
                 TokenKind::Marker(_) => None,
             })
             .collect();
-        let mut plain = String::new();
-        let mut index = 0usize;
-        while index < chars.len() {
-            if chars[index] == '{' {
-                if let Some(marker) = markers.iter().find(|marker| marker.open_start == index) {
-                    plain.push_str(&marker.text);
-                    index = marker.close_end;
-                    continue;
-                }
-                if let Some(token) = tokens.iter().find(|token| token.start == index) {
-                    match &token.kind {
-                        TokenKind::Entry(_) => {
-                            index = token.end;
-                            continue;
-                        }
-                        TokenKind::Marker(_) => {
-                            // A marker token that did not pair: keep its text.
-                            if token.end > index {
-                                plain.extend(&chars[index..token.end]);
-                                index = token.end;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            plain.push(chars[index]);
-            index += 1;
-        }
         for issue in issues {
             let span = span_range(
                 Some(Span::from_offsets(source, offset, offset + paragraph.len())),
@@ -526,15 +513,21 @@ pub fn registries(document: &Document) -> Vec<Registry> {
 }
 
 /// A marker node read from the graph: the marker id and the text it
-/// delimits.
+/// delimits, with its range in the plain text of the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarkerNode {
     /// The marker identifier (`1`).
     pub id: String,
-    /// The text between `{N}` and `{/N}`.
+    /// The text between `{N}` and `{/N}` (plain text, nested markers
+    /// removed).
     pub text: String,
     /// The node's identifier in the graph (`m1`).
     pub node_id: Option<String>,
+    /// Zero-based character offset of the target in the plain text of the
+    /// block.
+    pub offset: usize,
+    /// Character length of the target in the plain text of the block.
+    pub length: usize,
 }
 
 /// Every marker node of the graph, in document order.
@@ -563,6 +556,10 @@ pub struct Annotation {
     pub text: String,
     /// The bracket values of an entry.
     pub parameters: Vec<String>,
+    /// The witnesses a textual-criticism annotation names: the `witnesses`
+    /// slot of a typed annotation, or the witness parameter of a `collation`
+    /// entry.
+    pub witnesses: Vec<String>,
 }
 
 impl Annotation {
@@ -584,9 +581,40 @@ pub fn annotations(document: &Document) -> Vec<Annotation> {
 }
 
 /// The annotation profile in scope: the CHAM module, where one is loaded
-/// (under its own name or under an imported alias).
+/// (under its own name or under an imported alias), and every module that
+/// declares a domain annotation profile (Extension 8, *Declaring a new
+/// profile*).
 struct Profile {
     cham_module: Option<String>,
+    annotation_modules: BTreeSet<String>,
+    marker_type: String,
+}
+
+/// Whether a module declares a domain annotation profile: a profile class
+/// with a `kind`, `nature` or `layer` enum, profile-class attributes, or a
+/// parent in the base annotation model, or the CHAM hierarchy shape.
+pub(crate) fn module_declares_annotation_profile(module: &crate::lml::ModuleSchema) -> bool {
+    let cham_shape = module.class("annotation").is_some()
+        && (module.class("piece").is_some()
+            || module.class("book").is_some()
+            || module.class("frontmatter").is_some()
+            || module.class("annotation-section").is_some());
+    if cham_shape {
+        return true;
+    }
+    module.profiles.iter().any(|profile| {
+        profile.name.to_ascii_lowercase().contains("annotation")
+            || profile.classes.iter().any(|class| {
+                class.kind.is_some()
+                    || class.nature.is_some()
+                    || class.layer.is_some()
+                    || !class.attributes.is_empty()
+                    || class
+                        .parent
+                        .as_deref()
+                        .is_some_and(|parent| parent.to_ascii_lowercase().contains("annotation"))
+            })
+    })
 }
 
 impl Profile {
@@ -596,29 +624,57 @@ impl Profile {
             cham_module = Some("cham".to_string());
         } else {
             for (name, module) in &vocabulary.modules {
-                let has_annotation =
-                    module.class("annotation").is_some() || module.class("entry").is_some();
-                let has_cham_shape =
-                    module.class("annotation-section").is_some() || module.class("piece").is_some();
+                let has_annotation = module.class("annotation").is_some();
+                let has_cham_shape = module.class("piece").is_some()
+                    || module.class("book").is_some()
+                    || module.class("frontmatter").is_some();
                 if has_annotation && has_cham_shape {
                     cham_module = Some(name.clone());
                     break;
                 }
             }
         }
-        Profile { cham_module }
+        let mut annotation_modules: BTreeSet<String> = BTreeSet::new();
+        annotation_modules.insert("annotation".to_string());
+        annotation_modules.insert("cham".to_string());
+        if let Some(module) = &cham_module {
+            annotation_modules.insert(module.clone());
+        }
+        for (name, module) in &vocabulary.modules {
+            if module_declares_annotation_profile(module) {
+                annotation_modules.insert(name.clone());
+            }
+        }
+        let mut marker_type = match &cham_module {
+            Some(module) => format!("{module}.marker"),
+            None => "annotation.marker".to_string(),
+        };
+        for (name, module) in &vocabulary.modules {
+            let declares_marker = module.profiles.iter().any(|profile| {
+                profile
+                    .classes
+                    .iter()
+                    .any(|class| crate::lml::class_path(&class.name) == "marker")
+            });
+            if declares_marker {
+                marker_type = format!("{name}.marker");
+                break;
+            }
+        }
+        Profile {
+            cham_module,
+            annotation_modules,
+            marker_type,
+        }
     }
 
     fn marker_type(&self) -> String {
-        match &self.cham_module {
-            Some(module) => format!("{module}.marker"),
-            None => "annotation.marker".to_string(),
-        }
+        self.marker_type.clone()
     }
 
     fn is_annotation_module(&self, type_value: &str) -> bool {
         let module = module_of(type_value);
-        module == "annotation" || module == "cham" || self.cham_module.as_deref() == Some(module)
+        self.annotation_modules.contains(module)
     }
 }
 
@@ -781,111 +837,94 @@ fn rewrite_text(
     }
     let chars: Vec<char> = text.chars().collect();
     let tokens = scan_tokens(&chars);
-    let (mut markers, issues, _) = pair_markers(&chars, &tokens);
+    let (markers, issues, _) = pair_markers(&chars, &tokens);
     if tokens.is_empty() && markers.is_empty() {
         return (vec![Value::Text(text.to_string())], vec![base_span]);
     }
-    markers.sort_by_key(|marker| marker.open_start);
-    // Keep only non-overlapping marker spans; a span that opens inside the
-    // previous one is left as written.
-    let mut disjoint: Vec<MarkerSpan> = Vec::new();
-    for marker in markers {
-        if disjoint
-            .last()
-            .is_some_and(|previous| marker.open_start < previous.close_end)
-        {
-            continue;
-        }
-        disjoint.push(marker);
-    }
-    let markers = disjoint;
     for issue in &issues {
         let span = span_range(base_span, text, issue.start, issue.end - issue.start);
         diagnostics.push(marker_diagnostic(issue, path).with_span(span));
     }
-    let mut out_values = Vec::new();
-    let mut out_spans = Vec::new();
+    let mut out_values: Vec<Value> = Vec::new();
+    let mut out_spans: Vec<Option<Span>> = Vec::new();
     let mut marker_index = 0usize;
     let mut token_index = 0usize;
-    let mut cursor = 0usize;
     let mut index = 0usize;
-    while index < chars.len() {
-        if let Some(marker) = markers.get(marker_index) {
-            if index == marker.open_start {
-                flush_text(
-                    &chars,
-                    cursor,
-                    marker.open_start,
-                    text,
-                    base_span,
-                    &mut out_values,
-                    &mut out_spans,
-                );
-                let node = marker_node(marker, profile, text, base_span);
-                let span = span_range(
-                    base_span,
-                    text,
-                    marker.open_start,
-                    marker.close_end - marker.open_start,
-                );
-                out_values.push(Value::Node(Box::new(node)));
+    let mut buffer = String::new();
+    let mut buffer_start = 0usize;
+    let mut buffer_end = 0usize;
+    macro_rules! flush_buffer {
+        () => {
+            if !buffer.is_empty() {
+                let span = span_range(base_span, text, buffer_start, buffer_end - buffer_start);
+                out_values.push(Value::Text(std::mem::take(&mut buffer)));
                 out_spans.push(span);
-                index = marker.close_end;
-                cursor = index;
-                marker_index += 1;
-                continue;
             }
-        }
+        };
+    }
+    while index < chars.len() {
         if let Some(token) = tokens.get(token_index) {
-            if token.start < index {
-                token_index += 1;
-                continue;
-            }
             if token.start == index {
-                if let TokenKind::Entry(entry) = &token.kind {
-                    // An entry inside a marker span is part of the marker text.
-                    let inside_marker = markers.iter().any(|marker| {
-                        token.start >= marker.open_start && token.end <= marker.close_end
-                    });
-                    if !inside_marker {
-                        flush_text(
-                            &chars,
-                            cursor,
-                            token.start,
-                            text,
-                            base_span,
-                            &mut out_values,
-                            &mut out_spans,
-                        );
-                        let node = entry_node_at(entry, token, text, base_span);
-                        let span =
-                            span_range(base_span, text, token.start, token.end - token.start);
-                        out_values.push(Value::Node(Box::new(node)));
-                        out_spans.push(span);
+                match &token.kind {
+                    TokenKind::Marker(marker) => {
+                        if marker.kind == MarkerKind::Open {
+                            flush_buffer!();
+                            while marker_index < markers.len()
+                                && markers[marker_index].open_start == index
+                            {
+                                let marker = &markers[marker_index];
+                                let node = marker_node(marker, profile, text, base_span);
+                                let span = span_range(
+                                    base_span,
+                                    text,
+                                    marker.open_start,
+                                    marker.close_end - marker.open_start,
+                                );
+                                out_values.push(Value::Node(Box::new(node)));
+                                out_spans.push(span);
+                                marker_index += 1;
+                            }
+                        } else {
+                            flush_buffer!();
+                        }
                         index = token.end;
-                        cursor = index;
+                        token_index += 1;
+                        continue;
+                    }
+                    TokenKind::Entry(entry) => {
+                        // An entry inside a marker span is part of the marker
+                        // text, not a node of the graph.
+                        let inside_marker = markers.iter().any(|marker| {
+                            token.start >= marker.open_start && token.end <= marker.close_end
+                        });
+                        if !inside_marker {
+                            flush_buffer!();
+                            let node = entry_node_at(entry, token, text, base_span);
+                            let span =
+                                span_range(base_span, text, token.start, token.end - token.start);
+                            out_values.push(Value::Node(Box::new(node)));
+                            out_spans.push(span);
+                        }
+                        index = token.end;
                         token_index += 1;
                         continue;
                     }
                 }
-                if matches!(&token.kind, TokenKind::Marker(_)) {
-                    index = token.end;
-                    token_index += 1;
-                    continue;
-                }
             }
+        }
+        let in_marker_range = markers
+            .iter()
+            .any(|marker| index >= marker.open_end && index < marker.close_start);
+        if !in_marker_range {
+            if buffer.is_empty() {
+                buffer_start = index;
+            }
+            buffer.push(chars[index]);
+            buffer_end = index + 1;
         }
         index += 1;
     }
-    flush_text(
-        &chars,
-        cursor,
-        chars.len(),
-        text,
-        base_span,
-        &mut out_values,
-        &mut out_spans,
-    );
+    flush_buffer!();
     if out_values.len() == 1 {
         if let Value::Text(only) = &out_values[0] {
             if only == text {
@@ -894,28 +933,6 @@ fn rewrite_text(
         }
     }
     (out_values, out_spans)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn flush_text(
-    chars: &[char],
-    start: usize,
-    end: usize,
-    text: &str,
-    base_span: Option<Span>,
-    out_values: &mut Vec<Value>,
-    out_spans: &mut Vec<Option<Span>>,
-) {
-    if end <= start {
-        return;
-    }
-    let segment: String = chars[start..end].iter().collect();
-    if segment.is_empty() {
-        return;
-    }
-    let span = span_range(base_span, text, start, end - start);
-    out_values.push(Value::Text(segment));
-    out_spans.push(span);
 }
 
 fn marker_node(
@@ -930,6 +947,10 @@ fn marker_node(
         .insert("target".to_string(), Value::Text(marker.id.clone()));
     node.slots
         .insert("text".to_string(), Value::Text(marker.text.clone()));
+    node.slots
+        .insert("offset".to_string(), Value::Number(marker.offset as f64));
+    node.slots
+        .insert("length".to_string(), Value::Number(marker.length as f64));
     node.span = span_range(
         base_span,
         text,
@@ -1083,8 +1104,37 @@ struct OpenMarker {
     inner_tokens_start: usize,
 }
 
+/// The plain text of a block (its marker tokens and entry tokens removed)
+/// together with a map from each raw character position to its position in
+/// the plain text.
+fn plain_text_with_map(chars: &[char], tokens: &[BracketToken]) -> (Vec<char>, Vec<usize>) {
+    let mut plain = Vec::new();
+    let mut map = vec![0usize; chars.len() + 1];
+    let mut token_index = 0usize;
+    let mut index = 0usize;
+    while index < chars.len() {
+        map[index] = plain.len();
+        if let Some(token) = tokens.get(token_index) {
+            if token.start == index {
+                let end = token.end.min(chars.len());
+                map[token.start..end].fill(plain.len());
+                index = end;
+                token_index += 1;
+                continue;
+            }
+        }
+        plain.push(chars[index]);
+        index += 1;
+    }
+    map[chars.len()] = plain.len();
+    (plain, map)
+}
+
 /// Pair the marker tokens of a text and report the unclosed openings and
-/// stray closings.
+/// stray closings. Pairing is by identifier, so nested and overlapping
+/// ranges (`{1}奈{2}若何{/2}{/1}`, `{1}力拔{2}山兮{/1}氣蓋{/2}`) pair both
+/// markers; the text and range of each marker are those of the plain text of
+/// the block.
 fn pair_markers(
     chars: &[char],
     tokens: &[BracketToken],
@@ -1118,16 +1168,17 @@ fn pair_markers(
             }
             MarkerKind::Close => {
                 if let Some(open) = pending.remove(&marker.id) {
-                    let text: String = chars[open.end..token.start].iter().collect();
                     spans.push(MarkerSpan {
                         id: marker.id.clone(),
-                        text,
+                        text: String::new(),
                         open_start: open.start,
                         open_end: open.end,
                         inner_start: open.end,
                         inner_end: token.start,
                         close_start: token.start,
                         close_end: token.end,
+                        offset: 0,
+                        length: 0,
                     });
                     consumed[open.token_index] = true;
                     consumed[token_index] = true;
@@ -1157,14 +1208,70 @@ fn pair_markers(
     }
     spans.sort_by_key(|span| span.open_start);
     issues.sort_by_key(|issue| issue.start);
+    let (plain, map) = plain_text_with_map(chars, tokens);
+    for span in &mut spans {
+        let start = map
+            .get(span.inner_start)
+            .copied()
+            .unwrap_or(plain.len())
+            .min(plain.len());
+        let end = map
+            .get(span.inner_end)
+            .copied()
+            .unwrap_or(start)
+            .min(plain.len())
+            .max(start);
+        span.offset = start;
+        span.length = end - start;
+        span.text = plain[start..end].iter().collect();
+    }
     (spans, issues, consumed)
+}
+
+fn is_marker_node(node: &Node) -> bool {
+    leaf_of(&node.type_value) == "marker"
+        && node.slots.contains_key("target")
+        && node.slots.contains_key("text")
 }
 
 fn assign_annotation_ids(root: &mut Node) {
     let mut existing = BTreeSet::new();
     collect_ids(root, &mut existing);
+    let mut claimed = BTreeSet::new();
+    collect_non_marker_ids(root, &mut claimed);
     let mut next = 1usize;
-    assign_ids_in_node(root, &mut existing, &mut next);
+    assign_ids_in_node(root, &mut existing, &mut claimed, &mut next);
+}
+
+fn collect_non_marker_ids(node: &Node, ids: &mut BTreeSet<String>) {
+    if !is_marker_node(node) {
+        if let Some(id) = &node.id {
+            ids.insert(id.clone());
+        }
+    }
+    for value in node.slots.values() {
+        collect_non_marker_ids_in_value(value, ids);
+    }
+    for value in &node.content {
+        collect_non_marker_ids_in_value(value, ids);
+    }
+}
+
+fn collect_non_marker_ids_in_value(value: &Value, ids: &mut BTreeSet<String>) {
+    match value {
+        Value::Node(node) => collect_non_marker_ids(node, ids),
+        Value::List(items) => {
+            for item in items {
+                collect_non_marker_ids_in_value(item, ids);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_non_marker_ids_in_value(item, ids);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_ids(node: &Node, ids: &mut BTreeSet<String>) {
@@ -1196,8 +1303,32 @@ fn collect_ids_in_value(value: &Value, ids: &mut BTreeSet<String>) {
     }
 }
 
-fn assign_ids_in_node(node: &mut Node, existing: &mut BTreeSet<String>, next: &mut usize) {
+fn assign_ids_in_node(
+    node: &mut Node,
+    existing: &mut BTreeSet<String>,
+    claimed: &mut BTreeSet<String>,
+    next: &mut usize,
+) {
     let leaf = leaf_of(&node.type_value);
+    if is_marker_node(node) {
+        if let Some(id) = node.id.clone() {
+            if claimed.contains(&id) {
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = format!("{id}-{suffix}");
+                    suffix += 1;
+                    if !claimed.contains(&candidate) && !existing.contains(&candidate) {
+                        node.id = Some(candidate.clone());
+                        claimed.insert(candidate.clone());
+                        existing.insert(candidate);
+                        break;
+                    }
+                }
+            } else {
+                claimed.insert(id);
+            }
+        }
+    }
     let annotation_node =
         matches!(leaf, "entry" | "annotation") && node.slots.contains_key("parameters");
     if annotation_node && node.id.is_none() {
@@ -1211,24 +1342,29 @@ fn assign_ids_in_node(node: &mut Node, existing: &mut BTreeSet<String>, next: &m
         }
     }
     for value in node.slots.values_mut() {
-        assign_ids_in_value(value, existing, next);
+        assign_ids_in_value(value, existing, claimed, next);
     }
     for value in &mut node.content {
-        assign_ids_in_value(value, existing, next);
+        assign_ids_in_value(value, existing, claimed, next);
     }
 }
 
-fn assign_ids_in_value(value: &mut Value, existing: &mut BTreeSet<String>, next: &mut usize) {
+fn assign_ids_in_value(
+    value: &mut Value,
+    existing: &mut BTreeSet<String>,
+    claimed: &mut BTreeSet<String>,
+    next: &mut usize,
+) {
     match value {
-        Value::Node(node) => assign_ids_in_node(node, existing, next),
+        Value::Node(node) => assign_ids_in_node(node, existing, claimed, next),
         Value::List(items) => {
             for item in items {
-                assign_ids_in_value(item, existing, next);
+                assign_ids_in_value(item, existing, claimed, next);
             }
         }
         Value::Map(map) => {
             for item in map.values_mut() {
-                assign_ids_in_value(item, existing, next);
+                assign_ids_in_value(item, existing, claimed, next);
             }
         }
         _ => {}
@@ -1278,6 +1414,16 @@ fn slot_strings(node: &Node, name: &str) -> Vec<String> {
     node.slots.get(name).map(value_texts).unwrap_or_default()
 }
 
+fn slot_usize(node: &Node, name: &str) -> Option<usize> {
+    match node.slots.get(name) {
+        Some(Value::Number(number)) if number.is_finite() && *number >= 0.0 => {
+            Some(*number as usize)
+        }
+        Some(Value::Text(text)) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 fn number_text(number: f64) -> String {
     if number.is_finite() && number.fract() == 0.0 && number.abs() <= 9_007_199_254_740_992.0 {
         format!("{}", number as i64)
@@ -1291,6 +1437,7 @@ fn value_string(value: &Value) -> Option<String> {
         Value::Text(text) => Some(text.clone()),
         Value::Reference(reference) => Some(format!("#{reference}")),
         Value::Number(number) => Some(number_text(*number)),
+        Value::Temporal(temporal) => Some(temporal.render()),
         Value::Localized(map) => map.values().next().cloned(),
         _ => None,
     }
@@ -1307,6 +1454,7 @@ fn value_texts(value: &Value) -> Vec<String> {
             }
         }
         Value::Number(number) => vec![number_text(*number)],
+        Value::Temporal(temporal) => vec![temporal.render()],
         Value::Reference(reference) => vec![format!("#{reference}")],
         Value::List(items) => items.iter().flat_map(value_texts).collect(),
         Value::Localized(map) => map.values().cloned().collect(),
@@ -1353,18 +1501,28 @@ fn collect_registries_in_value(value: &Value, profile: &Profile, out: &mut Vec<R
     }
 }
 
+fn marker_id_from_node_id(id: Option<&str>) -> Option<String> {
+    let rest = id?.strip_prefix('m')?;
+    (!rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()))
+        .then(|| rest.to_string())
+}
+
 fn collect_markers(node: &Node, profile: &Profile, out: &mut Vec<MarkerNode>) {
     if leaf_of(&node.type_value) == "marker"
         && (profile.is_annotation_module(&node.type_value)
             || node.type_value == "annotation.marker"
             || node.type_value == "cham.marker")
     {
-        let id = slot_string(node, "target").unwrap_or_default();
-        let text = slot_string(node, "text").unwrap_or_default();
+        let id = slot_string(node, "target")
+            .or_else(|| marker_id_from_node_id(node.id.as_deref()))
+            .unwrap_or_default();
+        let text = slot_string(node, "text").unwrap_or_else(|| content_text(&node.content));
         out.push(MarkerNode {
             id,
             text,
             node_id: node.id.clone(),
+            offset: slot_usize(node, "offset").unwrap_or(0),
+            length: slot_usize(node, "length").unwrap_or(0),
         });
     }
     for value in &node.content {
@@ -1394,11 +1552,13 @@ fn collect_markers_in_value(value: &Value, profile: &Profile, out: &mut Vec<Mark
 
 fn collect_annotations(node: &Node, path: &str, profile: &Profile, out: &mut Vec<Annotation>) {
     let leaf = leaf_of(&node.type_value);
-    if matches!(leaf, "entry" | "annotation")
-        && (profile.is_annotation_module(&node.type_value)
-            || node.type_value == "annotation.entry"
-            || node.type_value == "cham.annotation")
-    {
+    let annotation_node = matches!(leaf, "entry" | "annotation")
+        || (node.slots.contains_key("kind")
+            && !matches!(
+                leaf,
+                "reference" | "registry" | "frontmatter" | "hierarchy" | "section" | "marker"
+            ));
+    if annotation_node && profile.is_annotation_module(&node.type_value) {
         let target = node
             .slots
             .get("target")
@@ -1413,6 +1573,16 @@ fn collect_annotations(node: &Node, path: &str, profile: &Profile, out: &mut Vec
             .map(value_texts)
             .unwrap_or_default();
         let text = slot_string(node, "text").unwrap_or_else(|| content_text(&node.content));
+        let mut witnesses = node
+            .slots
+            .get("witnesses")
+            .map(value_texts)
+            .unwrap_or_default();
+        if witnesses.is_empty() && kind == "collation" {
+            if let Some(witness) = parameters.first() {
+                witnesses.push(witness.clone());
+            }
+        }
         out.push(Annotation {
             path: path.to_string(),
             target,
@@ -1421,6 +1591,7 @@ fn collect_annotations(node: &Node, path: &str, profile: &Profile, out: &mut Vec
             overrides,
             text,
             parameters,
+            witnesses,
         });
     }
     for value in &node.content {
@@ -1512,8 +1683,8 @@ fn collect_diagnostics(document: &Document, include_references: bool) -> Vec<Dia
             }
         }
     }
-    let custom_kinds = custom_enum_map(&document.vocabulary, |class| class.kind.as_ref());
-    let custom_natures = custom_enum_map(&document.vocabulary, |class| class.nature.as_ref());
+    let custom_kinds = crate::lml::profile_enums(&document.vocabulary, "kind");
+    let custom_natures = crate::lml::profile_enums(&document.vocabulary, "nature");
     let context = ValidationContext {
         document,
         profile,
@@ -1536,35 +1707,15 @@ fn collect_diagnostics(document: &Document, include_references: bool) -> Vec<Dia
     diagnostics
 }
 
-fn custom_enum_map(
-    vocabulary: &Vocabulary,
-    select: impl for<'a> Fn(&'a crate::lml::ProfileClassDecl) -> Option<&'a Vec<String>>,
-) -> BTreeMap<String, Vec<String>> {
-    let mut out = BTreeMap::new();
-    for (module_name, module) in &vocabulary.modules {
-        for profile in &module.profiles {
-            for class in &profile.classes {
-                if let Some(values) = select(class) {
-                    let type_value = if let Some(path) = module.class_path_for(&class.name) {
-                        format!("{module_name}.{path}")
-                    } else {
-                        format!("{module_name}.{}", crate::lml::class_path(&class.name))
-                    };
-                    out.entry(type_value).or_insert_with(|| values.clone());
-                }
-            }
-        }
-    }
-    out
-}
-
 fn collect_marker_targets(node: &Node, profile: &Profile, targets: &mut BTreeSet<String>) {
     if leaf_of(&node.type_value) == "marker"
         && (profile.is_annotation_module(&node.type_value)
             || node.type_value == "annotation.marker"
             || node.type_value == "cham.marker")
     {
-        if let Some(target) = slot_string(node, "target") {
+        if let Some(target) =
+            slot_string(node, "target").or_else(|| marker_id_from_node_id(node.id.as_deref()))
+        {
             targets.insert(target);
         }
     }
@@ -1697,34 +1848,54 @@ fn contains_marker_in_value(value: &Value, profile: &Profile, marker_id: &str) -
 }
 
 fn effective_kinds(context: &ValidationContext<'_>, node: &Node) -> Option<Vec<String>> {
-    if let Some(kinds) = context.custom_kinds.get(&node.type_value) {
-        return Some(kinds.clone());
-    }
-    if !context.registry_kinds.is_empty() {
-        return Some(context.registry_kinds.clone());
-    }
-    if context.profile.cham_module.is_some() {
-        return Some(
-            CHAM_KINDS
-                .iter()
-                .map(|(kind, _)| kind.to_string())
+    let custom = context.custom_kinds.get(&node.type_value).cloned();
+    let registry = (!context.registry_kinds.is_empty()).then(|| context.registry_kinds.clone());
+    let module = module_of(&node.type_value);
+    let cham = (context.profile.cham_module.as_deref() == Some(module)).then(|| {
+        CHAM_KINDS
+            .iter()
+            .map(|(kind, _)| kind.to_string())
+            .collect::<Vec<_>>()
+    });
+    match (custom, registry, cham) {
+        (Some(custom), Some(registry), _) => Some(
+            custom
+                .into_iter()
+                .filter(|kind| registry.contains(kind))
                 .collect(),
-        );
+        ),
+        (Some(custom), None, _) => Some(custom),
+        (None, Some(registry), _) => Some(registry),
+        (None, None, Some(cham)) => Some(cham),
+        (None, None, None) => None,
     }
-    None
 }
 
 fn effective_natures(context: &ValidationContext<'_>, node: &Node) -> Option<Vec<String>> {
-    if let Some(natures) = context.custom_natures.get(&node.type_value) {
-        return Some(natures.clone());
+    let custom = context.custom_natures.get(&node.type_value).cloned();
+    let registry = (!context.registry_natures.is_empty()).then(|| context.registry_natures.clone());
+    let module = module_of(&node.type_value);
+    let cham = (context.profile.cham_module.as_deref() == Some(module)
+        || module == "annotation"
+        || leaf_of(&node.type_value) == "annotation-section")
+        .then(|| {
+            CHAM_NATURES
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        });
+    match (custom, registry, cham) {
+        (Some(custom), Some(registry), _) => Some(
+            custom
+                .into_iter()
+                .filter(|nature| registry.contains(nature))
+                .collect(),
+        ),
+        (Some(custom), None, _) => Some(custom),
+        (None, Some(registry), _) => Some(registry),
+        (None, None, Some(cham)) => Some(cham),
+        (None, None, None) => None,
     }
-    if !context.registry_natures.is_empty() {
-        return Some(context.registry_natures.clone());
-    }
-    if context.profile.cham_module.is_some() || leaf_of(&node.type_value) == "annotation-section" {
-        return Some(CHAM_NATURES.iter().map(|s| s.to_string()).collect());
-    }
-    None
 }
 
 fn validate_node(
@@ -1763,6 +1934,15 @@ fn validate_node(
             "frontmatter" => validate_frontmatter_node(node, path, context, diagnostics),
             "reference" if include_references => {
                 validate_reference_node(node, path, context, diagnostics);
+            }
+            _ if context.custom_kinds.contains_key(&node.type_value)
+                || context.custom_natures.contains_key(&node.type_value) =>
+            {
+                if node.slots.contains_key("nature") && !node.slots.contains_key("kind") {
+                    validate_annotation_section(node, path, context, diagnostics);
+                } else {
+                    validate_annotation_node(node, path, context, include_references, diagnostics);
+                }
             }
             _ => {}
         }
@@ -1813,22 +1993,36 @@ fn validate_node_in_value(
     }
 }
 
+fn profile_values_of_module(values: &BTreeMap<String, Vec<String>>, module: &str) -> Vec<String> {
+    values
+        .iter()
+        .filter(|(type_value, _)| module_of(type_value) == module)
+        .flat_map(|(_, values)| values.iter().cloned())
+        .collect()
+}
+
 fn validate_registry_node(
     node: &Node,
     path: &str,
     context: &ValidationContext<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    let allowed_kinds: Vec<String> = CHAM_KINDS
-        .iter()
-        .map(|(kind, _)| kind.to_string())
-        .chain(
-            context
-                .custom_kinds
-                .values()
-                .flat_map(|kinds| kinds.iter().cloned()),
-        )
-        .collect();
+    let module = module_of(&node.type_value);
+    let module_kinds = profile_values_of_module(&context.custom_kinds, module);
+    let allowed_kinds: Vec<String> = if module_kinds.is_empty() {
+        CHAM_KINDS
+            .iter()
+            .map(|(kind, _)| kind.to_string())
+            .chain(
+                context
+                    .custom_kinds
+                    .values()
+                    .flat_map(|kinds| kinds.iter().cloned()),
+            )
+            .collect()
+    } else {
+        module_kinds
+    };
     for kind in slot_strings(node, "kinds") {
         if !allowed_kinds.iter().any(|candidate| candidate == &kind) {
             diagnostics.push(Diagnostic {
@@ -1844,16 +2038,21 @@ fn validate_registry_node(
             });
         }
     }
-    let allowed_natures: Vec<String> = CHAM_NATURES
-        .iter()
-        .map(|nature| nature.to_string())
-        .chain(
-            context
-                .custom_natures
-                .values()
-                .flat_map(|natures| natures.iter().cloned()),
-        )
-        .collect();
+    let module_natures = profile_values_of_module(&context.custom_natures, module);
+    let allowed_natures: Vec<String> = if module_natures.is_empty() {
+        CHAM_NATURES
+            .iter()
+            .map(|nature| nature.to_string())
+            .chain(
+                context
+                    .custom_natures
+                    .values()
+                    .flat_map(|natures| natures.iter().cloned()),
+            )
+            .collect()
+    } else {
+        module_natures
+    };
     for nature in slot_strings(node, "natures") {
         if !allowed_natures.iter().any(|candidate| candidate == &nature) {
             diagnostics.push(Diagnostic {
@@ -1910,18 +2109,7 @@ fn validate_annotation_node(
         matches!(leaf, "entry" | "annotation") && node.slots.contains_key("parameters");
     let kind = slot_string(node, "kind");
     if let Some(kind) = &kind {
-        let check_kind = if bracket_entry {
-            effective_kinds(context, node).or_else(|| {
-                Some(
-                    CHAM_KINDS
-                        .iter()
-                        .map(|(kind, _)| kind.to_string())
-                        .collect(),
-                )
-            })
-        } else if leaf == "entry" {
-            effective_kinds(context, node)
-        } else if !context.registry_kinds.is_empty() {
+        let check_kind = if bracket_entry || leaf == "entry" || !context.registry_kinds.is_empty() {
             // A typed annotation class with an enum validates its kind at
             // parse time as SG-Type-004; a registry narrows it further.
             effective_kinds(context, node)
@@ -1959,64 +2147,282 @@ fn validate_annotation_node(
                 });
             }
         }
-        if let Some(kind) = &kind {
-            if NAMED_KINDS.contains(&kind.as_str()) && !context.registry_names.is_empty() {
-                let parameters = node
-                    .slots
-                    .get("parameters")
-                    .map(value_texts)
-                    .unwrap_or_default();
-                if let Some(name) = parameters.first() {
-                    if !context.registry_names.contains(name) {
-                        diagnostics.push(Diagnostic {
-                            code: "SG-Unresolved-008".to_string(),
-                            path: format!("{path}.parameters"),
-                            slot: Some("parameters".to_string()),
-                            value: Some(name.clone()),
-                            message: format!(
-                                "the name `{name}` is not in the annotation registry: {}",
-                                context
-                                    .registry_names
-                                    .iter()
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                            span: node.slot_span("parameters"),
-                        });
-                    }
-                }
-            }
-        }
     }
+    validate_named_entities(
+        node,
+        path,
+        context,
+        kind.as_deref(),
+        bracket_entry,
+        diagnostics,
+    );
+    validate_witnesses(
+        node,
+        path,
+        context,
+        kind.as_deref(),
+        bracket_entry,
+        diagnostics,
+    );
     if include_references {
-        if let Some(Value::Reference(target)) = node.slots.get("target") {
-            if find_node_by_id(&context.document.root, target).is_none() {
+        if let Some(target_value) = node.slots.get("target") {
+            if !annotation_target_resolves(context, target_value) {
+                let value = value_string(target_value)
+                    .map(|target| {
+                        if target.starts_with('#') {
+                            target
+                        } else {
+                            format!("#{target}")
+                        }
+                    })
+                    .unwrap_or_default();
                 diagnostics.push(Diagnostic {
                     code: "SG-Ref-001".to_string(),
                     path: format!("{path}.target"),
                     slot: Some("target".to_string()),
-                    value: Some(format!("#{target}")),
+                    value: Some(value),
                     message: format!(
-                        "the annotation target `#{target}` resolves to no node of the document"
+                        "the annotation target `{}` resolves to no node of the document",
+                        value_string(target_value).unwrap_or_default()
                     ),
                     span: node.slot_span("target"),
                 });
             }
         }
-        if let Some(Value::Reference(overrides)) = node.slots.get("overrides") {
-            if find_node_by_id(&context.document.root, overrides).is_none() {
+        if let Some(overrides_value) = node.slots.get("overrides") {
+            let overridden = match overrides_value {
+                Value::Reference(id) => Some(id.clone()),
+                Value::Text(text) => text.trim().strip_prefix('#').map(|id| id.to_string()),
+                _ => None,
+            };
+            if let Some(overridden) = overridden {
+                match find_node_by_id(&context.document.root, &overridden) {
+                    None => diagnostics.push(Diagnostic {
+                        code: "SG-Ref-001".to_string(),
+                        path: format!("{path}.overrides"),
+                        slot: Some("overrides".to_string()),
+                        value: Some(format!("#{overridden}")),
+                        message: format!(
+                            "the overridden annotation `#{overridden}` resolves to no node of the document"
+                        ),
+                        span: node.slot_span("overrides"),
+                    }),
+                    Some(target) => {
+                        if !matches!(leaf_of(&target.type_value), "annotation" | "entry") {
+                            diagnostics.push(Diagnostic {
+                                code: "SG-Ref-005".to_string(),
+                                path: format!("{path}.overrides"),
+                                slot: Some("overrides".to_string()),
+                                value: Some(format!("#{overridden}")),
+                                message: format!(
+                                    "the overridden node `#{overridden}` is a `{}`, not an annotation",
+                                    target.type_value
+                                ),
+                                span: node.slot_span("overrides"),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a typed annotation target resolves: a node identifier, a marker
+/// identifier (`m1` or `1`), or a hierarchy path (`piece#marker`).
+fn annotation_target_resolves(context: &ValidationContext<'_>, value: &Value) -> bool {
+    match value {
+        Value::Reference(id) => {
+            find_node_by_id(&context.document.root, id).is_some()
+                || context.marker_targets.contains(id)
+                || id
+                    .strip_prefix('m')
+                    .is_some_and(|marker| context.marker_targets.contains(marker))
+                || resolve_hierarchy_path(context, id)
+        }
+        Value::Text(text) => {
+            let trimmed = text.trim();
+            let id = trimmed.strip_prefix('#').unwrap_or(trimmed);
+            if id.is_empty() {
+                return true;
+            }
+            find_node_by_id(&context.document.root, id).is_some()
+                || context.marker_targets.contains(id)
+                || id
+                    .strip_prefix('m')
+                    .is_some_and(|marker| context.marker_targets.contains(marker))
+                || resolve_hierarchy_path(context, trimmed)
+        }
+        Value::Number(number) => context.marker_targets.contains(&number_text(*number)),
+        Value::Nil => true,
+        _ => true,
+    }
+}
+
+/// The name values the annotation of `kind` carries: every bracket parameter
+/// for a bracket entry (any of them may name the entity), and for a typed
+/// annotation the slots named by the kind's parameters, its `name`/`names`
+/// and `content` text.
+fn named_entity_candidates(
+    node: &Node,
+    kind: &str,
+    bracket_entry: bool,
+) -> Vec<(String, Option<String>)> {
+    let mut candidates = Vec::new();
+    let mut add_value = |value: &Value, slot: &str| {
+        for text in value_texts(value) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                candidates.push((trimmed.to_string(), Some(slot.to_string())));
+            }
+        }
+    };
+    if bracket_entry {
+        if let Some(value) = node.slots.get("parameters") {
+            add_value(value, "parameters");
+        }
+        return candidates;
+    }
+    if let Some(value) = node.slots.get("parameters") {
+        add_value(value, "parameters");
+    }
+    if let Some(parameters) = cham_kind_parameters(kind) {
+        for parameter in parameters {
+            if let Some(value) = node.slots.get(*parameter) {
+                add_value(value, parameter);
+            }
+        }
+    }
+    for slot in ["name", "names", "speaker", "text"] {
+        if let Some(value) = node.slots.get(slot) {
+            add_value(value, slot);
+        }
+    }
+    for value in &node.content {
+        if let Value::Text(text) = value {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                candidates.push((trimmed.to_string(), None));
+            }
+        }
+    }
+    candidates
+}
+
+/// Check that a named-entity annotation names at least one entity the
+/// registry declares (`SG-Unresolved-008`): all the parameters of the named
+/// kinds are looked up, and any form the registry lists resolves the entity.
+fn validate_named_entities(
+    node: &Node,
+    path: &str,
+    context: &ValidationContext<'_>,
+    kind: Option<&str>,
+    bracket_entry: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let Some(kind) = kind else {
+        return;
+    };
+    if !NAMED_KINDS.contains(&kind) || context.registry_names.is_empty() {
+        return;
+    }
+    let candidates = named_entity_candidates(node, kind, bracket_entry);
+    let Some((first, slot)) = candidates.first() else {
+        return;
+    };
+    if candidates
+        .iter()
+        .any(|(candidate, _)| context.registry_names.contains(candidate))
+    {
+        return;
+    }
+    let slot = slot.clone().unwrap_or_else(|| "parameters".to_string());
+    diagnostics.push(Diagnostic {
+        code: "SG-Unresolved-008".to_string(),
+        path: format!("{path}.{slot}"),
+        slot: Some(slot.clone()),
+        value: Some(first.clone()),
+        message: format!(
+            "the name `{first}` is not in the annotation registry: {}",
+            context
+                .registry_names
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        span: node.slot_span(&slot),
+    });
+}
+
+/// Check the witnesses of a textual-criticism annotation against the
+/// registry's named entities: the `witnesses` slot of a typed annotation and
+/// the witness parameter of a `collation` entry (`SG-Unresolved-008`).
+fn validate_witnesses(
+    node: &Node,
+    path: &str,
+    context: &ValidationContext<'_>,
+    kind: Option<&str>,
+    bracket_entry: bool,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if context.registry_names.is_empty() {
+        return;
+    }
+    if bracket_entry {
+        if kind != Some("collation") {
+            return;
+        }
+        let parameters = node
+            .slots
+            .get("parameters")
+            .map(value_texts)
+            .unwrap_or_default();
+        if let Some(witness) = parameters.first() {
+            if !context.registry_names.contains(witness) {
                 diagnostics.push(Diagnostic {
-                    code: "SG-Ref-001".to_string(),
-                    path: format!("{path}.overrides"),
-                    slot: Some("overrides".to_string()),
-                    value: Some(format!("#{overrides}")),
+                    code: "SG-Unresolved-008".to_string(),
+                    path: format!("{path}.parameters"),
+                    slot: Some("parameters".to_string()),
+                    value: Some(witness.clone()),
                     message: format!(
-                        "the overridden annotation `#{overrides}` resolves to no node of the document"
+                        "the witness `{witness}` is not in the annotation registry: {}",
+                        context
+                            .registry_names
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ),
-                    span: node.slot_span("overrides"),
+                    span: node.slot_span("parameters"),
                 });
             }
+        }
+        return;
+    }
+    for witness in node
+        .slots
+        .get("witnesses")
+        .map(value_texts)
+        .unwrap_or_default()
+    {
+        if !context.registry_names.contains(&witness) {
+            diagnostics.push(Diagnostic {
+                code: "SG-Unresolved-008".to_string(),
+                path: format!("{path}.witnesses"),
+                slot: Some("witnesses".to_string()),
+                value: Some(witness.clone()),
+                message: format!(
+                    "the witness `{witness}` is not in the annotation registry: {}",
+                    context
+                        .registry_names
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                span: node.slot_span("witnesses"),
+            });
         }
     }
 }
@@ -2073,6 +2479,28 @@ fn validate_frontmatter_node(
             });
         }
     }
+    if !context.registry_names.is_empty() {
+        for contributor in slot_strings(node, "contributors") {
+            if !context.registry_names.contains(&contributor) {
+                diagnostics.push(Diagnostic {
+                    code: "SG-Unresolved-008".to_string(),
+                    path: format!("{path}.contributors"),
+                    slot: Some("contributors".to_string()),
+                    value: Some(contributor.clone()),
+                    message: format!(
+                        "the name `{contributor}` is not in the annotation registry: {}",
+                        context
+                            .registry_names
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    span: node.slot_span("contributors"),
+                });
+            }
+        }
+    }
 }
 
 fn validate_reference_node(
@@ -2088,7 +2516,11 @@ fn validate_reference_node(
         return;
     };
     let resolved = match target_value {
-        Value::Reference(id) => find_node_by_id(&context.document.root, id).is_some(),
+        Value::Reference(id) => {
+            find_node_by_id(&context.document.root, id).is_some()
+                || context.marker_targets.contains(id)
+                || resolve_hierarchy_path(context, id)
+        }
         _ => resolve_hierarchy_path(context, &target),
     };
     if !resolved {
@@ -2105,17 +2537,55 @@ fn validate_reference_node(
     }
 }
 
+fn find_descendant_by_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
+    for value in &node.content {
+        if let Some(found) = find_node_by_id_in_value(value, id) {
+            return Some(found);
+        }
+    }
+    for value in node.slots.values() {
+        if let Some(found) = find_node_by_id_in_value(value, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolve a reference target: the identifier of a node, a marker identifier,
+/// a hierarchy path `piece#marker`, or a multi-level hierarchy path
+/// `book#piece#part#marker` (Extension 8, *Registries and hierarchy*).
 fn resolve_hierarchy_path(context: &ValidationContext<'_>, target: &str) -> bool {
-    let Some((path, marker_id)) = target.split_once('#') else {
-        return find_node_by_id(&context.document.root, target).is_some();
-    };
-    if path.is_empty() || marker_id.is_empty() {
+    let trimmed = target.trim();
+    let raw = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if raw.is_empty() {
         return false;
     }
-    let Some(node) = find_node_by_id(&context.document.root, path) else {
+    let segments: Vec<&str> = raw.split('#').collect();
+    if segments.iter().any(|segment| segment.is_empty()) {
         return false;
+    }
+    if segments.len() == 1 {
+        return find_node_by_id(&context.document.root, raw).is_some()
+            || context.marker_targets.contains(raw)
+            || raw
+                .strip_prefix('m')
+                .is_some_and(|marker| context.marker_targets.contains(marker));
+    }
+    let Some(mut node) = find_node_by_id(&context.document.root, segments[0]) else {
+        return find_node_by_id(&context.document.root, raw).is_some();
     };
-    contains_marker(node, &context.profile, marker_id)
+    for (index, segment) in segments.iter().enumerate().skip(1) {
+        let last = index == segments.len() - 1;
+        if last {
+            return contains_marker(node, &context.profile, segment)
+                || find_descendant_by_id(node, segment).is_some();
+        }
+        match find_descendant_by_id(node, segment) {
+            Some(child) => node = child,
+            None => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -2490,5 +2960,197 @@ mod tests {
         assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
         let diagnostics = validate(&output.document);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_marker_span_reports_its_range_in_the_plain_text() {
+        let blocks = read_text_blocks("子曰{1}學{/1}而時習之").expect("the markers pair");
+        let marker = &blocks[0].markers[0];
+        assert_eq!(marker.offset, 2);
+        assert_eq!(marker.length, 1);
+        assert_eq!(marker.text, "學");
+        assert_eq!(blocks[0].plain, "子曰學而時習之");
+    }
+
+    #[test]
+    fn nested_and_overlapping_markers_pair_by_identifier() {
+        let blocks = read_text_blocks("{1}奈{2}若何{/2}{/1}").expect("both markers pair");
+        assert_eq!(blocks[0].plain, "奈若何");
+        let one = blocks[0]
+            .markers
+            .iter()
+            .find(|marker| marker.id == "1")
+            .expect("marker 1");
+        let two = blocks[0]
+            .markers
+            .iter()
+            .find(|marker| marker.id == "2")
+            .expect("marker 2");
+        assert_eq!(
+            (one.offset, one.length, one.text.as_str()),
+            (0, 3, "奈若何")
+        );
+        assert_eq!((two.offset, two.length, two.text.as_str()), (1, 2, "若何"));
+
+        let blocks = read_text_blocks("{1}力拔{2}山兮{/1}氣蓋{/2}").expect("both markers pair");
+        assert_eq!(blocks[0].plain, "力拔山兮氣蓋");
+        let one = blocks[0]
+            .markers
+            .iter()
+            .find(|marker| marker.id == "1")
+            .expect("marker 1");
+        let two = blocks[0]
+            .markers
+            .iter()
+            .find(|marker| marker.id == "2")
+            .expect("marker 2");
+        assert_eq!(
+            (one.offset, one.length, one.text.as_str()),
+            (0, 4, "力拔山兮")
+        );
+        assert_eq!(
+            (two.offset, two.length, two.text.as_str()),
+            (2, 4, "山兮氣蓋")
+        );
+
+        let output = parse("use cham\n\n{1}奈{2}若何{/2}{/1}\n");
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let markers = markers(&output.document);
+        assert_eq!(markers.len(), 2, "{markers:?}");
+        let one = markers.iter().find(|marker| marker.id == "1").unwrap();
+        let two = markers.iter().find(|marker| marker.id == "2").unwrap();
+        assert_eq!(
+            (one.offset, one.length, one.text.as_str()),
+            (0, 3, "奈若何")
+        );
+        assert_eq!((two.offset, two.length, two.text.as_str()), (1, 2, "若何"));
+    }
+
+    #[test]
+    fn text_blocks_are_separated_by_blank_lines() {
+        let blocks = read_text_blocks("子曰{1}學{/1}而時習之\n\n{1|pron|學而|xué ér}\n")
+            .expect("the blocks read");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].plain, "子曰學而時習之");
+        assert_eq!(blocks[0].markers.len(), 1);
+        assert_eq!(blocks[1].plain, "");
+        assert_eq!(blocks[1].entries.len(), 1);
+        assert_eq!(blocks[1].entries[0].kind, "pron");
+    }
+
+    #[test]
+    fn the_base_annotation_model_keeps_the_kind_open() {
+        let source = "use annotation\n\n{1}學{/1}\n\n{1|anything|學}\n\n{\ntype: annotation.entry\ntarget: #m1\nkind: anything\n}\n";
+        let output = parse(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let diagnostics = validate(&output.document);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_registry_named_entity_is_checked_for_every_named_kind_and_parameter() {
+        // Every named kind is checked through its bracket parameters: the
+        // first parameter of each entry names an entity of the registry.
+        let valid = "use cham\n\n{\ntype: cham.registry\nnames: [孔子, 曲阜, 春秋, 前551, 論語]\n}\n\n{1}學{/1}\n\n{1|person|孔子|Confucius}\n{1|place|曲阜|Qufu}\n{1|event|春秋|Spring and Autumn}\n{1|date|前551|551 BCE}\n{1|allusion|論語|Analects}\n{1|speaker|孔子}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: person\ntext: 孔子\n}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: date\ntext: 前551\n}\n";
+        let output = parse(valid);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+
+        let invalid = "use cham\n\n{\ntype: cham.registry\nnames: [孔子]\n}\n\n{1}學{/1}\n\n{1|person|子思|Mencius}\n{1|place|趙國|Zhao}\n{1|event|未知|Unknown}\n{1|date|1900|1900}\n{1|allusion|無|None}\n{1|speaker|老子}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: person\ntext: 子思\n}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: date\ndate: 2020\n}\n";
+        let output = parse(invalid);
+        for value in ["子思", "趙國", "未知", "1900", "無", "老子", "2020"] {
+            assert!(
+                output
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "SG-Unresolved-008" && d.value.as_deref() == Some(value)),
+                "`{value}` is reported: {:?}",
+                output.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn a_collation_witness_outside_the_registry_is_sg_unresolved_008() {
+        let valid = "use cham\n\n{\ntype: cham.registry\nnames: [A, B]\n}\n\n{1}學{/1}\n\n{1|collation|A|學}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: collation\nwitnesses: [A, B]\n}\n";
+        let output = parse(valid);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+
+        let invalid = "use cham\n\n{\ntype: cham.registry\nnames: [A]\n}\n\n{1}學{/1}\n\n{1|collation|C|學}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: collation\nwitnesses: [D]\n}\n";
+        let output = parse(invalid);
+        for value in ["C", "D"] {
+            assert!(
+                output.diagnostics.iter().any(|d| {
+                    d.code == "SG-Unresolved-008" && d.value.as_deref() == Some(value)
+                }),
+                "the witness `{value}` is reported: {:?}",
+                output.diagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn a_layer_outside_the_cham_layers_is_reported() {
+        let source = "use cham\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: meaning\nlayer: nosuchlayer\n}\n";
+        let output = parse(source);
+        assert!(
+            output
+                .diagnostics
+                .iter()
+                .any(|d| d.value.as_deref() == Some("nosuchlayer")),
+            "{:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn an_override_of_a_node_that_is_not_an_annotation_is_sg_ref_005() {
+        let source = "use cham\n\n~~ 論語\ntype: cham.piece\nid: xue-er\n\n子曰{1}學{/1}\n\n{\ntype: cham.annotation\ntarget: #m1\nkind: meaning\noverrides: #xue-er\n}\n";
+        let output = parse(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let diagnostics = validate(&output.document);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "SG-Ref-005" && d.slot.as_deref() == Some("overrides")),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn reads_annotation_text_blocks_markers_and_entries_from_typed_nodes() {
+        let source = "use annotation\n\n{\ntype: annotation.text\n\n{\ntype: annotation.text-block\ntext: \"子曰學而時習之\"\n\n{ type: annotation.marker, id: m1 | 學 }\n{ type: annotation.entry, target: #m1, kind: pron | 學習 }\n}\n}\n";
+        let output = parse(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let diagnostics = validate(&output.document);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let nodes = markers(&output.document);
+        assert_eq!(nodes.len(), 1, "{nodes:?}");
+        assert_eq!(nodes[0].node_id.as_deref(), Some("m1"));
+        assert_eq!(nodes[0].id, "1");
+        assert_eq!(nodes[0].text, "學");
+        let annotations = annotations(&output.document);
+        assert_eq!(annotations.len(), 1, "{annotations:?}");
+        assert_eq!(annotations[0].kind, "pron");
+        assert_eq!(annotations[0].text, "學習");
+    }
+
+    #[test]
+    fn a_multi_level_hierarchy_path_resolves_the_piece_and_marker() {
+        let source = "use cham\n\n~~ 論語\ntype: cham.book\nid: analects\n\n~~~ 學而\ntype: cham.piece\nid: xue-er\n\n子曰{1}學{/1}\n\n{\ntype: cham.reference\ntarget: \"analects#xue-er#1\"\nkind: see-also\n}\n";
+        let output = parse(source);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let diagnostics = validate(&output.document);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+        let missing = "use cham\n\n~~ 論語\ntype: cham.book\nid: analects\n\n~~~ 學而\ntype: cham.piece\nid: xue-er\n\n子曰{1}學{/1}\n\n{\ntype: cham.reference\ntarget: \"analects#nope#1\"\nkind: see-also\n}\n";
+        let output = parse(missing);
+        assert!(output.diagnostics.is_empty(), "{:?}", output.diagnostics);
+        let diagnostics = validate(&output.document);
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "SG-Ref-001" && d.slot.as_deref() == Some("target")),
+            "{diagnostics:?}"
+        );
     }
 }

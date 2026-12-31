@@ -347,6 +347,8 @@ fn annotation_module() -> BuiltinModule {
         &[
             slot("target", "String", false),
             slot("text", "String", false),
+            slot("offset", "Number", false),
+            slot("length", "Number", false),
         ],
     );
     let entry = class(
@@ -533,6 +535,17 @@ fn cham_module() -> BuiltinModule {
         &[
             slot("text", "String", false),
             slot("target", "String", false),
+            slot("offset", "Number", false),
+            slot("length", "Number", false),
+        ],
+    );
+    let subordinate = class(
+        "Subordinate",
+        "cham.subordinate",
+        &[
+            slot("title", "String", false),
+            slot("part", "String", false),
+            slot("number", "String", false),
         ],
     );
     let text_block = class(
@@ -554,6 +567,7 @@ fn cham_module() -> BuiltinModule {
         reference,
         registry,
         marker,
+        subordinate,
         text_block,
     ]);
     let mut enums = BTreeMap::new();
@@ -679,6 +693,7 @@ mod tests {
                 "cham.piece",
                 "cham.reference",
                 "cham.registry",
+                "cham.subordinate",
                 "cham.text-block",
                 "rice.definition",
                 "rice.note",
