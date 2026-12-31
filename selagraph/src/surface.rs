@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_identity_is_sg_surface_006_and_preserved() {
+    fn an_unparsable_identity_is_sg_surface_006_and_preserved() {
         let dir = temp_dir("identity-bad");
         let source = "{\ntype: pubid.iso\nidentity: \"not an identifier\"\n}\n";
         let output = parse_at(source, &dir);
