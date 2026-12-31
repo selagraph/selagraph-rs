@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add remaining R3 diagnostic coverage ([#131](https://github.com/selagraph/selagraph-rs/pull/131))
+- Expand the C ABI and browser bundle with the remaining CLI verbs ([#130](https://github.com/selagraph/selagraph-rs/pull/130))
+- Remaining projection targets, key_value materialization, chains and font model ([#132](https://github.com/selagraph/selagraph-rs/pull/132))
+- Derived slots, named instances, transforms and schema import ([#128](https://github.com/selagraph/selagraph-rs/pull/128))
+- Annotation profiles and CHAM reader (Extension 8) ([#127](https://github.com/selagraph/selagraph-rs/pull/127))
+- Resolve includes, data files, resources and identities ([#126](https://github.com/selagraph/selagraph-rs/pull/126))
+- Extension 6 value algebra ([#125](https://github.com/selagraph/selagraph-rs/pull/125))
+
+### Added
+
 - Conformance runner inputs, base diff and validation pipeline ([#122](https://github.com/selagraph/selagraph-rs/pull/122))
 - Ranges, deprecation, collection and data-block diagnostics ([#121](https://github.com/selagraph/selagraph-rs/pull/121))
 
