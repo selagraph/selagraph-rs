@@ -23,8 +23,8 @@ or its WebAssembly build, and no runtime re-implements a rule of the language.
 
 **One conformance suite.** [selagraph/testsuite](https://github.com/selagraph/testsuite)
 is the suite every runtime runs, as the `testsuite/` submodule of this
-repository. A runtime conforms to a clause when every case of that clause
-passes.
+repository (485 cases at 0.0.19). A runtime conforms to a clause when every
+case of that clause passes.
 
 ## The organization
 
@@ -35,7 +35,7 @@ passes.
 | `selagraph/docs` | the specification series (Metanorma) and the sample corpus |
 | `selagraph/selagraph` | the design statement and the reference corpus, the engine issues |
 | `selagraph/selagraph.github.io` | the website |
-| `selagraph-ruby`, `selagraph-py`, `selagraph-ts` | the runtime bindings (planned with the FFI) |
+| [selagraph-ruby](https://github.com/selagraph/selagraph-ruby), [selagraph-py](https://github.com/selagraph/selagraph-py), [selagraph-ts](https://github.com/selagraph/selagraph-ts) | the runtime bindings — Ruby, Python and TypeScript, each bound to `selagraph-ffi` or its WebAssembly build |
 
 ## Architecture
 
@@ -345,16 +345,21 @@ pull request labelled `auto-merge`, approved and green, merges itself. See
 
 ## Status
 
-The parser reads the edition-5 grammar through its sealed artifact: the 21
-syntax-v2 samples parse. Evaluation, templates, projections and model import
-are stubs until their issues land.
+The 0.0.19 engine implements the edition-5 language end to end: the parser
+reads the sealed grammar artifact, LML and schema import runs through
+lutaml-rs, the evaluator covers expressions, rules, templates and views, the
+projections and flattening serve every target, the security pipeline (including
+its pure-Rust WebAssembly cryptography backend) is implemented, and the
+conformance runner runs the 485-case suite. The Ruby, Python and TypeScript
+runtimes bind the same engine through `selagraph-ffi` or its WebAssembly build;
+no runtime re-implements a rule of the language.
 
 - [x] Parser: the edition-5 grammar and its sealed artifact — selagraph/selagraph#16
-- [ ] LML and schema import through lutaml-rs — selagraph/selagraph#17
-- [ ] Evaluator — selagraph/selagraph#18
-- [ ] Templates and views — selagraph/selagraph#19
-- [ ] Projections and flattening — selagraph/selagraph#20
-- [ ] The conformance runner over the suite — selagraph/selagraph#21
+- [x] LML and schema import through lutaml-rs — selagraph/selagraph#17
+- [x] Evaluator — selagraph/selagraph#18
+- [x] Templates and views — selagraph/selagraph#19
+- [x] Projections and flattening — selagraph/selagraph#20
+- [x] The conformance runner over the suite — selagraph/selagraph#21
 - [ ] `rice.sel` as a model fill-in — selagraph/selagraph#22
 
 The umbrella is selagraph/selagraph#15.

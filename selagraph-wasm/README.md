@@ -55,7 +55,7 @@ import { loadEngine, TARGETS } from "selagraph/browser";
 
 const engine = await loadEngine("/wasm/selagraph.wasm");
 
-engine.version();                       // "0.0.17"
+engine.version();                       // "0.0.19"
 const parsed = engine.parseJson(source); // { ok: true, graph } | { ok: false, diagnostics }
 const checked = engine.check(source);    // { ok: true, diagnostics: [] } | { ok: false, diagnostics }
 const live = engine.diagnostics(source); // parse recovery + static check + evaluation
