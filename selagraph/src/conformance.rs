@@ -287,10 +287,7 @@ fn run_with_runner_stack<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
-fn run_suite_for_class_inner(
-    directory: &Path,
-    class: ConformanceClass,
-) -> Result<Report, String> {
+fn run_suite_for_class_inner(directory: &Path, class: ConformanceClass) -> Result<Report, String> {
     let cases = load_suite(directory)?;
     let mut report = Report {
         passed: 0,
