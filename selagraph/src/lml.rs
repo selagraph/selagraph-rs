@@ -989,6 +989,8 @@ fn profile_type_slot(name: &str, type_text: &str) -> SlotSchema {
         description: None,
         deprecation: None,
         derive: None,
+        bounds: SlotBounds::default(),
+        const_value: None,
     }
 }
 
