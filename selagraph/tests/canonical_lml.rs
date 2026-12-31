@@ -445,6 +445,6 @@ models primmel version "1.0" {
     let _ = remove_dir(&dir);
 }
 
-fn remove_dir(dir: &PathBuf) {
+fn remove_dir(dir: &Path) {
     let _ = fs::remove_dir_all(dir);
 }

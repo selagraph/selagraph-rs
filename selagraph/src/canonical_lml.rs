@@ -377,9 +377,7 @@ fn count_attributes(
         if attribute.cardinality.is_some() {
             bump(coverage, "attributes_with_cardinality");
         }
-        if attribute.value_set.is_empty() {
-            // no value set
-        } else {
+        if !attribute.value_set.is_empty() {
             bump(coverage, "attributes_with_values");
         }
         if attribute.pattern.is_some() {

@@ -230,7 +230,9 @@ The engine adds:
   collections, templates, namespaces, XML/key-value mappings, views, grammar
   lenses, include/require, `string_format`), structured diagnostics with source
   spans (`SG-Lml-001`, `SG-Lml-002`), canonical fixed-point verification, and
-  the canonical `lml` projection of a model graph (`project --target lml`).
+  the canonical LML serializer for a model graph (`export`, the LML interchange
+  API and `selagraph_export_lml`); `project --target lml` keeps its
+  legacy-compatible instance-text output.
 - **Canonical LML profiles** (`selagraph::profile`, `selagraph::selm_profile`)
   — a profile model is a canonical LML model in its own namespace; a profile
   manifest is a canonical LML instance of `<prefix>::Profile` (`name`,

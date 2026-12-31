@@ -713,7 +713,7 @@ fn decode_profile(instance: &LmlInstance) -> ProfileDecl {
 }
 
 fn decode_profile_class(instance: &LmlInstance) -> ProfileClassDecl {
-    let mut class = ProfileClassDecl {
+    let class = ProfileClassDecl {
         name: attr_string(instance, "name").unwrap_or_default(),
         parent: attr_string(instance, "parent"),
         span: default_span(),
@@ -740,9 +740,6 @@ fn decode_profile_class(instance: &LmlInstance) -> ProfileClassDecl {
         attributes: attr_map(instance, "attributes"),
         documentation: documentation_of(instance),
     };
-    if class.kind.is_none() {
-        class.kind = None;
-    }
     class
 }
 

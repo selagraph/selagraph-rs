@@ -1,7 +1,7 @@
 //! The external evaluator boundary (selagraph/selagraph-rs#164).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -25,7 +25,7 @@ fn temp_dir(name: &str) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn script(dir: &PathBuf, name: &str, body: &str) -> PathBuf {
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let path = dir.join(name);
     fs::write(&path, body).expect("the script writes");
