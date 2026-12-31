@@ -76,7 +76,9 @@ passes.
 - **Templates and views** — the typed model constructors of Extension 4 and the
   view as default projection.
 - **Projections and flattening** — declared mappings to JSON, YAML, XML, CSV,
-  text and the HTML/PDF/SVG targets (Extension 3).
+  text, TOML, LML, URN, RDF, the formula targets (MathML, LaTeX, OMML,
+  OpenMath), the domain targets (CML, SKOS, RXL) and the HTML/PDF/SVG targets
+  (Extension 3).
 
 ## Usage
 

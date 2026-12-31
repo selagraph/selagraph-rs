@@ -147,7 +147,8 @@ cannot resolve or verify).
 `selagraph.wasm` beside the module), a `Response`, a `WebAssembly.Module`, or
 the wasm bytes as an `ArrayBuffer` or typed array. `TARGETS` lists the
 projection targets the engine serves (`json`, `yaml`, `xml`, `csv`, `text`,
-`jsonld`, `html`, `pdf`, `svg`).
+`jsonld`, `html`, `pdf`, `svg`, `toml`, `lml`, `urn`, `rdf`, `mathml`, `latex`,
+`omml`, `openmath`, `cml`, `skos`, `rxl`).
 
 ### Node
 

@@ -735,7 +735,7 @@ fn resolve_registry(
     })
 }
 
-fn compare_versions(left: &str, right: &str) -> Ordering {
+pub(crate) fn compare_versions(left: &str, right: &str) -> Ordering {
     let left_parts: Vec<&str> = left.split('.').collect();
     let right_parts: Vec<&str> = right.split('.').collect();
     let length = left_parts.len().max(right_parts.len());

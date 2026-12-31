@@ -85,5 +85,7 @@
   "SG-Type-015": "un emplacement dérivé dépend de lui-même : {detail}",
   "SG-Unresolved-013": "la transformation `{value}` ne correspond à aucune transformation déclarée",
   "SG-Unresolved-014": "l'instance nommée `{value}` ne correspond à aucune instance de sa classe",
-  "SG-Surface-007": "le nœud `{value}` ne déclare aucun mappage key_value"
+  "SG-Surface-007": "le nœud `{value}` ne déclare aucun mappage key_value",
+  "SG-Type-016": "une valeur ne satisfait pas les bornes de son emplacement : {detail}",
+  "SG-Model-006": "aucun chemin de migration de version n'existe : {detail}"
 }

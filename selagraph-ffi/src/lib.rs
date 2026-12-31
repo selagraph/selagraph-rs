@@ -963,8 +963,10 @@ pub unsafe extern "C" fn selagraph_convert(
 /// CLI's `selagraph render` verb.
 ///
 /// `target` names a projection target (`json`, `yaml`, `xml`, `csv`, `text`,
-/// `jsonld`, `html`, `pdf`, `svg`). `options_json` is optional: null renders
-/// with the defaults. Otherwise it is a JSON object with any of:
+/// `jsonld`, `html`, `pdf`, `svg`, `toml`, `lml`, `urn`, `rdf`, `mathml`,
+/// `latex`, `omml`, `openmath`, `cml`, `skos`, `rxl`). `options_json` is
+/// optional: null renders with the defaults. Otherwise it is a JSON object
+/// with any of:
 ///
 /// * `theme` — `default`, `light`, `dark` or `print`: the stylesheet the
 ///   `html` target embeds (an unknown name is an error);
@@ -2812,7 +2814,7 @@ mod tests {
 
         let unknown_option = CString::new("{\"nope\":true}").unwrap();
         let unknown_theme = CString::new("{\"theme\":\"neon\"}").unwrap();
-        let unknown_target = CString::new("rxl").unwrap();
+        let unknown_target = CString::new("htmk").unwrap();
         // SAFETY: all are valid null-terminated strings; the results are freed.
         let (option_error, theme_error, target_error) = unsafe {
             (

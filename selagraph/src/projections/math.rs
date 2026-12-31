@@ -4,17 +4,17 @@
 //!
 //! A `math.formula` node declares a `surface` (AsciiMath by default) and its
 //! text content is the formula. The formula model (`crate::algebra::Formula`)
-//! reads the surface into its semantic tree and renders the tree to MathML
-//! and LaTeX; this module delegates the `mathml` and `latex` projection
-//! targets to that one model so the semantic formula and its projections never
-//! disagree. Text of a chained projection is escaped for the target's syntax
-//! here.
+//! reads the surface into its semantic tree and renders the tree to MathML,
+//! LaTeX, OMML and OpenMath; this module delegates the `mathml`, `latex`,
+//! `omml` and `openmath` projection targets to that one model so the semantic
+//! formula and its projections never disagree. Text of a chained projection is
+//! escaped for the target's syntax here.
 
 use crate::algebra::Formula;
 
-/// Render a formula written in `surface` to `target` (`mathml` or `latex`).
-/// `None` when the surface cannot read the text or the target is not a
-/// formula target.
+/// Render a formula written in `surface` to `target` (`mathml`, `latex`,
+/// `omml` or `openmath`). `None` when the surface cannot read the text or the
+/// target is not a formula target.
 pub(crate) fn render(surface: &str, source: &str, target: &str) -> Option<String> {
     if source.trim().is_empty() {
         return Some(String::new());
@@ -117,5 +117,18 @@ mod tests {
             render("asciimath", source, "latex"),
             render("asciimath", source, "latex")
         );
+    }
+
+    #[test]
+    fn the_formula_model_renders_omml_and_openmath() {
+        let omml = render("asciimath", "t_90", "omml").expect("the formula renders");
+        assert!(omml.starts_with("<m:oMath xmlns:m="), "{omml}");
+        assert!(omml.contains("<m:t>t_90</m:t>"), "{omml}");
+        let openmath = render("asciimath", "t_90", "openmath").expect("the formula renders");
+        assert!(
+            openmath.starts_with("<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\">"),
+            "{openmath}"
+        );
+        assert!(openmath.contains("<OMV name=\"t_90\"/>"), "{openmath}");
     }
 }
