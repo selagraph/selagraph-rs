@@ -540,6 +540,16 @@ pub struct TransformDecl {
     pub span: Span,
 }
 
+/// The body of a transform declaration as parsed: its source and target
+/// types, its slot mappings and its migration versions.
+struct ParsedTransformBody {
+    from: Option<String>,
+    to: Option<String>,
+    mappings: Vec<TransformMappingDecl>,
+    from_version: Option<String>,
+    to_version: Option<String>,
+}
+
 /// A named instance declared at the top level of a model (Extension 1,
 /// *Instances, mappings and transforms*; LutaML `instances { … }`): the
 /// instance name, its class where the declaration names one, and the slots it
@@ -2176,8 +2186,7 @@ impl<'a> Parser<'a> {
                     return Some(self.tokens.len());
                 }
             };
-            let (from, to, mappings, from_version, to_version) =
-                self.parse_transform_body(open + 1, close);
+            let body = self.parse_transform_body(open + 1, close);
             let span = crate::core::Span::new(
                 self.tokens[start].span.start,
                 self.tokens[close].span.end,
@@ -2186,11 +2195,11 @@ impl<'a> Parser<'a> {
             );
             self.constructs.transforms.push(TransformDecl {
                 name,
-                from,
-                to,
-                mappings,
-                from_version,
-                to_version,
+                from: body.from,
+                to: body.to,
+                mappings: body.mappings,
+                from_version: body.from_version,
+                to_version: body.to_version,
                 span,
             });
             self.construct_spans.push((span.start, span.end));
@@ -2224,17 +2233,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_transform_body(
-        &mut self,
-        start: usize,
-        end: usize,
-    ) -> (
-        Option<String>,
-        Option<String>,
-        Vec<TransformMappingDecl>,
-        Option<String>,
-        Option<String>,
-    ) {
+    fn parse_transform_body(&mut self, start: usize, end: usize) -> ParsedTransformBody {
         let mut from = None;
         let mut to = None;
         let mut from_version = None;
@@ -2358,7 +2357,13 @@ impl<'a> Parser<'a> {
                 _ => index += 1,
             }
         }
-        (from, to, mappings, from_version, to_version)
+        ParsedTransformBody {
+            from,
+            to,
+            mappings,
+            from_version,
+            to_version,
+        }
     }
 
     fn scan_documentation(&mut self) {

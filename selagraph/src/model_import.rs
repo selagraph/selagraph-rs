@@ -2933,7 +2933,7 @@ fn merge_simple_type(result: &mut SimpleType, source: &SimpleType) {
 
 fn apply_substitution_groups(
     registry: &XsdRegistry,
-    classes: &mut Vec<DerivedClass>,
+    classes: &mut [DerivedClass],
     element_class_names: &BTreeMap<String, String>,
 ) {
     for (head, members) in &registry.substitutions {
