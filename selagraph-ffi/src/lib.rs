@@ -2096,7 +2096,8 @@ pub unsafe extern "C" fn selagraph_profile_validate(source: *const c_char) -> *m
 ///
 /// `options_json` is optional (null for defaults): a JSON object with
 /// `query` (`check`, `coverage`, `verdict`, `evaluate`), `provider`
-/// (`external:primmel` by default), `subject`, and `roots` (an array of root
+/// (`primmel` by default; `external:primmel` is accepted as the legacy
+/// spelling), `subject`, and `roots` (an array of root
 /// directories for path confinement). Returns the structured evaluator outcome
 /// (`{ok, status, provider, query, results, diagnostics, provenance}`),
 /// including the explicit degraded diagnostic `SG-Evaluator-001` when the
@@ -2667,7 +2668,7 @@ mod tests {
             types,
             serde_json::json!({
                 "ok": true,
-                "types": ["annotation.annotation-section", "annotation.entry", "annotation.hierarchy", "annotation.marker", "annotation.reference", "annotation.registry", "annotation.section", "annotation.text", "annotation.text-block", "cham.annotation", "cham.annotation-section", "cham.book", "cham.frontmatter", "cham.marker", "cham.part", "cham.piece", "cham.reference", "cham.registry", "cham.subordinate", "cham.text-block", "primmel.conformance-test", "primmel.evidence", "primmel.form", "primmel.fragment", "primmel.limit", "primmel.ocl-constraint", "primmel.passport", "primmel.process", "primmel.profile", "primmel.requirement", "primmel.state-machine", "primmel.subject", "primmel.verdict", "rice.definition", "rice.note", "rice.sample"]
+                "types": ["annotation.annotation-section", "annotation.entry", "annotation.hierarchy", "annotation.marker", "annotation.reference", "annotation.registry", "annotation.section", "annotation.text", "annotation.text-block", "cham.annotation", "cham.annotation-section", "cham.book", "cham.frontmatter", "cham.marker", "cham.part", "cham.piece", "cham.reference", "cham.registry", "cham.subordinate", "cham.text-block", "primmel.conformance-test", "primmel.evidence", "primmel.form", "primmel.limit", "primmel.passport", "primmel.process", "primmel.profile", "primmel.requirement", "primmel.state-machine", "primmel.subject", "primmel.verdict", "rice.definition", "rice.note", "rice.sample", "selm.annotation", "selm.assertion", "selm.data", "selm.evaluation", "selm.node", "selm.profile", "selm.projection", "selm.region", "selm.rule", "selm.security", "selm.slot", "selm.surface", "selm.template", "selm.view"]
             })
         );
 

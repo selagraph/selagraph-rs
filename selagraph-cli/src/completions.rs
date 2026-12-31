@@ -329,7 +329,7 @@ const VERBS: &[Verb] = &[
         flags: &[
             Flag {
                 name: "--provider",
-                description: "semantics provider (external:primmel by default)",
+                description: "semantics provider (primmel by default)",
             },
             Flag {
                 name: "--root",

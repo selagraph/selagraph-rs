@@ -239,7 +239,9 @@ The engine adds:
   `version`, `namespace`, `uri`, `evaluator`, `constructs`); documents declare
   the `namespace` and `require "<profile>/<version>"`. Built-in profiles:
   `selm` (`https://www.selagraph.org/ns/selm#`) and `primmel`
-  (`urn:primmel:vocab:`). The `.selm` authoring lens compiles to `selm::*`
+  (`urn:primmel:vocab:`); both are also built-in model modules (`use selm`,
+  `use primmel`) exposing the published profile model classes, fields and
+  enums to `types.available` and `model.describe`. The `.selm` authoring lens compiles to `selm::*`
   canonical LML instances and back without semantic loss; foreign profiles are
   preserved losslessly and their semantics are refused (`SG-Profile-003`), a
   malformed manifest is `SG-Profile-001`, and a requirement the manifest

@@ -71,7 +71,8 @@ pub struct ModuleLibrary {
 
 impl ModuleLibrary {
     /// The modules the engine ships with: `iso-standard`, `rice`,
-    /// `annotation`, `cham` and the embedded `primmel` profile model.
+    /// `annotation`, `cham` and the embedded `primmel` and `selm` profile
+    /// models.
     pub fn builtin() -> Self {
         let mut library = ModuleLibrary::default();
         library.insert(iso_standard_module());
@@ -79,6 +80,7 @@ impl ModuleLibrary {
         library.insert(annotation_module());
         library.insert(cham_module());
         library.insert(crate::primmel::builtin_module());
+        library.insert(crate::selm_profile::builtin_module());
         library
     }
 
@@ -700,9 +702,7 @@ mod tests {
                 "primmel.conformance-test",
                 "primmel.evidence",
                 "primmel.form",
-                "primmel.fragment",
                 "primmel.limit",
-                "primmel.ocl-constraint",
                 "primmel.passport",
                 "primmel.process",
                 "primmel.profile",
@@ -713,6 +713,20 @@ mod tests {
                 "rice.definition",
                 "rice.note",
                 "rice.sample",
+                "selm.annotation",
+                "selm.assertion",
+                "selm.data",
+                "selm.evaluation",
+                "selm.node",
+                "selm.profile",
+                "selm.projection",
+                "selm.region",
+                "selm.rule",
+                "selm.security",
+                "selm.slot",
+                "selm.surface",
+                "selm.template",
+                "selm.view",
             ]
         );
     }
