@@ -81,5 +81,8 @@
   "SG-Unresolved-005": "le schéma `{value}` ne correspond à aucun système de conversion ou schéma de version",
   "SG-Surface-004": "les inclusions forment un cycle",
   "SG-Surface-005": "la racine incluse ne convient pas à sa position",
-  "SG-Surface-006": "l'identifiant `{value}` ne s'analyse pas selon sa variante"
+  "SG-Surface-006": "l'identifiant `{value}` ne s'analyse pas selon sa variante",
+  "SG-Type-015": "un emplacement dérivé dépend de lui-même : {detail}",
+  "SG-Unresolved-013": "la transformation `{value}` ne correspond à aucune transformation déclarée",
+  "SG-Unresolved-014": "l'instance nommée `{value}` ne correspond à aucune instance de sa classe"
 }

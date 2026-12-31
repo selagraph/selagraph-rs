@@ -50,10 +50,12 @@ use crate::modules::Region;
 pub use crate::model::{
     extract_document_profile, extract_documentation, extract_profiles, AnnotationDecl,
     AnnotationKind, AssertDecl, ConfigDecl, ConfigOption, ContentEntry, ContentModelDecl,
-    Deprecation, DocCommentDecl, DocumentProfile, Documentation, EnumDocumentation, FunctionDecl,
-    FunctionParam, MetaDecl, MetaSlot, ModelDocumentation, ModelExtension, ModelFile,
-    ModelFileKind, ProfileClassDecl, ProfileDecl, ProjectionDecl, RegionDecl, RoleDecl,
-    ShorthandDecl, SurfaceDecl, SurfaceMember, TemplateDecl, TitleRegionDecl, ViewDecl,
+    Deprecation, DerivedSlotDecl, DocCommentDecl, DocumentProfile, Documentation,
+    EnumDocumentation, FunctionDecl, FunctionParam, MetaDecl, MetaSlot, ModelConstructs,
+    ModelDocumentation, ModelExtension, ModelFile, ModelFileKind, NamedInstanceDecl,
+    ProfileClassDecl, ProfileDecl, ProjectionDecl, RegionDecl, RoleDecl, ShorthandDecl,
+    SurfaceDecl, SurfaceMember, TemplateDecl, TitleRegionDecl, TransformDecl, TransformMappingDecl,
+    ViewDecl,
 };
 
 /// A vocabulary: the model schemas loaded for a document, by module name.
@@ -104,6 +106,45 @@ pub struct ModuleSchema {
     /// The region each document-profile class binds its title to, by class
     /// path (`limit` → `rice.limit.title`).
     pub class_title_regions: BTreeMap<String, String>,
+    /// The transforms the model declares, by transform name (Extension 1,
+    /// *Instances, mappings and transforms*).
+    pub transforms: BTreeMap<String, TransformSchema>,
+}
+
+/// A named instance a model class declares (Extension 1, *Instances,
+/// mappings and transforms*): `instance indica { name: "indica" }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedInstanceSchema {
+    /// The name of the instance (`indica`).
+    pub name: String,
+    /// The slots the instance fills, by slot name.
+    pub slots: BTreeMap<String, Value>,
+}
+
+/// A transform a model declares: it carries an instance of one model class to
+/// an instance of another (Extension 1, *Instances, mappings and transforms*).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformSchema {
+    /// The module that declares the transform.
+    pub module: String,
+    /// The transform name (`rice-to-relaton`).
+    pub name: String,
+    /// The source type value the transform carries from, where declared.
+    pub from: Option<String>,
+    /// The target type value the transform carries to, where declared.
+    pub to: Option<String>,
+    /// The slot mappings in declaration order.
+    pub mappings: Vec<TransformMappingSchema>,
+}
+
+/// One slot mapping of a transform: the target slot and the expression
+/// evaluated over the source instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformMappingSchema {
+    /// The target slot.
+    pub slot: String,
+    /// The expression text evaluated over the source instance.
+    pub expression: String,
 }
 
 /// A function a loaded model declares in its document profile, with the
@@ -159,6 +200,11 @@ pub struct ClassSchema {
     pub description: Option<String>,
     /// The `@deprecated` annotation of the class, where it carries one.
     pub deprecation: Option<Deprecation>,
+    /// The named instances the class declares, by instance name.
+    pub instances: BTreeMap<String, NamedInstanceSchema>,
+    /// Annotations of constructs of the source schema that have no LML
+    /// equivalent (Extension 1, *Schema import*).
+    pub annotations: Vec<String>,
 }
 
 /// An enum of an imported model: its values and its documentation.
@@ -225,6 +271,10 @@ pub struct SlotSchema {
     pub description: Option<String>,
     /// The `@deprecated` annotation of the slot, where it carries one.
     pub deprecation: Option<Deprecation>,
+    /// The expression that computes the slot's value from the other slots of
+    /// the instance, where the slot is derived (Extension 1, *Derived slots*;
+    /// Core II, *Derived slots and instances*).
+    pub derive: Option<String>,
 }
 
 /// A declared cardinality: the minimum and the maximum tokens as the model
@@ -300,6 +350,47 @@ impl Vocabulary {
                     .and_then(|content| content.title)
                     .map(|title| title.region)
             })
+    }
+
+    /// The named instance `name` of the class `type_value` declares, where
+    /// the vocabulary declares one (Extension 1, *Instances, mappings and
+    /// transforms*).
+    pub fn instance(&self, type_value: &str, name: &str) -> Option<&NamedInstanceSchema> {
+        self.class(type_value)?.instances.get(name)
+    }
+
+    /// The transform named `name`: its declared name, a module-qualified
+    /// name (`rice.to-relaton`), or a name whose dots spell hyphens.
+    pub fn transform(&self, name: &str) -> Option<&TransformSchema> {
+        let name = name.trim();
+        for module in self.modules.values() {
+            if let Some(transform) = module.transforms.get(name) {
+                return Some(transform);
+            }
+        }
+        if let Some((module_name, transform_name)) = name.split_once('.') {
+            if let Some(module) = self.modules.get(module_name) {
+                if let Some(transform) = module.transforms.get(transform_name) {
+                    return Some(transform);
+                }
+            }
+        }
+        let normalized = name.replace('.', "-");
+        for module in self.modules.values() {
+            if let Some(transform) = module.transforms.get(&normalized) {
+                return Some(transform);
+            }
+        }
+        None
+    }
+
+    /// Every transform the loaded models declare, in module and declaration
+    /// order.
+    pub fn transforms(&self) -> Vec<&TransformSchema> {
+        self.modules
+            .values()
+            .flat_map(|module| module.transforms.values())
+            .collect()
     }
 
     /// The type name `name` qualified in `module` where it names a class of
@@ -963,7 +1054,12 @@ fn resolve_local_inheritance(classes: &mut BTreeMap<String, ClassSchema>) {
 
 /// Build the vocabulary of one imported module from a loaded LML runtime.
 pub fn module_from_runtime(module: &str, runtime: &LmlRuntime) -> ModuleSchema {
-    module_from_runtime_with(module, runtime, &ModelDocumentation::default())
+    module_from_runtime_with(
+        module,
+        runtime,
+        &ModelDocumentation::default(),
+        &ModelConstructs::default(),
+    )
 }
 
 /// Build the vocabulary of one imported module from a loaded LML runtime and
@@ -972,6 +1068,7 @@ fn module_from_runtime_with(
     module: &str,
     runtime: &LmlRuntime,
     documentation: &ModelDocumentation,
+    constructs: &ModelConstructs,
 ) -> ModuleSchema {
     let model = runtime.model();
     let mut classes = BTreeMap::new();
@@ -1012,6 +1109,7 @@ fn module_from_runtime_with(
                         .and_then(|docs| docs.description.clone())
                         .or_else(|| non_empty_text(attribute.definition.as_deref())),
                     deprecation: slot_docs.and_then(|docs| docs.deprecated.clone()),
+                    derive: None,
                 },
             );
         }
@@ -1051,8 +1149,32 @@ fn module_from_runtime_with(
                     .and_then(|docs| docs.description.clone())
                     .or_else(|| non_empty_text(class.definition.as_deref())),
                 deprecation: class_docs.and_then(|docs| docs.deprecated.clone()),
+                instances: BTreeMap::new(),
+                annotations: Vec::new(),
             },
         );
+    }
+    // Attach the model's derived slots and named instances to the classes
+    // they declare.
+    for declaration in &constructs.derived_slots {
+        let path = class_path(&declaration.class_name);
+        if let Some(class) = classes.get_mut(&path) {
+            if let Some(slot) = class.slots.get_mut(&declaration.attribute) {
+                slot.derive = Some(declaration.expression.clone());
+            }
+        }
+    }
+    for declaration in &constructs.instances {
+        let path = class_path(&declaration.class_name);
+        if let Some(class) = classes.get_mut(&path) {
+            class.instances.insert(
+                declaration.name.clone(),
+                NamedInstanceSchema {
+                    name: declaration.name.clone(),
+                    slots: declaration.slots.clone(),
+                },
+            );
+        }
     }
     resolve_local_inheritance(&mut classes);
     let mut enums = BTreeMap::new();
@@ -1109,6 +1231,29 @@ fn module_from_runtime_with(
         profiles: Vec::new(),
         regions: BTreeMap::new(),
         class_title_regions: BTreeMap::new(),
+        transforms: constructs
+            .transforms
+            .iter()
+            .map(|declaration| {
+                (
+                    declaration.name.clone(),
+                    TransformSchema {
+                        module: module.to_string(),
+                        name: declaration.name.clone(),
+                        from: declaration.from.clone(),
+                        to: declaration.to.clone(),
+                        mappings: declaration
+                            .mappings
+                            .iter()
+                            .map(|mapping| TransformMappingSchema {
+                                slot: mapping.slot.clone(),
+                                expression: mapping.expression.clone(),
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect(),
     }
 }
 
@@ -1402,7 +1547,7 @@ fn watch_import(
     cacheable: &mut bool,
 ) {
     if let Some(from) = statement.from.as_deref() {
-        if is_model_path(from) {
+        if is_import_path(from) {
             if let Some(path) = crate::registry::from_path(from, base) {
                 if !files.contains(&path) {
                     files.push(path);
@@ -1465,6 +1610,28 @@ pub(crate) fn is_model_path(path: &str) -> bool {
         })
 }
 
+/// Whether an import path names a schema in a non-LML schema language that
+/// the engine imports as a model (Extension 1, *Schema import*): XML Schema
+/// (`.xsd`), JSON Schema (`.json`), RELAX NG (`.rng`, `.rnc`), EXPRESS
+/// (`.expr`, `.exp`) or UML/XMI (`.xmi`, `.uml`).
+pub(crate) fn is_schema_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "xsd" | "json" | "rng" | "rnc" | "expr" | "exp" | "xmi" | "uml"
+            )
+        })
+}
+
+/// Whether an import path names a file the import loader resolves: a model
+/// file or a schema file.
+pub(crate) fn is_import_path(path: &str) -> bool {
+    is_model_path(path) || is_schema_path(path)
+}
+
 fn load_module(
     module: &str,
     location: &str,
@@ -1477,8 +1644,11 @@ fn load_module(
             format!("`use {module} from \"{location}\"`: the model file is not UTF-8 text"),
         )]
     })?;
-    let model_file =
-        crate::model::ModelFile::parse(text, crate::model::ModelFileKind::for_location(location));
+    let kind = crate::model::ModelFileKind::for_location(location);
+    if kind == crate::model::ModelFileKind::Schema {
+        return crate::model_import::import_schema(module, location, text);
+    }
+    let model_file = crate::model::ModelFile::parse(text, kind);
     if !model_file.diagnostics.is_empty() {
         return Err(model_file.diagnostics);
     }
@@ -1494,13 +1664,85 @@ fn load_module(
             format!("`use {module} from \"{location}\"`: the model file does not load: {error}"),
         )]
     })?;
-    let mut schema = module_from_runtime_with(module, &runtime, &model_file.documentation);
+    let mut schema = module_from_runtime_with(
+        module,
+        &runtime,
+        &model_file.documentation,
+        &model_file.constructs,
+    );
+    let construct_diagnostics = validate_constructs(&schema, &model_file.constructs, location);
+    if !construct_diagnostics.is_empty() {
+        return Err(construct_diagnostics);
+    }
     let profile = model_file.document_profile();
     schema.profiles = profile.profiles;
     schema.regions = profile.regions;
     schema.class_title_regions = profile.class_title_regions;
     schema.original_source = Some(text.to_string());
     Ok(schema)
+}
+
+/// Check that every derived slot and named instance declaration of a model
+/// names a class and attribute the model declares: a declaration that names
+/// neither is `SG-Model-004`.
+fn validate_constructs(
+    schema: &ModuleSchema,
+    constructs: &ModelConstructs,
+    location: &str,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for declaration in &constructs.derived_slots {
+        let path = class_path(&declaration.class_name);
+        match schema.classes.get(&path) {
+            None => diagnostics.push(import_diagnostic(
+                "SG-Model-004",
+                location,
+                format!(
+                    "`use {} from \"{location}\"`: the derived slot `{}` names no class `{}`",
+                    schema.name, declaration.attribute, declaration.class_name
+                ),
+            )),
+            Some(class) if !class.slots.contains_key(&declaration.attribute) => {
+                diagnostics.push(import_diagnostic(
+                    "SG-Model-004",
+                    location,
+                    format!(
+                        "`use {} from \"{location}\"`: the derived slot `{}` names no attribute of `{}`",
+                        schema.name, declaration.attribute, declaration.class_name
+                    ),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    for declaration in &constructs.instances {
+        let path = class_path(&declaration.class_name);
+        match schema.classes.get(&path) {
+            None => diagnostics.push(import_diagnostic(
+                "SG-Model-004",
+                location,
+                format!(
+                    "`use {} from \"{location}\"`: the named instance `{}` names no class `{}`",
+                    schema.name, declaration.name, declaration.class_name
+                ),
+            )),
+            Some(class) => {
+                for slot in declaration.slots.keys() {
+                    if !class.slots.contains_key(slot) {
+                        diagnostics.push(import_diagnostic(
+                            "SG-Model-004",
+                            location,
+                            format!(
+                                "`use {} from \"{location}\"`: the named instance `{}` fills `{slot}`, which is no attribute of `{}`",
+                                schema.name, declaration.name, declaration.class_name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    diagnostics
 }
 
 pub(crate) fn import_diagnostic(code: &str, from: &str, message: String) -> Diagnostic {
@@ -1853,7 +2095,7 @@ fn validate_slots(
             .slots
             .get(&slot.name)
             .is_some_and(|value| !matches!(value, Value::Nil));
-        if slot.required && !filled && !skip_required {
+        if slot.required && !filled && !skip_required && slot.derive.is_none() {
             diagnostics.push(Diagnostic {
                 code: "SG-Type-002".to_string(),
                 path: path.to_string(),

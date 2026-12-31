@@ -81,5 +81,8 @@
   "SG-Unresolved-005": "the scheme `{value}` resolves to no conversion system or version scheme",
   "SG-Surface-004": "includes form a cycle",
   "SG-Surface-005": "the included root does not fit its position",
-  "SG-Surface-006": "the identifier `{value}` does not parse under its flavour"
+  "SG-Surface-006": "the identifier `{value}` does not parse under its flavour",
+  "SG-Type-015": "a derived slot depends on itself: {detail}",
+  "SG-Unresolved-013": "the transform `{value}` resolves to no declared transform",
+  "SG-Unresolved-014": "the named instance `{value}` resolves to no instance of its class"
 }

@@ -65,20 +65,25 @@ pub enum ModelFileKind {
     /// A Selagraph model file (`.selm`): LutaML LML plus the Selagraph model
     /// extension.
     Selm,
+    /// A schema in a non-LML schema language (XML Schema, JSON Schema, RELAX
+    /// NG, EXPRESS or UML/XMI), imported as a model (Extension 1, *Schema
+    /// import*).
+    Schema,
 }
 
 impl ModelFileKind {
     /// The kind of the model file at `location`: `.selm` is a Selagraph
-    /// model file; every other suffix (`.lml`) is a plain LML schema.
+    /// model file, `.lml` is a plain LutaML LML schema, and every other
+    /// suffix names a schema to import (Extension 1, *Schema import*).
     pub fn for_location(location: &str) -> Self {
-        let is_selm = std::path::Path::new(location)
+        let extension = std::path::Path::new(location)
             .extension()
             .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("selm"));
-        if is_selm {
-            ModelFileKind::Selm
-        } else {
-            ModelFileKind::Lml
+            .map(|extension| extension.to_ascii_lowercase());
+        match extension.as_deref() {
+            Some("selm") => ModelFileKind::Selm,
+            Some("lml") | None => ModelFileKind::Lml,
+            Some(_) => ModelFileKind::Schema,
         }
     }
 }
@@ -470,6 +475,77 @@ pub struct RegionDecl {
     pub documentation: Documentation,
 }
 
+/// A derived slot declaration of a model class (Extension 1, *Derived
+/// slots*; Core II, *Derived slots and instances*): the attribute and the
+/// expression that computes its value from the other slots of the instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DerivedSlotDecl {
+    /// The class as the model declares it (`Grain`, `Section.Scope`).
+    pub class_name: String,
+    /// The attribute the derivation computes.
+    pub attribute: String,
+    /// The expression text (`length / width`).
+    pub expression: String,
+    /// The span of the declaration.
+    pub span: Span,
+}
+
+/// A named instance declaration of a model class (Extension 1, *Instances,
+/// mappings and transforms*): `instance indica { name: "indica" }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedInstanceDecl {
+    /// The class as the model declares it (`Variety`).
+    pub class_name: String,
+    /// The name of the instance (`indica`).
+    pub name: String,
+    /// The slots the instance fills, by slot name.
+    pub slots: BTreeMap<String, crate::core::Value>,
+    /// The span of the declaration.
+    pub span: Span,
+}
+
+/// One slot mapping of a transform declaration: the target slot and the
+/// expression that computes its value from the source instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformMappingDecl {
+    /// The target slot (`title`).
+    pub slot: String,
+    /// The expression text (`title`, `= this.title`).
+    pub expression: String,
+    /// The span of the mapping.
+    pub span: Span,
+}
+
+/// A transform declaration of a model (Extension 1, *Instances, mappings and
+/// transforms*): `transform rice-to-relaton { from: … to: … … }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransformDecl {
+    /// The name of the transform (`rice-to-relaton`).
+    pub name: String,
+    /// The source type value the transform carries an instance from, where
+    /// declared.
+    pub from: Option<String>,
+    /// The target type value the transform carries an instance to, where
+    /// declared.
+    pub to: Option<String>,
+    /// The slot mappings in declaration order.
+    pub mappings: Vec<TransformMappingDecl>,
+    /// The span of the declaration.
+    pub span: Span,
+}
+
+/// The LML-level constructs a model file declares beyond classes and
+/// attributes: derived slots, named instances and transforms.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelConstructs {
+    /// The derived slot declarations in declaration order.
+    pub derived_slots: Vec<DerivedSlotDecl>,
+    /// The named instance declarations in declaration order.
+    pub instances: Vec<NamedInstanceDecl>,
+    /// The transform declarations in declaration order.
+    pub transforms: Vec<TransformDecl>,
+}
+
 /// The Selagraph model extension a model file declares.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelExtension {
@@ -536,6 +612,8 @@ pub struct ModelFile {
     pub extension: ModelExtension,
     /// The documentation attached to LML declarations.
     pub documentation: ModelDocumentation,
+    /// The derived slots, named instances and transforms the model declares.
+    pub constructs: ModelConstructs,
     /// The diagnostics of the Selagraph model extension.
     pub diagnostics: Vec<Diagnostic>,
     /// Whether the model file declares a `profile` or `region` block.
@@ -556,21 +634,25 @@ impl ModelFile {
             kind,
             extension: ModelExtension::default(),
             documentation: ModelDocumentation::default(),
+            constructs: ModelConstructs::default(),
             diagnostics: Vec::new(),
             removed_blocks: Vec::new(),
+            construct_spans: Vec::new(),
             annotation_spans: Vec::new(),
             has_document_profile: false,
             has_annotations: false,
         };
         parser.scan_top_level();
+        parser.scan_constructs();
         parser.scan_documentation();
-        let mut removed = parser.removed_blocks.clone();
+        let mut removed = parser.construct_spans.clone();
         if kind == ModelFileKind::Selm {
+            removed.extend(parser.removed_blocks.iter().copied());
             for span in &parser.annotation_spans {
                 removed.push((span.start, span.end));
             }
         }
-        let lml = if kind == ModelFileKind::Selm && !removed.is_empty() {
+        let lml = if !removed.is_empty() {
             blank_spans(original, &removed)
         } else {
             original.to_string()
@@ -580,6 +662,7 @@ impl ModelFile {
             lml,
             extension: std::mem::take(&mut parser.extension),
             documentation: std::mem::take(&mut parser.documentation),
+            constructs: std::mem::take(&mut parser.constructs),
             diagnostics: std::mem::take(&mut parser.diagnostics),
             has_document_profile: parser.has_document_profile,
             has_annotations: parser.has_annotations,
@@ -1151,6 +1234,41 @@ impl DocumentationBuilder {
 
 /// A declaration context of the documentation scanner.
 #[derive(Debug, Clone, PartialEq, Eq)]
+enum ConstructFrame {
+    Class(String),
+    Other,
+}
+
+fn is_class_member_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "class"
+            | "interface"
+            | "enum"
+            | "attribute"
+            | "mapping"
+            | "constraint"
+            | "association"
+            | "data_type"
+            | "string_format"
+            | "instance"
+            | "derive"
+            | "definition"
+            | "abstract"
+            | "modifier"
+            | "visibility"
+            | "namespace"
+            | "value"
+            | "values"
+            | "member_fields"
+            | "from_table"
+            | "package"
+            | "models"
+            | "transform"
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum DocFrame {
     Container,
     Class(String),
@@ -1174,8 +1292,10 @@ struct Parser<'a> {
     kind: ModelFileKind,
     extension: ModelExtension,
     documentation: ModelDocumentation,
+    constructs: ModelConstructs,
     diagnostics: Vec<Diagnostic>,
     removed_blocks: Vec<(usize, usize)>,
+    construct_spans: Vec<(usize, usize)>,
     annotation_spans: Vec<Span>,
     has_document_profile: bool,
     has_annotations: bool,
@@ -1497,6 +1617,689 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Scan the LML-level constructs the model declares beyond classes and
+    /// attributes: derived slots (`derive: "…"`), named instances
+    /// (`instance name { … }`) and transforms (`transform name { … }`).
+    ///
+    /// The spans of these constructs are blanked out of the LML subset handed
+    /// to `lutaml-rs` (keeping every newline and column) so `lutaml-rs` reads
+    /// the declarations it knows without misparsing the extensions; the
+    /// constructs are attached to the vocabulary by [`crate::lml`].
+    fn scan_constructs(&mut self) {
+        let mut frames: Vec<ConstructFrame> = Vec::new();
+        let mut pending_class: Option<String> = None;
+        let mut index = 0usize;
+        while index < self.tokens.len() {
+            if self.in_removed_block(self.tokens[index].span) {
+                index += 1;
+                continue;
+            }
+            let kind = self.tokens[index].kind.clone();
+            match kind {
+                TokenKind::Newline | TokenKind::Semicolon => {
+                    index += 1;
+                }
+                TokenKind::LBrace => {
+                    let frame = pending_class
+                        .take()
+                        .map(ConstructFrame::Class)
+                        .unwrap_or(ConstructFrame::Other);
+                    frames.push(frame);
+                    index += 1;
+                }
+                TokenKind::RBrace => {
+                    frames.pop();
+                    index += 1;
+                }
+                TokenKind::Word(word) => {
+                    if word == "class" || word == "interface" {
+                        let mut next = index + 1;
+                        while matches!(
+                            self.tokens.get(next).map(|token| &token.kind),
+                            Some(
+                                TokenKind::Newline
+                                    | TokenKind::DocComment(_)
+                                    | TokenKind::Annotation(_)
+                            )
+                        ) {
+                            next += 1;
+                        }
+                        if let Some(TokenKind::Word(name)) =
+                            self.tokens.get(next).map(|token| &token.kind)
+                        {
+                            pending_class = Some(name.clone());
+                            index = next + 1;
+                            continue;
+                        }
+                    }
+                    let member_start = self.at_member_start(index);
+                    let in_class = matches!(frames.last(), Some(ConstructFrame::Class(_)));
+                    if in_class && member_start && word == "instance" {
+                        if let Some(next) = self.parse_instance_decl_at(index) {
+                            index = next;
+                            continue;
+                        }
+                    }
+                    if in_class && member_start && word == "attribute" {
+                        if let Some(next) = self.parse_derived_attribute_at(index) {
+                            index = next;
+                            continue;
+                        }
+                    }
+                    if in_class
+                        && member_start
+                        && !is_class_member_keyword(&word)
+                        && self.next_is_colon_within_line(index + 1)
+                    {
+                        if let Some(next) = self.parse_derived_shorthand_at(index) {
+                            index = next;
+                            continue;
+                        }
+                    }
+                    if !in_class
+                        && matches!(frames.last(), None | Some(ConstructFrame::Other))
+                        && word == "transform"
+                        && self.at_line_start(self.tokens[index].span.start)
+                    {
+                        if let Some(next) = self.parse_transform_at(index) {
+                            index = next;
+                            continue;
+                        }
+                    }
+                    index += 1;
+                }
+                _ => index += 1,
+            }
+        }
+    }
+
+    fn at_member_start(&self, index: usize) -> bool {
+        index == 0
+            || matches!(
+                self.tokens[index - 1].kind,
+                TokenKind::Newline | TokenKind::LBrace | TokenKind::RBrace | TokenKind::Semicolon
+            )
+    }
+
+    fn next_is_colon_within_line(&self, mut index: usize) -> bool {
+        while let Some(token) = self.tokens.get(index) {
+            match token.kind {
+                TokenKind::Newline => return false,
+                TokenKind::Colon => return true,
+                _ => index += 1,
+            }
+        }
+        false
+    }
+
+    /// The index after the member declaration starting at `start` whose
+    /// braces, brackets and parentheses are balanced, or the end of the
+    /// source. A declaration ends at a newline outside any nested block.
+    fn member_declaration_end(&self, start: usize) -> usize {
+        let mut index = start;
+        let mut braces = 0usize;
+        let mut brackets = 0usize;
+        let mut parens = 0usize;
+        while index < self.tokens.len() {
+            match self.tokens[index].kind {
+                TokenKind::LBrace => braces += 1,
+                TokenKind::RBrace => {
+                    if braces == 0 {
+                        return index;
+                    }
+                    braces -= 1;
+                }
+                TokenKind::LBracket => brackets += 1,
+                TokenKind::RBracket => brackets = brackets.saturating_sub(1),
+                TokenKind::LParen => parens += 1,
+                TokenKind::RParen => parens = parens.saturating_sub(1),
+                TokenKind::Newline if braces == 0 && brackets == 0 && parens == 0 => {
+                    return index;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        index
+    }
+
+    /// Parse an `attribute name, Type { … derive: "…" … }` declaration at
+    /// `start`; when it declares a derive option, record the derived slot
+    /// and blank the option out of the LML text.
+    fn parse_derived_attribute_at(&mut self, start: usize) -> Option<usize> {
+        let mut name_index = start + 1;
+        while matches!(
+            self.tokens.get(name_index).map(|token| &token.kind),
+            Some(TokenKind::Newline)
+        ) {
+            name_index += 1;
+        }
+        let TokenKind::Word(name) = self.tokens.get(name_index)?.kind.clone() else {
+            return None;
+        };
+        let end = self.member_declaration_end(start);
+        if let Some((expression, span)) = self.derive_expression_in(name_index + 1, end) {
+            if let Some(class_name) = self.class_before_member(start) {
+                self.constructs.derived_slots.push(DerivedSlotDecl {
+                    class_name,
+                    attribute: name,
+                    expression,
+                    span,
+                });
+                self.construct_spans.push((span.start, span.end));
+            }
+        }
+        Some(self.advance_after_member(end))
+    }
+
+    /// Parse a shorthand attribute declaration (`aspect: number derive: "…"`)
+    /// at `start`; when it declares a derive option, record the derived slot
+    /// and blank the option out of the LML text.
+    fn parse_derived_shorthand_at(&mut self, start: usize) -> Option<usize> {
+        let TokenKind::Word(name) = self.tokens[start].kind.clone() else {
+            return None;
+        };
+        let end = self.member_declaration_end(start);
+        if let Some((expression, span)) = self.derive_expression_in(start + 1, end) {
+            if let Some(class_name) = self.class_before_member(start) {
+                self.constructs.derived_slots.push(DerivedSlotDecl {
+                    class_name,
+                    attribute: name,
+                    expression,
+                    span,
+                });
+                self.construct_spans.push((span.start, span.end));
+            }
+        }
+        Some(self.advance_after_member(end))
+    }
+
+    fn advance_after_member(&self, end: usize) -> usize {
+        match self.tokens.get(end).map(|token| &token.kind) {
+            Some(TokenKind::Newline) => end + 1,
+            Some(_) => end,
+            None => end,
+        }
+    }
+
+    fn derive_expression_in(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Option<(String, crate::core::Span)> {
+        let mut index = start;
+        while index < end {
+            let TokenKind::Word(word) = &self.tokens[index].kind else {
+                index += 1;
+                continue;
+            };
+            if word != "derive" {
+                index += 1;
+                continue;
+            }
+            let mut next = index + 1;
+            while matches!(
+                self.tokens.get(next).map(|token| &token.kind),
+                Some(TokenKind::Newline)
+            ) {
+                next += 1;
+            }
+            if !matches!(
+                self.tokens.get(next).map(|token| &token.kind),
+                Some(TokenKind::Colon | TokenKind::Equals)
+            ) {
+                index += 1;
+                continue;
+            }
+            next += 1;
+            while matches!(
+                self.tokens.get(next).map(|token| &token.kind),
+                Some(TokenKind::Newline)
+            ) {
+                next += 1;
+            }
+            let value_token = self.tokens.get(next)?;
+            let (expression, last) = match &value_token.kind {
+                TokenKind::Str { value, .. } => (value.clone(), next),
+                TokenKind::Word(value) => (value.clone(), next),
+                _ => {
+                    let last = (next..end)
+                        .rev()
+                        .find(|position| !matches!(self.tokens[*position].kind, TokenKind::Newline))
+                        .unwrap_or(next);
+                    let text = self.source
+                        [self.tokens[next].span.start..self.tokens[last].span.end]
+                        .trim()
+                        .to_string();
+                    (text, last)
+                }
+            };
+            if expression.is_empty() {
+                return None;
+            }
+            let span = crate::core::Span::new(
+                self.tokens[index].span.start,
+                self.tokens[last].span.end,
+                self.tokens[index].span.line,
+                self.tokens[index].span.column,
+            );
+            return Some((expression, span));
+        }
+        None
+    }
+
+    fn parse_instance_decl_at(&mut self, start: usize) -> Option<usize> {
+        let mut index = start + 1;
+        while matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Newline)
+        ) {
+            index += 1;
+        }
+        let TokenKind::Word(name) = self.tokens.get(index)?.kind.clone() else {
+            return None;
+        };
+        index += 1;
+        while matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Newline)
+        ) {
+            index += 1;
+        }
+        if matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Colon | TokenKind::Equals)
+        ) {
+            index += 1;
+            while matches!(
+                self.tokens.get(index).map(|token| &token.kind),
+                Some(TokenKind::Newline)
+            ) {
+                index += 1;
+            }
+        }
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::LBrace)
+        ) {
+            return None;
+        }
+        let open = index;
+        let close = match self.matching_brace(open, self.tokens.len()) {
+            Some(close) => close,
+            None => {
+                let span = self.tokens[start].span;
+                self.malformed(span, format!("the named instance `{name}` is not closed"));
+                return Some(self.tokens.len());
+            }
+        };
+        let slots = self.parse_assignments(open + 1, close);
+        let class_name = self.class_before_member(start)?;
+        let span = crate::core::Span::new(
+            self.tokens[start].span.start,
+            self.tokens[close].span.end,
+            self.tokens[start].span.line,
+            self.tokens[start].span.column,
+        );
+        self.constructs.instances.push(NamedInstanceDecl {
+            class_name,
+            name,
+            slots,
+            span,
+        });
+        self.construct_spans.push((span.start, span.end));
+        Some(close + 1)
+    }
+
+    /// The name of the class whose body contains `start`: scan the header
+    /// declarations and braces up to `start`.
+    fn class_before_member(&self, start: usize) -> Option<String> {
+        let mut stack: Vec<Option<String>> = Vec::new();
+        let mut pending_class: Option<String> = None;
+        let mut index = 0usize;
+        while index < start {
+            if self.in_removed_block(self.tokens[index].span) {
+                index += 1;
+                continue;
+            }
+            match &self.tokens[index].kind {
+                TokenKind::Word(word) if word == "class" || word == "interface" => {
+                    let mut next = index + 1;
+                    while matches!(
+                        self.tokens.get(next).map(|token| &token.kind),
+                        Some(
+                            TokenKind::Newline
+                                | TokenKind::DocComment(_)
+                                | TokenKind::Annotation(_)
+                        )
+                    ) {
+                        next += 1;
+                    }
+                    if let Some(TokenKind::Word(name)) =
+                        self.tokens.get(next).map(|token| &token.kind)
+                    {
+                        pending_class = Some(name.clone());
+                        index = next + 1;
+                        continue;
+                    }
+                }
+                TokenKind::LBrace => {
+                    stack.push(pending_class.take());
+                }
+                TokenKind::RBrace => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        stack.into_iter().rev().flatten().next()
+    }
+
+    fn parse_assignments(&self, start: usize, end: usize) -> BTreeMap<String, crate::core::Value> {
+        let mut slots = BTreeMap::new();
+        let mut index = start;
+        while index < end {
+            match &self.tokens[index].kind {
+                TokenKind::Newline | TokenKind::Comma | TokenKind::Semicolon => {
+                    index += 1;
+                    continue;
+                }
+                TokenKind::Word(key) => {
+                    let key = key.clone();
+                    index += 1;
+                    while matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Newline)
+                    ) {
+                        index += 1;
+                    }
+                    if !matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Colon | TokenKind::Equals)
+                    ) {
+                        continue;
+                    }
+                    index += 1;
+                    while matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Newline)
+                    ) {
+                        index += 1;
+                    }
+                    if index < end {
+                        let (value, next) = self.value_at(index, end);
+                        slots.insert(key, value);
+                        index = next;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        slots
+    }
+
+    fn value_at(&self, index: usize, end: usize) -> (crate::core::Value, usize) {
+        let Some(token) = self.tokens.get(index) else {
+            return (crate::core::Value::Nil, index);
+        };
+        match &token.kind {
+            TokenKind::Str { value, .. } => (crate::core::Value::Text(value.clone()), index + 1),
+            TokenKind::Word(word) => {
+                let value = if word == "true" {
+                    crate::core::Value::Boolean(true)
+                } else if word == "false" {
+                    crate::core::Value::Boolean(false)
+                } else if let Ok(number) = word.parse::<f64>() {
+                    crate::core::Value::Number(number)
+                } else {
+                    crate::core::Value::Text(word.clone())
+                };
+                (value, index + 1)
+            }
+            TokenKind::LBracket => {
+                let mut items = Vec::new();
+                let mut cursor = index + 1;
+                while cursor < end {
+                    match &self.tokens[cursor].kind {
+                        TokenKind::RBracket => {
+                            cursor += 1;
+                            break;
+                        }
+                        TokenKind::Comma | TokenKind::Newline => cursor += 1,
+                        _ => {
+                            let (value, next) = self.value_at(cursor, end);
+                            items.push(value);
+                            cursor = next.max(cursor + 1);
+                        }
+                    }
+                }
+                (crate::core::Value::List(items), cursor)
+            }
+            TokenKind::LBrace => {
+                let mut map = BTreeMap::new();
+                let mut cursor = index + 1;
+                while cursor < end {
+                    match &self.tokens[cursor].kind {
+                        TokenKind::RBrace => {
+                            cursor += 1;
+                            break;
+                        }
+                        TokenKind::Newline | TokenKind::Comma => cursor += 1,
+                        TokenKind::Word(key) => {
+                            let key = key.clone();
+                            cursor += 1;
+                            if matches!(
+                                self.tokens.get(cursor).map(|token| &token.kind),
+                                Some(TokenKind::Colon | TokenKind::Equals)
+                            ) {
+                                cursor += 1;
+                                let (value, next) = self.value_at(cursor, end);
+                                map.insert(key, value);
+                                cursor = next.max(cursor + 1);
+                            }
+                        }
+                        _ => cursor += 1,
+                    }
+                }
+                (crate::core::Value::Map(map), cursor)
+            }
+            _ => (crate::core::Value::Nil, index + 1),
+        }
+    }
+
+    fn parse_transform_at(&mut self, start: usize) -> Option<usize> {
+        let mut index = start + 1;
+        while matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Newline)
+        ) {
+            index += 1;
+        }
+        let Some(TokenKind::Word(name)) = self.tokens.get(index).map(|token| &token.kind) else {
+            let span = self.tokens[start].span;
+            self.malformed(span, "a `transform` declaration requires a name");
+            let end = self.member_declaration_end(start);
+            return Some(self.skip_line(end).min(self.tokens.len()));
+        };
+        let name = name.clone();
+        let name_index = index;
+        index += 1;
+        if matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::LBrace)
+        ) {
+            let open = index;
+            let close = match self.matching_brace(open, self.tokens.len()) {
+                Some(close) => close,
+                None => {
+                    let span = self.tokens[start].span;
+                    self.malformed(span, format!("the transform `{name}` is not closed"));
+                    return Some(self.tokens.len());
+                }
+            };
+            let (from, to, mappings) = self.parse_transform_body(open + 1, close);
+            let span = crate::core::Span::new(
+                self.tokens[start].span.start,
+                self.tokens[close].span.end,
+                self.tokens[start].span.line,
+                self.tokens[start].span.column,
+            );
+            self.constructs.transforms.push(TransformDecl {
+                name,
+                from,
+                to,
+                mappings,
+                span,
+            });
+            self.construct_spans.push((span.start, span.end));
+            Some(close + 1)
+        } else {
+            // A bare transform declaration named after the models it carries
+            // an instance between: `transform rice-to-relaton`.
+            let line_end = self
+                .tokens
+                .get(name_index + 1)
+                .filter(|token| matches!(token.kind, TokenKind::Newline))
+                .map(|token| token.span.start)
+                .unwrap_or(self.tokens[name_index].span.end);
+            let span = crate::core::Span::new(
+                self.tokens[start].span.start,
+                line_end,
+                self.tokens[start].span.line,
+                self.tokens[start].span.column,
+            );
+            self.constructs.transforms.push(TransformDecl {
+                name,
+                from: None,
+                to: None,
+                mappings: Vec::new(),
+                span,
+            });
+            self.construct_spans.push((span.start, span.end));
+            Some(name_index + 1)
+        }
+    }
+
+    fn parse_transform_body(
+        &mut self,
+        start: usize,
+        end: usize,
+    ) -> (Option<String>, Option<String>, Vec<TransformMappingDecl>) {
+        let mut from = None;
+        let mut to = None;
+        let mut mappings = Vec::new();
+        let mut index = start;
+        while index < end {
+            match &self.tokens[index].kind {
+                TokenKind::Newline | TokenKind::Comma | TokenKind::Semicolon => {
+                    index += 1;
+                    continue;
+                }
+                TokenKind::Word(key) => {
+                    let key = key.clone();
+                    let key_span = self.tokens[index].span;
+                    index += 1;
+                    if !matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Colon | TokenKind::Equals)
+                    ) {
+                        // Skip the rest of the line.
+                        while index < end && !matches!(self.tokens[index].kind, TokenKind::Newline)
+                        {
+                            index += 1;
+                        }
+                        continue;
+                    }
+                    index += 1;
+                    while matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Newline)
+                    ) {
+                        index += 1;
+                    }
+                    if matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Equals)
+                    ) {
+                        index += 1;
+                    }
+                    while matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Newline)
+                    ) {
+                        index += 1;
+                    }
+                    let Some(value_token) = self.tokens.get(index) else {
+                        break;
+                    };
+                    let value_start = value_token.span.start;
+                    let mut line_last = index;
+                    while line_last + 1 < end
+                        && !matches!(self.tokens[line_last + 1].kind, TokenKind::Newline)
+                    {
+                        line_last += 1;
+                    }
+                    let last_end = self.tokens[line_last].span.end;
+                    let line_text = self.source[value_start..last_end].trim().to_string();
+                    match key.as_str() {
+                        "from" | "source" => {
+                            let value = match &value_token.kind {
+                                TokenKind::Str { value, .. } => value.clone(),
+                                TokenKind::Word(word) => word.clone(),
+                                _ => line_text.clone(),
+                            };
+                            from = Some(value);
+                        }
+                        "to" | "target" => {
+                            let value = match &value_token.kind {
+                                TokenKind::Str { value, .. } => value.clone(),
+                                TokenKind::Word(word) => word.clone(),
+                                _ => line_text.clone(),
+                            };
+                            to = Some(value);
+                        }
+                        _ => {
+                            let expression = match &value_token.kind {
+                                TokenKind::Str { value, .. } if line_last == index => value.clone(),
+                                _ => line_text
+                                    .trim()
+                                    .strip_prefix('=')
+                                    .unwrap_or(line_text.trim())
+                                    .trim()
+                                    .to_string(),
+                            };
+                            if expression.is_empty() {
+                                self.malformed(
+                                    key_span,
+                                    format!("the transform mapping `{key}` has no expression"),
+                                );
+                            } else {
+                                mappings.push(TransformMappingDecl {
+                                    slot: key,
+                                    expression,
+                                    span: crate::core::Span::new(
+                                        key_span.start,
+                                        last_end,
+                                        key_span.line,
+                                        key_span.column,
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    // Advance to the end of the line.
+                    index = line_last + 1;
+                    while index < end && !matches!(self.tokens[index].kind, TokenKind::Newline) {
+                        index += 1;
+                    }
+                }
+                _ => index += 1,
+            }
+        }
+        (from, to, mappings)
+    }
+
     fn scan_documentation(&mut self) {
         let mut frames: Vec<DocFrame> = Vec::new();
         let mut pending = DocumentationBuilder::default();
@@ -1764,6 +2567,7 @@ impl<'a> Parser<'a> {
     fn in_removed_block(&self, span: Span) -> bool {
         self.removed_blocks
             .iter()
+            .chain(self.construct_spans.iter())
             .any(|(start, end)| span.start >= *start && span.end <= *end)
     }
 
@@ -4737,5 +5541,95 @@ profile rice {
                 parsed.diagnostics
             );
         }
+    }
+
+    #[test]
+    fn derived_slots_named_instances_and_transforms_are_extracted() {
+        let source = r#"lml "1.0"
+
+namespace m {
+  prefix m
+  uri "https://example.org/ns/m#"
+}
+
+models M {
+  class Grain {
+    length: number
+    width: number
+    aspect: number derive: "length / width"
+    attribute read, Number { derive: "aspect * 2" }
+  }
+  class Variety {
+    attribute name, String
+    instance indica { name: "indica" }
+    instance japonica: { name: "japonica" }
+  }
+}
+
+transform rice-to-relaton {
+  from: rice.sample
+  to: relaton.bibliographic-item
+  title: title
+  total: amount * 2
+}
+"#;
+        let parsed = ModelFile::parse(source, ModelFileKind::Selm);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.constructs.derived_slots.len(), 2);
+        let aspect = &parsed.constructs.derived_slots[0];
+        assert_eq!(aspect.class_name, "Grain");
+        assert_eq!(aspect.attribute, "aspect");
+        assert_eq!(aspect.expression, "length / width");
+        let read = &parsed.constructs.derived_slots[1];
+        assert_eq!(read.attribute, "read");
+        assert_eq!(read.expression, "aspect * 2");
+        assert_eq!(parsed.constructs.instances.len(), 2);
+        assert_eq!(parsed.constructs.instances[0].class_name, "Variety");
+        assert_eq!(parsed.constructs.instances[0].name, "indica");
+        assert_eq!(
+            parsed.constructs.instances[0].slots.get("name"),
+            Some(&crate::core::Value::Text("indica".into()))
+        );
+        assert_eq!(parsed.constructs.instances[1].name, "japonica");
+        assert_eq!(parsed.constructs.transforms.len(), 1);
+        let transform = &parsed.constructs.transforms[0];
+        assert_eq!(transform.name, "rice-to-relaton");
+        assert_eq!(transform.from.as_deref(), Some("rice.sample"));
+        assert_eq!(transform.to.as_deref(), Some("relaton.bibliographic-item"));
+        assert_eq!(transform.mappings.len(), 2);
+        assert_eq!(transform.mappings[0].slot, "title");
+        assert_eq!(transform.mappings[0].expression, "title");
+        assert_eq!(transform.mappings[1].expression, "amount * 2");
+        // The blanked LML keeps every line and column.
+        assert_eq!(parsed.lml.lines().count(), source.lines().count());
+        assert_eq!(parsed.lml.len(), source.len());
+        assert!(!parsed.lml.contains("derive"));
+        assert!(!parsed.lml.contains("instance indica"));
+        assert!(!parsed.lml.contains("transform rice-to-relaton"));
+    }
+
+    #[test]
+    fn a_bare_transform_declaration_parses() {
+        let source = "lml \"1.0\"\n\nmodels M {\n  class S { attribute a, String }\n}\n\ntransform rice-to-relaton\n";
+        let parsed = ModelFile::parse(source, ModelFileKind::Lml);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.constructs.transforms.len(), 1);
+        assert_eq!(parsed.constructs.transforms[0].name, "rice-to-relaton");
+        assert!(parsed.constructs.transforms[0].from.is_none());
+        assert_eq!(parsed.lml.lines().count(), source.lines().count());
+        assert_eq!(parsed.lml.len(), source.len());
+    }
+
+    #[test]
+    fn a_malformed_transform_is_sg_model_004() {
+        let parsed = ModelFile::parse("lml \"1.0\"\n\ntransform {\n}\n", ModelFileKind::Selm);
+        assert!(
+            parsed
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-Model-004"),
+            "{:?}",
+            parsed.diagnostics
+        );
     }
 }

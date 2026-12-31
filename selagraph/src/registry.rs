@@ -259,7 +259,7 @@ pub(crate) fn resolve_import_with_registry(
     registry: Option<&Path>,
 ) -> Result<ImportResolution, Diagnostic> {
     if let Some(from) = statement.from.as_deref() {
-        if !lml::is_model_path(from) {
+        if !lml::is_import_path(from) {
             return Ok(ImportResolution::Skipped);
         }
         return resolve_from_location(statement, from, base, lock).map(ImportResolution::Resolved);

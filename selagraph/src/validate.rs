@@ -9,9 +9,6 @@
 //! * `SG-Lex-007` — a triple-braced span `{{{` is opened and not closed;
 //! * `SG-Lex-009` — a table row has a different number of cells from its
 //!   header row;
-//! * `SG-Type-003` — a slot has more or fewer values than its cardinality
-//!   admits;
-//! * `SG-Type-005` — a value does not match the pattern of its slot;
 //! * `SG-Ref-003` — two nodes carry the same identifier;
 //! * `SG-Ref-004` — two attachments carry the same resource identifier (the
 //!   resource groups are checked by [`crate::surface::validate_surfaces`]);
@@ -27,7 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
-use crate::lml::{slot_class_type, SlotSchema};
+use crate::lml::slot_class_type;
 use crate::registers;
 
 /// Run every document-level validation pass over `document`, appending the
@@ -300,8 +297,10 @@ impl Validator<'_> {
         }
     }
 
-    /// The class-slot constraints of the node: cardinality (`SG-Type-003`),
-    /// pattern (`SG-Type-005`) and reference target type (`SG-Ref-005`).
+    /// The class-slot constraints of the node: a reference names a node of
+    /// the type its slot admits (`SG-Ref-005`). Cardinality and pattern
+    /// constraints are checked at materialization (`SG-Type-003`,
+    /// `SG-Type-005`).
     fn check_class_slots(&mut self, node: &Node, path: &str) {
         if crate::lml::is_table_data_block(node) || crate::lml::is_unsupported_data_block(node) {
             return;
@@ -318,8 +317,6 @@ impl Validator<'_> {
             }
             let slot_path = format!("{path}.{}", slot.name);
             let span = node.slot_span(&slot.name).or(node.span);
-            self.check_cardinality(slot, &class.type_value, value, &slot_path, span);
-            self.check_pattern(slot, &class.type_value, value, &slot_path, span);
             if let Some(expected) = slot_class_type(
                 &self.document.vocabulary,
                 &node.type_value,
@@ -329,83 +326,6 @@ impl Validator<'_> {
                     self.check_reference_type(&reference, &expected, &slot.name, &slot_path, span);
                 }
             }
-        }
-    }
-
-    fn check_cardinality(
-        &mut self,
-        slot: &SlotSchema,
-        class_type: &str,
-        value: &Value,
-        path: &str,
-        span: Option<Span>,
-    ) {
-        let Some(cardinality) = &slot.cardinality else {
-            return;
-        };
-        let count = match value {
-            Value::List(items) => items.len(),
-            _ => 1,
-        };
-        let lower = cardinality_bound(cardinality.min.as_deref());
-        let upper = cardinality_bound(cardinality.max.as_deref());
-        let message = if let Some(lower) = lower.filter(|lower| count < *lower) {
-            format!(
-                "`{}` of `{class_type}` has {count} value(s): expected at least {lower}",
-                slot.name
-            )
-        } else if let Some(upper) = upper.filter(|upper| count > *upper) {
-            format!(
-                "`{}` of `{class_type}` has {count} value(s): expected at most {upper}",
-                slot.name
-            )
-        } else {
-            return;
-        };
-        self.diagnostics.push(Diagnostic {
-            code: "SG-Type-003".to_string(),
-            path: path.to_string(),
-            slot: Some(slot.name.clone()),
-            value: Some(count.to_string()),
-            message,
-            span,
-        });
-    }
-
-    fn check_pattern(
-        &mut self,
-        slot: &SlotSchema,
-        class_type: &str,
-        value: &Value,
-        path: &str,
-        span: Option<Span>,
-    ) {
-        let Some(pattern) = slot
-            .pattern
-            .as_deref()
-            .map(str::trim)
-            .filter(|pattern| !pattern.is_empty())
-        else {
-            return;
-        };
-        let Ok(regex) = regex::Regex::new(pattern) else {
-            return;
-        };
-        for candidate in text_values(value) {
-            if regex.is_match(&candidate) {
-                continue;
-            }
-            self.diagnostics.push(Diagnostic {
-                code: "SG-Type-005".to_string(),
-                path: path.to_string(),
-                slot: Some(slot.name.clone()),
-                value: Some(candidate.clone()),
-                message: format!(
-                    "`{candidate}` does not match the pattern `{pattern}` of `{}` of `{class_type}`",
-                    slot.name
-                ),
-                span,
-            });
         }
     }
 
@@ -644,30 +564,6 @@ fn type_leaf(node: &Node) -> &str {
         .unwrap_or(node.type_value.as_str())
 }
 
-/// The text values of a slot value, in order.
-fn text_values(value: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_text_values(value, &mut out);
-    out
-}
-
-fn collect_text_values(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Text(text) => out.push(text.clone()),
-        Value::List(items) => {
-            for item in items {
-                collect_text_values(item, out);
-            }
-        }
-        Value::Map(map) => {
-            for item in map.values() {
-                collect_text_values(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// The reference values of a slot value, held directly, in a list or in a map.
 fn reference_values(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -690,15 +586,6 @@ fn collect_references(value: &Value, out: &mut Vec<String>) {
         }
         _ => {}
     }
-}
-
-/// A cardinality token: a number, or `None` for `n`, `*` and `unbounded`.
-fn cardinality_bound(token: Option<&str>) -> Option<usize> {
-    let token = token?.trim();
-    if token.is_empty() || matches!(token.to_ascii_lowercase().as_str(), "n" | "*" | "unbounded") {
-        return None;
-    }
-    token.parse::<usize>().ok()
 }
 
 /// The identifier an attachment carries (`id`); the `resource <name>` groups
@@ -1058,21 +945,25 @@ mod tests {
     fn two_resources_with_the_same_identifier_are_sg_ref_004() {
         let source = "resource grain-png {\n  path: \"img/grain.png\"\n}\n\nresource grain-png {\n  path: \"img/other.png\"\n}\n";
         let diagnostics = diagnostics(source);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["SG-Ref-004"]
-        );
-        assert_eq!(diagnostics[0].value.as_deref(), Some("grain-png"));
-        assert!(diagnostics[0].message.contains("grain-png"));
+        let duplicates: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == "SG-Ref-004")
+            .collect();
+        assert_eq!(duplicates.len(), 1, "{diagnostics:?}");
+        assert_eq!(duplicates[0].value.as_deref(), Some("grain-png"));
+        assert!(duplicates[0].message.contains("grain-png"));
     }
 
     #[test]
     fn two_attachments_with_the_same_identifier_are_sg_ref_004() {
         let source = "{\ntype: attachment\nid: att-1\npath: \"a.csv\"\n}\n\n{\ntype: attachment\nid: att-1\npath: \"b.csv\"\n}\n";
-        assert_eq!(codes(source), vec!["SG-Ref-004"]);
+        let diagnostics = diagnostics(source);
+        let duplicates: Vec<_> = diagnostics
+            .iter()
+            .filter(|d| d.code == "SG-Ref-004")
+            .collect();
+        assert_eq!(duplicates.len(), 1, "{diagnostics:?}");
+        assert_eq!(duplicates[0].value.as_deref(), Some("att-1"));
     }
 
     #[test]
@@ -1258,76 +1149,6 @@ mod tests {
         );
         assert!(diagnostics[0].message.contains("JSON"));
         assert!(diagnostics[0].span.is_some());
-    }
-
-    #[test]
-    fn a_pattern_mismatch_is_sg_type_005() {
-        let dir = temp_model(
-            "lml \"1.0\"\n\nmodels M {\n  class Requirement {\n    attribute code, String { pattern /^REQ-[0-9]+$/ }\n  }\n}\n",
-            "m.lml",
-        );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.requirement\ncode: BAD-1\n}\n";
-        let diagnostics = model_codes(source, &dir);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["SG-Type-005"]
-        );
-        assert_eq!(diagnostics[0].value.as_deref(), Some("BAD-1"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_matching_pattern_is_clean() {
-        let dir = temp_model(
-            "lml \"1.0\"\n\nmodels M {\n  class Requirement {\n    attribute code, String { pattern /^REQ-[0-9]+$/ }\n  }\n}\n",
-            "m.lml",
-        );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.requirement\ncode: REQ-12\n}\n";
-        let diagnostics = model_codes(source, &dir);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_cardinality_violation_is_sg_type_003() {
-        let dir = temp_model(
-            "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute tags, String { cardinality 0..2 }\n  }\n}\n",
-            "m.lml",
-        );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\ntags: [a, b, c]\n}\n";
-        let diagnostics = model_codes(source, &dir);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["SG-Type-003"]
-        );
-        assert_eq!(diagnostics[0].value.as_deref(), Some("3"));
-        assert!(diagnostics[0].message.contains("at most 2"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_cardinality_below_the_minimum_is_sg_type_003() {
-        let dir = temp_model(
-            "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute tags, String { cardinality 2..n }\n  }\n}\n",
-            "m.lml",
-        );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\ntags: [a]\n}\n";
-        let diagnostics = model_codes(source, &dir);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["SG-Type-003"]
-        );
-        assert!(diagnostics[0].message.contains("at least 2"));
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

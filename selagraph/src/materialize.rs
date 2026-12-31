@@ -169,7 +169,23 @@ impl Materializer<'_> {
                 return;
             }
         };
-        let fields = instance_fields(node, class, &self.document.vocabulary);
+        let fields = match instance_fields(self.document, node, class, &self.document.vocabulary) {
+            Ok(fields) => fields,
+            Err(mut diagnostic) => {
+                if diagnostic.path.is_empty() {
+                    diagnostic.path = path.to_string();
+                }
+                if diagnostic.span.is_none() {
+                    diagnostic.span = diagnostic
+                        .slot
+                        .as_deref()
+                        .and_then(|slot| node.slot_span(slot))
+                        .or(node.type_span_or_span());
+                }
+                self.diagnostics.push(diagnostic);
+                return;
+            }
+        };
         let instance = match codec.from_map(&fields) {
             Ok(instance) => instance,
             Err(error) => {
@@ -207,16 +223,17 @@ fn module_runtime<'a>(
 /// class declares one, and the node's text content as the `content` slot
 /// where the class declares one.
 fn instance_fields(
+    document: &Document,
     node: &Node,
     class: &ClassSchema,
     vocabulary: &Vocabulary,
-) -> BTreeMap<String, ModelValue> {
+) -> Result<BTreeMap<String, ModelValue>, Diagnostic> {
     let mut fields = BTreeMap::new();
     for (name, value) in &node.slots {
         if !class.slots.contains_key(name) {
             continue;
         }
-        fields.insert(name.clone(), model_value(value, vocabulary));
+        fields.insert(name.clone(), model_value(document, value, vocabulary)?);
     }
     if let Some(id) = &node.id {
         if class.slots.contains_key("id") {
@@ -233,7 +250,23 @@ fn instance_fields(
                 .or_insert_with(|| ModelValue::string(text));
         }
     }
-    fields
+    // A derived slot is computed at materialization from the other slots of
+    // the instance and is never written back into the document (Extension 1,
+    // *Derived slots*; Core II, *Derived slots and instances*).
+    for slot in class.slots.values() {
+        if slot.derive.is_none() {
+            continue;
+        }
+        if let Some(value) =
+            crate::eval::expr::derived_slot_for_document(document, node, &slot.name)?
+        {
+            fields.insert(
+                slot.name.clone(),
+                model_value(document, &value, vocabulary)?,
+            );
+        }
+    }
+    Ok(fields)
 }
 
 fn content_text(content: &[Value]) -> String {
@@ -264,8 +297,12 @@ fn content_text(content: &[Value]) -> String {
         .to_string()
 }
 
-fn model_value(value: &Value, vocabulary: &Vocabulary) -> ModelValue {
-    match value {
+fn model_value(
+    document: &Document,
+    value: &Value,
+    vocabulary: &Vocabulary,
+) -> Result<ModelValue, Diagnostic> {
+    Ok(match value {
         Value::Text(text) => ModelValue::string(text.clone()),
         Value::Number(number) => ModelValue::Number(number_text(*number)),
         Value::Quantity(quantity) => ModelValue::string(quantity.render()),
@@ -277,17 +314,20 @@ fn model_value(value: &Value, vocabulary: &Vocabulary) -> ModelValue {
                 .map(|(locale, text)| (locale.clone(), ModelValue::string(text.clone())))
                 .collect(),
         ),
-        Value::List(items) => ModelValue::list(
-            items
-                .iter()
-                .map(|item| model_value(item, vocabulary))
-                .collect(),
-        ),
-        Value::Map(map) => ModelValue::Map(
-            map.iter()
-                .map(|(key, value)| (key.clone(), model_value(value, vocabulary)))
-                .collect(),
-        ),
+        Value::List(items) => {
+            let mut values = Vec::new();
+            for item in items {
+                values.push(model_value(document, item, vocabulary)?);
+            }
+            ModelValue::list(values)
+        }
+        Value::Map(map) => {
+            let mut values = BTreeMap::new();
+            for (key, value) in map {
+                values.insert(key.clone(), model_value(document, value, vocabulary)?);
+            }
+            ModelValue::Map(values)
+        }
         Value::Reference(id) => ModelValue::string(format!("#{id}")),
         Value::Expression(expression) => ModelValue::string(expression.clone()),
         Value::Temporal(temporal) => ModelValue::string(temporal.render()),
@@ -295,10 +335,10 @@ fn model_value(value: &Value, vocabulary: &Vocabulary) -> ModelValue {
         Value::Version(version) => ModelValue::string(version.render()),
         Value::Formula(formula) => ModelValue::string(formula.render()),
         Value::Node(node) => match vocabulary.class(&node.type_value) {
-            Some(class) => ModelValue::Map(instance_fields(node, class, vocabulary)),
+            Some(class) => ModelValue::Map(instance_fields(document, node, class, vocabulary)?),
             None => ModelValue::string(node.type_value.clone()),
         },
-    }
+    })
 }
 
 fn number_text(number: f64) -> String {

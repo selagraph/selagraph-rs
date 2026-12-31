@@ -90,6 +90,7 @@ pub mod locales;
 pub mod materialize;
 pub mod message;
 pub mod model;
+pub mod model_import;
 pub mod modules;
 pub mod parser;
 pub mod projections;
@@ -98,6 +99,7 @@ pub mod registry;
 pub mod schema;
 pub mod security;
 pub mod surface;
+pub mod transform;
 pub mod validate;
 pub mod vfs;
 
