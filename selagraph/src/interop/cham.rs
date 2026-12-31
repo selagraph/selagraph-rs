@@ -172,6 +172,8 @@ fn surface_error(source: &str, char_index: usize, length: usize, message: String
         .unwrap_or(source.len());
     let span = Span::from_offsets(source, byte_start, byte_end);
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Surface-001".to_string(),
         path: "document".to_string(),
         slot: None,

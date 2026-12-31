@@ -81,6 +81,8 @@ impl Parser<'_> {
         let span = Span::from_offsets(self.source, start, end);
         let number = span.line;
         self.diagnostics.push(Diagnostic {
+            constraint: None,
+            suggestion: None,
             code: "SG-Surface-001".to_string(),
             path: "document".to_string(),
             slot: None,
