@@ -619,15 +619,18 @@ fn case_input(case: &Case, directory: &Path) -> Result<String, String> {
 }
 
 /// Read a fixture named by a case (relative to the suite root), through the
-/// in-memory file map first and the filesystem second.
+/// in-memory file map first and the filesystem second. Line endings are
+/// normalized to LF: a checkout on Windows may write the LF fixtures with
+/// CRLF, while the canonical LML form and the suite's expected bytes use LF.
 fn read_fixture(directory: &Path, relative: &str) -> Result<String, String> {
     let path = directory.join(relative);
-    crate::vfs::read_text(&path).ok_or_else(|| {
+    let text = crate::vfs::read_text(&path).ok_or_else(|| {
         format!(
             "{}: fixture does not exist or cannot be read",
             path.display()
         )
-    })
+    })?;
+    Ok(text.replace("\r\n", "\n"))
 }
 
 /// Whether text is a canonical LML document: its first non-empty line declares
