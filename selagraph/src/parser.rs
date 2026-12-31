@@ -157,19 +157,24 @@ pub fn parse_recovering(
     let source_for_spans = recovered_source.as_deref().unwrap_or(source);
     let mut document = build_document(&shape, source_for_spans, &mut diagnostics);
     let import_diagnostics_start = diagnostics.len();
-    let mut vocabulary = crate::lml::load_imports(&document.root, options.base, &mut diagnostics);
+    let vocabulary = crate::lml::load_imports(&document.root, options.base, &mut diagnostics);
     annotate_import_spans(&document.root, &mut diagnostics[import_diagnostics_start..]);
+    document.vocabulary = vocabulary;
+    // Resolve includes before the vocabulary-dependent passes: the included
+    // root instance takes the include position and its imported models join
+    // the document's vocabulary (Extension 2, *Include*).
+    crate::surface::resolve_includes(&mut document, options, &mut diagnostics);
     let library = crate::modules::ModuleLibrary::builtin();
     let active = active_modules(&library, &document.root, options.modules);
     for module in active.modules() {
         if let Some(schema) = &module.schema {
-            vocabulary
+            document
+                .vocabulary
                 .modules
                 .entry(module.name.clone())
                 .or_insert_with(|| schema.clone());
         }
     }
-    document.vocabulary = vocabulary;
     document.vocabulary.resolve_inheritance();
     crate::lml::resolve_slot_components(&mut document);
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
@@ -178,6 +183,7 @@ pub fn parse_recovering(
     crate::lml::validate(&document, &mut diagnostics);
     crate::collection::validate(&document, options.base, &mut diagnostics);
     crate::projections::validate_fonts(&document, &mut diagnostics);
+    crate::surface::validate_surfaces(&mut document, options.base, &mut diagnostics);
     Ok(ParseOutput {
         document,
         diagnostics,
@@ -1231,6 +1237,35 @@ pub(crate) fn parse_document_structure(source: &str) -> Option<Document> {
     Some(build_document(&shape, source, &mut diagnostics))
 }
 
+/// Read the structure of an included document: the model graph without its
+/// imports, data or validation, which the including document's passes run
+/// over the spliced graph. A syntax error is reported as a diagnostic.
+pub(crate) fn parse_included_structure(
+    source: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Document> {
+    let artifact = match crate::grammar::artifact() {
+        Ok(artifact) => artifact,
+        Err(message) => {
+            diagnostics.push(diagnostic(format!(
+                "the grammar artifact does not load: {message}"
+            )));
+            return None;
+        }
+    };
+    let shape = match artifact.parse_shape("document", source) {
+        Ok(shape) => shape,
+        Err(error) => match artifact.parse_shape_recovering("document", source) {
+            Ok(shape) => shape,
+            Err(_) => {
+                diagnostics.push(syntax_diagnostic(&error, source));
+                return None;
+            }
+        },
+    };
+    Some(build_document(&shape, source, diagnostics))
+}
+
 /// Parse the body of a template declaration a model profile declares into
 /// the declaration node the document template machinery reads. The synthetic
 /// document holds the one template block; no import, validation or evaluation
@@ -1313,6 +1348,60 @@ fn slot_value_span(raw: &str, value: &Value, span: Span, fallback: Span) -> Span
     span
 }
 
+/// Whether `node` is a data block whose content is raw text in its format: a
+/// node carrying a `format` other than `table` (Extension 2, *Data blocks and
+/// formats*).
+fn is_raw_data_block_format(node: &Node) -> bool {
+    matches!(
+        node.slots.get("format"),
+        Some(Value::Text(format)) if !format.trim().eq_ignore_ascii_case("table")
+    )
+}
+
+/// The raw text of an item of a data block: a line as written, or a block
+/// with its head, its raw body and its closing brace (the block span records
+/// only its opening line).
+fn raw_item_text(item: &Item, source: &str) -> Option<String> {
+    match item {
+        Item::GroupBlock { span, body, .. }
+        | Item::BraceBlock { span, body, .. }
+        | Item::MapBlock { span, body, .. } => {
+            let head = source.get(span.start..span.end)?;
+            let body = raw_items_text(body, source);
+            if body.is_empty() {
+                Some(format!("{head}\n}}"))
+            } else {
+                Some(format!("{head}\n{body}\n}}"))
+            }
+        }
+        other => {
+            let span = other.span()?;
+            source
+                .get(span.start..span.end)
+                .map(|text| text.trim_end_matches(['\n', '\r']).to_string())
+        }
+    }
+}
+
+fn raw_items_text(items: &[Item], source: &str) -> String {
+    items
+        .iter()
+        .filter_map(|item| raw_item_text(item, source))
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `item` is a declaration of the head of a data block (`type`,
+/// `format`, `schema`), which is read as a declaration and not as raw data.
+fn is_data_block_meta_declaration(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Declaration { key, .. }
+            if matches!(key.as_str(), "type" | "format" | "schema")
+    )
+}
+
 fn fill(
     node: &mut Node,
     items: &[Item],
@@ -1335,6 +1424,27 @@ fn fill(
             Item::Anchor { id, span } => {
                 pending_anchor = Some((id.clone(), Some(*span)));
                 index += 1;
+            }
+            // A data block in a format other than `table` keeps its content as
+            // written: every content line (a nested brace block, a group, a
+            // declaration) is raw data, not a construct of the document. The
+            // declaration head (`type`, `format`, `schema`) is still read as a
+            // declaration.
+            _ if is_raw_data_block_format(node)
+                && !is_data_block_meta_declaration(&items[index]) =>
+            {
+                if let Some(span) = items[index].span() {
+                    if let Some(raw) = raw_item_text(&items[index], source) {
+                        let raw = raw.trim_end_matches(['\n', '\r']);
+                        if !raw.trim().is_empty() {
+                            node.content.push(Value::Text(raw.to_string()));
+                            node.content_spans.push(Some(span));
+                        }
+                    }
+                    paragraph_open = false;
+                    index += 1;
+                    continue;
+                }
             }
             Item::DocumentTitle { title, title_span } => {
                 node.slots

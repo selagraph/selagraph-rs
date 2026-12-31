@@ -2059,7 +2059,7 @@ fn literal_covers(literal: &Value, permitted: &str) -> bool {
 // ---- graph helpers ----
 
 fn find_node_by_id<'n>(node: &'n Node, id: &str) -> Option<&'n Node> {
-    if node.id.as_deref() == Some(id) {
+    if node_has_id(node, id) {
         return Some(node);
     }
     for value in &node.content {
@@ -2073,6 +2073,21 @@ fn find_node_by_id<'n>(node: &'n Node, id: &str) -> Option<&'n Node> {
         }
     }
     None
+}
+
+/// Whether `node` carries `id`: its identifier as written, or an anchor of an
+/// included document under the include name (`#alias#anchor`).
+fn node_has_id(node: &Node, id: &str) -> bool {
+    match node.id.as_deref() {
+        Some(node_id) => {
+            node_id == id
+                || (!id.contains('#')
+                    && node_id
+                        .strip_suffix(&format!("#{id}"))
+                        .is_some_and(|prefix| !prefix.is_empty()))
+        }
+        None => false,
+    }
 }
 
 fn find_node_in_value<'n>(value: &'n Value, id: &str) -> Option<&'n Node> {
