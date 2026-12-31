@@ -87,5 +87,14 @@
   "SG-Unresolved-014": "名前付きインスタンス `{value}` はクラスのインスタンスに解決されません",
   "SG-Surface-007": "ノード `{value}` は key_value マッピングを宣言していません",
   "SG-Type-016": "値がスロットの境界を満たしていません: {detail}",
-  "SG-Model-006": "バージョンの移行経路が見つかりません: {detail}"
+  "SG-Model-006": "バージョンの移行経路が見つかりません: {detail}",
+  "SG-Lml-001": "正規 LML を解析できません: {detail}",
+  "SG-Lml-002": "正規 LML の検証に失敗しました: {detail}",
+  "SG-Profile-001": "外部プロファイルはロスレスに保持され委譲されます: {detail}",
+  "SG-Profile-002": "プロファイルマニフェストが無効です: {detail}",
+  "SG-Profile-003": "プロファイル要件を解決できません: {detail}",
+  "SG-Profile-004": "Primmel 構文は保持され外部評価器に委譲されます: {detail}",
+  "SG-Evaluator-001": "セマンティクス評価器を利用できません。実行は縮退しています: {detail}",
+  "SG-Evaluator-002": "外部評価器が失敗しました: {detail}",
+  "SG-Evaluator-003": "評価器のパスが設定されたルート外です: {detail}"
 }

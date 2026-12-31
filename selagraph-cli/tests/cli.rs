@@ -3621,3 +3621,111 @@ fn check_reads_a_document_through_its_surface() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stdout(&output).is_empty(), "{}", stdout(&output));
 }
+
+#[test]
+fn import_prints_the_canonical_lml_and_a_json_report() {
+    let document = TempDocument::new("import-lml", "");
+    let lml_path = document.directory.join("sample.lml");
+    fs::write(
+        &lml_path,
+        "lml \"1.0\"\n\nclass Sample {\n  attribute name, String\n}\n",
+    )
+    .expect("the model writes");
+    let output = run(&["import", lml_path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("class Sample"),
+        "{}",
+        stdout(&output)
+    );
+    let report = run(&["import", lml_path.to_str().unwrap(), "--json"]);
+    assert_eq!(report.status.code(), Some(0), "{}", stderr(&report));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&report)).expect("JSON report");
+    assert_eq!(value["ok"], true, "{value}");
+    assert_eq!(value["fixed_point"], true, "{value}");
+    assert_eq!(value["is_canonical"], true, "{value}");
+    assert!(
+        value["coverage"]["classes"].as_u64().unwrap() >= 1,
+        "{value}"
+    );
+}
+
+#[test]
+fn export_emits_canonical_lml_for_a_document() {
+    let document = TempDocument::new("export", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let output = run(&["export", document.path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.starts_with("lml \"1.0\""), "{text}");
+    assert!(text.contains("iso-standard.section.scope"), "{text}");
+    let report = run(&["export", document.path.to_str().unwrap(), "--json"]);
+    assert_eq!(report.status.code(), Some(0), "{}", stderr(&report));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&report)).expect("JSON report");
+    assert_eq!(value["fixed_point"], true, "{value}");
+}
+
+#[test]
+fn profile_lists_inspects_validates_and_publishes_the_profiles() {
+    let list = run(&["profile", "list"]);
+    assert_eq!(list.status.code(), Some(0), "{}", stderr(&list));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&list)).expect("JSON list");
+    assert_eq!(value["count"], 2, "{value}");
+    let info = run(&["profile", "info", "primmel"]);
+    assert_eq!(info.status.code(), Some(0), "{}", stderr(&info));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&info)).expect("JSON info");
+    assert_eq!(value["profile"]["namespace"], "primmel", "{value}");
+    assert_eq!(value["capabilities"]["delegated"], true, "{value}");
+    let model = run(&["profile", "model", "selm"]);
+    assert_eq!(model.status.code(), Some(0), "{}", stderr(&model));
+    assert!(stdout(&model).contains("models selm"), "{}", stdout(&model));
+    let manifest = run(&["profile", "manifest", "selm"]);
+    assert_eq!(manifest.status.code(), Some(0), "{}", stderr(&manifest));
+    assert!(
+        stdout(&manifest).contains("selm::Profile"),
+        "{}",
+        stdout(&manifest)
+    );
+
+    let document = TempDocument::new("profile-validate", "");
+    let manifest_path = document.directory.join("manifest.lml");
+    fs::write(
+        &manifest_path,
+        "lml \"1.0\"\n\nselm::Profile {\n  name = \"selagraph\"\n  version = \"1.0\"\n  namespace = \"selm\"\n  uri = \"https://www.selagraph.org/ns/selm#\"\n  evaluator = \"selagraph\"\n  constructs = [\"regions\"]\n}\n",
+    )
+    .expect("the manifest writes");
+    let validated = run(&["profile", "validate", manifest_path.to_str().unwrap()]);
+    assert_eq!(validated.status.code(), Some(0), "{}", stderr(&validated));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&validated)).expect("report");
+    assert_eq!(value["ok"], true, "{value}");
+}
+
+#[test]
+fn evaluator_degrades_explicitly_when_unavailable() {
+    let document = TempDocument::new("evaluator", "");
+    let lml_path = document.directory.join("package.lml");
+    fs::write(
+        &lml_path,
+        "lml \"1.0\"\n\nprimmel::Requirement \"r1\" {\n  title = \"Must hold\"\n}\n",
+    )
+    .expect("the package writes");
+    let output = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args([
+            "evaluator",
+            "check",
+            "--provider",
+            "external:unconfigured",
+            lml_path.to_str().unwrap(),
+        ])
+        .env_remove("SELAGRAPH_EVALUATOR")
+        .env_remove("SELAGRAPH_PRIMMEL_EVALUATOR")
+        .output()
+        .expect("the binary runs");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let value: serde_json::Value = serde_json::from_str(&stdout(&output)).expect("JSON outcome");
+    assert_eq!(value["status"], "degraded", "{value}");
+    assert_eq!(value["results"], serde_json::Value::Null, "{value}");
+    assert_eq!(
+        value["diagnostics"][0]["code"], "SG-Evaluator-001",
+        "{value}"
+    );
+}

@@ -382,6 +382,30 @@ export interface SelagraphEngine {
   types(source?: string | null): TypesResult;
   /** Materialize typed nodes through the imported models' wire mappings. */
   materialize(source: string, format: string): MaterializeResult;
+  /** Parse canonical LML 1.0 and return the canonical interchange report. */
+  importLml(source: string): Record<string, unknown>;
+  /** The snake_case alias of `importLml`. */
+  import_lml(source: string): Record<string, unknown>;
+  /** Export a Selagraph document to canonical LML text. */
+  exportLml(source: string): Record<string, unknown>;
+  /** The snake_case alias of `exportLml`. */
+  export_lml(source: string): Record<string, unknown>;
+  /** Verify a canonical LML load → dump → load fixed point. */
+  lmlRoundTrip(source: string): Record<string, unknown>;
+  /** The snake_case alias of `lmlRoundTrip`. */
+  lml_round_trip(source: string): Record<string, unknown>;
+  /** Inspect a built-in canonical LML profile (`selm` or `primmel`). */
+  profileInfo(name: string): Record<string, unknown>;
+  /** The snake_case alias of `profileInfo`. */
+  profile_info(name: string): Record<string, unknown>;
+  /** Validate a canonical LML profile manifest or profile-aware document. */
+  profileValidate(source: string): Record<string, unknown>;
+  /** The snake_case alias of `profileValidate`. */
+  profile_validate(source: string): Record<string, unknown>;
+  /** Delegate check/coverage/verdict/evaluate to the external evaluator. */
+  evaluatorCheck(source: string, options?: unknown): Record<string, unknown>;
+  /** The snake_case alias of `evaluatorCheck`. */
+  evaluator_check(source: string, options?: unknown): Record<string, unknown>;
   /** Install a virtual file map (path → text) for relative model imports. */
   installFiles(files: Record<string, string> | string): InstallFilesResult;
   /** The snake_case alias of `installFiles`. */

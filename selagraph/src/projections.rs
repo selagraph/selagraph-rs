@@ -1476,8 +1476,6 @@ fn toml_inline(value: &Json) -> String {
     }
 }
 
-// --- LML --------------------------------------------------------------------
-
 /// Serialize a document's graph to LutaML (LML) instance text: the node as
 /// an `instance <type>` block whose slots are `name = value` assignments and
 /// whose nested nodes are nested `instance` values. Compound values are LML
@@ -1485,7 +1483,10 @@ fn toml_inline(value: &Json) -> String {
 /// of instances.
 ///
 /// The output is deterministic and escapes strings for LML quoted strings
-/// (`\\`, `\"`, `\n`, `\t`, `\r`).
+/// (`\\`, `\"`, `\n`, `\t`, `\r`). This is the legacy-compatible `lml`
+/// projection; the canonical LML serializer is
+/// [`crate::canonical_lml::to_canonical_lml`] (used by `export` and the
+/// LML interchange API).
 pub fn to_lml(document: &Document) -> String {
     let mut out = String::new();
     write_lml_node(&mut out, &document.root, 0, &document.vocabulary, "");

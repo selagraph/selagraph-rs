@@ -217,6 +217,27 @@ export function createEngine(exports) {
   function materialize(source, format) {
     return invoke(exports.selagraph_materialize, [source, format]);
   }
+  function importLml(source) {
+    return invoke(exports.selagraph_import_lml, [source]);
+  }
+  function exportLml(source) {
+    return invoke(exports.selagraph_export_lml, [source]);
+  }
+  function lmlRoundTrip(source) {
+    return invoke(exports.selagraph_lml_round_trip, [source]);
+  }
+  function profileInfo(name) {
+    return invoke(exports.selagraph_profile_info, [name]);
+  }
+  function profileValidate(source) {
+    return invoke(exports.selagraph_profile_validate, [source]);
+  }
+  function evaluatorCheck(source, options) {
+    return invoke(exports.selagraph_evaluator_check, [
+      source,
+      optionsJson(options),
+    ]);
+  }
   function installFiles(files) {
     return invoke(exports.selagraph_install_files, [
       typeof files === "string" ? files : JSON.stringify(files),
@@ -253,6 +274,18 @@ export function createEngine(exports) {
     describe,
     types,
     materialize,
+    importLml,
+    import_lml: importLml,
+    exportLml,
+    export_lml: exportLml,
+    lmlRoundTrip,
+    lml_round_trip: lmlRoundTrip,
+    profileInfo,
+    profile_info: profileInfo,
+    profileValidate,
+    profile_validate: profileValidate,
+    evaluatorCheck,
+    evaluator_check: evaluatorCheck,
     installFiles,
     install_files: installFiles,
     testFiles,

@@ -32,13 +32,18 @@ model graph whose types come from imported LutaML models. The tools expose the \
 engine's verbs over a document given as `text` or as a `file` path (with an \
 optional `base` directory for model imports): parse, check, fmt, diff, merge, \
 review, evaluate, materialize, project, render, convert, matrix, round-trip, \
-lock, test, protect, verify-chain, describe and types. Every tool result is a \
+lock, test, protect, verify-chain, describe, types, import_lml, export_lml, \
+profile_info, profile_validate and evaluator_check. Every tool result is a \
 structured JSON object in `structuredContent` and the same JSON as a text \
 content block; diagnostics carry the `{file, code, path, slot, value, \
 constraint, message, suggestion, span}` shape of `selagraph check --format \
 json`. Resources serve the specification index, the built-in models and types, \
-and the diagnostic catalogue; prompts give the common validate, fix, project, \
-convert, protect and review workflows. The server is stateless: requests need \
+the diagnostic catalogue and the canonical LML profiles (selm, primmel); \
+prompts give the common validate, fix, project, convert, protect and review \
+workflows. The LML/profile and evaluator tools import/export canonical LML 1.0, \
+validate profile manifests and delegate Primmel executable semantics to an \
+external evaluator (never reimplementing them; unavailable is degraded with \
+SG-Evaluator-001). The server is stateless: requests need \
 no session. Start a document with `selagraph_check` and read its diagnostics \
 before projecting or converting it; use `selagraph_describe` or \
 `selagraph_types` to discover the type values a model provides. When the \
@@ -67,6 +72,11 @@ pub const TOOL_NAMES: &[&str] = &[
     "selagraph_verify_chain",
     "selagraph_describe",
     "selagraph_types",
+    "selagraph_import_lml",
+    "selagraph_export_lml",
+    "selagraph_profile_info",
+    "selagraph_profile_validate",
+    "selagraph_evaluator_check",
 ];
 
 // --- JSON Schema helpers ------------------------------------------------------
@@ -670,6 +680,115 @@ pub fn tool_definitions() -> Vec<Json> {
                 &[]
             ),
         ),
+        tool(
+            "selagraph_import_lml",
+            "Import canonical LML",
+            "Parse canonical LML 1.0 text through lutaml-rs and return the deterministic canonical form, its construct coverage, profile requirements and diagnostics with source spans.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "The canonical LML text to import."},
+                    "base": {"type": "string", "description": "Optional base directory for relative includes."}
+                },
+                "required": ["text"],
+                "additionalProperties": false
+            }),
+            output_schema(
+                json!({
+                    "lml_version": {"type": ["string", "null"]},
+                    "canonical": {"type": "string"},
+                    "is_canonical": {"type": "boolean"},
+                    "fixed_point": {"type": "boolean"},
+                    "coverage": {"type": "object"},
+                    "requires": {"type": "array", "items": {"type": "string"}},
+                    "namespaces": {"type": "array", "items": {"type": "object"}}
+                }),
+                &["canonical", "fixed_point"]
+            ),
+        ),
+        tool(
+            "selagraph_export_lml",
+            "Export canonical LML",
+            "Export a Selagraph document to canonical LML text (load → dump fixed point).",
+            source_input_schema(json!({})),
+            output_schema(
+                json!({
+                    "output": {"type": "string"},
+                    "fixed_point": {"type": "boolean"}
+                }),
+                &["output", "fixed_point"]
+            ),
+        ),
+        tool(
+            "selagraph_profile_info",
+            "Inspect a canonical LML profile",
+            "Return the manifest, manifest LML, published model LML and capability declaration of a built-in profile (`selm` or `primmel`).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The profile name or prefix: selm, selagraph, primmel."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            output_schema(
+                json!({
+                    "profile": {"type": "object"},
+                    "manifest_lml": {"type": "string"},
+                    "model_lml": {"type": "string"},
+                    "capabilities": {"type": "object"}
+                }),
+                &["profile", "manifest_lml", "model_lml", "capabilities"]
+            ),
+        ),
+        tool(
+            "selagraph_profile_validate",
+            "Validate a canonical LML profile document",
+            "Validate a canonical LML profile manifest, a profile-aware canonical LML document or a `.selm` model: requirements, manifest fields, namespace declarations and foreign-profile delegation.",
+            source_input_schema(json!({})),
+            output_schema(
+                json!({
+                    "manifest": {"type": ["object", "null"]},
+                    "requirements": {"type": "array", "items": {"type": "object"}},
+                    "foreign": {"type": "array", "items": {"type": "object"}}
+                }),
+                &[]
+            ),
+        ),
+        tool(
+            "selagraph_evaluator_check",
+            "Delegate to the external evaluator",
+            "Delegate check, coverage, verdict or evaluation of canonical LML text to the external Primmel evaluator; returns structured results with provenance, or the explicit degraded diagnostic SG-Evaluator-001 when the evaluator is unavailable. No verdict is fabricated.",
+            source_input_schema(json!({
+                "query": {
+                    "type": "string",
+                    "description": "The evaluator query: check (default), coverage, verdict or evaluate."
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "The semantics provider (external:primmel by default)."
+                },
+                "subject": {
+                    "type": "string",
+                    "description": "Optional subject or instance id the query names."
+                },
+                "roots": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Root directories for path confinement."
+                }
+            })),
+            output_schema(
+                json!({
+                    "status": {"type": "string"},
+                    "provider": {"type": "string"},
+                    "query": {"type": "string"},
+                    "results": {"type": ["object", "array", "string", "number", "boolean", "null"]},
+                    "provenance": {"type": "object"}
+                }),
+                &["status", "provider", "query"]
+            ),
+        ),
     ]
 }
 
@@ -880,6 +999,29 @@ pub fn resource_definitions() -> Vec<Json> {
         ));
     }
     resources.push(resource(
+        "selagraph://profiles".to_string(),
+        "profiles",
+        "Canonical LML profiles",
+        "The built-in canonical LML profiles (selm, primmel), their manifests and capability declarations.",
+        "application/json",
+    ));
+    for manifest in selagraph::profile::registry().manifests() {
+        resources.push(resource(
+            format!("selagraph://profiles/{}", manifest.namespace),
+            &format!("profiles/{}", manifest.namespace),
+            &format!("Canonical LML profile `{}`", manifest.namespace),
+            "The manifest, manifest LML, published model LML and capability declaration of one profile.",
+            "application/json",
+        ));
+        resources.push(resource(
+            format!("selagraph://profiles/{}/model", manifest.namespace),
+            &format!("profiles/{}/model", manifest.namespace),
+            &format!("Model of canonical LML profile `{}`", manifest.namespace),
+            "The published canonical LML model file of one profile.",
+            "text/plain",
+        ));
+    }
+    resources.push(resource(
         "selagraph://types".to_string(),
         "types",
         "Built-in type values",
@@ -905,6 +1047,20 @@ pub fn resource_templates() -> Vec<Json> {
             "title": "Type description",
             "description": "The `model.describe` value and JSON Schema of a built-in type value, such as rice.sample.",
             "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "selagraph://profiles/{profile}",
+            "name": "profile-info",
+            "title": "Canonical LML profile",
+            "description": "The manifest, published model and capabilities of a built-in canonical LML profile, such as selm or primmel.",
+            "mimeType": "application/json"
+        }),
+        json!({
+            "uriTemplate": "selagraph://profiles/{profile}/model",
+            "name": "profile-model",
+            "title": "Canonical LML profile model",
+            "description": "The published canonical LML model file of a profile, such as selm or primmel.",
+            "mimeType": "text/plain"
         }),
         json!({
             "uriTemplate": "selagraph://diagnostics/{code}",
@@ -1087,6 +1243,23 @@ pub fn read_resource(uri: &str) -> Result<Json, String> {
             return Err(format!("resource not found: {uri}"));
         }
         ("application/json", model.to_string())
+    } else if uri == "selagraph://profiles" {
+        (
+            "application/json",
+            selagraph::profile::list_json().to_string(),
+        )
+    } else if let Some(rest) = uri.strip_prefix("selagraph://profiles/") {
+        if let Some(profile) = rest.strip_suffix("/model") {
+            let Some(model) = selagraph::profile::model_for(profile) else {
+                return Err(format!("resource not found: {uri}"));
+            };
+            ("text/plain", model)
+        } else {
+            let Some(info) = selagraph::profile::profile_info(rest) else {
+                return Err(format!("resource not found: {uri}"));
+            };
+            ("application/json", info.to_string())
+        }
     } else if uri == "selagraph://types" {
         ("application/json", types_json().to_string())
     } else if let Some(type_value) = uri.strip_prefix("selagraph://types/") {

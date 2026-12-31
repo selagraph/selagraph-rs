@@ -71,13 +71,14 @@ pub struct ModuleLibrary {
 
 impl ModuleLibrary {
     /// The modules the engine ships with: `iso-standard`, `rice`,
-    /// `annotation` and `cham`.
+    /// `annotation`, `cham` and the embedded `primmel` profile model.
     pub fn builtin() -> Self {
         let mut library = ModuleLibrary::default();
         library.insert(iso_standard_module());
         library.insert(rice_module());
         library.insert(annotation_module());
         library.insert(cham_module());
+        library.insert(crate::primmel::builtin_module());
         library
     }
 
@@ -696,6 +697,19 @@ mod tests {
                 "cham.registry",
                 "cham.subordinate",
                 "cham.text-block",
+                "primmel.conformance-test",
+                "primmel.evidence",
+                "primmel.form",
+                "primmel.fragment",
+                "primmel.limit",
+                "primmel.ocl-constraint",
+                "primmel.passport",
+                "primmel.process",
+                "primmel.profile",
+                "primmel.requirement",
+                "primmel.state-machine",
+                "primmel.subject",
+                "primmel.verdict",
                 "rice.definition",
                 "rice.note",
                 "rice.sample",

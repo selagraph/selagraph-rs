@@ -87,5 +87,14 @@
   "SG-Unresolved-014": "the named instance `{value}` resolves to no instance of its class",
   "SG-Surface-007": "the node `{value}` declares no key_value mapping",
   "SG-Type-016": "{detail}",
-  "SG-Model-006": "{detail}"
+  "SG-Model-006": "{detail}",
+  "SG-Lml-001": "canonical LML does not parse: {detail}",
+  "SG-Lml-002": "canonical LML validation failed: {detail}",
+  "SG-Profile-001": "the foreign profile is preserved losslessly and delegated: {detail}",
+  "SG-Profile-002": "the profile manifest is invalid: {detail}",
+  "SG-Profile-003": "the profile requirement cannot be resolved: {detail}",
+  "SG-Profile-004": "the Primmel construct is preserved and delegated to the external evaluator: {detail}",
+  "SG-Evaluator-001": "the semantics evaluator is unavailable; execution is degraded: {detail}",
+  "SG-Evaluator-002": "the external evaluator failed: {detail}",
+  "SG-Evaluator-003": "the evaluator path is outside the configured roots: {detail}"
 }

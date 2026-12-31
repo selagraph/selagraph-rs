@@ -68,6 +68,32 @@ pub struct LockEntry {
     pub location: String,
     /// The canonical checksum of the model: `sha3-256:<lowercase hex>`.
     pub checksum: String,
+    /// The canonical LML profile the package belongs to, where it declares one
+    /// (`primmel`, `selm`).
+    pub profile: Option<String>,
+    /// The profile edition the lockfile pins, where the package declares one.
+    pub edition: Option<String>,
+}
+
+/// The profile pin of a resolved model: its profile prefix and edition where
+/// its canonical LML source declares one.
+fn package_profile_pin(bytes: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return (None, None);
+    };
+    if crate::primmel::source_declares_primmel(text) {
+        return (
+            Some(crate::profile::PRIMMEL_PROFILE_PREFIX.to_string()),
+            Some(crate::profile::PRIMMEL_PROFILE_VERSION.to_string()),
+        );
+    }
+    if text.contains(crate::profile::SELM_PROFILE_URI) || text.contains("require \"selm/") {
+        return (
+            Some(crate::profile::SELM_PROFILE_PREFIX.to_string()),
+            Some(crate::profile::SELM_PROFILE_VERSION.to_string()),
+        );
+    }
+    (None, None)
 }
 
 /// The canonical checksum of `bytes`: `sha3-256:<lowercase hex>`.
@@ -126,6 +152,18 @@ pub fn lockfile_text(
             serde_yaml_ng::Value::String("checksum".to_string()),
             serde_yaml_ng::Value::String(entry.checksum.clone()),
         );
+        if let Some(profile) = &entry.profile {
+            fields.insert(
+                serde_yaml_ng::Value::String("profile".to_string()),
+                serde_yaml_ng::Value::String(profile.clone()),
+            );
+        }
+        if let Some(edition) = &entry.edition {
+            fields.insert(
+                serde_yaml_ng::Value::String("edition".to_string()),
+                serde_yaml_ng::Value::String(edition.clone()),
+            );
+        }
         root.insert(
             serde_yaml_ng::Value::String(module.clone()),
             serde_yaml_ng::Value::Mapping(fields),
@@ -308,12 +346,15 @@ pub fn resolve_lock_entries(
     for statement in lml::collect_use_statements(&document.root) {
         match resolve_import(&statement, base, existing) {
             Ok(ImportResolution::Resolved(model)) => {
+                let (profile, edition) = package_profile_pin(&model.bytes);
                 entries.insert(
                     statement.module.clone(),
                     LockEntry {
                         version: model.version,
                         location: model.location,
                         checksum: model.checksum,
+                        profile,
+                        edition,
                     },
                 );
             }
@@ -411,7 +452,10 @@ fn parse_lockfile(path: &Path, text: &str) -> Result<BTreeMap<String, LockEntry>
                     ),
                 )]);
             };
-            if !matches!(name, "version" | "location" | "checksum") {
+            if !matches!(
+                name,
+                "version" | "location" | "checksum" | "profile" | "edition"
+            ) {
                 return Err(vec![lock_diagnostic(
                     path,
                     format!(
@@ -424,12 +468,16 @@ fn parse_lockfile(path: &Path, text: &str) -> Result<BTreeMap<String, LockEntry>
         let version = lock_field(path, module, fields, "version")?;
         let location = lock_field(path, module, fields, "location")?;
         let checksum = lock_field(path, module, fields, "checksum")?;
+        let profile = lock_optional_field(path, module, fields, "profile")?;
+        let edition = lock_optional_field(path, module, fields, "edition")?;
         entries.insert(
             module.to_string(),
             LockEntry {
                 version,
                 location,
                 checksum,
+                profile,
+                edition,
             },
         );
     }
@@ -457,6 +505,26 @@ fn lock_field(
             format!(
                 "the lockfile {}: entry `{module}` has no `{field}` field",
                 path.display()
+            ),
+        )]),
+    }
+}
+
+fn lock_optional_field(
+    path: &Path,
+    module: &str,
+    fields: &serde_yaml_ng::Mapping,
+    field: &str,
+) -> Result<Option<String>, Vec<Diagnostic>> {
+    match fields.get(field) {
+        None => Ok(None),
+        Some(serde_yaml_ng::Value::String(value)) => Ok(Some(value.clone())),
+        Some(other) => Err(vec![lock_diagnostic(
+            path,
+            format!(
+                "the lockfile {}: `{module}.{field}` must be a string, got {}",
+                path.display(),
+                describe_yaml(other)
             ),
         )]),
     }
@@ -995,6 +1063,8 @@ mod tests {
                 version: "1.2.0".to_string(),
                 location: "https://models.selagraph.org/rice/1.2.0".to_string(),
                 checksum: "sha3-256:9f2c".to_string(),
+                profile: None,
+                edition: None,
             },
         );
         entries.insert(
@@ -1003,6 +1073,8 @@ mod tests {
                 version: "1.2".to_string(),
                 location: "models/alpha.lml".to_string(),
                 checksum: "sha3-256:abc".to_string(),
+                profile: None,
+                edition: None,
             },
         );
         let text = write_lockfile(&path, &entries).expect("the lockfile writes");

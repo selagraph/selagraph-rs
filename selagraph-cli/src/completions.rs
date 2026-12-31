@@ -294,6 +294,50 @@ const VERBS: &[Verb] = &[
         flags: &[],
     },
     Verb {
+        name: "import",
+        description: "parse canonical LML and print its canonical form",
+        flags: &[
+            Flag {
+                name: "--json",
+                description: "print the structured interchange report",
+            },
+            Flag {
+                name: "--canonical",
+                description: "print the canonical LML form",
+            },
+        ],
+    },
+    Verb {
+        name: "export",
+        description: "export a document, model or profile to canonical LML",
+        flags: &[Flag {
+            name: "--json",
+            description: "include the fixed-point report",
+        }],
+    },
+    Verb {
+        name: "profile",
+        description: "inspect and validate canonical LML profiles",
+        flags: &[Flag {
+            name: "--json",
+            description: "print the profile report as JSON",
+        }],
+    },
+    Verb {
+        name: "evaluator",
+        description: "delegate evaluation to an external evaluator",
+        flags: &[
+            Flag {
+                name: "--provider",
+                description: "semantics provider (external:primmel by default)",
+            },
+            Flag {
+                name: "--root",
+                description: "confine package paths to a directory (repeatable)",
+            },
+        ],
+    },
+    Verb {
         name: "test",
         description: "run the conformance suite",
         flags: &[

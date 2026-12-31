@@ -87,5 +87,14 @@
   "SG-Unresolved-014": "l'instance nommée `{value}` ne correspond à aucune instance de sa classe",
   "SG-Surface-007": "le nœud `{value}` ne déclare aucun mappage key_value",
   "SG-Type-016": "une valeur ne satisfait pas les bornes de son emplacement : {detail}",
-  "SG-Model-006": "aucun chemin de migration de version n'existe : {detail}"
+  "SG-Model-006": "aucun chemin de migration de version n'existe : {detail}",
+  "SG-Lml-001": "le LML canonique ne s’analyse pas : {detail}",
+  "SG-Lml-002": "la validation du LML canonique a échoué : {detail}",
+  "SG-Profile-001": "le profil étranger est préservé sans perte et délégué : {detail}",
+  "SG-Profile-002": "le manifeste du profil est invalide : {detail}",
+  "SG-Profile-003": "l’exigence de profil ne se résout pas : {detail}",
+  "SG-Profile-004": "la construction Primmel est préservée et déléguée à l’évaluateur externe : {detail}",
+  "SG-Evaluator-001": "l’évaluateur de sémantique est indisponible ; l’exécution est dégradée : {detail}",
+  "SG-Evaluator-002": "l’évaluateur externe a échoué : {detail}",
+  "SG-Evaluator-003": "le chemin de l’évaluateur est hors des racines configurées : {detail}"
 }

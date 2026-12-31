@@ -58,6 +58,10 @@ const engine = await loadEngine("/wasm/selagraph.wasm");
 engine.version();                       // "0.0.19"
 const parsed = engine.parseJson(source); // { ok: true, graph } | { ok: false, diagnostics }
 const checked = engine.check(source);    // { ok: true, diagnostics: [] } | { ok: false, diagnostics }
+const imported = engine.importLml(lmlText);   // canonical LML interchange report
+const exported = engine.exportLml(source);    // { ok, output, fixed_point }
+const profile = engine.profileInfo("selm");   // manifest, model and capabilities
+const outcomes = engine.evaluatorCheck(lmlText, { query: "check" });
 const live = engine.diagnostics(source); // parse recovery + static check + evaluation
 const evaluated = engine.evaluate(source, { limits: { steps: 1000 } });
 const projected = engine.project(source, "html"); // { ok: true, output } | { ok: false, diagnostics }

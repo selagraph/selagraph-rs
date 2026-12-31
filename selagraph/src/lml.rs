@@ -1928,6 +1928,7 @@ pub(crate) fn load_imports_uncached(
                     &resolved.bytes,
                     Some(&resolved.path),
                     &mut files,
+                    &mut diagnostics,
                 ) {
                     Ok(module) => {
                         vocabulary.modules.insert(statement.module.clone(), module);
@@ -2052,6 +2053,7 @@ fn load_module(
     bytes: &[u8],
     path: Option<&Path>,
     dependencies: &mut Vec<PathBuf>,
+    _diagnostics: &mut Vec<Diagnostic>,
 ) -> Result<ModuleSchema, Vec<Diagnostic>> {
     let text = std::str::from_utf8(bytes).map_err(|_| {
         vec![import_diagnostic(
@@ -2314,6 +2316,7 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     validate_inline_roles(document, diagnostics);
     validate_module_configs(document, diagnostics);
     validate_metadata(document, diagnostics);
+    crate::primmel::validate_profile_nodes(document, diagnostics);
     crate::validate::validate(document, diagnostics);
 }
 

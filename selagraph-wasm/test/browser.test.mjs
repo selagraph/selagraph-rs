@@ -129,7 +129,7 @@ test("describe and types answer from the built-in vocabulary", () => {
   const types = engine.types();
   assert.deepEqual(types, {
     ok: true,
-    types: ["annotation.annotation-section", "annotation.entry", "annotation.hierarchy", "annotation.marker", "annotation.reference", "annotation.registry", "annotation.section", "annotation.text", "annotation.text-block", "cham.annotation", "cham.annotation-section", "cham.book", "cham.frontmatter", "cham.marker", "cham.part", "cham.piece", "cham.reference", "cham.registry", "cham.subordinate", "cham.text-block", "rice.definition", "rice.note", "rice.sample"],
+    types: ["annotation.annotation-section", "annotation.entry", "annotation.hierarchy", "annotation.marker", "annotation.reference", "annotation.registry", "annotation.section", "annotation.text", "annotation.text-block", "cham.annotation", "cham.annotation-section", "cham.book", "cham.frontmatter", "cham.marker", "cham.part", "cham.piece", "cham.reference", "cham.registry", "cham.subordinate", "cham.text-block", "primmel.conformance-test", "primmel.evidence", "primmel.form", "primmel.fragment", "primmel.limit", "primmel.ocl-constraint", "primmel.passport", "primmel.process", "primmel.profile", "primmel.requirement", "primmel.state-machine", "primmel.subject", "primmel.verdict", "rice.definition", "rice.note", "rice.sample"],
   });
 
   const documentTypes = engine.types("~~ Scope\ntype: iso-standard.section.scope\n");
@@ -558,6 +558,35 @@ test("lock resolves model imports in memory", () => {
   const empty = engine.lock("~~ Scope\ntype: iso-standard.section.scope\n");
   assert.equal(empty.ok, true);
   assert.deepEqual(empty.entries, {});
+});
+
+test("canonical LML, profiles and the evaluator boundary are exposed", () => {
+  const lml = 'lml "1.0"\n\nclass Sample {\n  attribute name, String\n}\n';
+  const imported = engine.importLml(lml);
+  assert.equal(imported.ok, true, JSON.stringify(imported));
+  assert.equal(imported.fixed_point, true, JSON.stringify(imported));
+  assert.equal(imported.coverage.classes, 1);
+  assert.equal(typeof engine.import_lml, "function");
+
+  const exported = engine.exportLml("~~ Scope\ntype: iso-standard.section.scope\n");
+  assert.equal(exported.ok, true, JSON.stringify(exported));
+  assert.equal(exported.fixed_point, true, JSON.stringify(exported));
+  assert.ok(exported.output.includes("iso-standard.section.scope"));
+
+  const info = engine.profileInfo("primmel");
+  assert.equal(info.ok, true, JSON.stringify(info));
+  assert.equal(info.profile.namespace, "primmel");
+  assert.equal(info.capabilities.delegated, true);
+
+  const validated = engine.profileValidate(
+    'lml "1.0"\n\nselm::Profile {\n  name = "selagraph"\n  version = "1.0"\n  namespace = "selm"\n  uri = "https://www.selagraph.org/ns/selm#"\n  evaluator = "selagraph"\n  constructs = ["regions"]\n}\n'
+  );
+  assert.equal(validated.ok, true, JSON.stringify(validated));
+
+  const outcome = engine.evaluatorCheck(lml, { query: "check", provider: "external:unconfigured" });
+  assert.equal(outcome.results, null);
+  assert.ok(["degraded", "error"].includes(outcome.status), JSON.stringify(outcome));
+  assert.ok(["SG-Evaluator-001", "SG-Evaluator-002"].includes(outcome.diagnostics[0].code));
 });
 
 test("the conformance suite passes in memory", () => {
