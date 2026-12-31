@@ -386,6 +386,14 @@ pub type TraceSink = Rc<RefCell<Vec<TraceStep>>>;
 /// The most steps a traced evaluation records; later steps are dropped.
 pub const TRACE_LIMIT: usize = 10_000;
 
+/// The derived-slot evaluation state shared by every frame of one evaluation:
+/// the stack of derived slots being computed, for cycle diagnostics.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DerivedState {
+    /// The derived slots in progress, by graph identity and slot name.
+    pub stack: Vec<String>,
+}
+
 /// The context an expression is evaluated in: the document, the node in scope
 /// and the visible bindings.
 #[derive(Debug, Clone)]
@@ -434,6 +442,8 @@ pub struct Context<'a> {
     /// recorded on it, so the evaluation of a node is cached under the tuple
     /// of the inputs it actually read.
     pub(crate) incremental: Option<super::incremental::RunRef>,
+    /// The derived slots being computed, shared across context frames.
+    pub(crate) derived: Rc<RefCell<DerivedState>>,
 }
 
 impl<'a> Context<'a> {
@@ -461,6 +471,7 @@ impl<'a> Context<'a> {
             trace: None,
             trace_path: None,
             incremental: None,
+            derived: Rc::new(RefCell::new(DerivedState::default())),
         }
     }
 
@@ -534,6 +545,7 @@ impl<'a> Context<'a> {
             trace: self.trace.clone(),
             trace_path: self.trace_path.clone(),
             incremental: self.incremental.clone(),
+            derived: Rc::clone(&self.derived),
         }
     }
 
@@ -1735,6 +1747,17 @@ fn evaluate_call(
                 return evaluate_xref(args, context);
             }
         }
+        if name == "transform" && block.is_none() {
+            if context.pure {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    "`transform` is not available in a pure model function",
+                ));
+            }
+            if context.templates.template("transform").is_none() {
+                return evaluate_transform(args, context);
+            }
+        }
         let has_lambda = args
             .iter()
             .any(|argument| matches!(argument.value, Expr::Lambda { .. }));
@@ -2116,6 +2139,25 @@ fn resolve_name(name: &str, context: &Context<'_>) -> Result<Value, Diagnostic> 
         if let Some(value) = context.bindings.get(name) {
             return Ok(value.clone());
         }
+        if matches!(name, "this" | "self") {
+            if let Some(this) = &context.this {
+                return Ok(this.clone());
+            }
+        }
+        if let Some(Value::Node(node)) = &context.this {
+            if let Some(value) = node.slots.get(name) {
+                return Ok(value.clone());
+            }
+            if let Some(value) = derived_slot_value(context, node, name)? {
+                return Ok(value);
+            }
+            match name {
+                "type" => return Ok(Value::Text(node.type_value.clone())),
+                "id" => return Ok(node.id.clone().map(Value::Text).unwrap_or(Value::Nil)),
+                "locale" => return Ok(node.locale.clone().map(Value::Text).unwrap_or(Value::Nil)),
+                _ => {}
+            }
+        }
         if matches!(
             name,
             "this" | "self" | "root" | "doc" | "parent" | "sections" | "modules" | "types"
@@ -2270,8 +2312,70 @@ fn apply_dotted(
 ) -> Option<Result<Value, Diagnostic>> {
     match name {
         "model.describe" => Some(describe_type(args, context)),
+        "model.instance" => Some(instance_value(args, context)),
+        "model.instances" => Some(instances_value(args, context)),
         _ => None,
     }
+}
+
+/// The builtin `model.instance(<type>, <name>)`: the named instance the class
+/// declares (Extension 1, *Instances, mappings and transforms*), as a node of
+/// the class carrying the instance's slots.
+fn instance_value(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let (Some(Value::Text(type_value)), Some(Value::Text(name))) = (args.first(), args.get(1))
+    else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "model.instance takes a type value and an instance name",
+        ));
+    };
+    let vocabulary = &context.document.vocabulary;
+    let Some(class) = vocabulary.class(type_value) else {
+        return Err(diagnostic(
+            "SG-Unresolved-001",
+            format!("the type value `{type_value}` resolves to no class of the loaded model"),
+        ));
+    };
+    let Some(instance) = class.instances.get(name) else {
+        return Err(Diagnostic {
+            code: "SG-Unresolved-014".to_string(),
+            path: context.path.clone(),
+            slot: None,
+            value: Some(format!("{type_value}.{name}")),
+            message: format!("the class `{type_value}` declares no named instance `{name}`"),
+            span: None,
+        });
+    };
+    context.depend(Dependency::Modules);
+    let mut node = Node::new(class.type_value.clone());
+    node.slots = instance.slots.clone();
+    Ok(Value::Node(Box::new(node)))
+}
+
+/// The builtin `model.instances(<type>)`: the names of the named instances
+/// the class declares, in name order.
+fn instances_value(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let Some(Value::Text(type_value)) = args.first() else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "model.instances takes a type value",
+        ));
+    };
+    let vocabulary = &context.document.vocabulary;
+    let Some(class) = vocabulary.class(type_value) else {
+        return Err(diagnostic(
+            "SG-Unresolved-001",
+            format!("the type value `{type_value}` resolves to no class of the loaded model"),
+        ));
+    };
+    context.depend(Dependency::Modules);
+    Ok(Value::List(
+        class
+            .instances
+            .keys()
+            .map(|name| Value::Text(name.clone()))
+            .collect(),
+    ))
 }
 
 fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnostic> {
@@ -2284,6 +2388,193 @@ fn describe_type(args: &[Value], context: &Context<'_>) -> Result<Value, Diagnos
     let description = crate::eval::describe(context.document, type_value);
     context.depend_on(Dependency::Describe(type_value.clone()), &description);
     Ok(description)
+}
+
+/// The value of a derived slot of `node` (`name`), computed from the other
+/// slots of the instance (Extension 1, *Derived slots*; Core II, *Derived
+/// slots and instances*). Returns `None` when the node's class declares no
+/// such slot or the slot is not derived.
+///
+/// The expression is evaluated in a pure context over the instance: it reads
+/// the instance's slots (other derived slots included, recursively) and the
+/// pure model functions, and never the document. A dependency cycle is
+/// `SG-Type-015`, a value outside the declared type is `SG-Type-001`, and the
+/// evaluation is charged to the caller's budget.
+pub(crate) fn derived_slot_value(
+    context: &Context<'_>,
+    node: &Node,
+    name: &str,
+) -> Result<Option<Value>, Diagnostic> {
+    let Some(class) = context.document.vocabulary.class(&node.type_value) else {
+        return Ok(None);
+    };
+    let Some(slot) = class.slots.get(name) else {
+        return Ok(None);
+    };
+    let Some(expression) = slot.derive.clone() else {
+        return Ok(None);
+    };
+    let identity = node_path(&context.document.root, node).unwrap_or_else(|| {
+        format!(
+            "{}.{}",
+            node.type_value,
+            node.id.clone().unwrap_or_default()
+        )
+    });
+    let key = format!("{identity}#{name}");
+    if context
+        .derived
+        .borrow()
+        .stack
+        .iter()
+        .any(|entry| entry == &key)
+    {
+        return Err(Diagnostic {
+            code: "SG-Type-015".to_string(),
+            path: context.path.clone(),
+            slot: Some(name.to_string()),
+            value: Some(class.type_value.clone()),
+            message: format!(
+                "the derived slot `{name}` of `{}` depends on itself",
+                class.type_value
+            ),
+            span: None,
+        });
+    }
+    if context.depth >= context.limits.depth {
+        return Err(context.depth_exceeded("derived slot", name));
+    }
+    context.derived.borrow_mut().stack.push(key);
+    let result = evaluate_derived_slot(context, node, class, slot, &expression, name);
+    context.derived.borrow_mut().stack.pop();
+    result.map(Some)
+}
+
+fn evaluate_derived_slot(
+    context: &Context<'_>,
+    node: &Node,
+    class: &crate::lml::ClassSchema,
+    slot: &crate::lml::SlotSchema,
+    expression: &str,
+    name: &str,
+) -> Result<Value, Diagnostic> {
+    let parsed = parse(expression).map_err(|mut diagnostic| {
+        if diagnostic.slot.is_none() {
+            diagnostic.slot = Some(name.to_string());
+        }
+        diagnostic
+    })?;
+    let mut inner = context.clone();
+    inner.this = Some(Value::Node(Box::new(node.clone())));
+    inner.parent = None;
+    inner.bindings = BTreeMap::new();
+    inner.pure = true;
+    inner.depth = context.depth + 1;
+    inner.locale = node
+        .locale
+        .clone()
+        .unwrap_or_else(|| context.locale.clone());
+    inner.derived = Rc::clone(&context.derived);
+    let value = parsed.evaluate(&inner).map_err(|mut diagnostic| {
+        if diagnostic.slot.is_none() {
+            diagnostic.slot = Some(name.to_string());
+        }
+        diagnostic
+    })?;
+    if let Some(type_name) = &slot.type_name {
+        let module = class
+            .type_value
+            .split_once('.')
+            .map(|(module, _)| module)
+            .unwrap_or("");
+        if !value_matches_type_name(&context.document.vocabulary, module, type_name, &value) {
+            return Err(Diagnostic {
+                code: "SG-Type-001".to_string(),
+                path: context.path.clone(),
+                slot: Some(name.to_string()),
+                value: Some(type_name.clone()),
+                message: format!(
+                    "the derived slot `{name}` of `{}` evaluates to {}, which is not its declared type `{type_name}`",
+                    class.type_value,
+                    describe(&value)
+                ),
+                span: None,
+            });
+        }
+    }
+    Ok(value)
+}
+
+/// Evaluate a derived slot of `node` over `document` (used by
+/// materialization and transform application, where no evaluation context is
+/// at hand).
+pub(crate) fn derived_slot_for_document(
+    document: &crate::core::Document,
+    node: &Node,
+    name: &str,
+) -> Result<Option<Value>, Diagnostic> {
+    let context = Context::new(document);
+    derived_slot_value(&context, node, name)
+}
+
+/// Evaluate the builtin `transform(<instance>, <name>)`: carry an instance of
+/// one model to an instance of another through the declared transform, inline
+/// (Extension 1, *Instances, mappings and transforms*).
+fn evaluate_transform(arguments: &[Argument], context: &Context<'_>) -> Result<Value, Diagnostic> {
+    let positional: Vec<&Argument> = arguments
+        .iter()
+        .filter(|argument| argument.name.is_none())
+        .collect();
+    let Some(first) = positional.first() else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "transform takes an instance and a transform name",
+        ));
+    };
+    let value = first.value.evaluate(context)?;
+    let node = match value {
+        Value::Node(node) => node,
+        other => {
+            return Err(diagnostic(
+                "SG-Eval-005",
+                format!("transform takes a node, got {}", describe(&other)),
+            ))
+        }
+    };
+    let name_argument = positional.get(1).copied().or_else(|| {
+        arguments
+            .iter()
+            .find(|argument| matches!(argument.name.as_deref(), Some("to" | "transform")))
+    });
+    let Some(name_argument) = name_argument else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "transform takes a transform name",
+        ));
+    };
+    let name = match &name_argument.value {
+        Expr::Name(name) => name.clone(),
+        Expr::Text(text) => text.clone(),
+        expression => match expression.evaluate(context)? {
+            Value::Text(text) => text,
+            other => {
+                return Err(diagnostic(
+                    "SG-Eval-005",
+                    format!("the transform name is text, got {}", describe(&other)),
+                ))
+            }
+        },
+    };
+    context.depend(Dependency::Modules);
+    let carried = crate::transform::transform_value(context.document, &node, &name).map_err(
+        |mut diagnostic| {
+            if diagnostic.path.is_empty() {
+                diagnostic.path = context.path.clone();
+            }
+            diagnostic
+        },
+    )?;
+    Ok(Value::Node(Box::new(carried)))
 }
 
 /// Evaluate the builtin `xref(#id[, locality: …, style: …])`: the
@@ -2473,12 +2764,18 @@ fn step(value: &Value, name: &str, context: &Context<'_>) -> Result<Value, Diagn
                     .get("sections")
                     .cloned()
                     .unwrap_or_else(|| sections_of_node(node))),
-                _ => node.slots.get(name).cloned().ok_or_else(|| {
-                    diagnostic(
+                _ => {
+                    if let Some(value) = node.slots.get(name) {
+                        return Ok(value.clone());
+                    }
+                    if let Some(value) = derived_slot_value(context, node, name)? {
+                        return Ok(value);
+                    }
+                    Err(diagnostic(
                         "SG-Unresolved-002",
                         format!("`{name}` resolves to no slot of the node's type"),
-                    )
-                }),
+                    ))
+                }
             }
         }
         Value::Map(map) => map

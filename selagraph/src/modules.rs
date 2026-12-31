@@ -146,6 +146,7 @@ fn slot(name: &str, type_name: &str, required: bool) -> SlotSchema {
         pattern: None,
         description: None,
         deprecation: None,
+        derive: None,
     }
 }
 
@@ -163,6 +164,8 @@ fn class(name: &str, type_value: &str, slots: &[SlotSchema]) -> ClassSchema {
         field_mappings: Vec::new(),
         description: None,
         deprecation: None,
+        instances: BTreeMap::new(),
+        annotations: Vec::new(),
     }
 }
 
@@ -282,6 +285,7 @@ fn rice_module() -> BuiltinModule {
             profiles: Vec::new(),
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),
+            transforms: BTreeMap::new(),
         }),
         regions: BTreeMap::new(),
     }

@@ -65,5 +65,8 @@
   "SG-Security-007": "l'ancre de chaîne ne se vérifie pas",
   "SG-Security-009": "une déclaration de sécurité est incomplète ou invalide",
   "SG-Security-010": "la protection cryptographique n'est pas disponible dans cette compilation",
-  "SG-Security-011": "une opération de protection a échoué ou aucune matière de clé n'est disponible"
+  "SG-Security-011": "une opération de protection a échoué ou aucune matière de clé n'est disponible",
+  "SG-Type-015": "un emplacement dérivé dépend de lui-même : {detail}",
+  "SG-Unresolved-013": "la transformation `{value}` ne correspond à aucune transformation déclarée",
+  "SG-Unresolved-014": "l'instance nommée `{value}` ne correspond à aucune instance de sa classe"
 }
