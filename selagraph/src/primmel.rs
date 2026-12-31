@@ -20,7 +20,7 @@
 //! A document may fill and reference Primmel typed nodes. Primmel-only
 //! constructs are preserved as typed graph data with their source provenance
 //! ([`preserved_constructs`]); where a construct needs executable semantics
-//! Selagraph reports [`SG-Profile-004`] and delegates to the external
+//! Selagraph reports `SG-Profile-004` and delegates to the external
 //! evaluator ([`crate::evaluator`]) — it never fabricates a verdict.
 
 use std::collections::BTreeSet;
