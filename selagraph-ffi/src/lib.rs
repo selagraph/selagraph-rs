@@ -6,7 +6,7 @@
 //! passes a document, receives a JSON result and frees it. No runtime
 //! re-implements a rule of the language — Rust-first.
 //!
-//! The ABI is tracked in selagraph/selagraph#15. It exposes the engine
+//! The ABI originated in selagraph/selagraph#15. It exposes the engine
 //! version, the parse, check, evaluate, project, format, diff, merge, review,
 //! convert, render, protect, verify-chain, lock, materialize and conformance
 //! entry points (the verbs of Selagraph G5, *The toolchain*).

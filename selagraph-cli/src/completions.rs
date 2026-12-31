@@ -315,7 +315,10 @@ const VERBS: &[Verb] = &[
     Verb {
         name: "mcp",
         description: "run the Model Context Protocol server over stdio",
-        flags: &[],
+        flags: &[Flag {
+            name: "--root",
+            description: "confine file, base, suite and import paths to a directory (repeatable)",
+        }],
     },
     Verb {
         name: "repl",

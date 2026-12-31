@@ -1964,6 +1964,183 @@ fn mcp_runs_the_conformance_suite_tool() {
 }
 
 #[test]
+fn mcp_upgrades_protocol_tools_resources_prompts_and_roots() {
+    use std::process::Stdio;
+    let inside = TempDocument::new("mcp-inside", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let outside = TempDocument::new(
+        "mcp-outside",
+        "~~ Scope\ntype: iso-standard.section.scope\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args(["mcp", "--root", inside.directory.to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the MCP server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"}
+        }),
+    );
+    let initialized = mcp_read(&mut reader);
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+    assert!(initialized["result"]["capabilities"]["resources"].is_object());
+    assert!(initialized["result"]["capabilities"]["prompts"].is_object());
+    assert!(initialized["result"]["instructions"]
+        .as_str()
+        .is_some_and(|text| text.contains("selagraph_check")));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {"protocolVersion": "1999-01-01"}
+        }),
+    );
+    let unsupported = mcp_read(&mut reader);
+    assert_eq!(
+        unsupported["result"]["protocolVersion"], "2025-11-25",
+        "an arbitrary version is not echoed"
+    );
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}),
+    );
+    let listed = mcp_read(&mut reader);
+    let tools = listed["result"]["tools"].as_array().expect("tools");
+    for name in [
+        "selagraph_fmt",
+        "selagraph_diff",
+        "selagraph_merge",
+        "selagraph_review",
+        "selagraph_materialize",
+        "selagraph_render",
+        "selagraph_convert",
+        "selagraph_lock",
+        "selagraph_protect",
+        "selagraph_verify_chain",
+        "selagraph_types",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing"));
+        assert_eq!(tool["outputSchema"]["type"], "object", "{name}");
+        assert!(tool["annotations"]["readOnlyHint"].is_boolean(), "{name}");
+        assert_eq!(tool["annotations"]["destructiveHint"], false, "{name}");
+    }
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "selagraph_parse",
+                "arguments": {"file": inside.path.to_str().unwrap()}
+            }
+        }),
+    );
+    let parsed = mcp_read(&mut reader);
+    let text = parsed["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    let parsed_text: serde_json::Value = serde_json::from_str(text).expect("JSON text");
+    assert_eq!(parsed["result"]["structuredContent"], parsed_text);
+    assert_eq!(parsed["result"]["structuredContent"]["ok"], true);
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "selagraph_parse",
+                "arguments": {"file": outside.path.to_str().unwrap()}
+            }
+        }),
+    );
+    let denied = mcp_read(&mut reader);
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert_eq!(denied["result"]["structuredContent"]["ok"], false);
+    assert!(denied["result"]["structuredContent"]["error"]
+        .as_str()
+        .is_some_and(|message| message.contains("outside the allowed roots")));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "resources/list", "params": {}}),
+    );
+    let resources = mcp_read(&mut reader);
+    assert!(resources["result"]["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .any(|resource| resource["uri"] == "selagraph://docs/index"));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/read",
+            "params": {"uri": "selagraph://docs/core-1"}
+        }),
+    );
+    let doc = mcp_read(&mut reader);
+    assert!(doc["result"]["contents"][0]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("Core I")));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 8, "method": "prompts/list", "params": {}}),
+    );
+    let prompts = mcp_read(&mut reader);
+    assert!(prompts["result"]["prompts"]
+        .as_array()
+        .expect("prompts")
+        .iter()
+        .any(|prompt| prompt["name"] == "validate"));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "prompts/get",
+            "params": {"name": "validate", "arguments": {"file": "doc.sel"}}
+        }),
+    );
+    let prompt = mcp_read(&mut reader);
+    assert!(prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("doc.sel")));
+
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the MCP server exits");
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
 fn new_scaffolds_a_clean_project_and_refuses_to_overwrite() {
     let directory = TempDir::new("new-project");
     let project = directory.path.join("project");
