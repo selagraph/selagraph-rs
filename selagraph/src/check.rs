@@ -367,6 +367,7 @@ impl<'a> Checker<'a> {
     fn run(&mut self) {
         let document = self.document;
         crate::projections::validate_fonts(document, &mut self.diagnostics);
+        crate::projections::validate_output_targets(document, &mut self.diagnostics);
         let mut env = Env::default();
         let mut lets: Vec<(&'a Node, String)> = Vec::new();
         collect_typed_with_path(&document.root, "let", "document", &mut lets);

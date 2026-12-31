@@ -7,11 +7,16 @@
 //! *Projections and output*).
 //!
 //! This slice of the projector (selagraph/selagraph#20) serves the flattening
-//! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text` and
-//! `jsonld` — and the `html`, `pdf` and `svg` presentation targets: [`project`]
-//! resolves them all. The remaining presentation target (`rxl`) is a
-//! projection of the hub and is not served here: an unknown target is the
-//! diagnostic `SG-Unresolved-006` naming the target (R3, *Unresolved names*).
+//! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text`,
+//! `jsonld`, `toml`, `lml`, `urn` and `rdf` — the formula targets `mathml`
+//! and `latex`, and the presentation targets `html`, `pdf` and `svg`: the
+//! target table (`TARGETS`) dispatches them, and [`project`] resolves them
+//! all. The remaining presentation target (`rxl`) is a projection of the hub
+//! and is not served here: an unknown target is the diagnostic
+//! `SG-Unresolved-006` naming the target (R3, *Unresolved names*). An
+//! `output { … }` directive for a target no projection serves is the same
+//! diagnostic, and a projection a loaded model declares resolves by name to
+//! its target; [`project_chain`] chains projections left to right.
 //!
 //! # Output shapes
 //!
@@ -198,6 +203,7 @@ pub use theme::Theme;
 use sourcemap::{char_to_byte, classify_node, content_kind, MapBuilder};
 
 mod highlight;
+mod math;
 mod numbering;
 mod pdf;
 mod sourcemap;
@@ -241,8 +247,141 @@ pub struct ProjectOptions {
 
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
-    "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg",
+    "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn",
+    "rdf", "mathml", "latex",
 ];
+
+/// One entry of the target table: the name of a target and the functions
+/// that project a document to it, project it with a source map, and encode
+/// a text value produced by a chained projection.
+///
+/// The table is the single dispatch point of the projector: a target that is
+/// not in [`TARGETS`] is the diagnostic `SG-Unresolved-006`.
+struct TargetSpec {
+    name: &'static str,
+    project: ProjectFn,
+    project_with_map: Option<ProjectWithMapFn>,
+    project_text: Option<ProjectTextFn>,
+}
+
+type ProjectFn = fn(&Document, &ProjectOptions) -> Vec<u8>;
+type ProjectWithMapFn = fn(&Document, &ProjectOptions) -> (Vec<u8>, SourceMap);
+type ProjectTextFn = fn(&str) -> String;
+
+static TARGET_SPECS: &[TargetSpec] = &[
+    TargetSpec {
+        name: "json",
+        project: |document, _| to_json(document).into_bytes(),
+        project_with_map: Some(|document, _| {
+            let (text, map) = to_json_with_map(document);
+            (text.into_bytes(), map)
+        }),
+        project_text: Some(|text| serde_json::to_string(text).unwrap_or_default()),
+    },
+    TargetSpec {
+        name: "yaml",
+        project: |document, _| to_yaml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| serde_yaml_ng::to_string(text).unwrap_or_default()),
+    },
+    TargetSpec {
+        name: "xml",
+        project: |document, _| to_xml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("<text>{}</text>\n", xml_text(text))),
+    },
+    TargetSpec {
+        name: "csv",
+        project: |document, _| to_csv(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(csv_field),
+    },
+    TargetSpec {
+        name: "text",
+        project: |document, _| to_text(document).into_bytes(),
+        project_with_map: Some(|document, _| {
+            let (text, map) = to_text_with_map(document);
+            (text.into_bytes(), map)
+        }),
+        project_text: Some(|text| text.to_string()),
+    },
+    TargetSpec {
+        name: "jsonld",
+        project: |document, _| to_jsonld(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| serde_json::to_string(text).unwrap_or_default()),
+    },
+    TargetSpec {
+        name: "html",
+        project: |document, options| to_html_with_options(document, options.html).into_bytes(),
+        project_with_map: Some(|document, options| {
+            let (text, map) = to_html_with_options_and_map(document, options.html);
+            (text.into_bytes(), map)
+        }),
+        project_text: Some(html_escape),
+    },
+    TargetSpec {
+        name: "pdf",
+        project: |document, _| to_pdf(document),
+        project_with_map: Some(|document, _| pdf::to_pdf_with_map(document)),
+        project_text: None,
+    },
+    TargetSpec {
+        name: "svg",
+        project: |document, _| to_svg(document).into_bytes(),
+        project_with_map: Some(|document, _| {
+            let (text, map) = to_svg_with_map(document);
+            (text.into_bytes(), map)
+        }),
+        project_text: None,
+    },
+    TargetSpec {
+        name: "toml",
+        project: |document, _| to_toml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(toml_quote),
+    },
+    TargetSpec {
+        name: "lml",
+        project: |document, _| to_lml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(lml_quote),
+    },
+    TargetSpec {
+        name: "urn",
+        project: |document, _| to_urn(document).into_bytes(),
+        project_with_map: None,
+        project_text: None,
+    },
+    TargetSpec {
+        name: "rdf",
+        project: |document, _| to_rdf(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("\"{}\"", rdf_literal_escape(text))),
+    },
+    TargetSpec {
+        name: "mathml",
+        project: |document, _| to_mathml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>{}</mtext></math>",
+                math::escape_markup(text)
+            )
+        }),
+    },
+    TargetSpec {
+        name: "latex",
+        project: |document, _| to_latex(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(math::escape_latex_text),
+    },
+];
+
+/// The target table entry served under `name`.
+fn target_spec(name: &str) -> Option<&'static TargetSpec> {
+    TARGET_SPECS.iter().find(|spec| spec.name == name)
+}
 
 /// The base IRI a model's namespace takes in the JSON-LD `@context` when the
 /// model declares no namespace of its own.
@@ -277,27 +416,17 @@ pub fn project_with_options(
     target: &str,
     options: &ProjectOptions,
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
-    if !TARGETS.contains(&target) {
-        return Err(unknown_target(document, target));
-    }
+    let spec = target_spec(target).ok_or_else(|| unknown_target(document, target))?;
     let projected = apply_views(document, target)?;
-    Ok(serialize_target(&projected, target, options))
+    Ok((spec.project)(&projected, options))
 }
 
 /// Serialize a document whose views were applied to a target: the bytes of
 /// the target's projection.
 fn serialize_target(document: &Document, target: &str, options: &ProjectOptions) -> Vec<u8> {
-    match target {
-        "json" => to_json(document).into_bytes(),
-        "yaml" => to_yaml(document).into_bytes(),
-        "xml" => to_xml(document).into_bytes(),
-        "csv" => to_csv(document).into_bytes(),
-        "text" => to_text(document).into_bytes(),
-        "jsonld" => to_jsonld(document).into_bytes(),
-        "html" => to_html_with_options(document, options.html).into_bytes(),
-        "pdf" => to_pdf(document),
-        "svg" => to_svg(document).into_bytes(),
-        _ => unreachable!("the target was checked against TARGETS"),
+    match target_spec(target) {
+        Some(spec) => (spec.project)(document, options),
+        None => Vec::new(),
     }
 }
 
@@ -330,45 +459,14 @@ pub fn project_with_options_and_map(
     target: &str,
     options: &ProjectOptions,
 ) -> Result<(Vec<u8>, SourceMap), Vec<Diagnostic>> {
-    if !TARGETS.contains(&target) {
-        return Err(unknown_target(document, target));
-    }
+    let spec = target_spec(target).ok_or_else(|| unknown_target(document, target))?;
     let projected = apply_views(document, target)?;
-    match target {
-        "json" => {
-            let (text, map) = to_json_with_map(&projected);
-            Ok((text.into_bytes(), map))
-        }
-        "yaml" => Ok((
-            to_yaml(&projected).into_bytes(),
+    match spec.project_with_map {
+        Some(project_with_map) => Ok(project_with_map(&projected, options)),
+        None => Ok((
+            (spec.project)(&projected, options),
             SourceMap::new(target, Vec::new()),
         )),
-        "xml" => Ok((
-            to_xml(&projected).into_bytes(),
-            SourceMap::new(target, Vec::new()),
-        )),
-        "csv" => Ok((
-            to_csv(&projected).into_bytes(),
-            SourceMap::new(target, Vec::new()),
-        )),
-        "text" => {
-            let (text, map) = to_text_with_map(&projected);
-            Ok((text.into_bytes(), map))
-        }
-        "jsonld" => Ok((
-            to_jsonld(&projected).into_bytes(),
-            SourceMap::new(target, Vec::new()),
-        )),
-        "html" => {
-            let (text, map) = to_html_with_options_and_map(&projected, options.html);
-            Ok((text.into_bytes(), map))
-        }
-        "pdf" => Ok(pdf::to_pdf_with_map(&projected)),
-        "svg" => {
-            let (text, map) = to_svg_with_map(&projected);
-            Ok((text.into_bytes(), map))
-        }
-        _ => unreachable!("the target was checked against TARGETS"),
     }
 }
 
@@ -384,6 +482,64 @@ pub(crate) fn xref_value(
     numbering::xref_value(target, slot, locality, style)
 }
 
+/// Project a document through a chain of targets, left to right
+/// (Extension 3, *Chaining projections*).
+///
+/// The first target projects the document. Each following target projects
+/// the value the previous step produced: its text output is encoded as a
+/// value of the next target (an HTML fragment for `html`, an XML `<text>`
+/// element for `xml`, a JSON string for `json`, a LaTeX-escaped run for
+/// `latex`, a MathML `<mtext>` for `mathml`, …). A step named by a loaded
+/// model's projection resolves to the target that projection serves. An
+/// unknown target — or a presentational target that cannot consume text
+/// (`pdf`, `svg`, `urn`) — returns `SG-Unresolved-006`.
+pub fn project_chain(document: &Document, targets: &[&str]) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    project_chain_with_options(document, targets, &ProjectOptions::default())
+}
+
+/// Project a document through a chain of targets with explicit projection
+/// options (see [`project_chain`]).
+pub fn project_chain_with_options(
+    document: &Document,
+    targets: &[&str],
+    options: &ProjectOptions,
+) -> Result<Vec<u8>, Vec<Diagnostic>> {
+    let Some((first, rest)) = targets.split_first() else {
+        let mut diagnostic = unknown_target_diagnostic(document, "");
+        diagnostic.message = "a projection chain names at least one target".to_string();
+        return Err(vec![diagnostic]);
+    };
+    let first_target =
+        chain_target_name(document, first).ok_or_else(|| unknown_target(document, first))?;
+    let mut output = project_with_options(document, &first_target, options)?;
+    for step in rest {
+        let step_name = if *step == "html-fragment" {
+            "html"
+        } else {
+            *step
+        };
+        let target =
+            chain_target_name(document, step_name).ok_or_else(|| unknown_target(document, step))?;
+        let spec = target_spec(&target).ok_or_else(|| unknown_target(document, step))?;
+        let transform = spec
+            .project_text
+            .ok_or_else(|| unknown_target(document, step))?;
+        let text = String::from_utf8_lossy(&output).into_owned();
+        output = transform(&text).into_bytes();
+    }
+    Ok(output)
+}
+
+/// The target a chain step names: a built-in target, or a projection name a
+/// loaded model declares whose target this processor serves.
+fn chain_target_name(document: &Document, name: &str) -> Option<String> {
+    if target_spec(name).is_some() {
+        return Some(name.to_string());
+    }
+    let target = declared_projection_target(document, name, None)?;
+    target_spec(&target).is_some().then_some(target)
+}
+
 /// A projection named by a view or an output directive: a template the
 /// document declares, or a projection target this engine serves.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -394,10 +550,22 @@ enum ResolvedProjection {
     Target(String),
 }
 
+/// What a `show:` name of a view or an output directive resolves to.
+enum ProjectionName {
+    Resolved(ResolvedProjection),
+    /// The name resolves to no template, target or declared projection.
+    Unknown,
+    /// The name is a projection a loaded model declares, but its target is
+    /// not a target this processor serves.
+    UnservedTarget(String),
+}
+
 /// Resolve the views of a document for one target: every view resolves its
 /// `show:` against the document's templates first, then against the
-/// projection targets, with the target's output directive overrides applied.
-/// A name that resolves to neither is `SG-Unresolved-011`.
+/// projection targets, then against the projections the loaded models
+/// declare, with the target's output directive overrides applied. A name
+/// that resolves to none of them is `SG-Unresolved-011`; a declared
+/// projection whose target is not served is `SG-Unresolved-006`.
 fn resolve_views(
     document: &Document,
     target: &str,
@@ -410,11 +578,11 @@ fn resolve_views(
         let show = overrides
             .remove(type_value)
             .unwrap_or_else(|| view.show.clone());
-        match resolve_projection_name(&show, &templates) {
-            Some(projection) => {
+        match resolve_projection_name(&show, &templates, document, type_value) {
+            ProjectionName::Resolved(projection) => {
                 resolved.insert(type_value.clone(), projection);
             }
-            None => diagnostics.push(Diagnostic {
+            ProjectionName::Unknown => diagnostics.push(Diagnostic {
                 code: "SG-Unresolved-011".to_string(),
                 path: String::new(),
                 slot: None,
@@ -424,14 +592,17 @@ fn resolve_views(
                 ),
                 span: None,
             }),
+            ProjectionName::UnservedTarget(target) => {
+                diagnostics.push(unknown_target_diagnostic(document, &target));
+            }
         }
     }
     for (type_value, show) in overrides {
-        match resolve_projection_name(&show, &templates) {
-            Some(projection) => {
+        match resolve_projection_name(&show, &templates, document, &type_value) {
+            ProjectionName::Resolved(projection) => {
                 resolved.insert(type_value, projection);
             }
-            None => diagnostics.push(Diagnostic {
+            ProjectionName::Unknown => diagnostics.push(Diagnostic {
                 code: "SG-Unresolved-011".to_string(),
                 path: String::new(),
                 slot: None,
@@ -441,6 +612,9 @@ fn resolve_views(
                 ),
                 span: None,
             }),
+            ProjectionName::UnservedTarget(target) => {
+                diagnostics.push(unknown_target_diagnostic(document, &target));
+            }
         }
     }
     if diagnostics.is_empty() {
@@ -451,19 +625,80 @@ fn resolve_views(
 }
 
 /// Resolve a `show:` name: a template of the document first, then a
-/// projection target of [`TARGETS`].
-fn resolve_projection_name(show: &str, templates: &Templates) -> Option<ResolvedProjection> {
+/// projection target of [`TARGETS`], then a projection a loaded model
+/// declares (its target is the target the projection serves).
+fn resolve_projection_name(
+    show: &str,
+    templates: &Templates,
+    document: &Document,
+    type_value: &str,
+) -> ProjectionName {
     let show = show.trim();
     if show.is_empty() {
-        return None;
+        return ProjectionName::Unknown;
     }
     if templates.template(show).is_some() {
-        return Some(ResolvedProjection::Template(show.to_string()));
+        return ProjectionName::Resolved(ResolvedProjection::Template(show.to_string()));
     }
-    if TARGETS.contains(&show) {
-        return Some(ResolvedProjection::Target(show.to_string()));
+    if target_spec(show).is_some() {
+        return ProjectionName::Resolved(ResolvedProjection::Target(show.to_string()));
     }
-    None
+    if let Some(target) = declared_projection_target(document, show, Some(type_value)) {
+        if target_spec(&target).is_some() {
+            return ProjectionName::Resolved(ResolvedProjection::Target(target));
+        }
+        return ProjectionName::UnservedTarget(target);
+    }
+    ProjectionName::Unknown
+}
+
+/// The projections the loaded models declare in their profiles, in module,
+/// profile and declaration order: `(module, projection name, target)`.
+fn declared_projections(document: &Document) -> Vec<(String, String, String)> {
+    let mut entries = Vec::new();
+    for (module_name, module) in &document.vocabulary.modules {
+        for profile in &module.profiles {
+            for projection in &profile.projections {
+                entries.push((
+                    module_name.clone(),
+                    projection.name.clone(),
+                    projection.target.clone(),
+                ));
+            }
+        }
+    }
+    entries
+}
+
+/// The target of the projection a loaded model declares under `name`: a
+/// projection declared by the module of `type_value` first, then by any
+/// loaded module.
+fn declared_projection_target(
+    document: &Document,
+    name: &str,
+    type_value: Option<&str>,
+) -> Option<String> {
+    let entries = declared_projections(document);
+    if let Some(module) = type_value.and_then(|value| value.split_once('.').map(|(m, _)| m)) {
+        if let Some((_, _, target)) = entries
+            .iter()
+            .find(|(entry_module, projection, _)| entry_module == module && projection == name)
+        {
+            return Some(target.clone());
+        }
+    }
+    entries
+        .into_iter()
+        .find(|(_, projection, _)| projection == name)
+        .map(|(_, _, target)| target)
+}
+
+/// The targets the loaded models declare in their profiles.
+fn declared_projection_targets(document: &Document) -> BTreeSet<String> {
+    declared_projections(document)
+        .into_iter()
+        .map(|(_, _, target)| target)
+        .collect()
 }
 
 /// The output directive's projection overrides for one target: the entries
@@ -563,6 +798,10 @@ fn apply_views_to_value(
             match projection {
                 ResolvedProjection::Target(name) => {
                     if name == target {
+                        return value;
+                    }
+                    if target_spec(name).is_none() {
+                        errors.push(unknown_target_diagnostic(document, name));
                         return value;
                     }
                     Value::Text(render_node_with_target(document, node, name))
@@ -668,17 +907,10 @@ fn render_node_with_target(document: &Document, node: &Node, target: &str) -> St
         root: node.clone(),
         vocabulary: document.vocabulary.clone(),
     };
-    match target {
-        "json" => to_json(&single),
-        "yaml" => to_yaml(&single),
-        "xml" => to_xml(&single),
-        "csv" => to_csv(&single),
-        "text" => to_text(&single),
-        "jsonld" => to_jsonld(&single),
-        "html" => to_html(&single),
-        "svg" => to_svg(&single),
-        "pdf" => String::from_utf8_lossy(&to_pdf(&single)).into_owned(),
-        _ => String::new(),
+    match target_spec(target) {
+        Some(spec) => String::from_utf8_lossy(&(spec.project)(&single, &ProjectOptions::default()))
+            .into_owned(),
+        None => String::new(),
     }
 }
 
@@ -1074,6 +1306,752 @@ pub fn to_jsonld(document: &Document) -> String {
         }
     }
     serde_json::to_string(&Json::Object(object)).unwrap_or_else(|_| "{}".to_string())
+}
+
+// --- TOML -------------------------------------------------------------------
+
+/// Serialize a document's graph to TOML: the same typed graph object as
+/// [`to_json`] written as TOML key-value assignments (`type`, `id`, `locale`,
+/// `slots`, `content`), with nested objects as TOML inline tables and arrays
+/// as TOML arrays.
+///
+/// TOML has no null value: a `nil` value is written as the empty string. All
+/// strings are escaped for TOML basic strings and the output is deterministic.
+pub fn to_toml(document: &Document) -> String {
+    let mut out = String::new();
+    if let Json::Object(map) = node_json(&document.root) {
+        for (key, value) in &map {
+            out.push_str(&format!("{} = {}\n", toml_key(key), toml_inline(value)));
+        }
+    }
+    out
+}
+
+fn toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+    {
+        key.to_string()
+    } else {
+        toml_quote(key)
+    }
+}
+
+/// Quote a string as a TOML basic string.
+fn toml_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{8}' => out.push_str("\\b"),
+            '\u{c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if (other as u32) < 0x20 || other == '\u{7f}' => {
+                out.push_str(&format!("\\u{:04X}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_inline(value: &Json) -> String {
+    match value {
+        Json::Null => "\"\"".to_string(),
+        Json::Bool(flag) => flag.to_string(),
+        Json::Number(number) => number.to_string(),
+        Json::String(text) => toml_quote(text),
+        Json::Array(items) => format!(
+            "[{}]",
+            items.iter().map(toml_inline).collect::<Vec<_>>().join(", ")
+        ),
+        Json::Object(map) => {
+            if map.is_empty() {
+                "{}".to_string()
+            } else {
+                format!(
+                    "{{ {} }}",
+                    map.iter()
+                        .map(|(key, value)| format!("{} = {}", toml_key(key), toml_inline(value)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+    }
+}
+
+// --- LML --------------------------------------------------------------------
+
+/// Serialize a document's graph to LutaML (LML) instance text: the node as
+/// an `instance <type>` block whose slots are `name = value` assignments and
+/// whose nested nodes are nested `instance` values. Compound values are LML
+/// map, list and string literals; a list whose items are all nodes is a list
+/// of instances.
+///
+/// The output is deterministic and escapes strings for LML quoted strings
+/// (`\\`, `\"`, `\n`, `\t`, `\r`).
+pub fn to_lml(document: &Document) -> String {
+    let mut out = String::new();
+    write_lml_node(&mut out, &document.root, 0, &document.vocabulary, "");
+    out
+}
+
+fn write_lml_node(
+    out: &mut String,
+    node: &Node,
+    indent: usize,
+    vocabulary: &Vocabulary,
+    prefix: &str,
+) {
+    let pad = "  ".repeat(indent);
+    let inner = "  ".repeat(indent + 1);
+    let bare_type = is_lml_word(&node.type_value);
+    if bare_type {
+        out.push_str(&format!("{pad}{prefix}instance {}", node.type_value));
+        if let Some(id) = &node.id {
+            out.push_str(&format!(" {}", lml_quote(id)));
+        }
+    } else {
+        // An LML instance header reads the type as a word without hyphens; a
+        // Selagraph kebab-case type name is carried as the quoted instance
+        // name instead, and the node's identifier becomes an `id` slot.
+        out.push_str(&format!(
+            "{pad}{prefix}instance {}",
+            lml_quote(&node.type_value)
+        ));
+    }
+    out.push_str(" {\n");
+    if !bare_type {
+        if let Some(id) = &node.id {
+            out.push_str(&format!("{inner}id = {}\n", lml_quote(id)));
+        }
+    }
+    for slot in lml_slot_order(node, vocabulary) {
+        let Some(value) = node.slots.get(&slot) else {
+            continue;
+        };
+        match value {
+            Value::Node(child) => {
+                write_lml_node(
+                    out,
+                    child,
+                    indent + 1,
+                    vocabulary,
+                    &format!("{} = ", lml_key(&slot)),
+                );
+            }
+            Value::List(items)
+                if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Node(_))) =>
+            {
+                out.push_str(&format!("{inner}{} = [\n", lml_key(&slot)));
+                for item in items {
+                    if let Value::Node(child) = item {
+                        write_lml_node(out, child, indent + 2, vocabulary, "");
+                    }
+                }
+                out.push_str(&format!("{inner}]\n"));
+            }
+            other => {
+                out.push_str(&format!(
+                    "{inner}{} = {}\n",
+                    lml_key(&slot),
+                    lml_literal(other)
+                ));
+            }
+        }
+    }
+    for value in &node.content {
+        match value {
+            Value::Text(text) => {
+                out.push_str(&format!("{inner}content = {}\n", lml_quote(text)));
+            }
+            Value::Node(child) => {
+                write_lml_node(out, child, indent + 1, vocabulary, "content = ");
+            }
+            Value::List(items)
+                if !items.is_empty() && items.iter().all(|item| matches!(item, Value::Node(_))) =>
+            {
+                out.push_str(&format!("{inner}content = [\n"));
+                for item in items {
+                    if let Value::Node(child) = item {
+                        write_lml_node(out, child, indent + 2, vocabulary, "");
+                    }
+                }
+                out.push_str(&format!("{inner}]\n"));
+            }
+            other => {
+                out.push_str(&format!("{inner}content = {}\n", lml_literal(other)));
+            }
+        }
+    }
+    out.push_str(&format!("{pad}}}\n"));
+}
+
+/// The slots of a node in LML order: the class's declared slot order, then
+/// the remaining slots by name.
+fn lml_slot_order(node: &Node, vocabulary: &Vocabulary) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(class) = vocabulary.class(&node.type_value) {
+        for slot in &class.slot_order {
+            if node.slots.contains_key(slot) && seen.insert(slot.clone()) {
+                order.push(slot.clone());
+            }
+        }
+    }
+    for slot in node.slots.keys() {
+        if seen.insert(slot.clone()) {
+            order.push(slot.clone());
+        }
+    }
+    order
+}
+
+fn lml_key(key: &str) -> String {
+    if is_lml_word(key) {
+        key.to_string()
+    } else {
+        lml_quote(key)
+    }
+}
+
+/// Whether a name can be written as a bare word in LML: non-empty and made of
+/// the characters the LML reader's word rule accepts.
+fn is_lml_word(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '.'))
+}
+
+fn lml_quote(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn lml_literal(value: &Value) -> String {
+    match value {
+        Value::Text(text) => lml_quote(text),
+        Value::Number(number) => number_text(*number),
+        Value::Quantity(quantity) => lml_quote(&quantity.render()),
+        Value::Boolean(flag) => flag.to_string(),
+        Value::Nil => "null".to_string(),
+        Value::Localized(map) => format!(
+            "{{ {} }}",
+            map.iter()
+                .map(|(locale, text)| format!("{} = {}", lml_quote(locale), lml_quote(text)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::List(items) => format!(
+            "[{}]",
+            items.iter().map(lml_literal).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Map(map) => format!(
+            "{{ {} }}",
+            map.iter()
+                .map(|(key, value)| format!("{} = {}", lml_key(key), lml_literal(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Reference(id) => lml_quote(&format!("#{id}")),
+        Value::Expression(text) => lml_quote(&format!("= {text}")),
+        Value::Node(node) => {
+            lml_quote(&serde_json::to_string(&node_json(node)).unwrap_or_default())
+        }
+    }
+}
+
+// --- URN --------------------------------------------------------------------
+
+/// Project a document's identifier to a URN (R4, *Documents and values*:
+/// `pubid.* → urn`).
+///
+/// The first `pubid.*` node of the graph is the identifier. An ISO identifier
+/// renders the RFC 5141 shape `urn:iso:std:<publisher>:<number>[:<part>]
+/// [:<stage>][:<year>][:ed-<edition>][:<language>]`; another pubid flavour
+/// renders `urn:<flavour>:<number>` with its edition where declared. A graph
+/// without a `pubid.*` node renders its root type and identifier.
+pub fn to_urn(document: &Document) -> String {
+    let mut nodes = Vec::new();
+    collect_nodes(&document.root, &mut nodes);
+    if let Some(node) = nodes.iter().find(|node| {
+        node.type_value
+            .split_once('.')
+            .is_some_and(|(model, _)| model == "pubid")
+            || node.type_value == "pubid"
+    }) {
+        return node_urn(node);
+    }
+    node_urn(&document.root)
+}
+
+fn node_urn(node: &Node) -> String {
+    let segment = node
+        .type_value
+        .split_once('.')
+        .map(|(_, class)| class.to_string())
+        .unwrap_or_else(|| node.type_value.clone());
+    let flavour = urn_slot(node, "flavour").unwrap_or(segment);
+    let lower = flavour.to_ascii_lowercase();
+    if lower == "iso" {
+        if let Some(number) = urn_slot(node, "docnumber").or_else(|| urn_slot(node, "number")) {
+            let publisher = urn_slot(node, "prefix")
+                .or_else(|| urn_slot(node, "publisher"))
+                .unwrap_or_else(|| "iso".to_string())
+                .to_ascii_lowercase();
+            let mut parts = vec![
+                "urn".to_string(),
+                "iso".to_string(),
+                "std".to_string(),
+                publisher,
+                number,
+            ];
+            if let Some(part) = urn_slot(node, "partnumber") {
+                parts.push(format!("-{part}"));
+            }
+            if let Some(stage) = urn_slot(node, "typed-stage").or_else(|| urn_slot(node, "stage")) {
+                if stage.starts_with("stage-") {
+                    parts.push(stage);
+                } else {
+                    parts.push(format!("stage-{stage}"));
+                }
+            }
+            if let Some(year) = urn_slot(node, "year") {
+                parts.push(year);
+            }
+            if let Some(edition) = urn_slot(node, "edition") {
+                parts.push(format!("ed-{edition}"));
+            }
+            if let Some(language) = urn_slot(node, "language") {
+                parts.push(language);
+            }
+            return parts.join(":");
+        }
+    }
+    let number = urn_slot(node, "number")
+        .or_else(|| urn_slot(node, "docnumber"))
+        .or_else(|| urn_slot(node, "isbn"))
+        .or_else(|| node.id.clone())
+        .unwrap_or_default();
+    let namespace = lower.replace(' ', "-");
+    let mut out = format!("urn:{namespace}");
+    if !number.is_empty() {
+        out.push(':');
+        out.push_str(&number);
+    }
+    if let Some(edition) = urn_slot(node, "edition") {
+        out.push_str(&format!(":ed-{edition}"));
+    }
+    out
+}
+
+fn urn_slot(node: &Node, key: &str) -> Option<String> {
+    let text = match node.slots.get(key)? {
+        Value::Text(text) => text.trim().to_string(),
+        Value::Number(number) => {
+            if number.is_finite()
+                && number.fract() == 0.0
+                && number.abs() <= 9_007_199_254_740_992.0
+            {
+                format!("{}", *number as i64)
+            } else {
+                number_text(*number)
+            }
+        }
+        Value::Quantity(quantity) => quantity.render(),
+        _ => return None,
+    };
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+// --- RDF --------------------------------------------------------------------
+
+/// Project a document's graph to RDF in Turtle (R4, *Documents and values*:
+/// `any node → rdf`).
+///
+/// Every node is a resource typed by the IRI of its class under its model's
+/// namespace; its identifier is `#<id>` (or a generated `urn:selagraph:<path>`
+/// IRI where it has none). Slots and content become predicates in the type's
+/// namespace: text, numbers, booleans and quantities are literals, localized
+/// values are language-tagged literals, references and nested nodes are IRI
+/// resources (the nested node's triples follow), and lists are repeated
+/// statements. The prefixes are the model namespaces of the JSON-LD context.
+/// The output is deterministic.
+pub fn to_rdf(document: &Document) -> String {
+    let (context, prefixes) = jsonld_namespaces(document);
+    let mut out = String::new();
+    out.push_str("@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n");
+    out.push_str("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n");
+    for (prefix, uri) in &context {
+        if matches!(prefix.as_str(), "rdf" | "xsd") {
+            continue;
+        }
+        out.push_str(&format!("@prefix {prefix}: <{}> .\n", rdf_iri_escape(uri)));
+    }
+    out.push('\n');
+    let mut builder = RdfBuilder::default();
+    rdf_collect(
+        &mut builder,
+        &document.root,
+        "document",
+        &context,
+        &prefixes,
+    );
+    builder.write(&mut out);
+    out
+}
+
+#[derive(Default)]
+struct RdfBuilder {
+    order: Vec<String>,
+    statements: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl RdfBuilder {
+    fn add(&mut self, subject: String, predicate: String, object: String) {
+        if !self.statements.contains_key(&subject) {
+            self.order.push(subject.clone());
+        }
+        self.statements
+            .entry(subject)
+            .or_default()
+            .push((predicate, object));
+    }
+
+    fn write(&self, out: &mut String) {
+        for subject in &self.order {
+            let Some(statements) = self.statements.get(subject) else {
+                continue;
+            };
+            if statements.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("<{subject}> "));
+            for (index, (predicate, object)) in statements.iter().enumerate() {
+                if index > 0 {
+                    out.push_str("    ");
+                }
+                if predicate == "a" {
+                    out.push('a');
+                } else {
+                    out.push_str(&format!("<{predicate}>"));
+                }
+                out.push(' ');
+                out.push_str(object);
+                if index + 1 == statements.len() {
+                    out.push_str(" .\n");
+                } else {
+                    out.push_str(" ;\n");
+                }
+            }
+        }
+    }
+}
+
+fn rdf_collect(
+    builder: &mut RdfBuilder,
+    node: &Node,
+    path: &str,
+    context: &BTreeMap<String, String>,
+    prefixes: &BTreeMap<String, String>,
+) {
+    let subject = rdf_subject(node, path);
+    let (namespace, type_iri) = rdf_type(node, context, prefixes);
+    builder.add(
+        subject.clone(),
+        "a".to_string(),
+        format!("<{}>", rdf_iri_escape(&type_iri)),
+    );
+    for (slot, value) in &node.slots {
+        let predicate = format!("{namespace}{}", rdf_iri_escape(slot));
+        rdf_value(
+            builder,
+            &subject,
+            &predicate,
+            value,
+            &format!("{path}.{slot}"),
+            context,
+            prefixes,
+        );
+    }
+    for value in &node.content {
+        let predicate = format!("{namespace}content");
+        rdf_value(
+            builder, &subject, &predicate, value, path, context, prefixes,
+        );
+    }
+}
+
+fn rdf_value(
+    builder: &mut RdfBuilder,
+    subject: &str,
+    predicate: &str,
+    value: &Value,
+    path: &str,
+    context: &BTreeMap<String, String>,
+    prefixes: &BTreeMap<String, String>,
+) {
+    match value {
+        Value::Text(text) => builder.add(
+            subject.to_string(),
+            predicate.to_string(),
+            format!("\"{}\"", rdf_literal_escape(text)),
+        ),
+        Value::Number(number) => {
+            if number.is_finite() {
+                builder.add(
+                    subject.to_string(),
+                    predicate.to_string(),
+                    number_text(*number),
+                );
+            }
+        }
+        Value::Quantity(quantity) => builder.add(
+            subject.to_string(),
+            predicate.to_string(),
+            format!("\"{}\"", rdf_literal_escape(&quantity.render())),
+        ),
+        Value::Boolean(flag) => {
+            builder.add(subject.to_string(), predicate.to_string(), flag.to_string())
+        }
+        Value::Nil => {}
+        Value::Localized(map) => {
+            for (locale, text) in map {
+                builder.add(
+                    subject.to_string(),
+                    predicate.to_string(),
+                    format!(
+                        "\"{}\"@{}",
+                        rdf_literal_escape(text),
+                        rdf_iri_escape(locale)
+                    ),
+                );
+            }
+        }
+        Value::List(items) => {
+            for item in items {
+                rdf_value(builder, subject, predicate, item, path, context, prefixes);
+            }
+        }
+        Value::Map(map) => {
+            for (key, entry) in map {
+                let nested = format!("{predicate}.{}", rdf_iri_escape(key));
+                rdf_value(builder, subject, &nested, entry, path, context, prefixes);
+            }
+        }
+        Value::Reference(id) => builder.add(
+            subject.to_string(),
+            predicate.to_string(),
+            format!("<#{}>", rdf_iri_escape(id)),
+        ),
+        Value::Expression(text) => builder.add(
+            subject.to_string(),
+            predicate.to_string(),
+            format!("\"{}\"", rdf_literal_escape(&format!("= {text}"))),
+        ),
+        Value::Node(child) => {
+            let child_path = child_path(path, child);
+            let child_subject = rdf_subject(child, &child_path);
+            builder.add(
+                subject.to_string(),
+                predicate.to_string(),
+                format!("<{}>", rdf_iri_escape(&child_subject)),
+            );
+            rdf_collect(builder, child, &child_path, context, prefixes);
+        }
+    }
+}
+
+/// The namespace base and class IRI of a node's type.
+fn rdf_type(
+    node: &Node,
+    context: &BTreeMap<String, String>,
+    prefixes: &BTreeMap<String, String>,
+) -> (String, String) {
+    let type_value = &node.type_value;
+    if let Some((model, class_path)) = type_value.split_once('.') {
+        let prefix = prefixes
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| model.to_string());
+        let namespace = context
+            .get(&prefix)
+            .cloned()
+            .unwrap_or_else(|| format!("{DEFAULT_NAMESPACE_BASE}{model}#"));
+        let iri = format!("{namespace}{class_path}");
+        return (namespace, iri);
+    }
+    let namespace = format!("{DEFAULT_NAMESPACE_BASE}{type_value}#");
+    let iri = format!("{namespace}{type_value}");
+    (namespace, iri)
+}
+
+fn rdf_subject(node: &Node, path: &str) -> String {
+    match &node.id {
+        Some(id) => format!("#{}", rdf_iri_escape(id)),
+        None => format!("urn:selagraph:{}", rdf_iri_escape(path)),
+    }
+}
+
+/// Escape text for a Turtle literal string.
+fn rdf_literal_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if (other as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04X}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Percent-encode an IRI so it is a safe Turtle IRI reference, preserving the
+/// characters an IRI may carry directly.
+fn rdf_iri_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric()
+            || matches!(
+                character,
+                '-' | '.'
+                    | '_'
+                    | '~'
+                    | ':'
+                    | '/'
+                    | '?'
+                    | '#'
+                    | '@'
+                    | '!'
+                    | '$'
+                    | '&'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '*'
+                    | '+'
+                    | ','
+                    | ';'
+                    | '='
+                    | '%'
+                    | '['
+                    | ']'
+            )
+        {
+            out.push(character);
+        } else {
+            let mut buffer = [0u8; 4];
+            for byte in character.encode_utf8(&mut buffer).as_bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    out
+}
+
+// --- formulas ----------------------------------------------------------------
+
+/// Project a document's formulas to MathML (Extension 3, *A formula
+/// projection*; R4, *Mathematics and units*: `math.formula → mathml`).
+///
+/// Every `math.formula` node of the graph is rendered in graph order from its
+/// AsciiMath text content; formulas are separated by newlines. A document
+/// with no formula has an empty output. The output is deterministic and
+/// escapes its text for MathML.
+pub fn to_mathml(document: &Document) -> String {
+    formula_sources(document)
+        .iter()
+        .map(|source| math::to_mathml(source))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Project a document's formulas to LaTeX (R4, *Mathematics and units*:
+/// `math.formula → latex`), the same formulas as [`to_mathml`], separated by
+/// newlines and escaped for LaTeX.
+pub fn to_latex(document: &Document) -> String {
+    formula_sources(document)
+        .iter()
+        .map(|source| math::to_latex(source))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The source text of every `math.formula` node in graph order.
+fn formula_sources(document: &Document) -> Vec<String> {
+    let mut nodes = Vec::new();
+    collect_nodes(&document.root, &mut nodes);
+    let mut sources = Vec::new();
+    for node in nodes {
+        if node.type_value == "math.formula" || type_segment(&node.type_value) == "formula" {
+            let text = formula_source(node);
+            if !text.is_empty() {
+                sources.push(text);
+            }
+        }
+    }
+    sources
+}
+
+fn formula_source(node: &Node) -> String {
+    let text = node
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            Value::Text(text) => Some(text.trim()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !text.is_empty() {
+        return text;
+    }
+    for key in ["body", "expression", "source"] {
+        if let Some(text) = node
+            .slots
+            .get(key)
+            .and_then(|value| match value {
+                Value::Text(text) => Some(text.trim()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+        {
+            return text.to_string();
+        }
+    }
+    String::new()
 }
 
 // --- the typed graph element ------------------------------------------------
@@ -2997,6 +3975,9 @@ pub(crate) struct FlowBlock {
     pub(crate) kind: FlowKind,
     pub(crate) props: FlowProps,
     pub(crate) source: Option<FlowSource>,
+    /// The locale in scope for the block's text, for font selectors and
+    /// localized running text.
+    pub(crate) locale: String,
 }
 
 /// Extract the blocks of a node's graph in document order: headings,
@@ -3019,12 +4000,17 @@ fn flow_blocks(
     if kind == "raw" {
         return;
     }
+    let saved_locale = context.locale.clone();
+    if let Some(locale) = &node.locale {
+        context.locale = locale.clone();
+    }
     let start = blocks.len();
     let orientation = node_orientation(node, inherited, context.rules);
     let is_table = kind == "table"
         || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table");
     flow_node_body(node, kind, blocks, context, orientation, path);
     apply_node_flow(node, blocks, start, context, is_table);
+    context.locale = saved_locale;
 }
 
 /// The flow context: the numbering pass and the document's page-flow rules.
@@ -3062,6 +4048,7 @@ fn push_flow(
     kind: FlowKind,
     orientation: Option<FlowOrientation>,
     source: Option<FlowSource>,
+    locale: &str,
 ) {
     blocks.push(FlowBlock {
         kind,
@@ -3070,6 +4057,7 @@ fn push_flow(
             ..FlowProps::default()
         },
         source,
+        locale: locale.to_string(),
     });
 }
 
@@ -3228,7 +4216,13 @@ fn flow_node_body(
     let source = node_source(node, node_kind, path);
     if let Some(xref) = numbering::xref_parts(node) {
         let label = numbering.reference_label(xref.target, xref.slot, xref.locality, xref.style);
-        push_flow(blocks, FlowKind::Paragraph(label), orientation, source);
+        push_flow(
+            blocks,
+            FlowKind::Paragraph(label),
+            orientation,
+            source,
+            &context.locale,
+        );
         return;
     }
     if node.slots.contains_key("depth") {
@@ -3243,6 +4237,7 @@ fn flow_node_body(
                 },
                 orientation,
                 source.clone(),
+                &context.locale,
             );
         }
         flow_value_blocks(node, blocks, context, orientation, path);
@@ -3259,11 +4254,18 @@ fn flow_node_body(
                     FlowKind::Paragraph(entry.caption("Table", title.as_deref())),
                     orientation,
                     source,
+                    &context.locale,
                 );
             }
             _ => {
                 if let Some(title) = title {
-                    push_flow(blocks, FlowKind::Paragraph(title), orientation, source);
+                    push_flow(
+                        blocks,
+                        FlowKind::Paragraph(title),
+                        orientation,
+                        source,
+                        &context.locale,
+                    );
                 }
             }
         }
@@ -3285,6 +4287,7 @@ fn flow_node_body(
                             FlowKind::TableRow(cells),
                             orientation,
                             content_source("table-row", path, span.or(node.span)),
+                            &context.locale,
                         );
                     }
                 }
@@ -3300,6 +4303,7 @@ fn flow_node_body(
                             FlowKind::Paragraph(text),
                             orientation,
                             content_source("table", path, span.or(node.span)),
+                            &context.locale,
                         );
                     }
                 }
@@ -3330,6 +4334,7 @@ fn flow_node_body(
                     FlowKind::Paragraph(entry.caption("Figure", caption)),
                     orientation,
                     source,
+                    &context.locale,
                 );
                 flow_value_blocks(node, blocks, context, orientation, path);
                 return;
@@ -3353,7 +4358,13 @@ fn flow_node_body(
             } else {
                 format!("Formula {number}: {text}")
             };
-            push_flow(blocks, FlowKind::Paragraph(label), orientation, source);
+            push_flow(
+                blocks,
+                FlowKind::Paragraph(label),
+                orientation,
+                source,
+                &context.locale,
+            );
             return;
         }
     }
@@ -3368,7 +4379,13 @@ fn flow_node_body(
             .collect::<Vec<_>>()
             .join("\n");
         if !text.is_empty() {
-            push_flow(blocks, FlowKind::Code(text), orientation, source);
+            push_flow(
+                blocks,
+                FlowKind::Code(text),
+                orientation,
+                source,
+                &context.locale,
+            );
         }
         return;
     }
@@ -3392,6 +4409,7 @@ fn flow_node_body(
                             FlowKind::Paragraph(format!("- {}", text.trim())),
                             orientation,
                             content_source("list-item", path, span),
+                            &context.locale,
                         );
                     }
                 }
@@ -3403,6 +4421,7 @@ fn flow_node_body(
                             FlowKind::Paragraph(text),
                             orientation,
                             content_source("list-item", path, span),
+                            &context.locale,
                         );
                     }
                 }
@@ -3418,6 +4437,7 @@ fn flow_node_body(
                     FlowKind::Paragraph(title.trim().to_string()),
                     orientation,
                     content_source("admonition", path, node.slot_span("title")),
+                    &context.locale,
                 );
             }
         }
@@ -3461,6 +4481,7 @@ fn flow_value_blocks(
                         FlowKind::Paragraph(text),
                         orientation,
                         content_source(content_kind(parent_kind), path, source_span),
+                        &context.locale,
                     );
                 }
             }
@@ -3480,6 +4501,7 @@ fn flow_value_blocks(
                             FlowKind::Paragraph(text),
                             orientation,
                             content_source(content_kind(parent_kind), path, span),
+                            &context.locale,
                         );
                     }
                 }
@@ -3492,6 +4514,7 @@ fn flow_value_blocks(
                         FlowKind::Paragraph(label),
                         orientation,
                         content_source("reference", path, span),
+                        &context.locale,
                     );
                 }
             }
@@ -3504,6 +4527,7 @@ fn flow_value_blocks(
                         FlowKind::Paragraph(text),
                         orientation,
                         content_source(content_kind(parent_kind), path, span),
+                        &context.locale,
                     );
                 }
             }
@@ -3513,7 +4537,7 @@ fn flow_value_blocks(
 
 /// The table-of-contents blocks at the start of a paged projection: a heading
 /// followed by the numbered titles, one per line, indented by nesting level.
-fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>) {
+fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>, locale: &str) {
     if numbering.toc().is_empty() {
         return;
     }
@@ -3526,6 +4550,7 @@ fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>
         },
         None,
         None,
+        locale,
     );
     for entry in numbering.toc() {
         push_flow(
@@ -3533,6 +4558,7 @@ fn toc_flow_blocks(numbering: &numbering::Numbering, blocks: &mut Vec<FlowBlock>
             FlowKind::Paragraph(format!("{}{}", "  ".repeat(entry.level), entry.label)),
             None,
             None,
+            locale,
         );
     }
 }
@@ -3605,6 +4631,105 @@ fn wrap_flow_text(text: &str, max_chars: usize) -> Vec<String> {
 /// as `SG-IO-004` (Extension 3, *Fonts*; R3).
 pub(crate) fn validate_fonts(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     pdf::validate_fonts(document, diagnostics);
+}
+
+/// Report a directive of the document's `output { … }` for a target that no
+/// projection serves as `SG-Unresolved-006` (Extension 3, *Output directives*
+/// and *Unknown targets*; R3).
+///
+/// A target is served when the engine serves it (`TARGETS`), when a loaded
+/// model declares a projection for it, or when it is a recognised directive
+/// target name (`site`). The option groups and fields of the directive
+/// itself (`numbering`, `toc`, `title`, `projection`) are not targets.
+pub(crate) fn validate_output_targets(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    let Some(output) = output_directive_value(&document.root) else {
+        return;
+    };
+    let declared = declared_projection_targets(document);
+    match output {
+        Value::Node(node) => {
+            for raw in output_directory_entries(node) {
+                let key = raw.split('{').next().unwrap_or(&raw).trim();
+                if key.is_empty() || output_option_key(key) || output_target_known(key, &declared) {
+                    continue;
+                }
+                let span = node.slot_span(&raw).or(node.slot_span(key)).or(node.span);
+                diagnostics.push(output_target_diagnostic(document, key, span));
+            }
+        }
+        Value::Map(map) => {
+            for (raw, value) in map {
+                let key = raw.split('{').next().unwrap_or(raw).trim();
+                if !matches!(value, Value::Node(_) | Value::List(_))
+                    || key.is_empty()
+                    || output_option_key(key)
+                    || output_target_known(key, &declared)
+                {
+                    continue;
+                }
+                diagnostics.push(output_target_diagnostic(
+                    document,
+                    key,
+                    document.root.slot_span("output"),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The document's `output` directive, where it declares one.
+fn output_directive_value(root: &Node) -> Option<&Value> {
+    if let Some(value @ Value::Node(_)) = root.slots.get("output") {
+        return Some(value);
+    }
+    if let Some(value @ Value::Map(_)) = root.slots.get("output") {
+        return Some(value);
+    }
+    root.content
+        .iter()
+        .find(|value| matches!(value, Value::Node(child) if child.type_value == "output"))
+}
+
+/// The target entries of the `output` directive: its group slots (a target
+/// directive is a group) and its content group nodes, by name.
+fn output_directory_entries(node: &Node) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    for key in node.slots.keys() {
+        names.insert(key.clone());
+    }
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            let name = match child.slots.get("head") {
+                Some(Value::Text(head)) => head
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or(head.as_str())
+                    .to_string(),
+                _ => child.type_value.clone(),
+            };
+            if !name.is_empty() && name != "head" {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn output_option_key(key: &str) -> bool {
+    matches!(key, "numbering" | "toc" | "title" | "projection")
+}
+
+fn output_target_known(target: &str, declared: &BTreeSet<String>) -> bool {
+    target_spec(target).is_some() || target == "site" || declared.contains(target)
+}
+
+fn output_target_diagnostic(document: &Document, target: &str, span: Option<Span>) -> Diagnostic {
+    let mut diagnostic = unknown_target_diagnostic(document, target);
+    diagnostic.path = "document.output".to_string();
+    diagnostic.slot = Some(target.to_string());
+    diagnostic.span = span;
+    diagnostic
 }
 
 /// Project a document's graph to a deterministic PDF document.
@@ -3758,12 +4883,12 @@ fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder
     const MARGIN: usize = 24;
     let presentation = numbering::presentation(document, "svg");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
+    let locale = crate::parser::document_locale(&document.root);
     let mut blocks = Vec::new();
     if presentation.toc {
-        toc_flow_blocks(&numbering, &mut blocks);
+        toc_flow_blocks(&numbering, &mut blocks, &locale);
     }
     let rules = pdf::FlowRules::default();
-    let locale = crate::parser::document_locale(&document.root);
     let mut context = FlowContext::new(&numbering, &rules, locale);
     flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let lines = svg_lines(&blocks);
@@ -4276,6 +5401,295 @@ models rice {
             let second = project(&document, target).expect("the target is served");
             assert_eq!(first, second, "the `{target}` projection is deterministic");
         }
+    }
+
+    #[test]
+    fn a_document_projects_to_toml_with_the_graph_object() {
+        let document = scope_document();
+        let toml = to_toml(&document);
+        assert!(toml.contains("type = \"document\""), "{toml}");
+        assert!(toml.contains("slots = {"), "{toml}");
+        assert!(toml.contains("content = [{"), "{toml}");
+        assert!(
+            toml.contains("type = \"iso-standard.section.scope\""),
+            "{toml}"
+        );
+        assert!(toml.contains("title = \"Scope\""), "{toml}");
+        assert!(toml.contains("depth = 2.0"), "{toml}");
+        assert!(toml.contains("\"Body.\""), "{toml}");
+        assert_eq!(to_toml(&document), toml, "TOML is deterministic");
+        assert_eq!(project(&document, "toml").unwrap(), toml.into_bytes());
+    }
+
+    #[test]
+    fn toml_escapes_strings_and_writes_nil_as_empty_string() {
+        let mut node = Node::new("demo.sample");
+        node.id = Some("a\"b\\c".to_string());
+        node.slots.insert(
+            "note".to_string(),
+            Value::Text("line 1\nline 2".to_string()),
+        );
+        node.slots.insert("empty".to_string(), Value::Nil);
+        let document = Document {
+            root: node,
+            vocabulary: Vocabulary::default(),
+        };
+        let toml = to_toml(&document);
+        assert!(toml.contains("id = \"a\\\"b\\\\c\""), "{toml}");
+        assert!(toml.contains("note = \"line 1\\nline 2\""), "{toml}");
+        assert!(toml.contains("empty = \"\""), "{toml}");
+    }
+
+    #[test]
+    fn a_document_projects_to_lml_instance_text() {
+        let document = scope_document();
+        let lml = to_lml(&document);
+        assert!(lml.starts_with("instance document {\n"), "{lml}");
+        assert!(
+            lml.contains("instance \"iso-standard.section.scope\" {"),
+            "{lml}"
+        );
+        assert!(lml.contains("id = \"scope\""), "{lml}");
+        assert!(lml.contains("title = \"Scope\""), "{lml}");
+        assert!(lml.contains("content = \"Body.\""), "{lml}");
+        assert_eq!(to_lml(&document), lml, "LML is deterministic");
+        assert_eq!(project(&document, "lml").unwrap(), lml.into_bytes());
+    }
+
+    #[test]
+    fn lml_instance_text_is_valid_lml_and_escapes_strings() {
+        let document = scope_document();
+        let lml = to_lml(&document);
+        if let Err(error) = lutaml_rs::lml::parse_lml(&lml) {
+            panic!("the LML projection parses: {error:?}\n{lml}");
+        }
+        let mut node = Node::new("demo.sample");
+        node.id = Some("s\"1".to_string());
+        node.slots
+            .insert("note".to_string(), Value::Text("a \"b\"\nc".to_string()));
+        node.slots.insert(
+            "tags".to_string(),
+            Value::List(vec![Value::Text("x".into())]),
+        );
+        let document = Document {
+            root: node,
+            vocabulary: Vocabulary::default(),
+        };
+        let lml = to_lml(&document);
+        assert!(lml.contains("note = \"a \\\"b\\\"\\nc\""), "{lml}");
+        assert!(lml.contains("tags = [\"x\"]"), "{lml}");
+        assert!(lml.contains("instance demo.sample \"s\\\"1\" {"), "{lml}");
+    }
+
+    #[test]
+    fn a_pubid_identifier_projects_to_a_urn() {
+        let mut identifier = Node::new("pubid.iso");
+        identifier
+            .slots
+            .insert("docnumber".to_string(), Value::Number(17301.0));
+        identifier
+            .slots
+            .insert("partnumber".to_string(), Value::Number(1.0));
+        identifier
+            .slots
+            .insert("edition".to_string(), Value::Number(2.0));
+        identifier.slots.insert(
+            "typed-stage".to_string(),
+            Value::Text("stage-30".to_string()),
+        );
+        let mut root = Node::new("document");
+        root.content.push(Value::Node(Box::new(identifier)));
+        let document = Document {
+            root,
+            vocabulary: Vocabulary::default(),
+        };
+        assert_eq!(to_urn(&document), "urn:iso:std:iso:17301:-1:stage-30:ed-2");
+        assert_eq!(
+            String::from_utf8(project(&document, "urn").unwrap()).unwrap(),
+            "urn:iso:std:iso:17301:-1:stage-30:ed-2"
+        );
+    }
+
+    #[test]
+    fn a_document_projects_to_rdf_turtle() {
+        let document = scope_document();
+        let rdf = to_rdf(&document);
+        assert!(rdf.starts_with("@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n"));
+        assert!(rdf.contains("@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n"));
+        assert!(
+            rdf.contains("@prefix iso-standard: <https://www.selagraph.org/ns/iso-standard#> ."),
+            "{rdf}"
+        );
+        assert!(
+            rdf.contains("<#scope> a <https://www.selagraph.org/ns/iso-standard#section.scope>"),
+            "{rdf}"
+        );
+        assert!(
+            rdf.contains("<https://www.selagraph.org/ns/iso-standard#title> \"Scope\""),
+            "{rdf}"
+        );
+        assert!(rdf.contains("\"Body.\""), "{rdf}");
+        assert_eq!(to_rdf(&document), rdf, "RDF is deterministic");
+        assert_eq!(project(&document, "rdf").unwrap(), rdf.into_bytes());
+    }
+
+    fn formula_document() -> Document {
+        crate::parser::parse(
+            "{\ntype: math.formula\nsurface: asciimath\nid: eq-1\n\nt_90 = (0.5 (x - mu)^2) / sigma\n}\n",
+        )
+        .expect("the formula parses")
+    }
+
+    #[test]
+    fn a_formula_projects_to_mathml_and_latex() {
+        let document = formula_document();
+        let mathml = to_mathml(&document);
+        assert!(
+            mathml.starts_with("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">"),
+            "{mathml}"
+        );
+        assert!(
+            mathml.contains("<msub><mi>t</mi><mn>90</mn></msub>"),
+            "{mathml}"
+        );
+        assert!(mathml.contains("<mfrac>"), "{mathml}");
+        assert!(mathml.contains("<mi>μ</mi>"), "{mathml}");
+        assert!(mathml.contains("<mi>σ</mi>"), "{mathml}");
+        assert_eq!(to_mathml(&document), mathml, "MathML is deterministic");
+        assert_eq!(project(&document, "mathml").unwrap(), mathml.into_bytes());
+        let latex = to_latex(&document);
+        assert_eq!(latex, "t_{90} = \\frac{(0.5 (x - \\mu)^{2})}{\\sigma}");
+        assert_eq!(to_latex(&document), latex, "LaTeX is deterministic");
+        assert_eq!(project(&document, "latex").unwrap(), latex.into_bytes());
+    }
+
+    #[test]
+    fn a_projection_chain_runs_left_to_right() {
+        let document = formula_document();
+        let chain = project_chain(&document, &["mathml", "html"]).expect("the chain projects");
+        let mathml = to_mathml(&document);
+        assert_eq!(chain, html_escape(&mathml).into_bytes());
+        // A second step with `html-fragment` is an HTML fragment too.
+        let fragment =
+            project_chain(&document, &["mathml", "html-fragment"]).expect("the chain projects");
+        assert_eq!(fragment, chain);
+
+        let scope = scope_document();
+        let json_yaml = project_chain(&scope, &["json", "yaml"]).expect("the chain projects");
+        let expected = serde_yaml_ng::to_string(&to_json(&scope)).expect("the YAML string");
+        assert_eq!(json_yaml, expected.into_bytes());
+        let text_json = project_chain(&scope, &["text", "json"]).expect("the chain projects");
+        assert_eq!(
+            text_json,
+            serde_json::to_string(&to_text(&scope))
+                .unwrap()
+                .into_bytes()
+        );
+        assert_eq!(
+            project_chain(&scope, &["text", "text"]).unwrap(),
+            to_text(&scope).into_bytes()
+        );
+        assert_eq!(
+            project_chain(&document, &["mathml", "pdf"]).unwrap_err()[0].code,
+            "SG-Unresolved-006"
+        );
+        assert_eq!(
+            project_chain(&document, &["nosuchtarget"]).unwrap_err()[0].code,
+            "SG-Unresolved-006"
+        );
+    }
+
+    #[test]
+    fn an_unknown_output_directive_target_is_sg_unresolved_006() {
+        let source = "document {\n  output {\n    paper {\n      size: a4\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let output =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document recovers");
+        let diagnostic = output
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Unresolved-006")
+            .unwrap_or_else(|| panic!("expected SG-Unresolved-006, got {:?}", output.diagnostics));
+        assert_eq!(diagnostic.value.as_deref(), Some("paper"));
+        assert!(diagnostic.message.contains("paper"), "{diagnostic:?}");
+        assert_eq!(diagnostic.path, "document.output");
+        assert_eq!(diagnostic.slot.as_deref(), Some("paper"));
+    }
+
+    #[test]
+    fn known_output_directive_targets_are_not_diagnosed() {
+        let source = "document {\n  output {\n    numbering { sections: true }\n    toc: false\n    pdf {\n      font {\n        family: \"Source Serif\"\n        role: body\n      }\n    }\n    html { theme: dark }\n    site {\n      font {\n        family: \"Source Sans\"\n        role: body\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let output =
+            crate::parser::parse_recovering(source, &crate::parser::ParseOptions::default())
+                .expect("the document recovers");
+        assert!(
+            !output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-Unresolved-006"),
+            "{:?}",
+            output.diagnostics
+        );
+        assert!(
+            !output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-IO-004"),
+            "the spec's font families resolve: {:?}",
+            output.diagnostics
+        );
+    }
+
+    #[test]
+    fn a_declared_projection_name_resolves_to_its_target() {
+        let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "selagraph-declared-projection-{}-{unique}",
+            std::process::id()
+        ));
+        let models = dir.join("models");
+        std::fs::create_dir_all(&models).expect("the temp directory is created");
+        std::fs::write(
+            models.join("demo.selm"),
+            "lml \"1.0\"\n\nprofile demo {\n  projection demo-card { target: \"html\" }\n  projection demo-json { target: \"json\" }\n  projection demo-cml { target: \"cml\" }\n}\n\nmodels Demo {\n  class Sample {\n    attribute mass, String\n  }\n}\n",
+        )
+        .expect("the model file is written");
+        let source = "use demo from \"models/demo.selm\"\n\n{\ntype: demo.sample\nid: s1\nmass: 2.5 µg\n}\n\nview demo.sample {\n  show: demo-json\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let json = String::from_utf8(project(&document, "json").expect("json is served"))
+            .expect("the projection is UTF-8");
+        assert!(
+            json.contains("\"type\":\"demo.sample\""),
+            "the view's declared projection resolves to the json target: {json}"
+        );
+        let html = String::from_utf8(project(&document, "html").expect("html is served"))
+            .expect("the projection is UTF-8");
+        assert!(
+            html.contains("demo.sample"),
+            "the declared projection resolves to the json target for an html render: {html}"
+        );
+        // A target a loaded model declares is a known output directive target.
+        let sourced = format!(
+            "{source}\ndocument {{\n  output {{\n    cml {{\n      flavor: strict\n    }}\n  }}\n}}\n"
+        );
+        let output = crate::parser::parse_recovering(
+            &sourced,
+            &crate::parser::ParseOptions {
+                base: Some(&dir),
+                ..Default::default()
+            },
+        )
+        .expect("the document recovers");
+        assert!(
+            !output
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "SG-Unresolved-006"),
+            "a declared projection target is recognized: {:?}",
+            output.diagnostics
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

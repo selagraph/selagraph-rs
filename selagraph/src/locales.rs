@@ -280,6 +280,7 @@ mod tests {
         "SG-Schema-003",
         "SG-Surface-002",
         "SG-Surface-003",
+        "SG-Surface-007",
         "SG-Collection-001",
         "SG-Collection-002",
         "SG-Collection-003",

@@ -47,6 +47,7 @@
   "SG-Schema-003": "the data block names the schema `{value}`, which the document does not declare",
   "SG-Surface-002": "the data block names the format `{value}`, which is not supported",
   "SG-Surface-003": "the wire name `{value}` is not mapped to a slot of the type",
+  "SG-Surface-007": "the node `{value}` declares no key_value mapping",
   "SG-Collection-001": "the member file `{value}` does not exist or does not read to a document",
   "SG-Collection-002": "two members carry the same identifier `{value}`",
   "SG-Collection-003": "the cross-document reference `{value}` names a member the collection does not declare",

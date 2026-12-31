@@ -178,6 +178,7 @@ pub fn parse_recovering(
     crate::lml::validate(&document, &mut diagnostics);
     crate::collection::validate(&document, options.base, &mut diagnostics);
     crate::projections::validate_fonts(&document, &mut diagnostics);
+    crate::projections::validate_output_targets(&document, &mut diagnostics);
     Ok(ParseOutput {
         document,
         diagnostics,

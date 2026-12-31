@@ -47,6 +47,7 @@
   "SG-Schema-003": "le bloc de données nomme le schéma `{value}`, que le document ne déclare pas",
   "SG-Surface-002": "le bloc de données nomme le format `{value}`, qui n'est pas pris en charge",
   "SG-Surface-003": "le nom de fil `{value}` n'est pas associé à un emplacement du type",
+  "SG-Surface-007": "le nœud `{value}` ne déclare aucun mappage key_value",
   "SG-Collection-001": "le fichier membre `{value}` n'existe pas ou ne se lit pas comme un document",
   "SG-Collection-002": "deux membres portent le même identifiant `{value}`",
   "SG-Collection-003": "la référence inter-documents `{value}` nomme un membre que la collection ne déclare pas",

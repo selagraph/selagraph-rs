@@ -38,18 +38,25 @@
 //!   the footer. `header: <text>`, `footer: <text>` and `page-numbers:
 //!   false` override them; `$title`, `$page` and `$pages` expand in the
 //!   header and footer templates.
-//! * **Fonts.** A `font` rule chooses the `family` (`Helvetica`, `Times` or
-//!   `Courier`, mapped to the standard 14 PDF base fonts with their
-//!   bold/italic/oblique variants and embedded nowhere), `style`, `weight`,
-//!   `size` and `role` (`body`, `headings`, `code`). A family the font model
-//!   does not resolve is reported as `SG-IO-004` (R3) and the rule falls back
-//!   to the default face.
+//! * **Fonts.** A `font` rule chooses the `family` (resolved through the
+//!   font model: the standard 14 PDF base families `Helvetica`, `Times` and
+//!   `Courier` with their bold/italic/oblique variants and embedded nowhere,
+//!   and a family whose name names a sans-serif, serif or monospace class
+//!   resolves to the base family of that class), `style`, `weight`, `size`
+//!   and `role` (`body`, `headings`, `code`). A rule may carry a script or
+//!   locale selector (`script.<ISO 15924>: true`, `locale.<ISO 639>: true`
+//!   or `lang.<ISO 639>: true`); the most specific matching rule selects the
+//!   face and size of the blocks in that locale, and a locale selector beats
+//!   a script selector. A family the font model does not resolve is reported
+//!   as `SG-IO-004` (R3) and the rule falls back to the default face.
 //! * **Structure and determinism.** Section headings are written as PDF
 //!   outline (bookmark) objects nested by level and pointing at the heading's
 //!   page and vertical position; figure captions carry the figure's
 //!   alternative text; the content streams are in reading order. The file
 //!   carries a fixed creation date (`D:19700101000000Z`) and no generated
 //!   identifiers, so two runs produce byte-identical bytes.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::{Diagnostic, Document, Node, Span, Value};
 
@@ -479,9 +486,15 @@ impl FontFace {
     }
 }
 
-/// Resolve a font family name against the font model: the standard families
-/// `Helvetica`, `Times` and `Courier` and their standard-14 variant names.
-/// Returns the family and, for a variant name, the style it implies.
+/// Resolve a font family name against the font model: the standard 14 PDF
+/// base families `Helvetica`, `Times` and `Courier`, their standard-14
+/// variant names, and the families of the three generic classes a PDF base
+/// font can stand for — a family whose name names a sans-serif class
+/// (`Source Sans`, `Arial`, …) resolves to Helvetica, a serif class
+/// (`Source Serif`, `Noto Serif CJK JP`, …) to Times and a monospace class
+/// (`Courier New`, `Noto Sans Mono`, …) to Courier. Returns the family and,
+/// for a variant name, the style it implies. A family of no class does not
+/// resolve.
 fn resolve_family(name: &str) -> Option<(Family, Option<(bool, bool)>)> {
     let lower = name.trim().to_ascii_lowercase();
     let resolved = match lower.as_str() {
@@ -504,9 +517,26 @@ fn resolve_family(name: &str) -> Option<(Family, Option<(bool, bool)>)> {
         | "courier-bolditalic"
         | "courier-bold-oblique"
         | "courier-bold-italic" => (Family::Courier, Some((true, true))),
-        _ => return None,
+        _ => generic_family(&lower)?,
     };
     Some(resolved)
+}
+
+/// The generic class family of a font name the font model does not list by
+/// name: monospace names resolve to Courier, serif names to Times and
+/// sans-serif names to Helvetica. A name of no generic class does not
+/// resolve.
+fn generic_family(lower: &str) -> Option<(Family, Option<(bool, bool)>)> {
+    if lower.contains("courier") || lower.contains("mono") {
+        return Some((Family::Courier, None));
+    }
+    if lower.contains("times") || lower.contains("serif") {
+        return Some((Family::Times, None));
+    }
+    if lower.contains("helvetica") || lower.contains("arial") || lower.contains("sans") {
+        return Some((Family::Helvetica, None));
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -524,6 +554,126 @@ struct FontRule {
     style: Option<(bool, bool)>,
     weight_bold: Option<bool>,
     size: Option<f64>,
+    /// The locales (ISO 639 language codes) the rule applies to:
+    /// `locale.<code>: true` / `lang.<code>: true`.
+    locales: Vec<String>,
+    /// The scripts (ISO 15924 codes) the rule applies to:
+    /// `script.<code>: true`.
+    scripts: Vec<String>,
+}
+
+impl FontRule {
+    fn has_selectors(&self) -> bool {
+        !self.locales.is_empty() || !self.scripts.is_empty()
+    }
+
+    /// How specifically the rule matches `locale`: `Some(2)` for a locale
+    /// selector, `Some(1)` for a script selector and `None` when a scoped
+    /// rule does not apply.
+    fn selector_score(&self, locale: &str) -> Option<u8> {
+        if !self.has_selectors() {
+            return Some(0);
+        }
+        if self
+            .locales
+            .iter()
+            .any(|selector| locale_selector_matches(selector, locale))
+        {
+            return Some(2);
+        }
+        let scripts = scripts_for_locale(locale);
+        if self
+            .scripts
+            .iter()
+            .any(|selector| scripts.iter().any(|script| script == selector))
+        {
+            return Some(1);
+        }
+        None
+    }
+}
+
+fn normalize_selector(code: &str) -> String {
+    code.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+fn locale_selector_matches(selector: &str, locale: &str) -> bool {
+    let selector = normalize_selector(selector);
+    let locale = normalize_selector(locale);
+    if selector.is_empty() || locale.is_empty() {
+        return false;
+    }
+    if selector == locale {
+        return true;
+    }
+    let selector_language = selector.split('-').next().unwrap_or(&selector);
+    let locale_language = locale.split('-').next().unwrap_or(&locale);
+    selector_language == locale_language
+}
+
+/// The scripts a locale can be written in: the ISO 15924 codes of its
+/// language, plus any script subtag the locale tag carries (`ja-Jpan`).
+fn scripts_for_locale(locale: &str) -> Vec<String> {
+    let locale = normalize_selector(locale);
+    let language = locale.split('-').next().unwrap_or(&locale);
+    let scripts: &[&str] = match language {
+        "ja" => &["jpan", "jpne"],
+        "zh" => &["hans", "hant", "hani"],
+        "ko" => &["kore", "hang"],
+        "ar" | "fa" | "ur" | "ps" | "sd" => &["arab"],
+        "he" | "yi" => &["hebr"],
+        "ru" | "uk" | "bg" | "sr" | "mk" | "kk" | "mn" => &["cyrl"],
+        "hi" | "mr" | "ne" | "sa" | "bn" => &["deva"],
+        "th" => &["thai"],
+        "el" => &["grek"],
+        "en" | "fr" | "de" | "es" | "pt" | "it" | "nl" | "sv" | "da" | "no" | "fi" | "pl"
+        | "cs" | "sk" | "tr" | "vi" | "id" | "ms" | "ro" | "hu" | "hr" | "sl" | "et" | "lv"
+        | "lt" | "ca" | "eu" | "gl" | "af" | "sw" => &["latn"],
+        _ => &[],
+    };
+    let mut out: Vec<String> = scripts.iter().map(|script| script.to_string()).collect();
+    for subtag in locale.split('-').skip(1) {
+        if subtag.chars().count() == 4 && subtag.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            out.push(subtag.to_string());
+        }
+    }
+    out
+}
+
+fn pdfdir_true(value: &PdfDir) -> bool {
+    match value {
+        PdfDir::Bool(true) => true,
+        PdfDir::Text(text) => text.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn collect_font_selectors(value: &PdfDir, out: &mut Vec<String>) {
+    match value {
+        PdfDir::Bool(false) => {}
+        PdfDir::Bool(true) => {}
+        PdfDir::Text(text) => {
+            let code = normalize_selector(text);
+            if !code.is_empty() && code != "true" {
+                out.push(code);
+            }
+        }
+        PdfDir::Group(fields) => {
+            for (code, flag) in fields {
+                if pdfdir_true(flag) {
+                    let code = normalize_selector(code);
+                    if !code.is_empty() {
+                        out.push(code);
+                    }
+                }
+            }
+        }
+        PdfDir::List(items) => {
+            for item in items {
+                collect_font_selectors(item, out);
+            }
+        }
+    }
 }
 
 fn parse_font_rule(entries: &[(String, PdfDir)]) -> FontRule {
@@ -566,6 +716,31 @@ fn parse_font_rule(entries: &[(String, PdfDir)]) -> FontRule {
             "size" => {
                 if let Some(text) = value.text() {
                     rule.size = parse_font_size(text);
+                }
+            }
+            "script" => collect_font_selectors(value, &mut rule.scripts),
+            "locale" | "lang" => collect_font_selectors(value, &mut rule.locales),
+            other if other.starts_with("script.") => {
+                let Some(raw) = other.strip_prefix("script.") else {
+                    continue;
+                };
+                if pdfdir_true(value) {
+                    let code = normalize_selector(raw);
+                    if !code.is_empty() {
+                        rule.scripts.push(code);
+                    }
+                }
+            }
+            other
+                if pdfdir_true(value)
+                    && (other.starts_with("locale.") || other.starts_with("lang.")) =>
+            {
+                let code = other
+                    .split_once('.')
+                    .map(|(_, code)| normalize_selector(code))
+                    .unwrap_or_default();
+                if !code.is_empty() {
+                    rule.locales.push(code);
                 }
             }
             _ => {}
@@ -925,6 +1100,8 @@ struct PdfConfig {
     page_numbers: bool,
     rules: FlowRules,
     document_title: String,
+    /// The font rules selected by a script or a locale, in declaration order.
+    scoped: Vec<FontRule>,
 }
 
 impl Default for PdfConfig {
@@ -955,12 +1132,55 @@ impl Default for PdfConfig {
             page_numbers: true,
             rules: FlowRules::default(),
             document_title: String::new(),
+            scoped: Vec::new(),
         }
     }
 }
 
 impl PdfConfig {
-    fn heading_size(&self, level: usize) -> f64 {
+    fn base_face(&self, role: FontRole) -> FontFace {
+        match role {
+            FontRole::Body => self.body,
+            FontRole::Heading => self.heading,
+            FontRole::Code => self.code,
+        }
+    }
+
+    /// The face and optional size override for a role in a locale: the base
+    /// face of the role, replaced by the most specific matching script or
+    /// locale font rule (a locale selector beats a script selector; a later
+    /// rule beats an earlier one of the same specificity).
+    fn face_for(&self, role: FontRole, locale: &str) -> (FontFace, Option<f64>) {
+        let base = self.base_face(role);
+        let mut best: Option<(u8, FontFace, Option<f64>)> = None;
+        for rule in &self.scoped {
+            if rule.role != role {
+                continue;
+            }
+            let Some(score) = rule.selector_score(locale) else {
+                continue;
+            };
+            if score == 0 {
+                continue;
+            }
+            let Some(face) = resolved_face(rule, base) else {
+                continue;
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _, _)| score >= *best_score)
+            {
+                best = Some((score, face, rule.size));
+            }
+        }
+        match best {
+            Some((_, face, size)) => (face, size),
+            None => (base, None),
+        }
+    }
+
+    fn heading_size_for(&self, level: usize, configured: Option<f64>) -> f64 {
+        let configured = configured.unwrap_or(self.heading_size);
         let default = match level {
             1 => 20.0,
             2 => 17.0,
@@ -969,10 +1189,10 @@ impl PdfConfig {
             5 => 12.0,
             _ => 11.5,
         };
-        if (self.heading_size - DEFAULT_HEADING_SIZE).abs() < f64::EPSILON {
+        if (configured - DEFAULT_HEADING_SIZE).abs() < f64::EPSILON {
             default
         } else {
-            let scaled = default * (self.heading_size / DEFAULT_HEADING_SIZE);
+            let scaled = default * (configured / DEFAULT_HEADING_SIZE);
             (scaled * 100.0).round() / 100.0
         }
     }
@@ -1085,7 +1305,11 @@ fn read_config(document: &Document) -> (PdfConfig, Vec<Diagnostic>) {
                             continue;
                         }
                     }
-                    apply_font_rule(&rule, &mut config);
+                    if rule.has_selectors() {
+                        config.scoped.push(rule);
+                    } else {
+                        apply_font_rule(&rule, &mut config);
+                    }
                 }
             }
             _ => {}
@@ -1094,26 +1318,19 @@ fn read_config(document: &Document) -> (PdfConfig, Vec<Diagnostic>) {
     (config, diagnostics)
 }
 
-fn apply_font_rule(rule: &FontRule, config: &mut PdfConfig) {
-    let default_bold = rule.role == FontRole::Heading;
-    let default_family = match rule.role {
-        FontRole::Body => config.body.family,
-        FontRole::Heading => config.heading.family,
-        FontRole::Code => config.code.family,
-    };
-    let mut family = default_family;
+/// The face a font rule produces over a base face: the rule's family (with
+/// any style its variant name implies), then its style and weight overrides;
+/// absent fields keep the base face's.
+fn resolved_face(rule: &FontRule, default_face: FontFace) -> Option<FontFace> {
+    let mut family = default_face.family;
     let mut implied = None;
     if let Some(name) = &rule.family {
-        match resolve_family(name) {
-            Some((resolved, style)) => {
-                family = resolved;
-                implied = style;
-            }
-            None => return,
-        }
+        let (resolved, style) = resolve_family(name)?;
+        family = resolved;
+        implied = style;
     }
-    let mut bold = default_bold;
-    let mut italic = false;
+    let mut bold = default_face.bold;
+    let mut italic = default_face.italic;
     if let Some((implied_bold, implied_italic)) = implied {
         bold = implied_bold;
         italic = implied_italic;
@@ -1125,10 +1342,17 @@ fn apply_font_rule(rule: &FontRule, config: &mut PdfConfig) {
     if let Some(weight_bold) = rule.weight_bold {
         bold = weight_bold;
     }
-    let face = FontFace {
+    Some(FontFace {
         family,
         bold,
         italic,
+    })
+}
+
+fn apply_font_rule(rule: &FontRule, config: &mut PdfConfig) {
+    let default_face = config.base_face(rule.role);
+    let Some(face) = resolved_face(rule, default_face) else {
+        return;
     };
     match rule.role {
         FontRole::Body => {
@@ -1212,25 +1436,8 @@ fn first_section_title(node: &Node) -> Option<String> {
 
 // --- layout ------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PdfRole {
-    Body,
-    Heading,
-    Code,
-}
-
-impl PdfRole {
-    fn resource(self) -> &'static str {
-        match self {
-            PdfRole::Body => "F1",
-            PdfRole::Heading => "F2",
-            PdfRole::Code => "F3",
-        }
-    }
-}
-
 struct PdfLine {
-    role: PdfRole,
+    face: FontFace,
     size: f64,
     text: String,
     space_before: f64,
@@ -1264,12 +1471,13 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
                 text,
                 outline,
             } => {
-                let size = config.heading_size(*level);
-                let max = max_chars(content_width, size, config.heading.char_width());
+                let (face, size_override) = config.face_for(FontRole::Heading, &block.locale);
+                let size = config.heading_size_for(*level, size_override);
+                let max = max_chars(content_width, size, face.char_width());
                 let space_before = size * 0.5;
                 for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
                     lines.push(PdfLine {
-                        role: PdfRole::Heading,
+                        face,
                         size,
                         text: line_text,
                         space_before: if index == 0 { space_before } else { 0.0 },
@@ -1282,11 +1490,12 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
                 }
             }
             FlowKind::Paragraph(text) => {
-                let size = config.body_size;
-                let max = max_chars(content_width, size, config.body.char_width());
+                let (face, size_override) = config.face_for(FontRole::Body, &block.locale);
+                let size = size_override.unwrap_or(config.body_size);
+                let max = max_chars(content_width, size, face.char_width());
                 for (index, line_text) in wrap_flow_text(text, max).into_iter().enumerate() {
                     lines.push(PdfLine {
-                        role: PdfRole::Body,
+                        face,
                         size,
                         text: line_text,
                         space_before: if index == 0 { 4.0 } else { 0.0 },
@@ -1301,11 +1510,12 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
                     .collect::<Vec<_>>()
                     .join(" | ");
                 cells = row_cells.clone();
-                let size = config.body_size;
-                let max = max_chars(content_width, size, config.body.char_width());
+                let (face, size_override) = config.face_for(FontRole::Body, &block.locale);
+                let size = size_override.unwrap_or(config.body_size);
+                let max = max_chars(content_width, size, face.char_width());
                 for (index, line_text) in wrap_flow_text(&text, max).into_iter().enumerate() {
                     lines.push(PdfLine {
-                        role: PdfRole::Body,
+                        face,
                         size,
                         text: line_text,
                         space_before: if index == 0 { 2.0 } else { 0.0 },
@@ -1314,8 +1524,9 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
                 }
             }
             FlowKind::Code(text) => {
-                let size = config.code_size;
-                let max = max_chars(content_width, size, config.code.char_width());
+                let (face, size_override) = config.face_for(FontRole::Code, &block.locale);
+                let size = size_override.unwrap_or(config.code_size);
+                let max = max_chars(content_width, size, face.char_width());
                 let mut first = true;
                 for source_line in text.split('\n') {
                     let source_line = source_line.trim_end_matches('\r');
@@ -1326,7 +1537,7 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
                     };
                     for line_text in wrapped {
                         lines.push(PdfLine {
-                            role: PdfRole::Code,
+                            face,
                             size,
                             text: line_text,
                             space_before: if first { 4.0 } else { 0.0 },
@@ -1348,7 +1559,7 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
 }
 
 struct PdfDraw {
-    role: PdfRole,
+    face: FontFace,
     size: f64,
     x: f64,
     y: f64,
@@ -1539,7 +1750,7 @@ fn paginate(blocks: &[PdfBlock], config: &PdfConfig) -> (Vec<PdfPage>, Vec<Outli
             }
             let page = paginator.pages.last_mut().expect("a page is open");
             page.draws.push(PdfDraw {
-                role: line.role,
+                face: line.face,
                 size: line.size,
                 x: PDF_MARGIN,
                 y: baseline,
@@ -1567,7 +1778,7 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
         let header = config.header_text(number, total);
         if !header.is_empty() {
             page.draws.push(PdfDraw {
-                role: PdfRole::Body,
+                face: config.body,
                 size: PDF_RUNNING_SIZE,
                 x: PDF_MARGIN,
                 y: height - PDF_HEADER_BASELINE_FROM_TOP,
@@ -1580,7 +1791,7 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
             let footer_width = footer.chars().count() as f64 * PDF_RUNNING_SIZE * 0.5;
             let x = ((width - footer_width) / 2.0).max(PDF_MARGIN);
             page.draws.push(PdfDraw {
-                role: PdfRole::Body,
+                face: config.body,
                 size: PDF_RUNNING_SIZE,
                 x,
                 y: PDF_FOOTER_BASELINE,
@@ -1602,17 +1813,20 @@ struct DrawOffsets {
 
 /// The content stream of one page: one text object per draw, with the byte
 /// offsets of every draw in the stream.
-fn content_stream(draws: &[PdfDraw]) -> (String, Vec<DrawOffsets>) {
+fn content_stream(
+    draws: &[PdfDraw],
+    resources: &BTreeMap<&'static str, String>,
+) -> (String, Vec<DrawOffsets>) {
     let mut out = String::new();
     let mut offsets = Vec::with_capacity(draws.len());
     for draw in draws {
         let start = out.len();
         out.push_str("BT\n");
-        out.push_str(&format!(
-            "/{} {} Tf\n",
-            draw.role.resource(),
-            pdf_number(draw.size)
-        ));
+        let resource = resources
+            .get(draw.face.base_font())
+            .map(String::as_str)
+            .unwrap_or("F1");
+        out.push_str(&format!("/{} {} Tf\n", resource, pdf_number(draw.size)));
         out.push_str(&format!(
             "1 0 0 1 {} {} Tm\n",
             pdf_number(draw.x),
@@ -1791,11 +2005,38 @@ fn write_pdf(
     with_map: bool,
 ) -> (Vec<u8>, Option<MapBuilder>) {
     let page_count = pages.len();
-    // Objects 1..=5 are the catalog, the page tree and the three font
-    // resources; then the pages with their content streams, the info object
-    // and the outline.
-    const BASE_PAGE_ID: usize = 6;
-    let info_id = BASE_PAGE_ID + 2 * page_count;
+    // Objects 1 and 2 are the catalog and the page tree, followed by one
+    // font resource per face (the base faces of the three roles first, then
+    // any face a script or locale rule selected); then the pages with their
+    // content streams, the info object and the outline.
+    let mut faces: Vec<FontFace> = Vec::new();
+    let mut seen_fonts: BTreeSet<&'static str> = BTreeSet::new();
+    for face in [config.body, config.heading, config.code] {
+        if seen_fonts.insert(face.base_font()) {
+            faces.push(face);
+        }
+    }
+    for block in layout {
+        for line in &block.lines {
+            if seen_fonts.insert(line.face.base_font()) {
+                faces.push(line.face);
+            }
+        }
+    }
+    let face_count = faces.len();
+    let base_page_id = 3 + face_count;
+    let info_id = base_page_id + 2 * page_count;
+    let resources: BTreeMap<&'static str, String> = faces
+        .iter()
+        .enumerate()
+        .map(|(index, face)| (face.base_font(), format!("F{}", index + 1)))
+        .collect();
+    let font_dictionary = faces
+        .iter()
+        .enumerate()
+        .map(|(index, _)| format!("/F{} {} 0 R", index + 1, 3 + index))
+        .collect::<Vec<_>>()
+        .join(" ");
     let tree = build_outline_tree(outline);
     let outline_root_id = if tree.items.is_empty() {
         None
@@ -1809,11 +2050,11 @@ fn write_pdf(
     // The catalog is patched once the outline root is known.
     objects.push(Vec::new());
     let kids = (0..page_count)
-        .map(|index| format!("{} 0 R", BASE_PAGE_ID + 2 * index))
+        .map(|index| format!("{} 0 R", base_page_id + 2 * index))
         .collect::<Vec<_>>()
         .join(" ");
     objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
-    for face in [config.body, config.heading, config.code] {
+    for face in &faces {
         objects.push(
             format!(
                 "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
@@ -1823,19 +2064,19 @@ fn write_pdf(
         );
     }
     for (index, page) in pages.iter().enumerate() {
-        let page_id = BASE_PAGE_ID + 2 * index;
+        let page_id = base_page_id + 2 * index;
         debug_assert_eq!(objects.len(), page_id - 1);
         let content_id = page_id + 1;
         let (width, height) = config.dimensions(page.orientation);
         objects.push(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R >> >> /Contents {content_id} 0 R >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << {font_dictionary} >> >> /Contents {content_id} 0 R >>",
                 pdf_number(width),
                 pdf_number(height)
             )
             .into_bytes(),
         );
-        let (stream, offsets) = content_stream(&page.draws);
+        let (stream, offsets) = content_stream(&page.draws, &resources);
         if with_map {
             let page_number = index + 1;
             for (draw_index, (draw, offset)) in page.draws.iter().zip(&offsets).enumerate() {
@@ -1888,7 +2129,7 @@ fn write_pdf(
         objects.push(outline_root_dict(&tree, &item_id).into_bytes());
         for index in 0..tree.items.len() {
             objects.push(
-                outline_item_dict(&tree, index, root_id, BASE_PAGE_ID, &item_id).into_bytes(),
+                outline_item_dict(&tree, index, root_id, base_page_id, &item_id).into_bytes(),
             );
         }
     }
@@ -2024,11 +2265,11 @@ fn render_pdf(document: &Document, with_map: bool) -> (Vec<u8>, Option<MapBuilde
     let presentation = numbering::presentation(document, "pdf");
     let numbering = numbering::Numbering::compute(&document.root, presentation.numbering);
     let (config, _diagnostics) = read_config(document);
+    let locale = crate::parser::document_locale(&document.root);
     let mut blocks = Vec::new();
     if presentation.toc {
-        toc_flow_blocks(&numbering, &mut blocks);
+        toc_flow_blocks(&numbering, &mut blocks, &locale);
     }
-    let locale = crate::parser::document_locale(&document.root);
     let mut context = FlowContext::new(&numbering, &config.rules, locale);
     flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let layout = layout_blocks(&blocks, &config);
@@ -2148,6 +2389,59 @@ mod tests {
             .any(|diagnostic| diagnostic.code == "SG-IO-004"));
         let pdf = to_pdf(&recovered.document);
         assert!(pdf.starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    fn the_font_model_resolves_families_by_name_and_generic_class() {
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Source Serif\"\n        role: body\n      }\n      font {\n        family: \"Source Sans\"\n        role: headings\n      }\n      font {\n        family: \"Noto Sans Mono\"\n        role: code\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let doc = crate::parser::parse(source).expect("the spec's font families resolve");
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/BaseFont /Times-Roman"), "{text}");
+        assert!(text.contains("/BaseFont /Helvetica-Bold"), "{text}");
+        assert!(text.contains("/BaseFont /Courier"), "{text}");
+        // A family with no standard class does not resolve.
+        assert!(resolve_family("No Such Font").is_none());
+        assert!(resolve_family("Source Serif").is_some());
+        assert!(resolve_family("Noto Serif CJK JP").is_some());
+        assert!(resolve_family("Source Sans").is_some());
+    }
+
+    #[test]
+    fn a_locale_or_script_font_rule_selects_the_face_of_its_locale() {
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Times\"\n        role: body\n      }\n      font {\n        family: \"Courier\"\n        role: body\n        locale.ja: true\n      }\n      font {\n        family: \"Helvetica\"\n        role: body\n        script.Latn: true\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let doc = crate::parser::parse(source).expect("the document parses");
+        let (config, _) = read_config(&doc);
+        let (ja, _) = config.face_for(FontRole::Body, "ja");
+        assert_eq!(ja.family, Family::Courier);
+        let (ja_jp, _) = config.face_for(FontRole::Body, "ja-JP");
+        assert_eq!(ja_jp.family, Family::Courier);
+        let (en, _) = config.face_for(FontRole::Body, "en");
+        assert_eq!(en.family, Family::Helvetica);
+        let (fr, _) = config.face_for(FontRole::Body, "fr-FR");
+        assert_eq!(fr.family, Family::Helvetica);
+
+        // The spec's `script.jpne: true` spelling selects the face for ja.
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Source Serif\"\n        role: body\n      }\n      font {\n        family: \"Source Sans\"\n        role: body\n        script.jpne: true\n        locale.ja: true\n      }\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n";
+        let doc = crate::parser::parse(source).expect("the document parses");
+        let (config, _) = read_config(&doc);
+        assert_eq!(config.scoped.len(), 1);
+        let (ja, _) = config.face_for(FontRole::Body, "ja");
+        assert_eq!(ja.family, Family::Helvetica);
+        let (en, _) = config.face_for(FontRole::Body, "en");
+        assert_eq!(en.family, Family::Times);
+    }
+
+    #[test]
+    fn a_locale_font_rule_emits_a_scoped_font_resource() {
+        let source = "document {\n  output {\n    pdf {\n      font {\n        family: \"Times\"\n        role: body\n      }\n      font {\n        family: \"Helvetica\"\n        role: body\n        locale.ja: true\n        size: 14pt\n      }\n    }\n  }\n}\n\nlocale: \"ja\"\n\n~~ Scope\n\nBody.\n";
+        let doc = document(source);
+        let pdf = to_pdf(&doc);
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Type /Font").count(), 4, "{text}");
+        assert!(text.contains("/BaseFont /Helvetica "), "{text}");
+        assert!(text.contains("/F4 14 Tf"), "{text}");
+        assert_eq!(to_pdf(&doc), pdf, "the scoped font PDF is deterministic");
     }
 
     #[test]
