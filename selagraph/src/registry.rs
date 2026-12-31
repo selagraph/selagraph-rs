@@ -476,6 +476,8 @@ fn describe_yaml(value: &serde_yaml_ng::Value) -> String {
 
 fn lock_diagnostic(path: &Path, message: String) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-IO-003".to_string(),
         path: path.display().to_string(),
         slot: None,
@@ -784,7 +786,7 @@ fn verify_checksum(
 }
 
 fn checksum_mismatch(module: &str, location: &str, expected: &str, actual: &str) -> Diagnostic {
-    Diagnostic {
+    Diagnostic { constraint: None, suggestion: None,
         code: "SG-Model-002".to_string(),
         path: String::new(),
         slot: None,
@@ -818,6 +820,8 @@ fn registry_diagnostic(
         None => module.to_string(),
     };
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: code.to_string(),
         path: String::new(),
         slot: None,

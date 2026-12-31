@@ -188,7 +188,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Span, Value};
 use crate::eval::expr::Context;
 use crate::eval::templates::{call_template, Parameter, Template, Templates};
 use crate::lml::{
@@ -605,16 +605,21 @@ fn resolve_views(
             ProjectionName::Resolved(projection) => {
                 resolved.insert(type_value.clone(), projection);
             }
-            ProjectionName::Unknown => diagnostics.push(Diagnostic {
-                code: "SG-Unresolved-011".to_string(),
-                path: String::new(),
-                slot: None,
-                value: Some(show.clone()),
-                message: format!(
-                    "the view of `{type_value}` names `{show}`, which resolves to no template and no projection target"
-                ),
-                span: None,
-            }),
+            ProjectionName::Unknown => {
+                let (constraint, suggestion) = projection_name_fields(&show, &templates);
+                diagnostics.push(Diagnostic {
+                    constraint: Some(constraint),
+                    suggestion,
+                    code: "SG-Unresolved-011".to_string(),
+                    path: String::new(),
+                    slot: None,
+                    value: Some(show.clone()),
+                    message: format!(
+                        "the view of `{type_value}` names `{show}`, which resolves to no template and no projection target"
+                    ),
+                    span: None,
+                })
+            }
             ProjectionName::UnservedTarget(target) => {
                 diagnostics.push(unknown_target_diagnostic(document, &target));
             }
@@ -625,16 +630,21 @@ fn resolve_views(
             ProjectionName::Resolved(projection) => {
                 resolved.insert(type_value, projection);
             }
-            ProjectionName::Unknown => diagnostics.push(Diagnostic {
-                code: "SG-Unresolved-011".to_string(),
-                path: String::new(),
-                slot: None,
-                value: Some(show.clone()),
-                message: format!(
-                    "the output directive names `{show}` for `{type_value}`, which resolves to no template and no projection target"
-                ),
-                span: None,
-            }),
+            ProjectionName::Unknown => {
+                let (constraint, suggestion) = projection_name_fields(&show, &templates);
+                diagnostics.push(Diagnostic {
+                    constraint: Some(constraint),
+                    suggestion,
+                    code: "SG-Unresolved-011".to_string(),
+                    path: String::new(),
+                    slot: None,
+                    value: Some(show.clone()),
+                    message: format!(
+                        "the output directive names `{show}` for `{type_value}`, which resolves to no template and no projection target"
+                    ),
+                    span: None,
+                })
+            }
             ProjectionName::UnservedTarget(target) => {
                 diagnostics.push(unknown_target_diagnostic(document, &target));
             }
@@ -945,7 +955,11 @@ fn unknown_target(document: &Document, target: &str) -> Vec<Diagnostic> {
 /// The `SG-Unresolved-006` diagnostic for an unserved target, shared with the
 /// evaluator's `project` function.
 pub(crate) fn unknown_target_diagnostic(document: &Document, target: &str) -> Diagnostic {
+    let suggestion = nearest_candidate(target, TARGETS.iter().copied())
+        .map(|nearest| format!("Use \"{nearest}\"."));
     Diagnostic {
+        constraint: Some(format!("target: enum({})", TARGETS.join(", "))),
+        suggestion,
         code: "SG-Unresolved-006".to_string(),
         path: String::new(),
         slot: None,
@@ -956,6 +970,19 @@ pub(crate) fn unknown_target_diagnostic(document: &Document, target: &str) -> Di
         ),
         span: None,
     }
+}
+
+/// The constraint and suggestion of a `SG-Unresolved-011` diagnostic: the
+/// template names and projection targets a `show:` name may choose.
+fn projection_name_fields(
+    show: &str,
+    templates: &crate::eval::templates::Templates,
+) -> (String, Option<String>) {
+    let mut candidates: Vec<&str> = templates.templates.keys().map(String::as_str).collect();
+    candidates.extend(TARGETS.iter().copied());
+    let suggestion = nearest_candidate(show, candidates.iter().copied())
+        .map(|nearest| format!("Use \"{nearest}\"."));
+    (format!("show: enum({})", candidates.join(", ")), suggestion)
 }
 
 /// Serialize a document's graph to JSON: the typed graph — each node its

@@ -18,7 +18,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::algebra::version::{Version, VersionError};
-use crate::core::{child_path, node_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{
+    child_path, nearest_candidate, node_path, Diagnostic, Document, Node, Span, Value,
+};
 use crate::eval::expr::{self, Argument, BinaryOperator, Expr, Pattern, UnaryOperator};
 use crate::eval::templates::{Parameter, Template, Templates};
 use crate::lml::{SlotSchema, Vocabulary};
@@ -372,7 +374,25 @@ impl<'a> Checker<'a> {
         value: Option<String>,
         message: String,
     ) {
+        self.push_diagnostic_with(code, path, slot, value, message, None, None);
+    }
+
+    /// Push a diagnostic carrying its constraint and suggestion (Extension 5,
+    /// *The fields of a diagnostic*).
+    #[allow(clippy::too_many_arguments)]
+    fn push_diagnostic_with(
+        &mut self,
+        code: &str,
+        path: &str,
+        slot: Option<String>,
+        value: Option<String>,
+        message: String,
+        constraint: Option<String>,
+        suggestion: Option<String>,
+    ) {
         self.diagnostics.push(Diagnostic {
+            constraint,
+            suggestion,
             code: code.to_string(),
             path: path.to_string(),
             slot,
@@ -416,6 +436,19 @@ impl<'a> Checker<'a> {
                     "SG-Type-005"
                 };
                 self.diagnostics.push(Diagnostic {
+                    constraint: Some(if error.value.is_none() {
+                        format!("version.scheme.{}: required", error.slot)
+                    } else {
+                        format!("version.scheme.{}: a valid value", error.slot)
+                    }),
+                    suggestion: Some(match error.slot {
+                        "id" => "Give the scheme an identifier.".to_string(),
+                        "pattern" => {
+                            "Write a pattern naming the components, e.g. major.minor.patch."
+                                .to_string()
+                        }
+                        _ => "Name components of the pattern in comparison order.".to_string(),
+                    }),
                     code: code.to_string(),
                     path: format!("{path}.{}", error.slot),
                     slot: Some(error.slot.to_string()),
@@ -568,14 +601,18 @@ impl<'a> Checker<'a> {
             if let Some(Value::Text(scheme)) = node.slots.get("scheme") {
                 let registry = crate::algebra::VersionRegistry::from_document(self.document);
                 if !registry.is_known(scheme) {
+                    let listing = registry.listing();
+                    let suggestion = nearest_candidate(scheme, listing.split(", "))
+                        .map(|nearest| format!("Use \"{nearest}\"."));
                     self.diagnostics.push(Diagnostic {
+                        constraint: Some(format!("scheme: enum({listing})")),
+                        suggestion,
                         code: "SG-Unresolved-005".to_string(),
                         path: format!("{path}.scheme"),
                         slot: Some("scheme".to_string()),
                         value: Some(scheme.clone()),
                         message: format!(
-                            "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
-                            registry.listing()
+                            "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {listing}"
                         ),
                         span: node.slot_span("scheme"),
                     });
@@ -587,6 +624,8 @@ impl<'a> Checker<'a> {
                     }) = Version::parse_in(&registry, scheme, value)
                     {
                         self.diagnostics.push(Diagnostic {
+                            constraint: Some(format!("version({scheme})")),
+                            suggestion: Some(format!("Correct the version: {reason}.")),
                             code: "SG-Type-005".to_string(),
                             path: format!("{path}.value"),
                             slot: Some("value".to_string()),
@@ -675,7 +714,12 @@ impl<'a> Checker<'a> {
 
     fn check_unit(&mut self, unit: &str, path: &str, slot: Option<String>, span: Option<Span>) {
         if let Some(unknown) = crate::algebra::units::unknown_unit(unit, self.document) {
+            let candidates = crate::algebra::units::unit_candidates(self.document);
+            let suggestion = nearest_candidate(&unknown, candidates.iter().map(String::as_str))
+                .map(|nearest| format!("Use \"{nearest}\"."));
             self.diagnostics.push(Diagnostic {
+                constraint: Some("unit: a unit symbol of the units model".to_string()),
+                suggestion,
                 code: "SG-Unresolved-004".to_string(),
                 path: path.to_string(),
                 slot,
@@ -974,12 +1018,18 @@ impl<'a> Checker<'a> {
                 if let Some(unit) =
                     crate::algebra::units::unknown_unit(&quantity.unit, self.document)
                 {
-                    self.push_diagnostic(
+                    let candidates = crate::algebra::units::unit_candidates(self.document);
+                    let suggestion =
+                        nearest_candidate(&unit, candidates.iter().map(String::as_str))
+                            .map(|nearest| format!("Use \"{nearest}\"."));
+                    self.push_diagnostic_with(
                         "SG-Unresolved-004",
                         path,
                         None,
                         Some(unit.clone()),
                         format!("the unit `{unit}` resolves to no unit of the units model"),
+                        Some("unit: a unit symbol of the units model".to_string()),
+                        suggestion,
                     );
                 }
                 Checked::new(StaticType::Quantity)
@@ -1136,7 +1186,7 @@ impl<'a> Checker<'a> {
                                 .map(|value| format!("`{value}`"))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            self.push_diagnostic(
+                            self.push_diagnostic_with(
                                 "SG-Type-014",
                                 path,
                                 None,
@@ -1145,6 +1195,11 @@ impl<'a> Checker<'a> {
                                     "the match is not exhaustive: no arm matches {listed} \
                                      and there is no `else`"
                                 ),
+                                Some(format!(
+                                    "match: exhaustive over enum({})",
+                                    values.join(", ")
+                                )),
+                                Some(format!("Add an arm for `{}` or an `else`.", missing[0])),
                             );
                         }
                     }
@@ -1270,12 +1325,21 @@ impl<'a> Checker<'a> {
                 if node_type.known_slots.contains(name) {
                     return Checked::unknown();
                 }
-                self.push_diagnostic(
+                let declared: Vec<&str> = class.slots.keys().map(String::as_str).collect();
+                let suggestion = nearest_candidate(name, declared.iter().copied())
+                    .map(|nearest| format!("Use \"{nearest}\"."));
+                self.push_diagnostic_with(
                     "SG-Unresolved-002",
                     path,
                     Some(name.to_string()),
                     None,
                     format!("`{name}` resolves to no slot of the node's type"),
+                    Some(format!(
+                        "{}.slots: enum({})",
+                        class.type_value,
+                        declared.join(", ")
+                    )),
+                    suggestion,
                 );
                 Checked::unknown()
             }
@@ -1285,12 +1349,14 @@ impl<'a> Checker<'a> {
 
     fn check_condition(&mut self, ty: &StaticType, path: &str) {
         if !matches!(ty, StaticType::Boolean | StaticType::Unknown) {
-            self.push_diagnostic(
+            self.push_diagnostic_with(
                 "SG-Type-010",
                 path,
                 None,
                 None,
                 format!("a condition is not a boolean (got {})", ty.describe()),
+                Some("condition: boolean".to_string()),
+                Some("Write an expression that yields `true` or `false`.".to_string()),
             );
         }
     }
@@ -1576,7 +1642,16 @@ impl<'a> Checker<'a> {
                         for argument in args {
                             let _ = self.check_expression(&argument.value, site, env, path);
                         }
-                        self.push_diagnostic(
+                        let declared: Vec<&str> = self
+                            .functions
+                            .keys()
+                            .map(String::as_str)
+                            .filter(|function| !function.starts_with("builtin"))
+                            .collect();
+                        let called = dotted.strip_prefix(&format!("{root}.")).unwrap_or(&dotted);
+                        let suggestion = nearest_candidate(called, declared.iter().copied())
+                            .map(|nearest| format!("Use \"{root}.{nearest}\"."));
+                        self.push_diagnostic_with(
                             "SG-Unresolved-010",
                             path,
                             None,
@@ -1584,6 +1659,8 @@ impl<'a> Checker<'a> {
                             format!(
                                 "`{dotted}` resolves to no function declared by the model `{root}`"
                             ),
+                            Some(format!("{root}.function: enum({})", declared.join(", "))),
+                            suggestion,
                         );
                         return Checked::unknown();
                     }

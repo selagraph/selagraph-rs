@@ -780,6 +780,25 @@ fn superscript_digit(character: char) -> Option<i8> {
     })
 }
 
+/// The symbols of the built-in units table, in table order: the candidate
+/// values a diagnostic suggestion names for an unknown unit.
+pub const UNIT_SYMBOLS: &[&str] = &[
+    "g", "m", "s", "min", "h", "d", "L", "l", "K", "°C", "A", "mol", "cd", "%", "1", "rad", "Ω",
+    "ohm", "kg", "mg", "µg", "km", "cm", "mm", "mL", "ms",
+];
+
+/// The symbols a unit suggestion may name: the built-in units and the symbols
+/// the document declares in its units model.
+pub fn unit_candidates(document: &Document) -> Vec<String> {
+    let mut candidates: Vec<String> = UNIT_SYMBOLS.iter().map(|s| s.to_string()).collect();
+    for symbol in declared_units(document).keys() {
+        if !candidates.contains(symbol) {
+            candidates.push(symbol.clone());
+        }
+    }
+    candidates
+}
+
 /// Whether a unit expression names a unit of the units model: the built-in
 /// table or a unit the document declares. `None` names the unknown unit.
 pub fn unknown_unit(unit: &str, document: &Document) -> Option<String> {
