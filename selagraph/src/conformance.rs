@@ -1508,7 +1508,21 @@ mod tests {
             } else if path.extension().is_some_and(|extension| {
                 matches!(
                     extension.to_str(),
-                    Some("yaml" | "yml" | "json" | "xsd" | "lml" | "selm" | "adoc" | "sel")
+                    Some(
+                        "yaml"
+                            | "yml"
+                            | "json"
+                            | "xsd"
+                            | "rng"
+                            | "xml"
+                            | "lml"
+                            | "selm"
+                            | "adoc"
+                            | "sel"
+                            | "toml"
+                            | "table"
+                            | "cham"
+                    )
                 )
             }) {
                 let relative = path
@@ -1862,7 +1876,7 @@ mod tests {
     #[test]
     fn the_conformance_classes_are_cumulative() {
         let cases = load_suite(&suite_root()).expect("the bundled suite loads");
-        assert_eq!(cases.len(), 175);
+        assert_eq!(cases.len(), 485);
         for case in &cases {
             let narrowest = class_of(case);
             for class in ConformanceClass::ALL {
@@ -1901,7 +1915,7 @@ mod tests {
             .iter()
             .filter(|case| case_in_class(case, ConformanceClass::Reader))
             .collect();
-        assert_eq!(reader.len(), 12);
+        assert_eq!(reader.len(), 18);
         for case in &reader {
             assert!(
                 matches!(case.kind.as_str(), "read" | "diagnose"),
@@ -1929,11 +1943,11 @@ mod tests {
         let root = suite_root();
         let cases = load_suite(&root).expect("the bundled suite loads");
         let expected = [
-            (ConformanceClass::Reader, 12),
-            (ConformanceClass::Evaluator, 26),
-            (ConformanceClass::Validator, 44),
-            (ConformanceClass::Projector, 58),
-            (ConformanceClass::Engine, 175),
+            (ConformanceClass::Reader, 18),
+            (ConformanceClass::Evaluator, 38),
+            (ConformanceClass::Validator, 101),
+            (ConformanceClass::Projector, 137),
+            (ConformanceClass::Engine, 485),
         ];
         let mut previous = 0;
         for (class, count) in expected {
@@ -1961,7 +1975,7 @@ mod tests {
             run_suite(&root).expect("the suite runs"),
             "the engine class is every case of the suite"
         );
-        assert_eq!(engine.passed, 175);
+        assert_eq!(engine.passed, 485);
         assert_eq!(engine.failed, 0);
     }
 
