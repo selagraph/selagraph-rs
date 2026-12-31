@@ -441,8 +441,7 @@ models primmel version "1.0" {
     // The model's canonical LML text round-trips.
     let parsed_model = CanonicalLml::parse(model).expect("the model parses");
     assert!(parsed_model.is_fixed_point());
-    let _ = Path::new(".");
-    let _ = remove_dir(&dir);
+    remove_dir(&dir);
 }
 
 fn remove_dir(dir: &Path) {

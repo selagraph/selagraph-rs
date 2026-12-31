@@ -347,10 +347,16 @@ pub fn parse_canonical(source: &str) -> Result<LmlDocument, Vec<Diagnostic>> {
 fn count_packages(packages: &[lutaml_rs::lml::LmlPackage], coverage: &mut JsonMap<String, Json>) {
     for package in packages {
         bump(coverage, "packages");
-        bump_by(coverage, "classes", package.classes.len());
-        bump_by(coverage, "enums", package.enums.len());
-        bump_by(coverage, "data_types", package.data_types.len());
         bump_by(coverage, "diagrams", package.diagrams.len());
+        for class in &package.classes {
+            count_class(class, coverage);
+        }
+        for enumeration in &package.enums {
+            count_enum(enumeration, coverage);
+        }
+        for data_type in &package.data_types {
+            count_data_type(data_type, coverage);
+        }
         count_packages(&package.packages, coverage);
     }
 }
@@ -371,7 +377,12 @@ fn count_attributes(
 ) {
     bump_by(coverage, "attributes", attributes.len());
     for attribute in attributes {
-        if attribute.default.is_some() {
+        let has_default = attribute.default.is_some()
+            || attribute
+                .properties
+                .iter()
+                .any(|property| property.name_str() == "default");
+        if has_default {
             bump(coverage, "attributes_with_default");
         }
         if attribute.cardinality.is_some() {
@@ -397,7 +408,7 @@ fn count_attributes(
             count_attributes(&attribute.attributes, coverage, instances);
         }
         if !attribute.properties.is_empty() {
-            bump(coverage, "attribute_properties");
+            bump_by(coverage, "attribute_properties", attribute.properties.len());
         }
         if !attribute.instances.is_empty() {
             *instances = true;
@@ -406,14 +417,87 @@ fn count_attributes(
     }
 }
 
+fn count_class(class: &lutaml_rs::lml::LmlUmlClass, coverage: &mut JsonMap<String, Json>) {
+    let mut instances = false;
+    bump(coverage, "classes");
+    count_attributes(&class.attributes, coverage, &mut instances);
+    bump_by(coverage, "operations", class.operations.len());
+    bump_by(coverage, "constraints", class.constraints.len());
+    bump_by(coverage, "associations", class.associations.len());
+    bump_by(coverage, "derived_fields", class.derived_fields.len());
+    bump_by(coverage, "string_formats", class.string_formats.len());
+    bump_by(coverage, "wire_mappings", class.wire_mappings.len());
+    bump_by(
+        coverage,
+        "serialization_mappings",
+        class.serialization_mappings.len(),
+    );
+    bump_by(coverage, "data_types", class.data_types.len());
+    if class.parent().is_some() {
+        bump(coverage, "classes_with_parent");
+    }
+    if class.xml_namespace.is_some() {
+        bump(coverage, "classes_with_xml_namespace");
+    }
+    if instances {
+        coverage.insert("instance_values_present".to_string(), json!(true));
+    }
+}
+
+fn count_enum(enumeration: &lutaml_rs::lml::LmlEnum, coverage: &mut JsonMap<String, Json>) {
+    bump(coverage, "enums");
+    bump_by(
+        coverage,
+        "enum_values",
+        enumeration.values.len() + enumeration.attributes.len(),
+    );
+    bump_by(coverage, "enum_attributes", enumeration.attributes.len());
+    bump_by(
+        coverage,
+        "enum_member_fields",
+        enumeration.member_fields.len(),
+    );
+    bump_by(coverage, "enum_operations", enumeration.operations.len());
+    if enumeration.from_table_name.is_some() {
+        bump(coverage, "enum_from_table");
+    }
+    if !enumeration.stereotype.is_empty() {
+        bump(coverage, "enum_stereotypes");
+    }
+}
+
+fn count_data_type(data_type: &lutaml_rs::lml::LmlDataType, coverage: &mut JsonMap<String, Json>) {
+    let mut instances = false;
+    bump(coverage, "data_types");
+    bump_by(coverage, "data_type_attributes", data_type.attributes.len());
+    count_attributes(&data_type.attributes, coverage, &mut instances);
+    bump_by(coverage, "data_type_operations", data_type.operations.len());
+    bump_by(
+        coverage,
+        "data_type_constraints",
+        data_type.constraints.len(),
+    );
+    bump_by(
+        coverage,
+        "data_type_wire_mappings",
+        data_type.wire_mappings.len(),
+    );
+    bump_by(
+        coverage,
+        "data_type_serialization_mappings",
+        data_type.serialization_mappings.len(),
+    );
+    if instances {
+        coverage.insert("instance_values_present".to_string(), json!(true));
+    }
+}
+
 /// The construct coverage of an LML document: counts for every LML 1.0
 /// construct family, including the facets the acceptance criteria of #161
-/// name explicitly.
+/// name explicitly. Package members are counted recursively.
 pub fn coverage(document: &LmlDocument) -> Json {
     let mut map = JsonMap::new();
     map.insert("namespaces".to_string(), json!(document.namespaces.len()));
-    bump_by(&mut map, "enums", document.enums.len());
-    bump_by(&mut map, "data_types", document.data_types.len());
     bump_by(&mut map, "primitives", document.primitives.len());
     bump_by(&mut map, "associations", document.associations.len());
     bump_by(&mut map, "diagrams", document.diagrams.len());
@@ -469,65 +553,14 @@ pub fn coverage(document: &LmlDocument) -> Json {
             json!(collection.collections.len()),
         );
     }
-    let mut instances = false;
-    let mut class_count = 0usize;
     for class in &document.classes {
-        class_count += 1;
-        count_attributes(&class.attributes, &mut map, &mut instances);
-        bump_by(&mut map, "operations", class.operations.len());
-        bump_by(&mut map, "constraints", class.constraints.len());
-        bump_by(&mut map, "associations", class.associations.len());
-        bump_by(&mut map, "derived_fields", class.derived_fields.len());
-        bump_by(&mut map, "string_formats", class.string_formats.len());
-        bump_by(&mut map, "wire_mappings", class.wire_mappings.len());
-        bump_by(
-            &mut map,
-            "serialization_mappings",
-            class.serialization_mappings.len(),
-        );
-        bump_by(&mut map, "data_types", class.data_types.len());
-        if class.parent().is_some() {
-            bump(&mut map, "classes_with_parent");
-        }
-        if class.xml_namespace.is_some() {
-            bump(&mut map, "classes_with_xml_namespace");
-        }
+        count_class(class, &mut map);
     }
-    bump_by(&mut map, "classes", class_count);
     for enumeration in &document.enums {
-        bump_by(&mut map, "enum_values", enumeration.values.len());
-        bump_by(&mut map, "enum_attributes", enumeration.attributes.len());
-        bump_by(
-            &mut map,
-            "enum_member_fields",
-            enumeration.member_fields.len(),
-        );
-        bump_by(&mut map, "enum_operations", enumeration.operations.len());
-        if enumeration.from_table_name.is_some() {
-            bump(&mut map, "enum_from_table");
-        }
-        if !enumeration.stereotype.is_empty() {
-            bump(&mut map, "enum_stereotypes");
-        }
+        count_enum(enumeration, &mut map);
     }
     for data_type in &document.data_types {
-        bump_by(&mut map, "data_type_attributes", data_type.attributes.len());
-        bump_by(&mut map, "data_type_operations", data_type.operations.len());
-        bump_by(
-            &mut map,
-            "data_type_constraints",
-            data_type.constraints.len(),
-        );
-        bump_by(
-            &mut map,
-            "data_type_wire_mappings",
-            data_type.wire_mappings.len(),
-        );
-        bump_by(
-            &mut map,
-            "data_type_serialization_mappings",
-            data_type.serialization_mappings.len(),
-        );
+        count_data_type(data_type, &mut map);
     }
     for association in &document.associations {
         if association.owner_end_cardinality.is_some()
@@ -542,8 +575,9 @@ pub fn coverage(document: &LmlDocument) -> Json {
             bump(&mut map, "association_action");
         }
     }
-    map.insert("instance_values_present".to_string(), json!(instances));
     count_packages(&document.packages, &mut map);
+    map.entry("instance_values_present".to_string())
+        .or_insert_with(|| json!(false));
     Json::Object(map)
 }
 

@@ -86,12 +86,6 @@ models Demo version "2.0" {
         type Code
         cardinality 1..2
       }
-
-      mapping xml {
-        element "stock"
-        namespace StockNs
-        map_element "code" code
-      }
     }
 
     package Local {
@@ -100,6 +94,15 @@ models Demo version "2.0" {
 
   class Base {
     attribute id, String
+  }
+
+  class Note {
+    attribute text, String
+  }
+
+  class Meta {
+    attribute key, String
+    attribute value, String
   }
 
   primitive Code
