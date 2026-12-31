@@ -225,12 +225,26 @@ fn parse_lines(lines: &[&str], doc: &mut SurfaceDoc) -> Vec<Flat> {
             index += 1;
             continue;
         }
-        // include directive
-        if trimmed.starts_with("include::") {
+        // include directive `include::path[]`
+        if let Some(rest) = trimmed.strip_prefix("include::") {
+            if let Some((path, _attributes)) = split_macro_arguments(rest) {
+                let path = path.trim();
+                if !path.is_empty() {
+                    flat.push(Flat {
+                        depth: None,
+                        block: Block::Include {
+                            path: path.to_string(),
+                        },
+                    });
+                    pending = Pending::default();
+                    index += 1;
+                    continue;
+                }
+            }
             doc.losses.push(Loss {
                 path: "document".to_string(),
                 reason: format!(
-                    "the include directive `{trimmed}` is not resolved by the converter"
+                    "the include directive `{trimmed}` names no file the converter reads"
                 ),
             });
             index += 1;
@@ -1084,6 +1098,24 @@ fn write_block(node: &Node, path: &str, out: &mut String, losses: &mut Vec<Loss>
                 path: path.to_string(),
                 reason: "the model import `use` has no AsciiDoc equivalent".to_string(),
             });
+        }
+        return;
+    }
+    if leaf == "include" {
+        match crate::interop::include_spec(node) {
+            Some(spec) => {
+                if let Some(alias) = spec.alias {
+                    losses.push(Loss {
+                        path: path.to_string(),
+                        reason: format!("an AsciiDoc include carries no anchor alias `{alias}`"),
+                    });
+                }
+                out.push_str(&format!("include::{}[]\n\n", spec.path));
+            }
+            None => losses.push(Loss {
+                path: path.to_string(),
+                reason: "the include names no path".to_string(),
+            }),
         }
         return;
     }

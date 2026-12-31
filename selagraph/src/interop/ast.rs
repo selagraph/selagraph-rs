@@ -1,10 +1,11 @@
 //! The surface document model and its native Selagraph rendering.
 //!
-//! The importers (AsciiDoc, Markdown, Pandoc JSON) read their surface into a
-//! [`SurfaceDoc`]: a title, the module uses, the document metadata and a tree
-//! of [`Block`]s whose text is already in the native inline syntax (with
-//! literal characters escaped). [`render_sel`] writes it as a Selagraph
-//! document (syntax v2) that parses cleanly and checks clean.
+//! The importers (AsciiDoc, Markdown, reStructuredText, Pandoc JSON) read
+//! their surface into a [`SurfaceDoc`]: a title, the module uses, the
+//! document metadata and a tree of [`Block`]s whose text is already in the
+//! native inline syntax (with literal characters escaped). [`render_sel`]
+//! writes it as a Selagraph document (syntax v2) that parses cleanly and
+//! checks clean.
 
 use crate::projections::Loss;
 
@@ -106,6 +107,8 @@ pub enum Block {
     },
     /// A raw pass-through block.
     Raw { target: String, text: String },
+    /// An include: the root instance of another document at the position.
+    Include { path: String },
     /// Any other typed block: its type value, slots and nested blocks.
     Typed {
         type_value: String,
@@ -460,6 +463,12 @@ fn render_block(block: &Block, level: usize, out: &mut String, losses: &mut Vec<
                 out.push_str(&format!("{inner}{}\n", escape_sel_code(line)));
             }
             out.push_str(&format!("{pad}}}\n"));
+        }
+        Block::Include { path } => {
+            out.push_str(&format!(
+                "{pad}include {}\n",
+                crate::interop::inline::quote_sel_string(path)
+            ));
         }
         Block::Typed {
             type_value,

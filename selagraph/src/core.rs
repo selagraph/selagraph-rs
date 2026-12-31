@@ -8,6 +8,7 @@
 //! `selagraph-parser`, `selagraph-eval` and `selagraph-projections` crates.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use crate::algebra::{Formula, Interval, Temporal, Version};
 use crate::lml::Vocabulary;
@@ -224,6 +225,15 @@ pub struct Node {
     pub slot_spans: BTreeMap<String, Span>,
     /// The source span of each content value, in content order.
     pub content_spans: Vec<Option<Span>>,
+    /// The directory of the document that declares the node: the base a path
+    /// the node names resolves against (Extension 2, *Inclusion and
+    /// embedding*: a path is relative to the document that declares it).
+    ///
+    /// It is source metadata, not part of the graph: node equality ignores it.
+    /// A node of the including document has no base of its own and resolves
+    /// against the parse's base directory; a node spliced from an included
+    /// document keeps the directory of the document that declared it.
+    pub base: Option<PathBuf>,
 }
 
 impl PartialEq for Node {
@@ -249,7 +259,14 @@ impl Node {
             type_span: None,
             slot_spans: BTreeMap::new(),
             content_spans: Vec::new(),
+            base: None,
         }
+    }
+
+    /// The directory of the document that declares the node, where the node
+    /// came from another document ([`Node::base`]).
+    pub fn base_dir(&self) -> Option<&std::path::Path> {
+        self.base.as_deref()
     }
 
     /// The span of the node's construct, falling back to the `type:` value

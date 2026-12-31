@@ -2378,10 +2378,10 @@ fn convert_prints_and_writes_the_converted_text() {
 #[test]
 fn convert_reports_an_unknown_surface() {
     let document = TempDocument::new("unknown", "~~ Scope\n");
-    let output = run(&["convert", document.path.to_str().unwrap(), "--from", "rst"]);
+    let output = run(&["convert", document.path.to_str().unwrap(), "--from", "nope"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(
-        stderr(&output).contains("unknown surface `rst`"),
+        stderr(&output).contains("unknown surface `nope`"),
         "{}",
         stderr(&output)
     );
@@ -3406,4 +3406,41 @@ fn the_change_verbs_have_help_pages() {
         assert_eq!(via_help.status.code(), Some(0));
         assert_eq!(stdout(&via_help), stdout(&output));
     }
+}
+
+#[test]
+fn convert_detects_the_surface_from_the_file_extension() {
+    let holder = TempDocument::new(
+        "surface-convert",
+        "~~ Scope\ntype: iso-standard.section.scope\n",
+    );
+    let markdown = holder.directory.join("guide.md");
+    fs::write(&markdown, "## Scope\n\nBody.\n").expect("the Markdown document writes");
+    let output = run(&["convert", markdown.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("type: iso-standard.section.scope"), "{text}");
+
+    let plain = holder.directory.join("notes.txt");
+    fs::write(&plain, "Scope\n").expect("the text file writes");
+    let output = run(&["convert", plain.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("pass --from"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn check_reads_a_document_through_its_surface() {
+    let holder = TempDocument::new(
+        "surface-check",
+        "~~ Scope\ntype: iso-standard.section.scope\n",
+    );
+    let rst = holder.directory.join("guide.rst");
+    fs::write(&rst, "Scope\n=====\n\nBody.\n").expect("the RST document writes");
+    let output = run(&["check", rst.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty(), "{}", stdout(&output));
 }

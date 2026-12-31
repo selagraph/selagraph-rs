@@ -1,9 +1,10 @@
 //! Surface interoperability (Selagraph Extension 2, *Surfaces and data*).
 //!
 //! Selagraph reads and writes the surfaces the world uses. [`convert`]
-//! imports AsciiDoc, Markdown and Pandoc JSON as surfaces into a Selagraph
-//! document and projects a Selagraph graph back to AsciiDoc and Markdown,
-//! reporting every construct a surface cannot carry as a [`Loss`].
+//! imports AsciiDoc, Markdown, reStructuredText, CHAM and Pandoc JSON as
+//! surfaces into a Selagraph document and projects a Selagraph graph back to
+//! AsciiDoc, Markdown, reStructuredText and CHAM, reporting every construct a
+//! surface cannot carry as a [`Loss`].
 //!
 //! The module declares the round-trip classes of Extension 2, *Round-trip
 //! classes and loss reports*: [`round_trip_classes`] names them and
@@ -17,10 +18,13 @@ use crate::projections::Loss;
 
 pub mod asciidoc;
 pub mod ast;
+pub mod cham;
 pub mod inline;
 pub mod markdown;
 pub mod markdown_write;
 pub mod pandoc;
+pub mod rst;
+pub mod rst_write;
 
 /// A document surface the converter reads or writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,18 +35,24 @@ pub enum Surface {
     AsciiDoc,
     /// Markdown.
     Markdown,
+    /// reStructuredText.
+    Rst,
+    /// CHAM (Classical Han with Annotations Markup).
+    Cham,
     /// The Pandoc JSON AST.
     PandocJson,
 }
 
 impl Surface {
-    /// Read a surface name: `sel`, `asciidoc` (`adoc`), `markdown` (`md`) or
-    /// `pandoc-json` (`pandoc`).
+    /// Read a surface name: `sel`, `asciidoc` (`adoc`), `markdown` (`md`),
+    /// `rst` (`restructuredtext`) or `cham`, or `pandoc-json` (`pandoc`).
     pub fn parse_name(name: &str) -> Option<Surface> {
         match name.trim().to_ascii_lowercase().as_str() {
             "sel" | "selagraph" => Some(Surface::Sel),
             "asciidoc" | "adoc" => Some(Surface::AsciiDoc),
             "markdown" | "md" => Some(Surface::Markdown),
+            "rst" | "restructuredtext" | "restructured-text" => Some(Surface::Rst),
+            "cham" => Some(Surface::Cham),
             "pandoc-json" | "pandoc" | "json-pandoc" => Some(Surface::PandocJson),
             _ => None,
         }
@@ -54,6 +64,8 @@ impl Surface {
             Surface::Sel => "sel",
             Surface::AsciiDoc => "asciidoc",
             Surface::Markdown => "markdown",
+            Surface::Rst => "rst",
+            Surface::Cham => "cham",
             Surface::PandocJson => "pandoc-json",
         }
     }
@@ -64,8 +76,38 @@ impl Surface {
             Surface::Sel => "sel",
             Surface::AsciiDoc => "adoc",
             Surface::Markdown => "md",
+            Surface::Rst => "rst",
+            Surface::Cham => "cham",
             Surface::PandocJson => "json",
         }
+    }
+
+    /// The surface a file extension names (Extension 2, *AsciiDoc, Markdown
+    /// and reStructuredText*: a document is read through the surface its file
+    /// extension names). The spelling is case-insensitive and accepts the
+    /// leading dot.
+    pub fn from_extension(extension: &str) -> Option<Surface> {
+        match extension
+            .trim()
+            .trim_start_matches('.')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "sel" | "selagraph" => Some(Surface::Sel),
+            "adoc" | "asciidoc" => Some(Surface::AsciiDoc),
+            "md" | "markdown" => Some(Surface::Markdown),
+            "rst" | "restructuredtext" | "restructured-text" => Some(Surface::Rst),
+            "cham" => Some(Surface::Cham),
+            "json" => Some(Surface::PandocJson),
+            _ => None,
+        }
+    }
+
+    /// The surface a document path names, by its extension.
+    pub fn from_path(path: &Path) -> Option<Surface> {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .and_then(Surface::from_extension)
     }
 }
 
@@ -138,7 +180,28 @@ pub fn round_trip_classes() -> &'static [ConstructClass] {
             class: RoundTripClass::Normalized,
             loss: Some("the raw block is kept as a raw block"),
         },
+        ConstructClass {
+            surface: Surface::Rst,
+            construct: "directives with a model construct (note, warning, code)",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Rst,
+            construct: "interpreted text roles with no graph equivalent",
+            class: RoundTripClass::Lossy,
+            loss: Some("the role and the text it interpreted"),
+        },
     ]
+}
+
+/// The path and alias of a native `include` node, as the native syntax
+/// writes it (`include "path" [as name]`).
+pub(crate) fn include_spec(node: &crate::core::Node) -> Option<crate::surface::IncludeSpec> {
+    match node.content.first() {
+        Some(crate::core::Value::Text(text)) => crate::surface::parse_include_spec(text),
+        _ => None,
+    }
 }
 
 /// The output of a conversion or projection.
@@ -172,13 +235,13 @@ pub struct RoundTripReport {
 
 /// Convert text from one surface to another.
 ///
-/// Importing (`--from asciidoc|markdown|pandoc-json`, `--to sel`) produces a
-/// Selagraph document whose sections and blocks are typed with the ISO
-/// document model where the mappings fit, its inline text in the native
+/// Importing (`--from asciidoc|markdown|rst|cham|pandoc-json`, `--to sel`)
+/// produces a Selagraph document whose sections and blocks are typed with the
+/// ISO document model where the mappings fit, its inline text in the native
 /// syntax, and a loss report naming every construct the surface could not
-/// carry. Projecting (`--from sel`, `--to asciidoc|markdown`) projects a
-/// model graph to the surface with the loss report of the constructs the
-/// surface cannot carry.
+/// carry. Projecting (`--from sel`, `--to asciidoc|markdown|rst|cham`)
+/// projects a model graph to the surface with the loss report of the
+/// constructs the surface cannot carry.
 pub fn convert(source: &str, from: Surface, to: Surface) -> Result<ConvertOutput, Vec<Diagnostic>> {
     convert_with_base(source, from, to, None)
 }
@@ -204,12 +267,21 @@ pub fn convert_with_base(
         });
     }
     match (from, to) {
-        (Surface::AsciiDoc | Surface::Markdown | Surface::PandocJson, Surface::Sel) => {
-            import_to_sel(source, from)
-        }
         (
-            Surface::AsciiDoc | Surface::Markdown | Surface::PandocJson,
-            Surface::AsciiDoc | Surface::Markdown,
+            Surface::AsciiDoc
+            | Surface::Markdown
+            | Surface::Rst
+            | Surface::Cham
+            | Surface::PandocJson,
+            Surface::Sel,
+        ) => import_to_sel(source, from),
+        (
+            Surface::AsciiDoc
+            | Surface::Markdown
+            | Surface::Rst
+            | Surface::Cham
+            | Surface::PandocJson,
+            Surface::AsciiDoc | Surface::Markdown | Surface::Rst | Surface::Cham,
         ) => {
             let imported = import_to_sel(source, from)?;
             let document = crate::parser::parse(&imported.text)?;
@@ -224,7 +296,7 @@ pub fn convert_with_base(
                 diagnostics: imported.diagnostics,
             })
         }
-        (Surface::Sel, Surface::AsciiDoc | Surface::Markdown) => {
+        (Surface::Sel, Surface::AsciiDoc | Surface::Markdown | Surface::Rst | Surface::Cham) => {
             let (document, diagnostics) = read_sel(source, base)?;
             let projected = project_surface(&document, to)?;
             Ok(ConvertOutput {
@@ -235,7 +307,7 @@ pub fn convert_with_base(
         }
         (Surface::Sel, Surface::PandocJson) => Err(unsupported_target("pandoc-json")),
         (Surface::Sel, Surface::Sel) => unreachable!("from == to returned above"),
-        (surface, Surface::PandocJson) => Err(unsupported_target_for(from, surface)),
+        (_, Surface::PandocJson) => Err(unsupported_target_for(from, to)),
     }
 }
 
@@ -274,6 +346,11 @@ pub fn import_to_sel(source: &str, surface: Surface) -> Result<ConvertOutput, Ve
             let doc = markdown::parse(source);
             Ok(render_import(&doc))
         }
+        Surface::Rst => match rst::parse(source) {
+            Ok(doc) => Ok(render_import(&doc)),
+            Err(errors) => Err(errors),
+        },
+        Surface::Cham => cham::import(source),
         Surface::PandocJson => match pandoc::parse(source) {
             Ok(doc) => Ok(render_import(&doc)),
             Err(message) => Err(vec![Diagnostic {
@@ -329,6 +406,22 @@ pub fn project_surface(
         }
         Surface::Markdown => {
             let (text, losses) = markdown_write::write(document);
+            Ok(ConvertOutput {
+                text,
+                losses,
+                diagnostics: Vec::new(),
+            })
+        }
+        Surface::Rst => {
+            let (text, losses) = rst_write::write(document);
+            Ok(ConvertOutput {
+                text,
+                losses,
+                diagnostics: Vec::new(),
+            })
+        }
+        Surface::Cham => {
+            let (text, losses) = cham::write(document);
             Ok(ConvertOutput {
                 text,
                 losses,
