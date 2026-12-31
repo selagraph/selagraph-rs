@@ -611,14 +611,6 @@ fn brace_delta(text: &str) -> i32 {
     delta
 }
 
-fn is_annotation_entry(text: &str) -> bool {
-    let target: String = text
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    !target.is_empty() && text[target.len()..].starts_with('|')
-}
-
 fn split_top_level(text: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
@@ -720,7 +712,7 @@ fn normalize_declarations(body: &str) -> String {
 
 fn normalize_inline_body(body: &str) -> String {
     let trimmed = body.trim();
-    if is_annotation_entry(trimmed) {
+    if crate::annotation::is_entry(trimmed) {
         return trimmed.to_string();
     }
     let (head, content) = split_inline_bar(trimmed);

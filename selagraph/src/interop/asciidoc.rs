@@ -1529,6 +1529,10 @@ fn value_text(value: &Value) -> Option<String> {
         Value::Number(number) => Some(number.to_string()),
         Value::Boolean(boolean) => Some(boolean.to_string()),
         Value::Quantity(quantity) => Some(quantity.render()),
+        Value::Temporal(temporal) => Some(temporal.render()),
+        Value::Interval(interval) => Some(interval.render()),
+        Value::Version(version) => Some(version.render()),
+        Value::Formula(formula) => Some(formula.render()),
         Value::Localized(map) => map.values().next().cloned(),
         _ => None,
     }

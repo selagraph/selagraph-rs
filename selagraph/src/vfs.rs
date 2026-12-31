@@ -91,3 +91,30 @@ pub(crate) fn yaml_files_under(directory: &Path) -> Option<Vec<PathBuf>> {
         Some(files)
     }
 }
+
+/// The text of `path`: the virtual map first, then the host filesystem.
+pub(crate) fn read_text(path: &Path) -> Option<String> {
+    read_to_string(path).or_else(|| std::fs::read_to_string(path).ok())
+}
+
+/// Whether `path` names an existing file or directory: the virtual map first,
+/// then the host filesystem.
+pub(crate) fn path_exists(path: &Path) -> bool {
+    if is_file(path) == Some(true) {
+        return true;
+    }
+    std::fs::metadata(path).is_ok()
+}
+
+/// Resolve a document-relative path: an absolute path stays as written and a
+/// relative path is joined to `base` where one is given.
+pub(crate) fn resolve_path(base: Option<&Path>, path: &str) -> PathBuf {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match base {
+        Some(base) => base.join(path),
+        None => path.to_path_buf(),
+    }
+}

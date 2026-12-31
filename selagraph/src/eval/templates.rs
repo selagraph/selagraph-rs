@@ -830,6 +830,8 @@ fn uses_binding(expression: &expr::Expr, context: &Context<'_>) -> bool {
         Expr::Name(name) => context.bindings.contains_key(name),
         Expr::Number(_)
         | Expr::Quantity(_)
+        | Expr::Temporal(_)
+        | Expr::Interval(_)
         | Expr::Text(_)
         | Expr::Boolean(_)
         | Expr::Nil

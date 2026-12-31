@@ -370,6 +370,10 @@ pub fn value_to_json(value: &Value) -> Json {
         ),
         Value::Reference(id) => Json::String(format!("#{id}")),
         Value::Expression(text) => Json::String(format!("= {text}")),
+        Value::Temporal(temporal) => Json::String(temporal.render()),
+        Value::Interval(interval) => Json::String(interval.render()),
+        Value::Version(version) => Json::String(version.render()),
+        Value::Formula(formula) => Json::String(formula.render()),
         Value::Node(node) => Json::Object(
             node.slots
                 .iter()
