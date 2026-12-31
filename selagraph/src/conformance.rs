@@ -261,6 +261,36 @@ pub fn run_suite(directory: &Path) -> Result<Report, String> {
 /// failing case never stops the suite; failures are reported in test
 /// identifier order.
 pub fn run_suite_for_class(directory: &Path, class: ConformanceClass) -> Result<Report, String> {
+    run_with_runner_stack(|| run_suite_for_class_inner(directory, class))
+}
+
+/// The stack reserved for a conformance-suite run on hosted targets: Windows
+/// gives the main thread 1 MiB, which the recursive template and rule cases
+/// of the suite can exhaust before the evaluation depth budget reports
+/// `SG-Eval-003`. The suite runs on its own thread so every host runs it.
+#[cfg(not(target_arch = "wasm32"))]
+fn run_with_runner_stack<T: Send>(run: impl FnOnce() -> T + Send) -> T {
+    const RUNNER_STACK: usize = 8 * 1024 * 1024;
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("selagraph-conformance".to_string())
+            .stack_size(RUNNER_STACK)
+            .spawn_scoped(scope, run)
+            .expect("the conformance runner thread starts")
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn run_with_runner_stack<T>(run: impl FnOnce() -> T) -> T {
+    run()
+}
+
+fn run_suite_for_class_inner(
+    directory: &Path,
+    class: ConformanceClass,
+) -> Result<Report, String> {
     let cases = load_suite(directory)?;
     let mut report = Report {
         passed: 0,
