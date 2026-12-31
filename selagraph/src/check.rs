@@ -1135,7 +1135,25 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            BinaryOperator::Range | BinaryOperator::RangeExclusive => Checked::unknown(),
+            BinaryOperator::Range | BinaryOperator::RangeExclusive => {
+                if !matches!(left_ty, StaticType::Number | StaticType::Unknown)
+                    || !matches!(right_ty, StaticType::Number | StaticType::Unknown)
+                {
+                    self.push_diagnostic(
+                        "SG-Type-001",
+                        path,
+                        None,
+                        None,
+                        format!(
+                            "`{}` takes a number at each end, not {} and {}",
+                            binary_symbol(operator),
+                            left_ty.describe(),
+                            right_ty.describe()
+                        ),
+                    );
+                }
+                Checked::new(StaticType::List(Box::new(StaticType::Number)))
+            }
         }
     }
 
@@ -1851,6 +1869,8 @@ fn binary_symbol(operator: BinaryOperator) -> &'static str {
         BinaryOperator::Divide => "/",
         BinaryOperator::Modulo => "mod",
         BinaryOperator::Power => "^",
+        BinaryOperator::Range => "..",
+        BinaryOperator::RangeExclusive => "..<",
         _ => "",
     }
 }
@@ -2531,5 +2551,17 @@ subject: = item.mass
         let diagnostics = check(&document);
         assert_eq!(codes(&diagnostics), vec!["SG-Type-001"]);
         assert_eq!(diagnostics[0].path, "document.iso-standard.section.scope");
+    }
+
+    #[test]
+    fn a_range_is_a_number_sequence_and_its_ends_must_be_numbers() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nValue: = 1..5\nPairs: = count(1..<10)\nFirst: = (1..10)[0]\nFiltered: = count((1..10)[? this > 8])\n",
+        );
+        assert!(check(&document).is_empty(), "{:?}", check(&document));
+        let bad =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\n\nValue: = \"a\"..5\n");
+        let diagnostics = check(&bad);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-001"]);
     }
 }

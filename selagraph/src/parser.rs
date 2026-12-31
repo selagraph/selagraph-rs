@@ -1218,6 +1218,19 @@ fn build_document(shape: &Json, source: &str, diagnostics: &mut Vec<Diagnostic>)
     }
 }
 
+/// Read the model graph of a document without resolving its imports or
+/// validating it: the anchors a collection member carries are the node
+/// identifiers of its graph. Returns `None` where the text does not read.
+pub(crate) fn parse_document_structure(source: &str) -> Option<Document> {
+    let artifact = crate::grammar::artifact().ok()?;
+    let shape = artifact
+        .parse_shape("document", source)
+        .or_else(|_| artifact.parse_shape_recovering("document", source))
+        .ok()?;
+    let mut diagnostics = Vec::new();
+    Some(build_document(&shape, source, &mut diagnostics))
+}
+
 /// Parse the body of a template declaration a model profile declares into
 /// the declaration node the document template machinery reads. The synthetic
 /// document holds the one template block; no import, validation or evaluation
