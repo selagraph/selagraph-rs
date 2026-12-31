@@ -15,7 +15,7 @@ use crate::algebra::formula::{Formula, FormulaError};
 use crate::algebra::temporal::{self, Interval, Temporal};
 use crate::algebra::translit::{self, TransliterationError};
 use crate::algebra::units::{self, UnitError};
-use crate::algebra::version::{self, Version, VersionError};
+use crate::algebra::version::{Version, VersionError, VersionRegistry};
 use crate::core::{
     child_path, nearest_candidate, node_path, Diagnostic, Document, Node, Quantity, Value,
 };
@@ -908,6 +908,20 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
                     cursor += 1;
                 }
             }
+            if matches!(chars.get(cursor), Some('e') | Some('E')) {
+                let mut probe = cursor + 1;
+                if matches!(chars.get(probe), Some('+') | Some('-')) {
+                    probe += 1;
+                }
+                let digits_start = probe;
+                while probe < chars.len() && chars[probe].is_ascii_digit() {
+                    probe += 1;
+                }
+                if probe > digits_start {
+                    number.extend(&chars[cursor..probe]);
+                    cursor = probe;
+                }
+            }
             let value: f64 = number
                 .parse()
                 .map_err(|_| diagnostic("SG-Lex-001", format!("invalid number `{number}`")))?;
@@ -1038,7 +1052,7 @@ fn scan_digits(chars: &[char], start: usize, count: usize) -> Option<usize> {
 }
 
 fn scan_temporal_at(chars: &[char], start: usize) -> Option<(Temporal, usize)> {
-    // A datetime or a date: `YYYY-MM` or `YYYY-MM-DD`.
+    // A datetime or a date: `YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
     if let Some(after_year) = scan_digits(chars, start, 4) {
         if chars.get(after_year) == Some(&'-') {
             if let Some(after_month) = scan_digits(chars, after_year + 1, 2) {
@@ -1070,6 +1084,11 @@ fn scan_temporal_at(chars: &[char], start: usize) -> Option<(Temporal, usize)> {
                 return Some((Temporal::Date(date), end));
             }
         }
+        if is_bare_year_boundary(chars, after_year) {
+            let text: String = chars[start..after_year].iter().collect();
+            let date = temporal::parse_date(&text)?;
+            return Some((Temporal::Date(date), after_year));
+        }
     }
     // A standalone time: `HH:MM`, optionally with seconds, fraction and
     // offset.
@@ -1082,6 +1101,75 @@ fn scan_temporal_at(chars: &[char], start: usize) -> Option<(Temporal, usize)> {
     }
     let text: String = chars[start..end].iter().collect();
     temporal::parse_time(&text).map(|time| (Temporal::Time(time), end))
+}
+
+/// Whether a four-digit year ends a date literal: not the start of a number
+/// (`2016.5`, `2016e3`), an identifier (`2016g`) or a quantity (`2016 µg`),
+/// not a list or argument element (`round(1234, digits: 2)`, `[1234, 5678]`)
+/// and not arithmetic on a number (`2016 - 5`). A bare year is a date at year
+/// precision (`2016`), a range end (`2016..2018`) or an interval end
+/// (`2016/2017`).
+fn is_bare_year_boundary(chars: &[char], end: usize) -> bool {
+    let Some(&next) = chars.get(end) else {
+        return true;
+    };
+    if next.is_ascii_digit() || next.is_alphabetic() || next == '_' {
+        return false;
+    }
+    if next == '.' {
+        return chars.get(end + 1) == Some(&'.');
+    }
+    if matches!(next, ',' | ')' | ']' | '}' | ':' | ';') {
+        return false;
+    }
+    if next.is_whitespace() {
+        let mut index = end;
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        let Some(&following) = chars.get(index) else {
+            return true;
+        };
+        if matches!(following, ',' | ')' | ']' | '}' | ':' | ';') {
+            return false;
+        }
+        if is_unit_start(following) {
+            let mut unit_end = index;
+            while unit_end < chars.len() && is_unit_continue(chars[unit_end]) {
+                unit_end += 1;
+            }
+            let unit: String = chars[index..unit_end].iter().collect();
+            if !is_expression_keyword(&unit) || unit == "mod" {
+                return false;
+            }
+        }
+        if matches!(following, '+' | '-' | '*' | '/' | '^') {
+            let mut after = index + 1;
+            while after < chars.len() && chars[after].is_whitespace() {
+                after += 1;
+            }
+            if chars
+                .get(after)
+                .is_some_and(|character| character.is_ascii_digit() || *character == '.')
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if matches!(next, '+' | '-' | '*' | '^') {
+        let mut after = end + 1;
+        while after < chars.len() && chars[after].is_whitespace() {
+            after += 1;
+        }
+        if chars
+            .get(after)
+            .is_some_and(|character| character.is_ascii_digit() || *character == '.')
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn scan_time_at(chars: &[char], start: usize) -> Option<usize> {
@@ -1212,7 +1300,8 @@ fn lex_quantity(
 /// and quantities*): the digits written, without leading zeros. A literal
 /// that is all zeros carries one significant figure.
 fn significant_figures(literal: &str) -> usize {
-    let digits: Vec<char> = literal
+    let mantissa = literal.split(['e', 'E']).next().unwrap_or(literal);
+    let digits: Vec<char> = mantissa
         .chars()
         .filter(|character| character.is_ascii_digit())
         .collect();
@@ -1228,14 +1317,34 @@ fn significant_figures(literal: &str) -> usize {
 }
 
 fn is_unit_start(character: char) -> bool {
-    character.is_alphabetic() || matches!(character, '%' | '°' | 'µ' | 'Ω' | 'Å')
+    character.is_alphabetic() || matches!(character, '%' | '°' | 'µ' | 'μ' | 'Ω' | 'Å')
 }
 
 fn is_unit_continue(character: char) -> bool {
     character.is_alphanumeric()
         || matches!(
             character,
-            '%' | '°' | 'µ' | '²' | '³' | '·' | '/' | '^' | '_'
+            '%' | '°'
+                | 'µ'
+                | 'μ'
+                | 'Ω'
+                | 'Å'
+                | '²'
+                | '³'
+                | '⁴'
+                | '⁵'
+                | '⁶'
+                | '⁷'
+                | '⁸'
+                | '⁹'
+                | '⁰'
+                | '¹'
+                | '⁻'
+                | '·'
+                | '⋅'
+                | '/'
+                | '^'
+                | '_'
         )
 }
 
@@ -3007,12 +3116,12 @@ fn evaluate_transliterate(
     match translit::transliterate(&text, &to, &scheme) {
         Ok(converted) => Ok(Value::Text(converted)),
         Err(TransliterationError::UnknownScheme { scheme, register }) => {
-            let candidates: Vec<&str> = translit::CONVERSION_SYSTEMS
-                .iter()
-                .map(|system| system.code)
-                .collect();
-            let suggestion = nearest_candidate(&scheme, candidates.iter().copied())
-                .map(|nearest| format!("Use \"{nearest}\"."));
+            let candidates = translit::conversion_systems();
+            let suggestion = nearest_candidate(
+                &scheme,
+                candidates.iter().map(|system| system.code.as_str()),
+            )
+            .map(|nearest| format!("Use \"{nearest}\"."));
             Err(Diagnostic {
                 constraint: Some(format!("scheme: enum({register})")),
                 suggestion,
@@ -3061,22 +3170,22 @@ fn evaluate_version(arguments: &[Argument], context: &Context<'_>) -> Result<Val
         Some(argument) => argument_string(argument, context)?,
         None => "semver".to_string(),
     };
-    match Version::parse(&scheme, &value) {
+    let registry = VersionRegistry::from_document(context.document);
+    match Version::parse_in(&registry, &scheme, &value) {
         Ok(version) => Ok(Value::Version(Box::new(version))),
         Err(VersionError::UnknownScheme(scheme)) => {
-            let schemes = version::VERSION_SCHEMES;
-            let suggestion = nearest_candidate(&scheme, schemes.iter().copied())
+            let listing = registry.listing();
+            let suggestion = nearest_candidate(&scheme, listing.split(", "))
                 .map(|nearest| format!("Use \"{nearest}\"."));
             Err(Diagnostic {
-                constraint: Some(format!("scheme: enum({})", schemes.join(", "))),
+                constraint: Some(format!("scheme: enum({listing})")),
                 suggestion,
                 code: "SG-Unresolved-005".to_string(),
                 path: context.path.clone(),
                 slot: None,
                 value: Some(scheme.clone()),
                 message: format!(
-                    "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
-                    version::register_listing()
+                    "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {listing}"
                 ),
                 span: None,
             })
@@ -3321,7 +3430,9 @@ fn evaluate_project(arguments: &[Argument], context: &Context<'_>) -> Result<Val
     let value = argument.value.evaluate(context)?;
     match target.as_str() {
         "json-schema" => project_json_schema(&value, context),
-        "mathml" | "svg" | "latex" | "latexmath" | "asciimath" => project_formula(&value, &target),
+        "mathml" | "svg" | "latex" | "latexmath" | "asciimath" | "umath" | "omml" | "openmath" => {
+            project_formula(&value, &target)
+        }
         other => Err(crate::projections::unknown_target_diagnostic(
             context.document,
             other,
@@ -3606,6 +3717,9 @@ fn evaluate_binary(
                     (Value::Number(a), Value::Quantity(b)) => {
                         Ok(Value::Quantity(scale_quantity(&b, a, |a, b| a * b)))
                     }
+                    (Value::Quantity(a), Value::Quantity(b)) => {
+                        multiply_quantities(&a, &b, context)
+                    }
                     (a, b) => Err(arithmetic_error("*", &a, &b)),
                 },
                 BinaryOperator::Divide => match (left_value, right_value) {
@@ -3613,16 +3727,7 @@ fn evaluate_binary(
                     (Value::Quantity(a), Value::Number(b)) => {
                         Ok(Value::Quantity(scale_quantity(&a, b, |a, b| a / b)))
                     }
-                    (Value::Quantity(a), Value::Quantity(b)) => {
-                        match convert_quantity(&b, &a.unit, context.document) {
-                            Ok(b) => Ok(Value::Number(a.number / b.number)),
-                            Err(_) => Err(arithmetic_error(
-                                "/",
-                                &Value::Quantity(a),
-                                &Value::Quantity(b),
-                            )),
-                        }
-                    }
+                    (Value::Quantity(a), Value::Quantity(b)) => divide_quantities(&a, &b, context),
                     (a, b) => Err(arithmetic_error("/", &a, &b)),
                 },
                 BinaryOperator::Modulo => match (left_value, right_value) {
@@ -3885,6 +3990,101 @@ fn scale_quantity(quantity: &Quantity, by: f64, operation: impl Fn(f64, f64) -> 
     }
 }
 
+/// The significant figures of a result combining two quantities: those of
+/// the least precise operand (Extension 6, *Numbers and quantities*).
+fn combined_significant_figures(left: &Quantity, right: &Quantity) -> Option<usize> {
+    match (left.significant_figures, right.significant_figures) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(figures), None) | (None, Some(figures)) => Some(figures),
+        (None, None) => None,
+    }
+}
+
+fn combined_unit(left: &str, right: &str, operator: char) -> String {
+    let left = left.trim();
+    let right = right.trim();
+    if operator == '*' {
+        if left == right {
+            format!("{left}²")
+        } else if left == "1" {
+            right.to_string()
+        } else if right == "1" {
+            left.to_string()
+        } else {
+            format!("{left}·{right}")
+        }
+    } else if left == right {
+        "1".to_string()
+    } else if right == "1" {
+        left.to_string()
+    } else {
+        format!("{left}/{right}")
+    }
+}
+
+fn multiply_quantities(
+    left: &Quantity,
+    right: &Quantity,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    for quantity in [left, right] {
+        if units::parse_unit_in(&quantity.unit, context.document).is_none() {
+            return Err(unknown_unit_diagnostic(&quantity.unit, context));
+        }
+    }
+    let number = left.number * right.number;
+    let uncertainty = if left.uncertainty.is_none() && right.uncertainty.is_none() {
+        None
+    } else {
+        Some(
+            left.uncertainty.unwrap_or(0.0).abs() * right.number.abs()
+                + right.uncertainty.unwrap_or(0.0).abs() * left.number.abs(),
+        )
+    };
+    Ok(Value::Quantity(Quantity {
+        number,
+        unit: combined_unit(&left.unit, &right.unit, '*'),
+        uncertainty,
+        significant_figures: combined_significant_figures(left, right),
+    }))
+}
+
+fn divide_quantities(
+    left: &Quantity,
+    right: &Quantity,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    let left_unit = units::parse_unit_in(&left.unit, context.document)
+        .ok_or_else(|| unknown_unit_diagnostic(&left.unit, context))?;
+    let right_unit = units::parse_unit_in(&right.unit, context.document)
+        .ok_or_else(|| unknown_unit_diagnostic(&right.unit, context))?;
+    if left_unit.dimension == right_unit.dimension {
+        let converted = convert_quantity(right, &left.unit, context.document)?;
+        return Ok(Value::Number(left.number / converted.number));
+    }
+    let number = left.number / right.number;
+    let uncertainty = if left.uncertainty.is_none() && right.uncertainty.is_none() {
+        None
+    } else {
+        let denominator = right.number * right.number;
+        if denominator == 0.0 {
+            Some(f64::INFINITY)
+        } else {
+            Some(
+                (left.uncertainty.unwrap_or(0.0).abs() * right.number.abs()
+                    + right.uncertainty.unwrap_or(0.0).abs() * left.number.abs())
+                    / denominator,
+            )
+        }
+    };
+    Ok(Value::Quantity(Quantity {
+        number,
+        unit: combined_unit(&left.unit, &right.unit, '/'),
+        uncertainty,
+        significant_figures: combined_significant_figures(left, right),
+    }))
+}
+
 /// Combine two quantities of compatible dimensions (Extension 6, *Numbers and
 /// quantities*): a unit differs only in scale (metres and centimetres), so the
 /// right-hand value is converted to the unit of the left-hand value before
@@ -3916,14 +4116,14 @@ fn combine_quantities(
     };
     let uncertainty = match (left.uncertainty, right.uncertainty) {
         (None, None) => None,
-        (value, None) | (None, value) => value,
-        (Some(a), Some(b)) => Some(operation(a, b)),
+        (value, None) | (None, value) => value.map(f64::abs),
+        (Some(a), Some(b)) => Some(a.abs() + b.abs()),
     };
     Ok(Value::Quantity(Quantity {
         number: operation(left.number, right.number),
         unit: left.unit.clone(),
         uncertainty,
-        significant_figures: left.significant_figures.or(right.significant_figures),
+        significant_figures: combined_significant_figures(left, &right),
     }))
 }
 
@@ -4148,6 +4348,32 @@ fn apply_function(name: &str, args: &[Value], context: &Context<'_>) -> Result<V
             convert_quantity(quantity, target, context.document).map(Value::Quantity)
         }
         ("convert", _) => Err(set_error("convert", "a quantity and a target unit")),
+        ("number", [Value::Number(number)]) => Ok(Value::Number(*number)),
+        ("number", [Value::Text(text)]) => {
+            let trimmed = text.trim();
+            match trimmed.parse::<f64>() {
+                Ok(number) if number.is_finite() => Ok(Value::Number(number)),
+                _ => Err(conversion_error("number", trimmed)),
+            }
+        }
+        ("number", _) => Err(set_error("number", "a text or a number")),
+        ("string", [value]) => string_conversion(value)
+            .map(Value::Text)
+            .ok_or_else(|| set_error("string", "a scalar value")),
+        ("string", _) => Err(set_error("string", "a value")),
+        ("date", [Value::Temporal(temporal)]) if matches!(temporal.as_ref(), Temporal::Date(_)) => {
+            Ok(Value::Temporal(temporal.clone()))
+        }
+        ("date", [Value::Text(text)]) => match temporal::parse_temporal(text.trim()) {
+            Some(Temporal::Date(date)) => Ok(Value::Temporal(Box::new(Temporal::Date(date)))),
+            _ => Err(conversion_error("date", text.trim())),
+        },
+        ("date", _) => Err(set_error("date", "a date or a date string")),
+        ("round", [Value::Number(number)]) => Ok(Value::Number(number.round())),
+        ("round", [Value::Number(number), Value::Number(digits)]) => {
+            round_number(*number, *digits).map(Value::Number)
+        }
+        ("round", _) => Err(set_error("round", "a number and optional digits")),
         ("backrefs", [Value::Node(node)]) => {
             if context.pure {
                 return Err(diagnostic(
@@ -4688,6 +4914,52 @@ fn text_references_id(text: &str, id: &str) -> bool {
 
 fn set_error(name: &str, expectation: &str) -> Diagnostic {
     diagnostic("SG-Eval-005", format!("`{name}` expects {expectation}"))
+}
+
+/// The diagnostic of an explicit conversion that cannot be performed
+/// (Extension 6, *Conversions*): `SG-Eval-005`.
+fn conversion_error(name: &str, value: &str) -> Diagnostic {
+    diagnostic(
+        "SG-Eval-005",
+        format!("the conversion `{name}` cannot convert `{value}`"),
+    )
+}
+
+/// The string form of a scalar value for `string(value)` (Extension 6,
+/// *Conversions*).
+fn string_conversion(value: &Value) -> Option<String> {
+    match value {
+        Value::Text(text) => Some(text.clone()),
+        Value::Number(_)
+        | Value::Boolean(_)
+        | Value::Quantity(_)
+        | Value::Temporal(_)
+        | Value::Interval(_)
+        | Value::Version(_)
+        | Value::Formula(_) => Some(crate::eval::render_value(value)),
+        Value::Nil => Some("nil".to_string()),
+        _ => None,
+    }
+}
+
+/// `round(number, digits: n)` (Core I, *Calls and lambdas*): round `number`
+/// to `digits` decimal places (negative digits round to the left of the
+/// decimal point).
+fn round_number(number: f64, digits: f64) -> Result<f64, Diagnostic> {
+    if !digits.is_finite() || digits.fract() != 0.0 || digits.abs() > 308.0 {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "`round` expects whole `digits` between -308 and 308",
+        ));
+    }
+    let factor = 10f64.powi(digits as i32);
+    if !factor.is_finite() || factor == 0.0 {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            "`round` cannot scale by the requested number of digits",
+        ));
+    }
+    Ok((number * factor).round() / factor)
 }
 
 #[cfg(test)]
@@ -5285,5 +5557,222 @@ mod tests {
         };
         assert_eq!(sum.unit, "mg/kg");
         assert!((sum.number - 150.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_bare_four_digit_year_is_a_date_at_year_precision() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        assert!(matches!(
+            &value("2016"),
+            Value::Temporal(temporal) if temporal.render() == "2016"
+        ));
+        assert_eq!(value("2016 == 2016"), Value::Boolean(true));
+        assert_eq!(value("2016 == 2016-01-01"), Value::Boolean(false));
+        assert_eq!(value("1 == 1 mm"), Value::Boolean(false));
+        assert_eq!(value("2016 < 2017"), Value::Boolean(true));
+        assert_eq!(value("2016-05 == 2016-05"), Value::Boolean(true));
+        assert_eq!(value("2016-05 == 2016-05-01"), Value::Boolean(false));
+        // A year stays a date in an interval and a range.
+        assert_eq!(crate::eval::render_value(&value("2016/2017")), "2016/2017");
+        let Value::List(years) = value("2016..2018") else {
+            panic!("a date range is a list");
+        };
+        assert_eq!(
+            years
+                .iter()
+                .map(render_trace_value)
+                .collect::<Vec<String>>(),
+            vec!["2016", "2017", "2018"]
+        );
+        // A four-digit number in arithmetic, a decimal or an exponent is a
+        // number, and a unit after it makes a quantity.
+        assert_eq!(value("2016 + 1"), Value::Number(2017.0));
+        assert_eq!(value("2016.5"), Value::Number(2016.5));
+        assert_eq!(value("2016e3"), Value::Number(2_016_000.0));
+        let Value::Quantity(mass) = value("2016 µg") else {
+            panic!("a quantity");
+        };
+        assert_eq!(mass.unit, "µg");
+    }
+
+    #[test]
+    fn exponent_literals_and_quantity_products_and_quotients() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        let Value::Number(avogadro) = value("6.022e23") else {
+            panic!("a number");
+        };
+        assert!((avogadro - 6.022e23).abs() / 6.022e23 < 1e-12);
+        assert_eq!(value("1e2"), Value::Number(100.0));
+        assert_eq!(value("2.5E-1"), Value::Number(0.25));
+        let Value::Quantity(weighted) = value("6.022e2 µg") else {
+            panic!("a quantity");
+        };
+        assert_eq!(weighted.number, 602.2);
+        assert_eq!(weighted.significant_figures, Some(4));
+        let Value::Quantity(area) = value("2 m * 3 m") else {
+            panic!("a product of quantities is a quantity");
+        };
+        assert_eq!(area.unit, "m²");
+        assert_eq!(area.number, 6.0);
+        assert_eq!(area.significant_figures, Some(1));
+        let Value::Quantity(rate) = value("10 m / 2 s") else {
+            panic!("a quotient of quantities is a quantity");
+        };
+        assert_eq!(rate.unit, "m/s");
+        assert_eq!(rate.number, 5.0);
+        let Value::Quantity(product) = value("2 m * 3 kg") else {
+            panic!("a product of different dimensions is a quantity");
+        };
+        assert_eq!(product.unit, "m·kg");
+        assert_eq!(value("1 m / 100 cm"), Value::Number(1.0));
+        let Value::Quantity(uncertain) = value("2.5 ± 0.1 µg * 2.0 ± 0.2 µg") else {
+            panic!("a product with uncertainty is a quantity");
+        };
+        assert_eq!(uncertain.unit, "µg²");
+        assert!((uncertain.number - 5.0).abs() < 1e-12);
+        assert!((uncertain.uncertainty.unwrap() - 0.7).abs() < 1e-12);
+        let error = parse("5 blorps * 2 m")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Unresolved-004");
+    }
+
+    #[test]
+    fn explicit_conversions_and_rounding() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        assert_eq!(value("number(\"42\")"), Value::Number(42.0));
+        assert_eq!(value("number(\" 3.5 \")"), Value::Number(3.5));
+        assert_eq!(value("number(\"1e3\")"), Value::Number(1000.0));
+        assert_eq!(value("number(7)"), Value::Number(7.0));
+        assert_eq!(value("string(17301)"), Value::Text("17301".to_string()));
+        assert_eq!(value("string(2.5)"), Value::Text("2.5".to_string()));
+        assert_eq!(value("string(true)"), Value::Text("true".to_string()));
+        assert_eq!(
+            crate::eval::render_value(&value("date(\"2016-05-01\")")),
+            "2016-05-01"
+        );
+        assert_eq!(value("round(3.14159)"), Value::Number(3.0));
+        let Value::Number(rounded) = value("round(1.23456, digits: 3)") else {
+            panic!("round yields a number");
+        };
+        assert!((rounded - 1.235).abs() < 1e-12);
+        let Value::Number(scaled) = value("round(1234, digits: -2)") else {
+            panic!("round yields a number");
+        };
+        assert!((scaled - 1200.0).abs() < 1e-9);
+        let error = parse("number(\"forty-two\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+        let error = parse("date(\"not a date\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+    }
+
+    #[test]
+    fn formula_surfaces_parse_render_and_project() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        let ascii = value("math(\"a / b\")");
+        assert_eq!(value("math(\"a/b\", surface: \"umath\")"), ascii);
+        assert_eq!(
+            value("math(\"<m:oMath><m:f><m:num><m:r><m:t>a</m:t></m:r></m:num><m:den><m:r><m:t>b</m:t></m:r></m:den></m:f></m:oMath>\", surface: \"omml\")"),
+            ascii
+        );
+        assert_eq!(
+            value("math(\"<OMOBJ><OMA><OMS cd=\\\"arith1\\\" name=\\\"divide\\\"/><OMV name=\\\"a\\\"/><OMV name=\\\"b\\\"/></OMA></OMOBJ>\", surface: \"openmath\")"),
+            ascii
+        );
+        let Value::Text(omml) = value("project(math(\"a / b\"), target: omml)") else {
+            panic!("an OMML projection is text");
+        };
+        assert!(omml.starts_with("<m:oMath"), "{omml}");
+        assert!(omml.contains("<m:f>"), "{omml}");
+        let Value::Text(openmath) = value("project(math(\"a / b\"), target: openmath)") else {
+            panic!("an OpenMath projection is text");
+        };
+        assert!(openmath.contains("<OMOBJ"), "{openmath}");
+        assert!(openmath.contains("divide"), "{openmath}");
+        let Value::Text(umath) = value("project(math(\"a / b\"), target: umath)") else {
+            panic!("a UnicodeMath projection is text");
+        };
+        assert!(umath.contains("a / b"), "{umath}");
+        assert_eq!(
+            value("project(math(\"a / b\"), target: umath)"),
+            value("project(math(\"a / b\"), target: asciimath)")
+        );
+        let error = parse("math(\"<m:oMath>\", surface: \"omml\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Surface-001");
+        let error = parse("math(\"x\", surface: \"nosuch\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(error.code, "SG-Unresolved-008");
+    }
+
+    #[test]
+    fn a_formula_node_in_another_surface_projects_to_omml() {
+        let document = document_from("{\ntype: math.formula\nid: eq-1\nsurface: umath\n\na/b\n}\n");
+        let context = Context::new(&document);
+        let projected = parse("project(#eq-1, target: omml)")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap();
+        assert!(
+            matches!(&projected, Value::Text(text) if text.contains("<m:f>")),
+            "{projected:?}"
+        );
+    }
+
+    #[test]
+    fn a_declared_version_scheme_parses_and_orders_versions() {
+        let document = document_from(
+            "{\ntype: version.scheme\nid: release\npattern: \"major.minor.patch\"\norder: [minor, major, patch]\n}\n",
+        );
+        let context = Context::new(&document);
+        let value = |source: &str| parse(source).unwrap().evaluate(&context).unwrap();
+        assert_eq!(
+            value(
+                "version(\"1.2.3\", scheme: \"release\") < version(\"1.5.0\", scheme: \"release\")"
+            ),
+            Value::Boolean(true)
+        );
+        // `minor` compares before `major`, as the declared order says.
+        assert_eq!(
+            value(
+                "version(\"2.0.0\", scheme: \"release\") < version(\"1.9.0\", scheme: \"release\")"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            value("version(\"1.2.3\", scheme: \"release\") == version(\"1.2.3\", scheme: \"release\")"),
+            Value::Boolean(true)
+        );
+        let invalid = parse("version(\"1.2\", scheme: \"release\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(invalid.code, "SG-Type-005");
+        let unknown = parse("version(\"1.2.3\", scheme: \"nosuch\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap_err();
+        assert_eq!(unknown.code, "SG-Unresolved-005");
+        assert!(unknown.message.contains("release"), "{}", unknown.message);
+        assert!(unknown.message.contains("semver"), "{}", unknown.message);
     }
 }
