@@ -866,7 +866,10 @@ mod tests {
             );
             count += 1;
         }
-        assert_eq!(count, 21);
+        assert_eq!(
+            count, 22,
+            "the sample corpus (21 syntax-v2 samples and the reference document rice.sel) has 22 documents"
+        );
     }
 
     #[test]
