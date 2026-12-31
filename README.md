@@ -224,8 +224,12 @@ feature compiles librnp (and its own Botan) from source through `rnp-src`.
 
   It needs the Visual Studio Build Tools, Python and CMake.
 - **WebAssembly** (`wasm32-unknown-unknown`, `wasm32-wasip1`) excludes enprot
-  — no native stack is needed, and the cryptographic verbs report
-  `SG-Security-010`.
+  — no native stack is needed. Extension 7's protection pipeline uses a
+  pure-Rust cryptography backend (AES-256-GCM, AES-256-SIV, AES-256-GCM-SIV,
+  Argon2id, scrypt, PBKDF2, SHA3, ML-DSA, Ed25519 and the composite
+  construction); its key material uses the `selagraph-secret-v1:` /
+  `selagraph-public-v1:` envelopes documented in the engine's `security`
+  module instead of native PEM keys.
 
 CI runs the same setup through `.github/actions/setup-enprot-stack` and
 caches the result.

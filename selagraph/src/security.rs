@@ -10,10 +10,17 @@
 //! options ([`SecurityOptions`]), never files, devices or the network read
 //! during evaluation. The cryptographic work — authenticated encryption,
 //! content hashing, signatures and the content-addressed store — is delegated
-//! to the `enprot` crate; this module reads the graph, enforces the rules of
-//! Extension 7 and calls `enprot` for the primitives. On WebAssembly targets
-//! the cryptographic calls report `SG-Security-010`; classification and
-//! validation remain available.
+//! to the `enprot` crate on native targets and to a pure-Rust backend on
+//! WebAssembly targets; this module reads the graph, enforces the rules of
+//! Extension 7 and calls the backend for the primitives.
+//!
+//! On WebAssembly the admitted content algorithms (AES-256-GCM, AES-256-SIV,
+//! AES-256-GCM-SIV), the key derivation functions, content addressing and the
+//! signature algorithms (ML-DSA, Ed25519 and the composite Ed25519 + ML-DSA
+//! construction) are implemented in pure Rust and produce ciphertexts and PHC
+//! extfields compatible with the native build. Key material on WebAssembly uses
+//! the single-line `selagraph-secret-v1:` / `selagraph-public-v1:` envelopes
+//! documented in the `wasm_backend` module, not native PEM keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -22,10 +29,14 @@ use std::sync::RwLock;
 
 use serde_json::{json, Value as Json};
 
-#[cfg(not(target_arch = "wasm32"))]
 use crate::canonical;
 use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Span, Value};
 use crate::{eval, projections};
+
+/// The pure-Rust cryptographic backend of the WebAssembly build (also
+/// compiled for unit tests so its primitives are tested natively).
+#[cfg(any(target_arch = "wasm32", test))]
+mod wasm_backend;
 
 /// The classification levels, in ascending order (Extension 7, *Levels and
 /// scoping*).
@@ -125,7 +136,7 @@ impl View {
 
 /// The declared content store of an evaluation: content-addressed storage for
 /// stored and muted content, backed by `enprot`'s in-memory CAS on native
-/// targets.
+/// targets and a SHA3-256-keyed in-memory map on WebAssembly.
 pub struct SecurityStore {
     #[cfg(not(target_arch = "wasm32"))]
     cas: enprot::cas::MemoryCas,
@@ -991,28 +1002,10 @@ fn validate_cert(
     }
 }
 
-/// The public key PEM of a private key PEM, where the key material is a
-/// signing key and the cryptographic backend is available (native targets).
+/// The public key of a private key, where the key material is a signing key
+/// and the cryptographic backend can parse it.
 fn derived_public_pem(material: &str) -> Option<String> {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use enprot::pki::{pubkey_from_priv_pem, SigAlgKind};
-        for alg in [
-            SigAlgKind::MlDsa,
-            SigAlgKind::Ed25519,
-            SigAlgKind::CompositeEd25519MlDsa,
-        ] {
-            if let Ok(public) = pubkey_from_priv_pem(alg, material) {
-                return Some(public);
-            }
-        }
-        None
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = material;
-        None
-    }
+    crypto_backend::derived_public_key(material)
 }
 
 fn validate_threshold(
@@ -1248,7 +1241,6 @@ fn collect_key_kdfs(root: &Node) -> BTreeMap<String, String> {
     kdfs
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn capability_grants(node: &Node) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
     for (slot, value) in &node.slots {
@@ -1276,7 +1268,6 @@ fn capability_grants(node: &Node) -> Vec<(String, Vec<String>)> {
     out
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn collect_capabilities(
     document: &Document,
     options: &SecurityOptions,
@@ -1295,7 +1286,6 @@ fn collect_capabilities(
     grants
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn holder_capabilities(
     grants: &BTreeMap<String, Vec<String>>,
     holder: Option<&str>,
@@ -1480,7 +1470,7 @@ fn parse_instant(text: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
 }
 
 // ---------------------------------------------------------------------------
-// Cryptographic payloads (native targets: enprot)
+// Cryptographic payloads
 // ---------------------------------------------------------------------------
 
 fn content_payload(content: &[Value]) -> Vec<u8> {
@@ -1488,7 +1478,6 @@ fn content_payload(content: &[Value]) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap_or_default()
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn content_from_payload(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let json: Json = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
     match json {
@@ -1551,7 +1540,6 @@ fn value_to_payload(value: &Value) -> Json {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 fn value_from_payload(json: &Json) -> Result<Value, String> {
     let object = json
         .as_object()
@@ -1696,23 +1684,53 @@ fn value_from_payload(json: &Json) -> Result<Value, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Native protection pipeline
+// Cryptographic backend: native (enprot) and WebAssembly (pure Rust)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
-mod native {
+mod crypto_backend {
     use super::*;
-    use enprot::capability::KeyFp;
-    use enprot::ledger::{Anchor, AnchorHash, PayloadHash, SignerId};
-    use enprot::pki::{self, SigAlgKind};
 
-    /// The cryptographic policy of `enprot`.
-    fn policy() -> enprot::crypto::CryptoPolicyDefault {
-        enprot::crypto::CryptoPolicyDefault {}
+    /// The signature algorithms Extension 7 admits.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum SigAlg {
+        MlDsa,
+        Ed25519,
+        CompositeEd25519MlDsa,
     }
 
-    /// The enprot cipher name for a Selagraph algorithm and determinism flag.
-    fn cipher_name(algorithm: &str, deterministic: bool) -> Option<&'static str> {
+    impl SigAlg {
+        /// The algorithm name `enprot` uses in signer ids and signed bytes.
+        pub fn canonical_name(self) -> &'static str {
+            match self {
+                SigAlg::MlDsa => "mldsa",
+                SigAlg::Ed25519 => "ed25519",
+                SigAlg::CompositeEd25519MlDsa => "composite-ed25519-mldsa",
+            }
+        }
+    }
+
+    /// The signature algorithm named by a signature prefix or key envelope.
+    pub fn sig_alg(name: &str) -> Option<SigAlg> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ml-dsa" | "mldsa" | "ml_dsa" => Some(SigAlg::MlDsa),
+            "composite" | "composite-ed25519-ml-dsa" | "composite-ed25519-mldsa" => {
+                Some(SigAlg::CompositeEd25519MlDsa)
+            }
+            _ => None,
+        }
+    }
+
+    /// The name of the signature field prefix for an algorithm.
+    pub fn sig_alg_name(alg: SigAlg) -> &'static str {
+        match alg {
+            SigAlg::MlDsa => "ml-dsa",
+            SigAlg::Ed25519 => "ed25519",
+            SigAlg::CompositeEd25519MlDsa => "composite-ed25519-ml-dsa",
+        }
+    }
+
+    /// The cipher name for a Selagraph algorithm and determinism flag.
+    pub fn cipher_name(algorithm: &str, deterministic: bool) -> Option<&'static str> {
         match (algorithm, deterministic) {
             ("aes-256-gcm", false) => Some("aes-256-gcm"),
             ("aes-256-siv", _) => Some("aes-256-siv"),
@@ -1723,25 +1741,8 @@ mod native {
         }
     }
 
-    fn sig_alg(name: &str) -> Option<SigAlgKind> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "ml-dsa" | "mldsa" | "ml_dsa" => Some(SigAlgKind::MlDsa),
-            "composite" | "composite-ed25519-ml-dsa" | "composite-ed25519-mldsa" => {
-                Some(SigAlgKind::CompositeEd25519MlDsa)
-            }
-            _ => None,
-        }
-    }
-
-    fn sig_alg_name(alg: SigAlgKind) -> &'static str {
-        match alg {
-            SigAlgKind::MlDsa => "ml-dsa",
-            SigAlgKind::Ed25519 => "ed25519",
-            SigAlgKind::CompositeEd25519MlDsa => "composite-ed25519-ml-dsa",
-        }
-    }
-
-    fn pbkdf_name(kdf: Option<&str>) -> Result<&'static str, String> {
+    /// The PHC algorithm name of a Selagraph key derivation function.
+    pub fn pbkdf_name(kdf: Option<&str>) -> Result<&'static str, String> {
         match kdf.unwrap_or("argon2id") {
             "argon2id" | "argon2" => Ok("argon2"),
             "scrypt" => Ok("scrypt"),
@@ -1753,119 +1754,243 @@ mod native {
         }
     }
 
-    fn deterministic_pbkdf(
-        kdf: Option<&str>,
-        key_name: &str,
-        salt_policy: &dyn enprot::crypto::CryptoPolicy,
-    ) -> Result<enprot::etree::PBKDFOptions, String> {
-        let alg = pbkdf_name(kdf)?.to_string();
-        let digest = enprot::crypto::digest("sha3-256", key_name.as_bytes(), salt_policy)
-            .map_err(|error| error.to_string())?;
-        let mut params = BTreeMap::new();
-        match alg.as_str() {
-            "argon2" => {
-                params.insert("m".to_string(), 65536);
-                params.insert("t".to_string(), 3);
-                params.insert("p".to_string(), 4);
-            }
-            "scrypt" => {
-                params.insert("ln".to_string(), 15);
-                params.insert("r".to_string(), 8);
-                params.insert("p".to_string(), 1);
-            }
-            "pbkdf2-sha256" | "pbkdf2-sha512" => {
-                params.insert("i".to_string(), 100_000);
-            }
-            _ => {
-                return Err(format!(
-                    "the key derivation function `{alg}` is not admitted"
-                ))
+    /// A key resolved for signing or verification: its public form and, for a
+    /// secret key, its private form.
+    pub struct ResolvedKey {
+        pub public: String,
+        pub private: Option<String>,
+    }
+
+    pub use imp::{
+        base64_decode, base64_encode, decrypt_bytes, derived_public_key, encrypt_bytes,
+        resolve_key_material, sign, verify,
+    };
+
+    /// The SHA3-256 fingerprint of a public key.
+    pub fn key_fingerprint(public: &str) -> [u8; 32] {
+        let digest = sha3_digest(public.as_bytes());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod imp {
+        use super::{cipher_name, pbkdf_name, ResolvedKey, SigAlg};
+        use std::collections::BTreeMap;
+
+        /// The cryptographic policy of `enprot`.
+        fn policy() -> enprot::crypto::CryptoPolicyDefault {
+            enprot::crypto::CryptoPolicyDefault {}
+        }
+
+        fn to_enprot(alg: SigAlg) -> enprot::pki::SigAlgKind {
+            match alg {
+                SigAlg::MlDsa => enprot::pki::SigAlgKind::MlDsa,
+                SigAlg::Ed25519 => enprot::pki::SigAlgKind::Ed25519,
+                SigAlg::CompositeEd25519MlDsa => enprot::pki::SigAlgKind::CompositeEd25519MlDsa,
             }
         }
-        Ok(enprot::etree::PBKDFOptions {
-            alg,
-            saltlen: 16,
-            salt: Some(digest[..16].to_vec()),
-            msec: None,
-            params: Some(params),
-        })
-    }
 
-    /// Encrypt bytes with the named algorithm, determinism flag and the key
-    /// material; returns the ciphertext and enprot's extfields.
-    fn encrypt_bytes(
-        plaintext: &[u8],
-        password: &str,
-        key_name: &str,
-        algorithm: &str,
-        deterministic: bool,
-        kdf: Option<&str>,
-    ) -> Result<(Vec<u8>, BTreeMap<String, String>), String> {
-        let cipher = cipher_name(algorithm, deterministic).ok_or_else(|| {
-            format!(
-                "the protection algorithm `{algorithm}` is not admitted or cannot be deterministic"
+        fn deterministic_pbkdf(
+            kdf: Option<&str>,
+            key_name: &str,
+            salt_policy: &dyn enprot::crypto::CryptoPolicy,
+        ) -> Result<enprot::etree::PBKDFOptions, String> {
+            let alg = pbkdf_name(kdf)?.to_string();
+            let digest = enprot::crypto::digest("sha3-256", key_name.as_bytes(), salt_policy)
+                .map_err(|error| error.to_string())?;
+            let mut params = BTreeMap::new();
+            match alg.as_str() {
+                "argon2" => {
+                    params.insert("m".to_string(), 65536);
+                    params.insert("t".to_string(), 3);
+                    params.insert("p".to_string(), 4);
+                }
+                "scrypt" => {
+                    params.insert("ln".to_string(), 15);
+                    params.insert("r".to_string(), 8);
+                    params.insert("p".to_string(), 1);
+                }
+                "pbkdf2-sha256" | "pbkdf2-sha512" => {
+                    params.insert("i".to_string(), 100_000);
+                }
+                _ => {
+                    return Err(format!(
+                        "the key derivation function `{alg}` is not admitted"
+                    ))
+                }
+            }
+            Ok(enprot::etree::PBKDFOptions {
+                alg,
+                saltlen: 16,
+                salt: Some(digest[..16].to_vec()),
+                msec: None,
+                params: Some(params),
+            })
+        }
+
+        /// Encrypt bytes with the named algorithm, determinism flag and the
+        /// key material; returns the ciphertext and enprot's extfields.
+        pub fn encrypt_bytes(
+            plaintext: &[u8],
+            password: &str,
+            key_name: &str,
+            algorithm: &str,
+            deterministic: bool,
+            kdf: Option<&str>,
+        ) -> Result<(Vec<u8>, BTreeMap<String, String>), String> {
+            let cipher = cipher_name(algorithm, deterministic).ok_or_else(|| {
+                format!(
+                    "the protection algorithm `{algorithm}` is not admitted or cannot be deterministic"
+                )
+            })?;
+            let default_policy = policy();
+            let mut ops = enprot::etree::ParseOps::new(Box::new(policy()))
+                .map_err(|error| error.to_string())?;
+            let pbkdfopts = if deterministic {
+                deterministic_pbkdf(kdf, key_name, &default_policy)?
+            } else {
+                let mut opts = enprot::etree::PBKDFOptions::new(&default_policy);
+                opts.alg = pbkdf_name(kdf)?.to_string();
+                opts
+            };
+            let cipheropts = enprot::etree::CipherOptions {
+                alg: cipher.to_string(),
+                iv: None,
+                compress: false,
+            };
+            let enprot::etree::CryptoConfig {
+                policy,
+                rng,
+                pbkdf_cache,
+                ..
+            } = &mut ops.crypto;
+            enprot::prot::encrypt(
+                plaintext.to_vec(),
+                password,
+                rng,
+                &pbkdfopts,
+                &cipheropts,
+                pbkdf_cache,
+                &**policy,
             )
-        })?;
-        let default_policy = policy();
-        let mut ops =
-            enprot::etree::ParseOps::new(Box::new(policy())).map_err(|error| error.to_string())?;
-        let pbkdfopts = if deterministic {
-            deterministic_pbkdf(kdf, key_name, &default_policy)?
-        } else {
-            let mut opts = enprot::etree::PBKDFOptions::new(&default_policy);
-            opts.alg = pbkdf_name(kdf)?.to_string();
-            opts
-        };
-        let cipheropts = enprot::etree::CipherOptions {
-            alg: cipher.to_string(),
-            iv: None,
-            compress: false,
-        };
-        let enprot::etree::CryptoConfig {
-            policy,
-            rng,
-            pbkdf_cache,
-            ..
-        } = &mut ops.crypto;
-        enprot::prot::encrypt(
-            plaintext.to_vec(),
-            password,
-            rng,
-            &pbkdfopts,
-            &cipheropts,
-            pbkdf_cache,
-            &**policy,
-        )
-        .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())
+        }
+
+        /// Decrypt bytes with the key material and enprot's extfields.
+        pub fn decrypt_bytes(
+            ciphertext: &[u8],
+            password: &str,
+            extfields: &BTreeMap<String, String>,
+        ) -> Result<Vec<u8>, String> {
+            let mut ops = enprot::etree::ParseOps::new(Box::new(policy()))
+                .map_err(|error| error.to_string())?;
+            let pbkdf = extfields.get("pbkdf").map(String::as_str);
+            let cipher = extfields.get("cipher").map(String::as_str);
+            let compress = extfields.get("compress").map(String::as_str);
+            let enprot::etree::CryptoConfig {
+                policy,
+                pbkdf_cache,
+                ..
+            } = &mut ops.crypto;
+            enprot::prot::decrypt(
+                ciphertext.to_vec(),
+                password,
+                pbkdf,
+                cipher,
+                compress,
+                pbkdf_cache,
+                &**policy,
+            )
+            .map_err(|error| error.to_string())
+        }
+
+        pub fn base64_encode(data: &[u8]) -> Result<String, String> {
+            enprot::utils::base64_encode(data).map_err(|error| error.to_string())
+        }
+
+        pub fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+            enprot::utils::base64_decode(text).map_err(|error| error.to_string())
+        }
+
+        /// Resolve key material: a PEM private key derives its public key; any
+        /// other material is taken as the public key.
+        pub fn resolve_key_material(alg: SigAlg, material: &str) -> Result<ResolvedKey, String> {
+            if material.contains("PRIVATE KEY") {
+                let public = enprot::pki::pubkey_from_priv_pem(to_enprot(alg), material)
+                    .map_err(|error| error.to_string())?;
+                Ok(ResolvedKey {
+                    public,
+                    private: Some(material.to_string()),
+                })
+            } else {
+                Ok(ResolvedKey {
+                    public: material.to_string(),
+                    private: None,
+                })
+            }
+        }
+
+        /// The public key of a private key PEM, tried across the admitted
+        /// algorithms.
+        pub fn derived_public_key(material: &str) -> Option<String> {
+            for alg in [
+                SigAlg::MlDsa,
+                SigAlg::Ed25519,
+                SigAlg::CompositeEd25519MlDsa,
+            ] {
+                if let Ok(public) = enprot::pki::pubkey_from_priv_pem(to_enprot(alg), material) {
+                    return Some(public);
+                }
+            }
+            None
+        }
+
+        pub fn sign(
+            alg: SigAlg,
+            private: &str,
+            _public: &str,
+            message: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            let mut ops = enprot::etree::ParseOps::new(Box::new(policy()))
+                .map_err(|error| error.to_string())?;
+            let rng =
+                ops.crypto.rng.as_mut().ok_or_else(|| {
+                    "the cryptographic backend has no random generator".to_string()
+                })?;
+            enprot::pki::sign(to_enprot(alg), private, message, rng)
+                .map_err(|error| error.to_string())
+        }
+
+        pub fn verify(
+            alg: SigAlg,
+            public: &str,
+            message: &[u8],
+            signature: &[u8],
+        ) -> Result<bool, String> {
+            enprot::pki::verify(to_enprot(alg), public, message, signature)
+                .map_err(|error| error.to_string())
+        }
     }
 
-    /// Decrypt bytes with the key material and enprot's extfields.
-    fn decrypt_bytes(
-        ciphertext: &[u8],
-        password: &str,
-        extfields: &BTreeMap<String, String>,
-    ) -> Result<Vec<u8>, String> {
-        let mut ops =
-            enprot::etree::ParseOps::new(Box::new(policy())).map_err(|error| error.to_string())?;
-        let pbkdf = extfields.get("pbkdf").map(String::as_str);
-        let cipher = extfields.get("cipher").map(String::as_str);
-        let compress = extfields.get("compress").map(String::as_str);
-        let enprot::etree::CryptoConfig {
-            policy,
-            pbkdf_cache,
-            ..
-        } = &mut ops.crypto;
-        enprot::prot::decrypt(
-            ciphertext.to_vec(),
-            password,
-            pbkdf,
-            cipher,
-            compress,
-            pbkdf_cache,
-            &**policy,
-        )
-        .map_err(|error| error.to_string())
+    #[cfg(target_arch = "wasm32")]
+    mod imp {
+        pub use crate::security::wasm_backend::*;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Protection pipeline (shared by the native and WebAssembly backends)
+// ---------------------------------------------------------------------------
+
+mod pipeline {
+    use super::crypto_backend;
+    use super::crypto_backend::{
+        base64_decode, base64_encode, decrypt_bytes, encrypt_bytes, resolve_key_material, sig_alg,
+        sig_alg_name, SigAlg,
+    };
+    use super::*;
 
     fn prot_spec(node: &Node) -> Option<&Node> {
         node.slots
@@ -2007,7 +2132,7 @@ mod native {
             kdf,
         ) {
             Ok((ciphertext, extfields)) => {
-                let encoded = match enprot::utils::base64_encode(&ciphertext) {
+                let encoded = match base64_encode(&ciphertext) {
                     Ok(encoded) => encoded,
                     Err(error) => {
                         diagnostics.push(Diagnostic {
@@ -2236,15 +2361,11 @@ mod native {
         options.keys.get(signer).map(String::as_str)
     }
 
-    fn is_private_pem(pem: &str) -> bool {
-        pem.contains("PRIVATE KEY")
-    }
-
     fn resolve_signer(
         child: &Node,
         options: &SecurityOptions,
         signature_alg: Option<&str>,
-    ) -> Result<(String, SigAlgKind, String, Option<String>), String> {
+    ) -> Result<(String, SigAlg, String, Option<String>), String> {
         let signer = child
             .slots
             .get("signer")
@@ -2255,67 +2376,36 @@ mod native {
         let alg = match signature_alg {
             Some(name) => sig_alg(name)
                 .ok_or_else(|| format!("the signature algorithm `{name}` is not admitted"))?,
-            None => SigAlgKind::MlDsa,
+            None => SigAlg::MlDsa,
         };
-        let (priv_pem, pub_pem) = if is_private_pem(material) {
-            let pub_pem =
-                pki::pubkey_from_priv_pem(alg, material).map_err(|error| error.to_string())?;
-            (Some(material.to_string()), Some(pub_pem))
-        } else {
-            (None, Some(material.to_string()))
-        };
-        let pub_pem = pub_pem.ok_or_else(|| "the signer has no public key".to_string())?;
-        Ok((signer.to_string(), alg, pub_pem, priv_pem))
+        let resolved = resolve_key_material(alg, material)?;
+        Ok((signer.to_string(), alg, resolved.public, resolved.private))
     }
 
-    /// Build the enprot anchor for a chain-anchor node. `parents` maps the
-    /// Selagraph anchor identifiers to their enprot anchor hashes.
-    fn build_anchor(
-        child: &Node,
-        parents: &BTreeMap<String, AnchorHash>,
-        payload_hashes: &BTreeMap<String, PayloadHash>,
-        options: &SecurityOptions,
-        resolve: bool,
-    ) -> Result<Anchor, String> {
-        let signature_text = child.slots.get("signature").and_then(text_value);
-        let signature_alg =
-            signature_text.and_then(|text| text.split_once(':').map(|(alg, _)| alg));
-        let (_signer, alg, pub_pem, _priv_pem) = resolve_signer(child, options, signature_alg)?;
-        let fp = KeyFp::from_pem(&pub_pem).map_err(|error| error.to_string())?;
-        let signer_id = SignerId::new(alg, fp);
-        let id = anchor_id(child).unwrap_or_else(|| "anchor".to_string());
-        let payload = match payload_hashes.get(&id) {
-            Some(hash) => *hash,
-            None => return Err(format!("the anchor `{id}` has no payload hash")),
-        };
-        let mut parent_hashes = Vec::new();
-        for parent in anchor_parents(child) {
-            let hash = parents
-                .get(&parent)
-                .ok_or_else(|| format!("the parent anchor `{parent}` is not in the document"))?;
-            parent_hashes.push(*hash);
+    /// Parse a 32-byte hash from its lowercase hex form.
+    fn parse_hash32(text: &str) -> Result<[u8; 32], String> {
+        let bytes = hex::decode(text).map_err(|error| error.to_string())?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "the hash must be 32 bytes (64 hex chars), got {} bytes",
+                bytes.len()
+            ));
         }
-        let mut anchor = Anchor::builder(signer_id, payload)
-            .with_parents(parent_hashes)
-            .build();
-        if let Some(timestamp) = child.slots.get("timestamp").and_then(text_value) {
-            anchor.timestamp = Some(timestamp.to_string());
-        }
-        anchor.mutations = "selagraph".to_string();
-        let _ = resolve;
-        Ok(anchor)
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes);
+        Ok(out)
     }
 
-    fn parse_payload_hash(child: &Node) -> Result<PayloadHash, String> {
+    fn parse_payload_hash(child: &Node) -> Result<[u8; 32], String> {
         let text = child
             .slots
             .get("payload-hash")
             .and_then(text_value)
             .ok_or_else(|| "the anchor names no payload hash".to_string())?;
-        PayloadHash::from_hex(&payload_hash_slot(text)).map_err(|error| error.to_string())
+        parse_hash32(&payload_hash_slot(text))
     }
 
-    fn parse_signature(child: &Node) -> Result<(SigAlgKind, Vec<u8>), String> {
+    fn parse_signature(child: &Node) -> Result<(SigAlg, Vec<u8>), String> {
         let text = child
             .slots
             .get("signature")
@@ -2329,6 +2419,60 @@ mod native {
         let bytes = hex::decode(signature.trim())
             .map_err(|_| "the signature is not hexadecimal".to_string())?;
         Ok((alg, bytes))
+    }
+
+    /// The canonical signer id of `enprot`'s chain anchors: `<algorithm>:<sha3-256 hex of the public key>`.
+    fn anchor_signer_id(alg: SigAlg, public: &str) -> String {
+        format!(
+            "{}:{}",
+            alg.canonical_name(),
+            hex::encode(crypto_backend::key_fingerprint(public))
+        )
+    }
+
+    /// The bytes a chain anchor signature commits to: the parent anchor
+    /// hashes, the signer id, the timestamp and the payload hash.
+    fn anchor_signing_bytes(
+        parents: &[[u8; 32]],
+        signer_id: &str,
+        timestamp: Option<&str>,
+        payload_hash: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        for parent in parents {
+            out.extend_from_slice(parent);
+        }
+        out.extend_from_slice(signer_id.as_bytes());
+        if let Some(timestamp) = timestamp {
+            out.extend_from_slice(timestamp.as_bytes());
+        }
+        out.extend_from_slice(payload_hash);
+        out
+    }
+
+    /// The anchor's DAG identity: SHA3-256 over its signing bytes and its
+    /// (unsigned) mutations description.
+    fn anchor_hash_from_signing(signing: &[u8], mutations: &str) -> [u8; 32] {
+        let mut bytes = signing.to_vec();
+        bytes.extend_from_slice(mutations.as_bytes());
+        let digest = sha3_digest(&bytes);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    fn parent_hashes_of(
+        child: &Node,
+        parents: &BTreeMap<String, [u8; 32]>,
+    ) -> Result<Vec<[u8; 32]>, String> {
+        let mut out = Vec::new();
+        for parent in anchor_parents(child) {
+            let hash = parents
+                .get(&parent)
+                .ok_or_else(|| format!("the parent anchor `{parent}` is not in the document"))?;
+            out.push(*hash);
+        }
+        Ok(out)
     }
 
     fn topological_anchors(anchors: &[(String, Node)]) -> Result<Vec<(String, Node)>, String> {
@@ -2404,7 +2548,7 @@ mod native {
             return Vec::new();
         }
         let payload_hash_text = document_payload_hash(document);
-        let payload_hash = match PayloadHash::from_hex(&payload_hash_slot(&payload_hash_text)) {
+        let payload_hash = match parse_hash32(&payload_hash_slot(&payload_hash_text)) {
             Ok(hash) => hash,
             Err(error) => {
                 diagnostics.push(Diagnostic {
@@ -2436,13 +2580,7 @@ mod native {
                 return Vec::new();
             }
         };
-        let mut payload_hashes = BTreeMap::new();
-        for (_, node) in &anchors {
-            if let Some(id) = anchor_id(node) {
-                payload_hashes.insert(id, payload_hash);
-            }
-        }
-        let mut parent_hashes: BTreeMap<String, AnchorHash> = BTreeMap::new();
+        let mut parent_hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         let mut signed: BTreeMap<String, String> = BTreeMap::new();
         let mut statuses = Vec::new();
         for (path, child) in &order {
@@ -2492,8 +2630,8 @@ mod native {
                 });
                 continue;
             };
-            let anchor = match build_anchor(child, &parent_hashes, &payload_hashes, options, true) {
-                Ok(anchor) => anchor,
+            let parent_hashes_for_child = match parent_hashes_of(child, &parent_hashes) {
+                Ok(hashes) => hashes,
                 Err(error) => {
                     diagnostics.push(Diagnostic {
                         constraint: None,
@@ -2514,16 +2652,20 @@ mod native {
                     continue;
                 }
             };
-            match enprot::ledger::sign_anchor(&anchor, &priv_pem, &pub_pem, alg) {
-                Ok(signed_anchor) => {
-                    if let Ok(hash) = signed_anchor.anchor.id() {
-                        parent_hashes.insert(id.clone(), hash);
-                    }
-                    let signature = format!(
-                        "{}:{}",
-                        sig_alg_name(alg),
-                        hex::encode(&signed_anchor.signature)
-                    );
+            let timestamp = child.slots.get("timestamp").and_then(text_value);
+            let signer_id = anchor_signer_id(alg, &pub_pem);
+            let signing_bytes = anchor_signing_bytes(
+                &parent_hashes_for_child,
+                &signer_id,
+                timestamp,
+                &payload_hash,
+            );
+            match crypto_backend::sign(alg, &priv_pem, &pub_pem, &signing_bytes) {
+                Ok(signature_bytes) => {
+                    let hash = anchor_hash_from_signing(&signing_bytes, "selagraph");
+                    parent_hashes.insert(id.clone(), hash);
+                    let signature =
+                        format!("{}:{}", sig_alg_name(alg), hex::encode(&signature_bytes));
                     signed.insert(id.clone(), signature);
                     statuses.push(AnchorStatus {
                         id,
@@ -2956,7 +3098,7 @@ mod native {
                         kdf,
                     ) {
                         Ok((ciphertext, extfields)) => {
-                            if let Ok(encoded) = enprot::utils::base64_encode(&ciphertext) {
+                            if let Ok(encoded) = base64_encode(&ciphertext) {
                                 let mut updated = spec;
                                 updated
                                     .slots
@@ -3099,7 +3241,7 @@ mod native {
                 let Some(Value::Text(encoded)) = node.content.first() else {
                     return;
                 };
-                let ciphertext = match enprot::utils::base64_decode(encoded) {
+                let ciphertext = match base64_decode(encoded) {
                     Ok(ciphertext) => ciphertext,
                     Err(error) => {
                         state.diagnostics.push(Diagnostic {
@@ -3245,8 +3387,8 @@ mod native {
             return Ok(Vec::new());
         }
         let payload_hash_text = document_payload_hash(document);
-        let expected_payload = PayloadHash::from_hex(&payload_hash_slot(&payload_hash_text))
-            .map_err(|error| vec![Diagnostic::new("SG-Security-007", error.to_string())])?;
+        let expected_payload = parse_hash32(&payload_hash_slot(&payload_hash_text))
+            .map_err(|error| vec![Diagnostic::new("SG-Security-007", error)])?;
         let mut diagnostics = Vec::new();
         let mut statuses = Vec::new();
         let order = match topological_anchors(&anchors) {
@@ -3265,7 +3407,7 @@ mod native {
                 return Err(diagnostics);
             }
         };
-        let mut hashes: BTreeMap<String, AnchorHash> = BTreeMap::new();
+        let mut hashes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         let mut timestamps: BTreeMap<String, (i32, u32, u32, u32, u32, u32)> = BTreeMap::new();
         for (path, child) in &order {
             let id = anchor_id(child).unwrap_or_default();
@@ -3287,7 +3429,7 @@ mod native {
                 Ok((_signer, alg, pub_pem, _priv)) => (pub_pem, alg),
                 Err(error) => {
                     failures.push(error);
-                    (String::new(), SigAlgKind::MlDsa)
+                    (String::new(), SigAlg::MlDsa)
                 }
             };
             let mut parent_hashes = Vec::new();
@@ -3313,26 +3455,18 @@ mod native {
                 }
             }
             if let (Ok((_sig_alg, sig_bytes)), Ok(payload)) = (signature, stored_payload) {
-                if let Ok(fp) = KeyFp::from_pem(&public_pem) {
-                    let signer_id = SignerId::new(alg, fp);
-                    let mut anchor = Anchor::builder(signer_id, payload)
-                        .with_parents(parent_hashes)
-                        .build();
-                    if let Some(timestamp) = child.slots.get("timestamp").and_then(text_value) {
-                        anchor.timestamp = Some(timestamp.to_string());
-                    }
-                    anchor.mutations = "selagraph".to_string();
-                    if let Ok(hash) = anchor.id() {
-                        hashes.insert(id.clone(), hash);
-                    }
-                    let signed = enprot::ledger::SignedAnchor {
-                        anchor,
-                        signature: sig_bytes,
-                        co_signatures: Vec::new(),
-                    };
-                    if !public_pem.is_empty() {
-                        if let Err(error) = enprot::ledger::verify_anchor(&signed, &public_pem) {
-                            failures.push(format!("the signature does not verify: {error}"));
+                if !public_pem.is_empty() {
+                    let signer_id = anchor_signer_id(alg, &public_pem);
+                    let timestamp = child.slots.get("timestamp").and_then(text_value);
+                    let signing_bytes =
+                        anchor_signing_bytes(&parent_hashes, &signer_id, timestamp, &payload);
+                    let hash = anchor_hash_from_signing(&signing_bytes, "selagraph");
+                    hashes.insert(id.clone(), hash);
+                    match crypto_backend::verify(alg, &public_pem, &signing_bytes, &sig_bytes) {
+                        Ok(true) => {}
+                        Ok(false) => failures.push("the signature does not verify".to_string()),
+                        Err(error) => {
+                            failures.push(format!("the signature does not verify: {error}"))
                         }
                     }
                 }
@@ -3471,7 +3605,7 @@ mod native {
             None,
         ) {
             Ok((ciphertext, extfields)) => {
-                let encoded = enprot::utils::base64_encode(&ciphertext).map_err(|error| {
+                let encoded = base64_encode(&ciphertext).map_err(|error| {
                     diagnostics.push(Diagnostic {
                         constraint: None,
                         suggestion: None,
@@ -3572,110 +3706,43 @@ mod native {
             }
         }
     }
-}
 
-#[cfg(not(target_arch = "wasm32"))]
-pub use native::{materialize_view, merge_protected, protect, verify_chain};
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    mod tests {
+        use super::*;
+        use enprot::capability::KeyFp;
+        use enprot::ledger::{Anchor, AnchorHash, PayloadHash, SignerId};
 
-// ---------------------------------------------------------------------------
-// WebAssembly stubs: the graph rules remain, the native enprot calls report
-// that cryptographic protection is not built for WebAssembly.
-// ---------------------------------------------------------------------------
+        /// The shared anchor encoding matches `enprot::ledger::Anchor`: the
+        /// signer id, the signed bytes and the DAG identity are identical, so
+        /// anchors signed natively and on WebAssembly form one chain.
+        #[test]
+        fn anchor_encoding_matches_enprot_ledger() {
+            let parent = [3u8; 32];
+            let payload = [7u8; 32];
+            let public = "-----BEGIN PUBLIC KEY-----\nMIIBTEST\n-----END PUBLIC KEY-----\n";
+            let fp = KeyFp::from_pem(public).expect("enprot fingerprints the public key");
+            let signer = SignerId::new(enprot::pki::SigAlgKind::MlDsa, fp);
+            let mut anchor = Anchor::builder(signer, PayloadHash(payload))
+                .with_parents(vec![AnchorHash(parent)])
+                .build();
+            anchor.timestamp = Some("2026-12-27T10:00:00Z".to_string());
+            anchor.mutations = "selagraph".to_string();
 
-#[cfg(target_arch = "wasm32")]
-fn wasm_crypto_unavailable() -> Vec<Diagnostic> {
-    vec![Diagnostic::new(
-        "SG-Security-010",
-        "cryptographic protection requires the native enprot build; this WebAssembly build classifies and validates only",
-    )]
-}
-
-#[cfg(target_arch = "wasm32")]
-fn has_security_declarations(document: &Document) -> bool {
-    fn node_has(node: &Node) -> bool {
-        if node.slots.keys().any(|slot| {
-            slot.starts_with("security") || slot == "classification" || slot == "capabilities"
-        }) {
-            return true;
-        }
-        node.slots.values().any(value_has) || node.content.iter().any(value_has)
-    }
-    fn value_has(value: &Value) -> bool {
-        match value {
-            Value::Node(node) => node_has(node),
-            Value::List(items) => items.iter().any(value_has),
-            Value::Map(map) => map.values().any(value_has),
-            _ => false,
+            let signer_id = anchor_signer_id(SigAlg::MlDsa, public);
+            assert_eq!(signer_id, anchor.signer.to_string());
+            let signing =
+                anchor_signing_bytes(&[parent], &signer_id, anchor.timestamp.as_deref(), &payload);
+            assert_eq!(signing, anchor.signing_bytes());
+            assert_eq!(
+                anchor_hash_from_signing(&signing, "selagraph"),
+                anchor.id().expect("the anchor id computes").0
+            );
         }
     }
-    node_has(&document.root)
 }
 
-#[cfg(target_arch = "wasm32")]
-pub fn protect(
-    document: &Document,
-    options: &SecurityOptions,
-) -> Result<ProtectionResult, Vec<Diagnostic>> {
-    if has_security_declarations(document) {
-        return Err(wasm_crypto_unavailable());
-    }
-    let classifications = classify(document).levels;
-    let _ = options;
-    Ok(ProtectionResult {
-        document: document.clone(),
-        classifications,
-        anchors: Vec::new(),
-        muted: BTreeMap::new(),
-        protected: Vec::new(),
-    })
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn materialize_view(
-    document: &Document,
-    view: View,
-    options: &SecurityOptions,
-) -> Result<Document, Vec<Diagnostic>> {
-    if has_security_declarations(document) {
-        return Err(wasm_crypto_unavailable());
-    }
-    let _ = (view, options);
-    Ok(document.clone())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn verify_chain(
-    document: &Document,
-    options: &SecurityOptions,
-) -> Result<Vec<AnchorStatus>, Vec<Diagnostic>> {
-    let _ = options;
-    if has_security_declarations(document) {
-        return Err(wasm_crypto_unavailable());
-    }
-    Ok(Vec::new())
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn merge_protected(
-    base: &Document,
-    ours: &Document,
-    theirs: &Document,
-    policy: Option<crate::change::MergePolicy>,
-    options: &SecurityOptions,
-) -> Result<ProtectedMergeResult, Vec<Diagnostic>> {
-    let _ = options;
-    if has_security_declarations(base)
-        || has_security_declarations(ours)
-        || has_security_declarations(theirs)
-    {
-        return Err(wasm_crypto_unavailable());
-    }
-    let result = crate::change::merge(base, ours, theirs, policy);
-    Ok(ProtectedMergeResult {
-        document: result.document,
-        conflicts: result.conflicts,
-    })
-}
+pub use pipeline::{materialize_view, merge_protected, protect, verify_chain};
 
 // ---------------------------------------------------------------------------
 // Default projection safety
@@ -3768,4 +3835,93 @@ pub fn materialize_view_to(
 ) -> Result<Vec<crate::materialize::Materialized>, Vec<Diagnostic>> {
     let viewed = materialize_view(document, view, options)?;
     crate::materialize::materialize(&viewed, format)
+}
+
+// ---------------------------------------------------------------------------
+// Cross-backend compatibility (native enprot and the pure-Rust WebAssembly
+// backend compiled for tests on native targets)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod backend_compat {
+    use super::{crypto_backend, wasm_backend, CONTENT_ALGORITHMS};
+
+    const PLAINTEXT: &[u8] = b"the native and pure-Rust backends agree on this payload";
+
+    /// Deterministic encryption with the same password, key name and plaintext
+    /// yields the same ciphertext and extfields on both backends, and each
+    /// decrypts the other's output.
+    #[test]
+    fn deterministic_content_encryption_is_identical_across_backends() {
+        for algorithm in ["aes-256-siv", "aes-256-gcm-siv"] {
+            let (native_ct, native_ext) = crypto_backend::encrypt_bytes(
+                PLAINTEXT,
+                "cross-backend",
+                "alice",
+                algorithm,
+                true,
+                Some("pbkdf2"),
+            )
+            .expect("native deterministic encryption");
+            let (wasm_ct, wasm_ext) = wasm_backend::encrypt_bytes(
+                PLAINTEXT,
+                "cross-backend",
+                "alice",
+                algorithm,
+                true,
+                Some("pbkdf2"),
+            )
+            .expect("wasm deterministic encryption");
+            assert_eq!(native_ct, wasm_ct, "{algorithm}: ciphertext");
+            assert_eq!(native_ext, wasm_ext, "{algorithm}: extfields");
+            assert_eq!(
+                wasm_backend::decrypt_bytes(&native_ct, "cross-backend", &native_ext)
+                    .expect("wasm decrypts the native ciphertext"),
+                PLAINTEXT
+            );
+            assert_eq!(
+                crypto_backend::decrypt_bytes(&wasm_ct, "cross-backend", &wasm_ext)
+                    .expect("native decrypts the wasm ciphertext"),
+                PLAINTEXT
+            );
+        }
+    }
+
+    /// Random nonce encryption is decryptable across backends for every
+    /// admitted content algorithm.
+    #[test]
+    fn random_content_encryption_decrypts_across_backends() {
+        for algorithm in CONTENT_ALGORITHMS {
+            let (native_ct, native_ext) = crypto_backend::encrypt_bytes(
+                PLAINTEXT,
+                "cross-backend",
+                "alice",
+                algorithm,
+                false,
+                Some("pbkdf2"),
+            )
+            .expect("native encryption");
+            assert_eq!(
+                wasm_backend::decrypt_bytes(&native_ct, "cross-backend", &native_ext)
+                    .expect("wasm decrypts the native ciphertext"),
+                PLAINTEXT,
+                "{algorithm}"
+            );
+            let (wasm_ct, wasm_ext) = wasm_backend::encrypt_bytes(
+                PLAINTEXT,
+                "cross-backend",
+                "alice",
+                algorithm,
+                false,
+                Some("pbkdf2"),
+            )
+            .expect("wasm encryption");
+            assert_eq!(
+                crypto_backend::decrypt_bytes(&wasm_ct, "cross-backend", &wasm_ext)
+                    .expect("native decrypts the wasm ciphertext"),
+                PLAINTEXT,
+                "{algorithm}"
+            );
+        }
+    }
 }
