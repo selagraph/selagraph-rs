@@ -312,7 +312,10 @@ fn the_samples_round_trip_with_a_loss_report_naming_every_difference() {
             }
         }
     }
-    assert_eq!(count, 21, "the syntax-v2 sample corpus has 21 documents");
+    assert_eq!(
+        count, 22,
+        "the sample corpus (21 syntax-v2 samples and the reference document rice.sel) has 22 documents"
+    );
 }
 
 fn assert_sections_losslessly_preserved(original: &Document, back: &Document, surface: Surface) {

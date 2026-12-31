@@ -48,8 +48,8 @@ fn samples() -> Vec<(String, String)> {
     paths.sort();
     assert_eq!(
         paths.len(),
-        21,
-        "the syntax-v2 sample corpus has 21 documents"
+        22,
+        "the sample corpus (21 syntax-v2 samples and the reference document rice.sel) has 22 documents"
     );
     paths
         .into_iter()

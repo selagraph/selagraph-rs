@@ -1,8 +1,9 @@
-//! The syntax-v2 sample corpus parses (Selagraph G4).
+//! The sample corpus parses and the reference document checks clean (Selagraph G4).
 //!
 //! The samples live in the conformance suite (`testsuite/samples/`, the
-//! `testsuite/` submodule of selagraph/testsuite): one document per feature,
-//! every runtime parses every sample green.
+//! `testsuite/` submodule of selagraph/testsuite): the 21 syntax-v2 samples
+//! and the reference document `rice.sel`, every runtime parses every sample
+//! green.
 
 use std::fs;
 use std::path::PathBuf;
@@ -38,9 +39,31 @@ fn every_syntax_v2_sample_parses() {
     names.sort();
     assert_eq!(
         names.len(),
-        21,
-        "the syntax-v2 sample corpus has 21 documents: {names:?}"
+        22,
+        "the sample corpus (21 syntax-v2 samples and the reference document rice.sel) has 22 documents: {names:?}"
     );
+}
+
+#[test]
+fn the_reference_document_checks_clean_and_evaluates() {
+    let dir = samples_dir();
+    let path = dir.join("rice.sel");
+    let source = fs::read_to_string(&path).expect("the reference document reads");
+    let document = selagraph::parser::parse_with_base(&source, Some(&dir))
+        .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
+    let diagnostics = selagraph::check::check(&document);
+    assert!(
+        diagnostics.is_empty(),
+        "{}: the reference document checks clean: {diagnostics:?}",
+        path.display()
+    );
+    let evaluated = selagraph::eval::evaluate(&document)
+        .unwrap_or_else(|diagnostics| panic!("{}: {diagnostics:?}", path.display()));
+    for target in ["json", "jsonld", "html"] {
+        selagraph::projections::project(&evaluated, target).unwrap_or_else(|diagnostics| {
+            panic!("{} -> {target}: {diagnostics:?}", path.display())
+        });
+    }
 }
 
 #[test]
