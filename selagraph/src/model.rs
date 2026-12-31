@@ -234,6 +234,15 @@ pub struct ProfileClassDecl {
     pub role: Option<RoleDecl>,
     /// The content model of the class, where declared.
     pub content: Option<ContentModelDecl>,
+    /// The kinds the class declares with `kind: enum(a, b, c)` (Extension 8,
+    /// *Kinds: an open enumeration*), where declared.
+    pub kind: Option<Vec<String>>,
+    /// The natures the class declares with `nature: enum(a, b, c)`, where
+    /// declared.
+    pub nature: Option<Vec<String>>,
+    /// The attribute declarations of an annotation profile class
+    /// (`cases: [string]`), by attribute name.
+    pub attributes: BTreeMap<String, String>,
     /// The documentation and annotations preceding the declaration.
     pub documentation: Documentation,
 }
@@ -2147,6 +2156,9 @@ impl<'a> Parser<'a> {
         };
         let mut role = None;
         let mut content = None;
+        let mut kind = None;
+        let mut nature = None;
+        let mut attributes = BTreeMap::new();
         let mut inner = brace_index + 1;
         while inner < close_index {
             self.consume_member_trivia(&mut inner, close_index);
@@ -2180,9 +2192,41 @@ impl<'a> Parser<'a> {
                     }
                     inner = next_inner;
                 }
+                "kind" => {
+                    let (values, next_inner) =
+                        self.parse_enum_member(inner, close_index, &name, "kind");
+                    if let Some(values) = values {
+                        kind = Some(values);
+                    }
+                    inner = next_inner;
+                }
+                "nature" => {
+                    let (values, next_inner) =
+                        self.parse_enum_member(inner, close_index, &name, "nature");
+                    if let Some(values) = values {
+                        nature = Some(values);
+                    }
+                    inner = next_inner;
+                }
                 other => {
-                    self.unknown_member(token.span, other, &format!("the profile class `{name}`"));
-                    inner = self.skip_member(inner, close_index);
+                    let annotation_profile = parent
+                        .as_deref()
+                        .is_some_and(|parent| parent.contains("annotation"));
+                    if annotation_profile {
+                        let (attribute, next_inner) =
+                            self.parse_profile_attribute(inner, close_index, &name);
+                        if let Some((key, value)) = attribute {
+                            attributes.insert(key, value);
+                        }
+                        inner = next_inner;
+                    } else {
+                        self.unknown_member(
+                            token.span,
+                            other,
+                            &format!("the profile class `{name}`"),
+                        );
+                        inner = self.skip_member(inner, close_index);
+                    }
                 }
             }
         }
@@ -2198,10 +2242,182 @@ impl<'a> Parser<'a> {
                 ),
                 role,
                 content,
+                kind,
+                nature,
+                attributes,
                 documentation: docs,
             }),
             next,
         )
+    }
+
+    /// Parse an attribute declaration of an annotation profile class:
+    /// `cases: [string]` or `number: string`. The value text is kept as
+    /// written.
+    fn parse_profile_attribute(
+        &mut self,
+        start: usize,
+        end: usize,
+        class_name: &str,
+    ) -> (Option<(String, String)>, usize) {
+        let key_span = self.tokens[start].span;
+        let Some(key) = self.word_at(start).map(str::to_string) else {
+            return (None, self.skip_member(start, end));
+        };
+        let mut index = start + 1;
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Colon)
+        ) {
+            let span = self.span_at(index).unwrap_or(key_span);
+            self.malformed(
+                span,
+                format!(
+                    "invalid member line in profile class `{class_name}`: expected `{key}: <type>`"
+                ),
+            );
+            return (None, self.skip_member(start, end));
+        }
+        let colon_end = self.tokens[index].span.end;
+        index += 1;
+        let mut depth = 0usize;
+        let mut last_end = colon_end;
+        while index < end {
+            match &self.tokens[index].kind {
+                TokenKind::Newline if depth == 0 => break,
+                TokenKind::RBrace if depth == 0 => break,
+                TokenKind::LBracket | TokenKind::LBrace | TokenKind::LParen => {
+                    depth += 1;
+                    last_end = self.tokens[index].span.end;
+                }
+                TokenKind::RBracket | TokenKind::RBrace | TokenKind::RParen => {
+                    depth = depth.saturating_sub(1);
+                    last_end = self.tokens[index].span.end;
+                }
+                _ => {
+                    last_end = self.tokens[index].span.end;
+                }
+            }
+            index += 1;
+        }
+        let value = self.source[colon_end.min(self.source.len())..last_end.min(self.source.len())]
+            .trim()
+            .to_string();
+        if value.is_empty() {
+            let span = self.span_at(start).unwrap_or(key_span);
+            self.malformed(
+                span,
+                format!("attribute `{key}` of profile class `{class_name}` declares no type"),
+            );
+            return (None, self.skip_member(start, end));
+        }
+        (Some((key, value)), index)
+    }
+
+    /// Parse a `kind: enum(a, b, c)` or `nature: enum(a, b, c)` member of a
+    /// profile class (Extension 8, *Kinds: an open enumeration*).
+    fn parse_enum_member(
+        &mut self,
+        start: usize,
+        end: usize,
+        class_name: &str,
+        key: &str,
+    ) -> (Option<Vec<String>>, usize) {
+        let keyword_span = self.tokens[start].span;
+        let mut index = start + 1;
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Colon)
+        ) {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(
+                span,
+                format!(
+                    "invalid member line in profile class `{class_name}`: expected `{key}: enum(…)`"
+                ),
+            );
+            return (None, self.skip_member(start, end));
+        }
+        index += 1;
+        index = self.skip_newlines(index, end);
+        let is_enum = matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Word(word)) if word == "enum"
+        );
+        if !is_enum {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(
+                span,
+                format!(
+                    "invalid member line in profile class `{class_name}`: expected `{key}: enum(…)`"
+                ),
+            );
+            return (None, self.skip_member(start, end));
+        }
+        index += 1;
+        index = self.skip_newlines(index, end);
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::LParen)
+        ) {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(
+                span,
+                format!("`{key}: enum` of profile class `{class_name}` opens no `(`"),
+            );
+            return (None, self.skip_member(start, end));
+        }
+        index += 1;
+        let mut values = Vec::new();
+        loop {
+            index = self.skip_newlines(index, end);
+            match self.tokens.get(index).map(|token| token.kind.clone()) {
+                Some(TokenKind::RParen) => {
+                    index += 1;
+                    break;
+                }
+                Some(TokenKind::Word(word)) => {
+                    values.push(word);
+                    index += 1;
+                    index = self.skip_newlines(index, end);
+                    if matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Comma)
+                    ) {
+                        index += 1;
+                    }
+                }
+                Some(TokenKind::Str { value, .. }) => {
+                    values.push(value);
+                    index += 1;
+                    index = self.skip_newlines(index, end);
+                    if matches!(
+                        self.tokens.get(index).map(|token| &token.kind),
+                        Some(TokenKind::Comma)
+                    ) {
+                        index += 1;
+                    }
+                }
+                _ => {
+                    let span = self.span_at(index).unwrap_or(keyword_span);
+                    self.malformed(
+                        span,
+                        format!(
+                            "`{key}: enum` of profile class `{class_name}` has an invalid value list"
+                        ),
+                    );
+                    return (None, self.skip_member(start, end));
+                }
+            }
+        }
+        if values.is_empty() {
+            self.malformed(
+                keyword_span,
+                format!("`{key}: enum` of profile class `{class_name}` declares no value"),
+            );
+            return (None, start + 1);
+        }
+        (Some(values), index)
     }
 
     fn parse_role(

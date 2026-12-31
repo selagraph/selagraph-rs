@@ -39,6 +39,9 @@ pub fn check(document: &Document) -> Vec<Diagnostic> {
     checker
         .diagnostics
         .extend(crate::security::classify(document).diagnostics);
+    checker
+        .diagnostics
+        .extend(crate::annotation::validate(document));
     checker.diagnostics
 }
 
@@ -755,7 +758,10 @@ impl<'a> Checker<'a> {
             };
             let inner: String = chars[index + 1..end].iter().collect();
             let trimmed = inner.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("type:") && !is_annotation_entry(trimmed)
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("type:")
+                && !crate::annotation::is_entry(trimmed)
+                && !crate::annotation::is_marker_token(trimmed)
             {
                 let inner_start = index + 1;
                 let leading = inner.chars().take_while(|c| c.is_whitespace()).count();
@@ -2189,15 +2195,6 @@ fn matching_brace(chars: &[char], start: usize) -> Option<usize> {
         }
     }
     None
-}
-
-/// A CHAM annotation entry (`{1|pron|…}`): a numeric target then bars.
-fn is_annotation_entry(text: &str) -> bool {
-    let target: String = text
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    !target.is_empty() && text[target.len()..].starts_with('|')
 }
 
 #[cfg(test)]

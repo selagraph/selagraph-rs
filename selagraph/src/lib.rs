@@ -20,7 +20,10 @@
 //! - [`lml`] — the LML model schemas a document imports, through lutaml-rs.
 //! - [`model`] — the Selagraph model file: the LML subset through lutaml-rs
 //!   plus the Selagraph model extension AST, diagnostics and spans.
-//! - [`modules`] — the built-in modules: `iso-standard` and `rice`.
+//! - [`annotation`] — annotation profiles: the base annotation model, marker
+//!   and entry reading, the CHAM profile and its diagnostics (Extension 8).
+//! - [`modules`] — the built-in modules: `iso-standard`, `rice`,
+//!   `annotation` and `cham`.
 //! - [`registry`] — the model registry and the lockfile (Extension 1, *The
 //!   model registry and the lockfile*).
 //! - [`data`] — data blocks, their formats and their schemas.
@@ -63,6 +66,7 @@
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod annotation;
 pub mod cache;
 pub mod canonical;
 pub mod change;

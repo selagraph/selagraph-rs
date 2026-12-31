@@ -3,6 +3,7 @@
   "SG-Lex-002": "un bloc d'accolades est ouvert et n'est pas fermé",
   "SG-Lex-003": "une construction en ligne est ouverte et n'est pas fermée, ou sa barre verticale `|` est absente",
   "SG-Lex-004": "une portée d'accolades est ouverte et n'est pas fermée",
+  "SG-Lex-006": "le marqueur d'annotation `{value}` est ouvert et n'est pas fermé",
   "SG-Lex-008": "la profondeur d'un titre est hors de la plage de deux à six tildes",
   "SG-Type-001": "une valeur n'est pas du type requis par son emplacement",
   "SG-Type-002": "l'emplacement obligatoire `{slot}` n'est pas rempli ({path})",

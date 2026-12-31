@@ -2,15 +2,19 @@
 //!
 //! The engine ships with the modules the standard library defines without a
 //! model file: `iso-standard` (the localized titles of its regions, resolved
-//! by `title-from`; Core I, *Title delegation to a region*) and `rice` (the
-//! rice sample model of the conformance suite). A document selects a built-in
-//! module either with a `module` option of the parse entry point or with a
-//! `use <module>` declaration; a module that declares a model contributes its
-//! classes to the document's vocabulary and is validated against.
+//! by `title-from`; Core I, *Title delegation to a region*), `rice` (the rice
+//! sample model of the conformance suite), `annotation` (the base annotation
+//! model; Extension 8) and `cham` (the CHAM profile of the annotation model;
+//! Extension 8). A document selects a built-in module either with a `module`
+//! option of the parse entry point or with a `use <module>` declaration; a
+//! module that declares a model contributes its classes to the document's
+//! vocabulary and is validated against.
 
 use std::collections::BTreeMap;
 
-use crate::lml::{ClassSchema, ModuleSchema, SlotSchema, Vocabulary};
+use crate::lml::{
+    ClassSchema, EnumSchema, EnumValueSchema, ModuleSchema, NamespaceSchema, SlotSchema, Vocabulary,
+};
 
 /// A region of a module: a localized title a class or heading delegates to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -66,11 +70,14 @@ pub struct ModuleLibrary {
 }
 
 impl ModuleLibrary {
-    /// The modules the engine ships with: `iso-standard` and `rice`.
+    /// The modules the engine ships with: `iso-standard`, `rice`,
+    /// `annotation` and `cham`.
     pub fn builtin() -> Self {
         let mut library = ModuleLibrary::default();
         library.insert(iso_standard_module());
         library.insert(rice_module());
+        library.insert(annotation_module());
+        library.insert(cham_module());
         library
     }
 
@@ -146,6 +153,37 @@ fn slot(name: &str, type_name: &str, required: bool) -> SlotSchema {
         pattern: None,
         description: None,
         deprecation: None,
+    }
+}
+
+fn slot_with_values(name: &str, type_name: &str, required: bool, values: &[&str]) -> SlotSchema {
+    let mut slot = slot(name, type_name, required);
+    slot.values = values.iter().map(|value| value.to_string()).collect();
+    slot
+}
+
+fn enum_schema(name: &str, type_value: &str, values: &[&str]) -> EnumSchema {
+    EnumSchema {
+        name: name.to_string(),
+        type_value: type_value.to_string(),
+        description: None,
+        deprecation: None,
+        values: values
+            .iter()
+            .map(|value| EnumValueSchema {
+                name: value.to_string(),
+                description: None,
+                deprecation: None,
+            })
+            .collect(),
+    }
+}
+
+fn namespace(name: &str, prefix: &str, uri: &str) -> NamespaceSchema {
+    NamespaceSchema {
+        name: name.to_string(),
+        prefix: Some(prefix.to_string()),
+        uri: Some(uri.to_string()),
     }
 }
 
@@ -287,6 +325,275 @@ fn rice_module() -> BuiltinModule {
     }
 }
 
+/// The `annotation` module: the base annotation model (Extension 8).
+fn annotation_module() -> BuiltinModule {
+    let text = class("AnnotationText", "annotation.text", &[]);
+    let text_block = class(
+        "AnnotationTextBlock",
+        "annotation.text-block",
+        &[
+            slot("text", "String", false),
+            slot("markers", "String", false),
+            slot("entries", "String", false),
+        ],
+    );
+    let marker = class(
+        "AnnotationMarker",
+        "annotation.marker",
+        &[
+            slot("target", "String", false),
+            slot("text", "String", false),
+        ],
+    );
+    let entry = class(
+        "AnnotationEntry",
+        "annotation.entry",
+        &[
+            slot("target", "String", false),
+            slot("kind", "String", false),
+            slot("parameters", "String", false),
+            slot("layer", "String", false),
+            slot("overrides", "String", false),
+            slot("witnesses", "String", false),
+            slot("text", "String", false),
+        ],
+    );
+    let section = class(
+        "AnnotationSection",
+        "annotation.annotation-section",
+        &[
+            slot("nature", "String", false),
+            slot("title", "String", false),
+        ],
+    );
+    let base_section = class(
+        "Section",
+        "annotation.section",
+        &[
+            slot("nature", "String", false),
+            slot("title", "String", false),
+        ],
+    );
+    let hierarchy = class(
+        "Hierarchy",
+        "annotation.hierarchy",
+        &[slot("levels", "String", false)],
+    );
+    let registry = class(
+        "Registry",
+        "annotation.registry",
+        &[
+            slot("kinds", "String", false),
+            slot("names", "String", false),
+            slot("natures", "String", false),
+        ],
+    );
+    let reference = class(
+        "Reference",
+        "annotation.reference",
+        &[
+            slot("target", "String", false),
+            slot("kind", "String", false),
+        ],
+    );
+    let classes = class_map(&[
+        text,
+        text_block,
+        marker,
+        entry,
+        section,
+        base_section,
+        hierarchy,
+        registry,
+        reference,
+    ]);
+    let mut namespaces = BTreeMap::new();
+    namespaces.insert(
+        "annotation".to_string(),
+        namespace(
+            "annotation",
+            "annotation",
+            "https://www.selagraph.org/ns/annotation#",
+        ),
+    );
+    BuiltinModule {
+        name: "annotation".to_string(),
+        schema: Some(ModuleSchema {
+            name: "annotation".to_string(),
+            namespaces,
+            classes,
+            enums: BTreeMap::new(),
+            source: None,
+            original_source: None,
+            profiles: Vec::new(),
+            regions: BTreeMap::new(),
+            class_title_regions: BTreeMap::new(),
+        }),
+        regions: BTreeMap::new(),
+    }
+}
+
+/// The `cham` module: the CHAM profile of the annotation model (Extension 8,
+/// *CHAM*; the classes of `models/cham/1.0.0/model.selm`).
+fn cham_module() -> BuiltinModule {
+    let book = class(
+        "Book",
+        "cham.book",
+        &[
+            slot("title", "String", false),
+            slot("contributor", "String", false),
+            slot("date", "String", false),
+            slot("genre", "String", false),
+        ],
+    );
+    let piece = class(
+        "Piece",
+        "cham.piece",
+        &[
+            slot("title", "String", false),
+            slot("book", "String", false),
+            slot("number", "String", false),
+        ],
+    );
+    let part = class(
+        "Part",
+        "cham.part",
+        &[
+            slot("title", "String", false),
+            slot("piece", "String", false),
+            slot("number", "String", false),
+        ],
+    );
+    let frontmatter = class(
+        "Frontmatter",
+        "cham.frontmatter",
+        &[
+            slot("title", "String", false),
+            slot("contributors", "String", false),
+            slot("date", "String", false),
+            slot("genre", "String", false),
+            slot("source", "String", false),
+            slot("hierarchy", "String", false),
+        ],
+    );
+    let section = class(
+        "AnnotationSection",
+        "cham.annotation-section",
+        &[
+            slot_with_values("nature", "Nature", false, crate::annotation::CHAM_NATURES),
+            slot("title", "String", false),
+        ],
+    );
+    let kinds: Vec<&str> = crate::annotation::CHAM_KINDS
+        .iter()
+        .map(|(kind, _)| *kind)
+        .collect();
+    let annotation = class(
+        "Annotation",
+        "cham.annotation",
+        &[
+            slot("target", "String", false),
+            slot_with_values("kind", "AnnotationKind", false, &kinds),
+            slot_with_values("layer", "Layer", false, crate::annotation::CHAM_LAYERS),
+            slot("overrides", "String", false),
+            slot("witnesses", "String", false),
+            slot("text", "String", false),
+        ],
+    );
+    let reference = class(
+        "Reference",
+        "cham.reference",
+        &[
+            slot("target", "String", false),
+            slot_with_values(
+                "kind",
+                "ReferenceKind",
+                false,
+                crate::annotation::CHAM_REFERENCE_KINDS,
+            ),
+        ],
+    );
+    let registry = class(
+        "Registry",
+        "cham.registry",
+        &[
+            slot("kinds", "String", false),
+            slot("names", "String", false),
+            slot("natures", "String", false),
+        ],
+    );
+    let marker = class(
+        "Marker",
+        "cham.marker",
+        &[
+            slot("text", "String", false),
+            slot("target", "String", false),
+        ],
+    );
+    let text_block = class(
+        "TextBlock",
+        "cham.text-block",
+        &[
+            slot("text", "String", false),
+            slot("markers", "String", false),
+            slot("entries", "String", false),
+        ],
+    );
+    let classes = class_map(&[
+        book,
+        piece,
+        part,
+        frontmatter,
+        section,
+        annotation,
+        reference,
+        registry,
+        marker,
+        text_block,
+    ]);
+    let mut enums = BTreeMap::new();
+    enums.insert(
+        "nature".to_string(),
+        enum_schema("Nature", "cham.nature", crate::annotation::CHAM_NATURES),
+    );
+    enums.insert(
+        "annotation-kind".to_string(),
+        enum_schema("AnnotationKind", "cham.annotation-kind", &kinds),
+    );
+    enums.insert(
+        "layer".to_string(),
+        enum_schema("Layer", "cham.layer", crate::annotation::CHAM_LAYERS),
+    );
+    enums.insert(
+        "reference-kind".to_string(),
+        enum_schema(
+            "ReferenceKind",
+            "cham.reference-kind",
+            crate::annotation::CHAM_REFERENCE_KINDS,
+        ),
+    );
+    let mut namespaces = BTreeMap::new();
+    namespaces.insert(
+        "cham".to_string(),
+        namespace("cham", "cham", "https://www.selagraph.org/ns/cham#"),
+    );
+    BuiltinModule {
+        name: "cham".to_string(),
+        schema: Some(ModuleSchema {
+            name: "cham".to_string(),
+            namespaces,
+            classes,
+            enums,
+            source: None,
+            original_source: None,
+            profiles: Vec::new(),
+            regions: BTreeMap::new(),
+            class_title_regions: BTreeMap::new(),
+        }),
+        regions: BTreeMap::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -343,9 +650,34 @@ mod tests {
         let vocabulary = ModuleLibrary::builtin().vocabulary();
         assert!(vocabulary.class("rice.sample").is_some());
         assert!(vocabulary.class("iso-standard.foreword").is_none());
+        assert!(vocabulary.class("annotation.entry").is_some());
+        assert!(vocabulary.class("cham.annotation").is_some());
         assert_eq!(
             vocabulary.type_values(),
-            vec!["rice.definition", "rice.note", "rice.sample"]
+            vec![
+                "annotation.annotation-section",
+                "annotation.entry",
+                "annotation.hierarchy",
+                "annotation.marker",
+                "annotation.reference",
+                "annotation.registry",
+                "annotation.section",
+                "annotation.text",
+                "annotation.text-block",
+                "cham.annotation",
+                "cham.annotation-section",
+                "cham.book",
+                "cham.frontmatter",
+                "cham.marker",
+                "cham.part",
+                "cham.piece",
+                "cham.reference",
+                "cham.registry",
+                "cham.text-block",
+                "rice.definition",
+                "rice.note",
+                "rice.sample",
+            ]
         );
     }
 }

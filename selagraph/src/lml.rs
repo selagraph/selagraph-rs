@@ -1868,6 +1868,20 @@ fn validate_slots(
         if slot.values.is_empty() {
             continue;
         }
+        // An annotation section's nature is checked by the annotation profile
+        // as `SG-Unresolved-008` (Extension 8, *Layers, sections and
+        // natures*), not as a plain enum value.
+        if is_annotation_nature_slot(class, slot) {
+            continue;
+        }
+        // A bracket annotation entry (`{1|kind|…}`) carries its kind for the
+        // annotation profile to validate as `SG-Unresolved-008`.
+        if slot.name == "kind"
+            && node.slots.contains_key("parameters")
+            && class.type_value.ends_with(".annotation")
+        {
+            continue;
+        }
         let Some(value) = node.slots.get(&slot.name) else {
             continue;
         };
@@ -1889,6 +1903,15 @@ fn validate_slots(
             }
         }
     }
+}
+
+/// Whether a slot is the nature of an annotation section, whose value the
+/// annotation profile validates.
+fn is_annotation_nature_slot(class: &ClassSchema, slot: &SlotSchema) -> bool {
+    slot.name == "nature"
+        && (class.type_value.ends_with(".annotation-section")
+            || class.type_value == "annotation.section"
+            || class.type_value == "annotation.annotation-section")
 }
 
 /// The structural kind of a node for the role check and the content model:
