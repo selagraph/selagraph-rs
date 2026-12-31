@@ -8,6 +8,9 @@ extend-exclude = [
     "testsuite/",
     "selagraph/grammar/edition-4/",
     "selagraph/locales/fr.json",
+    # The ISO 639 and ISO 15924 code registers are code lists, not English
+    # prose: the English spell checker does not read them.
+    "selagraph/data/",
 ]
 
 [default.extend-words]
