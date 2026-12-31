@@ -9,21 +9,24 @@
 //! (`LmlRuntime::codec`), which applies the model's defaults and checks its
 //! constraints (required, cardinality, permitted values, pattern), and writes
 //! it through the model's own wire mappings (`to_json`, `to_yaml`, `to_xml`,
-//! `to_toml`) — no output is assembled by hand.
+//! `to_toml`) — no output is assembled by hand. The `key_value` target writes
+//! the flat key-value form with the wire names the class's `key_value` mapping
+//! declares: one `wire_name: value` line per slot. A node whose class declares
+//! no mapping for `key_value` is the diagnostic `SG-Surface-007`.
 //!
 //! A default is applied at materialization and is never written back into the
 //! document graph: the graph stays as authored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lutaml_rs::lml::{LmlError, LmlRuntime, ModelFormat, ModelValue};
 
 use crate::core::{child_path, Diagnostic, Document, Node, Value};
-use crate::lml::{ClassSchema, Vocabulary};
+use crate::lml::{ClassSchema, FieldMapping, Vocabulary};
 
 /// The wire formats a materialization writes: the formats a model's mappings
 /// declare (Extension 3, *Wire formats*).
-pub const FORMATS: &[&str] = &["json", "yaml", "xml", "toml"];
+pub const FORMATS: &[&str] = &["json", "yaml", "xml", "toml", "key_value"];
 
 /// A materialized instance: where the node is, its type value and its wire
 /// text.
@@ -47,15 +50,16 @@ pub struct Materialized {
 /// A failure of the model's constraints is a diagnostic: `SG-Type-002` for a
 /// required slot (attribute) not filled, `SG-Type-003` for a cardinality,
 /// `SG-Type-004` for a value outside its permitted set, `SG-Type-005` for a
-/// pattern, `SG-Type-001` for a value of the wrong type, and
-/// `SG-Unresolved-006` for a format no wire format serves.
+/// pattern, `SG-Type-001` for a value of the wrong type, `SG-Unresolved-006`
+/// for a format no wire format serves, and `SG-Surface-007` for a `key_value`
+/// node whose class declares no `key_value` mapping.
 pub fn materialize(
     document: &Document,
     format: &str,
 ) -> Result<Vec<Materialized>, Vec<Diagnostic>> {
     let secured = crate::security::default_view(document)?;
     let document = &secured;
-    let format = model_format(format).ok_or_else(|| vec![unknown_format(format)])?;
+    let format = wire_format(format).ok_or_else(|| vec![unknown_format(format)])?;
     let runtimes = runtimes(document);
     let mut materializer = Materializer {
         document,
@@ -72,12 +76,21 @@ pub fn materialize(
     }
 }
 
-fn model_format(format: &str) -> Option<ModelFormat> {
+/// The wire format the materializer writes: one of lutaml-rs's model codecs
+/// or the flat `key_value` form of the class's `key_value` mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WireFormat {
+    Model(ModelFormat),
+    KeyValue,
+}
+
+fn wire_format(format: &str) -> Option<WireFormat> {
     match format {
-        "json" => Some(ModelFormat::Json),
-        "yaml" => Some(ModelFormat::Yaml),
-        "xml" => Some(ModelFormat::Xml),
-        "toml" => Some(ModelFormat::Toml),
+        "json" => Some(WireFormat::Model(ModelFormat::Json)),
+        "yaml" => Some(WireFormat::Model(ModelFormat::Yaml)),
+        "xml" => Some(WireFormat::Model(ModelFormat::Xml)),
+        "toml" => Some(WireFormat::Model(ModelFormat::Toml)),
+        "key_value" => Some(WireFormat::KeyValue),
         _ => None,
     }
 }
@@ -117,7 +130,7 @@ fn runtimes(document: &Document) -> BTreeMap<String, LmlRuntime> {
 struct Materializer<'a> {
     document: &'a Document,
     runtimes: &'a BTreeMap<String, LmlRuntime>,
-    format: ModelFormat,
+    format: WireFormat,
     out: Vec<Materialized>,
     diagnostics: Vec<Diagnostic>,
 }
@@ -162,6 +175,11 @@ impl Materializer<'_> {
         class: &ClassSchema,
         runtime: &LmlRuntime,
     ) {
+        if matches!(self.format, WireFormat::KeyValue) && key_value_mappings(class).is_empty() {
+            self.diagnostics
+                .push(no_key_value_mapping_diagnostic(node, path));
+            return;
+        }
         let codec = match runtime.codec(&class.name) {
             Ok(codec) => codec,
             Err(error) => {
@@ -194,10 +212,16 @@ impl Materializer<'_> {
             }
         };
         let written = match self.format {
-            ModelFormat::Json => codec.to_json(&instance),
-            ModelFormat::Yaml => codec.to_yaml(&instance),
-            ModelFormat::Xml => codec.to_xml(&instance),
-            ModelFormat::Toml => codec.to_toml(&instance),
+            WireFormat::KeyValue => match codec.to_hash(&instance) {
+                Ok(fields) => Ok(render_key_value(&fields, class)),
+                Err(error) => Err(error),
+            },
+            WireFormat::Model(format) => match format {
+                ModelFormat::Json => codec.to_json(&instance),
+                ModelFormat::Yaml => codec.to_yaml(&instance),
+                ModelFormat::Xml => codec.to_xml(&instance),
+                ModelFormat::Toml => codec.to_toml(&instance),
+            },
         };
         match written {
             Ok(text) => self.out.push(Materialized {
@@ -207,6 +231,113 @@ impl Materializer<'_> {
             }),
             Err(error) => self.diagnostics.push(lml_diagnostic(&error, node, path)),
         }
+    }
+}
+
+/// The `key_value` mappings a class declares: the mappings whose format is
+/// `key_value` (or `hash`), in declaration order.
+fn key_value_mappings(class: &ClassSchema) -> Vec<&FieldMapping> {
+    class
+        .field_mappings
+        .iter()
+        .filter(|mapping| {
+            mapping
+                .format
+                .as_deref()
+                .is_none_or(|format| matches!(format, "key_value" | "hash"))
+        })
+        .collect()
+}
+
+fn no_key_value_mapping_diagnostic(node: &Node, path: &str) -> Diagnostic {
+    Diagnostic {
+        code: "SG-Surface-007".to_string(),
+        path: path.to_string(),
+        slot: None,
+        value: Some(node.type_value.clone()),
+        message: format!(
+            "the node `{}` declares no key_value mapping for the target",
+            node.type_value
+        ),
+        span: node.type_span.or(node.span),
+    }
+}
+
+/// Render a materialized instance to the flat key-value form: one
+/// `wire_name: value` line per attribute, the wire names of the class's
+/// `key_value` mapping first (in mapping order), then the class's remaining
+/// slots in declaration order, then any remaining attribute by name.
+fn render_key_value(fields: &BTreeMap<String, ModelValue>, class: &ClassSchema) -> String {
+    let mappings = key_value_mappings(class);
+    let wire_name = |slot: &str| -> String {
+        mappings
+            .iter()
+            .find(|mapping| mapping.slot == slot)
+            .map(|mapping| mapping.wire_name.clone())
+            .unwrap_or_else(|| slot.to_string())
+    };
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    for mapping in &mappings {
+        if fields.contains_key(&mapping.slot) && seen.insert(mapping.slot.clone()) {
+            order.push(mapping.slot.clone());
+        }
+    }
+    for slot in &class.slot_order {
+        if fields.contains_key(slot) && seen.insert(slot.clone()) {
+            order.push(slot.clone());
+        }
+    }
+    // `fields` is a BTreeMap, so any attribute outside the class order comes
+    // out by name.
+    for slot in fields.keys() {
+        if seen.insert(slot.clone()) {
+            order.push(slot.clone());
+        }
+    }
+    let mut out = String::new();
+    for slot in order {
+        let Some(value) = fields.get(&slot) else {
+            continue;
+        };
+        out.push_str(&format!(
+            "{}: {}\n",
+            wire_name(&slot),
+            model_value_inline(value)
+        ));
+    }
+    out
+}
+
+fn model_value_inline(value: &ModelValue) -> String {
+    match value {
+        ModelValue::Null => String::new(),
+        ModelValue::Bool(flag) => flag.to_string(),
+        ModelValue::Text { value, .. } | ModelValue::Number(value) => value.clone(),
+        ModelValue::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(model_value_inline)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ModelValue::Map(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, value)| format!("{key}: {}", model_value_inline(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        ModelValue::Instance(instance) => format!(
+            "{{{}}}",
+            instance
+                .fields()
+                .iter()
+                .map(|(key, value)| format!("{key}: {}", model_value_inline(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 
@@ -520,6 +651,68 @@ models M {
         let diagnostics = materialize(&document, "nosuchformat").expect_err("no such format");
         assert_eq!(diagnostics[0].code, "SG-Unresolved-006");
         assert_eq!(diagnostics[0].value.as_deref(), Some("nosuchformat"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    const MAPPED_MODEL: &str = r#"lml "1.0"
+
+models M {
+  class Sample {
+    attribute mass, String { cardinality 1 }
+    attribute moisture, String
+    attribute note, String { default: "none" }
+
+    mapping key_value {
+      map massValue to: mass
+      map moistureContent to: moisture
+    }
+  }
+}
+"#;
+
+    #[test]
+    fn a_key_value_materialization_uses_the_key_value_wire_names() {
+        let dir = temp_model(MAPPED_MODEL, "m.lml");
+        let source =
+            "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\nmoisture: 15 %\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let materialized = materialize(&document, "key_value").expect("the document materializes");
+        assert_eq!(materialized.len(), 1);
+        let text = &materialized[0].text;
+        assert!(text.contains("massValue: 2.5 µg"), "{text}");
+        assert!(text.contains("moistureContent: 15 %"), "{text}");
+        assert!(text.contains("note: none"), "{text}");
+        assert!(
+            !text.contains("documentNumber"),
+            "no source wire name is invented: {text}"
+        );
+        // The lines are the mapped slots first in mapping order, then the
+        // remaining slot in class declaration order.
+        let mass = text.find("massValue").expect("massValue is written");
+        let moisture = text
+            .find("moistureContent")
+            .expect("moistureContent is written");
+        let note = text.find("note:").expect("note is written");
+        assert!(mass < moisture && moisture < note, "{text}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_key_value_materialization_without_a_mapping_is_sg_surface_007() {
+        let dir = temp_model(MODEL, "m.lml");
+        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the document and its model import parse");
+        let diagnostics =
+            materialize(&document, "key_value").expect_err("the class declares no mapping");
+        let diagnostic = diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "SG-Surface-007")
+            .unwrap_or_else(|| panic!("expected SG-Surface-007, got {diagnostics:?}"));
+        assert_eq!(diagnostic.value.as_deref(), Some("m.sample"));
+        assert_eq!(diagnostic.path, "document.m.sample");
+        assert!(diagnostic.message.contains("key_value"), "{diagnostic:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
