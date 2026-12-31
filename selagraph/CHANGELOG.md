@@ -19,6 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.19 ([#141](https://github.com/selagraph/selagraph-rs/pull/141))
+- Update suite counts and fixtures for the 485-case suite ([#144](https://github.com/selagraph/selagraph-rs/pull/144))
+
+### Added
+
+- Complete Extension 2 surfaces with reStructuredText and CHAM ([#140](https://github.com/selagraph/selagraph-rs/pull/140))
+- Complete Extension 8 annotation profiles and CHAM ([#135](https://github.com/selagraph/selagraph-rs/pull/135))
+- Add the R4 domain targets and validate font selector registers ([#136](https://github.com/selagraph/selagraph-rs/pull/136))
+- Complete Extension 1 schema import and model mechanisms ([#137](https://github.com/selagraph/selagraph-rs/pull/137))
+- Complete the Extension 6 value algebra ([#138](https://github.com/selagraph/selagraph-rs/pull/138))
+- Pure-Rust Extension 7 cryptography for WebAssembly ([#139](https://github.com/selagraph/selagraph-rs/pull/139))
+- Diagnostic constraint and suggestion fields and SG-Ref-002 coverage ([#134](https://github.com/selagraph/selagraph-rs/pull/134))
+
+### Other
+
 - Update suite counts and fixtures for the 485-case suite ([#144](https://github.com/selagraph/selagraph-rs/pull/144))
 
 ### Added
