@@ -246,7 +246,7 @@ fn model_functions_are_callable_and_checked() {
         .expect("the model function evaluates");
     assert_eq!(
         percent,
-        Value::Quantity(selagraph::Quantity::new(1500.0, "%"))
+        Value::Quantity(selagraph::Quantity::new(1500.0, "%").with_significant_figures(2))
     );
     let twice = eval::evaluate_expression(&document, "m.fn.twice(4)")
         .expect("the number function evaluates");

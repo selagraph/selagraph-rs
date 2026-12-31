@@ -744,7 +744,7 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
             let value: f64 = number
                 .parse()
                 .map_err(|_| diagnostic("SG-Lex-001", format!("invalid number `{number}`")))?;
-            match lex_quantity(&chars, cursor, value) {
+            match lex_quantity(&chars, cursor, value, &number) {
                 Some((quantity, end)) => {
                     tokens.push(Token::Quantity(quantity));
                     index = end;
@@ -834,7 +834,15 @@ fn lex(text: &str) -> Result<Vec<Token>, Diagnostic> {
 /// Read a quantity after a number: an optional uncertainty `± number` and a
 /// unit expression (`%`, `µg`, `m/s²`), written after a space. An expression
 /// keyword after the number (`in`, `mod`, `and`, …) is not a unit.
-fn lex_quantity(chars: &[char], start: usize, number: f64) -> Option<(Quantity, usize)> {
+///
+/// The quantity carries the significant figures of its literal (Extension 6,
+/// *Numbers and quantities*): the digits written, without leading zeros.
+fn lex_quantity(
+    chars: &[char],
+    start: usize,
+    number: f64,
+    literal: &str,
+) -> Option<(Quantity, usize)> {
     let mut cursor = start;
     while cursor < chars.len() && (chars[cursor] == ' ' || chars[cursor] == '\t') {
         cursor += 1;
@@ -876,10 +884,30 @@ fn lex_quantity(chars: &[char], start: usize, number: f64) -> Option<(Quantity, 
         return None;
     }
     let mut quantity = Quantity::new(number, unit);
+    quantity.significant_figures = Some(significant_figures(literal));
     if let Some(uncertainty) = uncertainty {
         quantity = quantity.with_uncertainty(uncertainty);
     }
     Some((quantity, end))
+}
+
+/// The significant figures a numeric literal carries (Extension 6, *Numbers
+/// and quantities*): the digits written, without leading zeros. A literal
+/// that is all zeros carries one significant figure.
+fn significant_figures(literal: &str) -> usize {
+    let digits: Vec<char> = literal
+        .chars()
+        .filter(|character| character.is_ascii_digit())
+        .collect();
+    let first = digits
+        .iter()
+        .position(|character| *character != '0')
+        .unwrap_or(digits.len());
+    if first == digits.len() {
+        1
+    } else {
+        digits.len() - first
+    }
 }
 
 fn is_unit_start(character: char) -> bool {
@@ -2642,9 +2670,15 @@ fn evaluate_binary(
                     (Value::Quantity(a), Value::Number(b)) => {
                         Ok(Value::Quantity(scale_quantity(&a, b, |a, b| a / b)))
                     }
-                    (Value::Quantity(a), Value::Quantity(b)) if a.unit == b.unit => {
-                        Ok(Value::Number(a.number / b.number))
-                    }
+                    (Value::Quantity(a), Value::Quantity(b)) => match convert_quantity(&b, &a.unit)
+                    {
+                        Ok(b) => Ok(Value::Number(a.number / b.number)),
+                        Err(_) => Err(arithmetic_error(
+                            "/",
+                            &Value::Quantity(a),
+                            &Value::Quantity(b),
+                        )),
+                    },
                     (a, b) => Err(arithmetic_error("/", &a, &b)),
                 },
                 BinaryOperator::Modulo => match (left_value, right_value) {
@@ -2655,10 +2689,25 @@ fn evaluate_binary(
                     (Value::Number(a), Value::Number(b)) => Ok(Value::Number(a.powf(b))),
                     (a, b) => Err(arithmetic_error("^", &a, &b)),
                 },
-                BinaryOperator::Range | BinaryOperator::RangeExclusive => Err(diagnostic(
-                    "SG-Eval-005",
-                    "a range value is not supported yet",
-                )),
+                BinaryOperator::Range | BinaryOperator::RangeExclusive => {
+                    match (&left_value, &right_value) {
+                        (Value::Number(start), Value::Number(end)) => range_value(
+                            *start,
+                            *end,
+                            operator == BinaryOperator::RangeExclusive,
+                            context,
+                        ),
+                        (left, right) => Err(diagnostic(
+                            "SG-Eval-005",
+                            format!(
+                                "`{}` takes a number at each end, not {} and {}",
+                                operator_symbol(operator),
+                                describe(left),
+                                describe(right)
+                            ),
+                        )),
+                    }
+                }
                 _ => unreachable!("handled above"),
             }
         }
@@ -2676,6 +2725,55 @@ fn arithmetic_error(symbol: &str, left: &Value, right: &Value) -> Diagnostic {
     )
 }
 
+/// The values of a range `start..end` (inclusive) or `start..<end`
+/// (exclusive) (Core I, *Ranges*): a sequence of whole numbers from `start`
+/// to `end`, bounded by the output budget (`SG-Eval-001`). An empty range
+/// (the end before the start) yields an empty list.
+fn range_value(
+    start: f64,
+    end: f64,
+    exclusive: bool,
+    context: &Context<'_>,
+) -> Result<Value, Diagnostic> {
+    let symbol = if exclusive { "..<" } else { ".." };
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if !start.is_finite()
+        || !end.is_finite()
+        || start.fract() != 0.0
+        || end.fract() != 0.0
+        || start.abs() > EXACT
+        || end.abs() > EXACT
+    {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!("`{symbol}` takes whole numbers at each end"),
+        ));
+    }
+    let start = start as i128;
+    let end = end as i128;
+    let count = if end < start {
+        0i128
+    } else if exclusive {
+        end - start
+    } else {
+        end - start + 1
+    };
+    if count > context.limits.output as i128 {
+        return Err(context.budget_error(
+            "output",
+            context.limits.output.saturating_add(1),
+            context.limits.output,
+        ));
+    }
+    let count = count as usize;
+    context.produce(count)?;
+    let mut items = Vec::with_capacity(count);
+    for offset in 0..count {
+        items.push(Value::Number((start + offset as i128) as f64));
+    }
+    Ok(Value::List(items))
+}
+
 fn scale_quantity(quantity: &Quantity, by: f64, operation: impl Fn(f64, f64) -> f64) -> Quantity {
     Quantity {
         number: operation(quantity.number, by),
@@ -2687,21 +2785,30 @@ fn scale_quantity(quantity: &Quantity, by: f64, operation: impl Fn(f64, f64) -> 
     }
 }
 
+/// Combine two quantities of compatible dimensions (Extension 6, *Numbers and
+/// quantities*): a unit differs only in scale (metres and centimetres), so the
+/// right-hand value is converted to the unit of the left-hand value before
+/// the operation. Units of incompatible dimensions (mass and length) or a
+/// unit outside the unit table are `SG-Eval-005`.
 fn combine_quantities(
     left: &Quantity,
     right: &Quantity,
     operation: impl Fn(f64, f64) -> f64,
     symbol: &str,
 ) -> Result<Value, Diagnostic> {
-    if left.unit != right.unit {
-        return Err(diagnostic(
-            "SG-Eval-005",
-            format!(
-                "`{symbol}` cannot combine quantities of incompatible units `{}` and `{}`",
-                left.unit, right.unit
-            ),
-        ));
-    }
+    let right = if left.unit.trim() == right.unit.trim() {
+        right.clone()
+    } else {
+        convert_quantity(right, &left.unit).map_err(|_| {
+            diagnostic(
+                "SG-Eval-005",
+                format!(
+                    "`{symbol}` cannot combine quantities of incompatible units `{}` and `{}`",
+                    left.unit, right.unit
+                ),
+            )
+        })?
+    };
     let uncertainty = match (left.uncertainty, right.uncertainty) {
         (None, None) => None,
         (value, None) | (None, value) => value,
@@ -2720,10 +2827,26 @@ fn compare(left: &Value, right: &Value) -> Result<std::cmp::Ordering, Diagnostic
         (Value::Number(a), Value::Number(b)) => {
             Ok(a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
         }
-        (Value::Quantity(a), Value::Quantity(b)) if a.unit == b.unit => Ok(a
-            .number
-            .partial_cmp(&b.number)
-            .unwrap_or(std::cmp::Ordering::Equal)),
+        (Value::Quantity(a), Value::Quantity(b)) => {
+            let b_number = if a.unit.trim() == b.unit.trim() {
+                b.number
+            } else {
+                convert_quantity(b, &a.unit)
+                    .map_err(|_| {
+                        diagnostic(
+                            "SG-Eval-005",
+                            format!(
+                                "cannot order quantities of incompatible units `{}` and `{}`",
+                                a.unit, b.unit
+                            ),
+                        )
+                    })?
+                    .number
+            };
+            Ok(a.number
+                .partial_cmp(&b_number)
+                .unwrap_or(std::cmp::Ordering::Equal))
+        }
         (Value::Text(a), Value::Text(b)) => Ok(a.cmp(b)),
         _ => Err(diagnostic(
             "SG-Eval-005",
@@ -3525,5 +3648,166 @@ mod tests {
             .evaluate(&context)
             .unwrap_err();
         assert_eq!(error.code, "SG-Ref-001");
+    }
+
+    fn numbers(values: &[f64]) -> Value {
+        Value::List(values.iter().map(|value| Value::Number(*value)).collect())
+    }
+
+    #[test]
+    fn a_range_evaluates_to_its_sequence() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        assert_eq!(
+            parse("1..4").unwrap().evaluate(&context).unwrap(),
+            numbers(&[1.0, 2.0, 3.0, 4.0])
+        );
+        assert_eq!(
+            parse("1..<4").unwrap().evaluate(&context).unwrap(),
+            numbers(&[1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            parse("1..1").unwrap().evaluate(&context).unwrap(),
+            numbers(&[1.0])
+        );
+        assert_eq!(
+            parse("1..<1").unwrap().evaluate(&context).unwrap(),
+            Value::List(Vec::new())
+        );
+        assert_eq!(
+            parse("5..1").unwrap().evaluate(&context).unwrap(),
+            Value::List(Vec::new())
+        );
+        assert_eq!(
+            parse("-2..1").unwrap().evaluate(&context).unwrap(),
+            numbers(&[-2.0, -1.0, 0.0, 1.0])
+        );
+    }
+
+    #[test]
+    fn a_range_is_indexable_countable_and_membership_testable() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        assert_eq!(
+            parse("count(1..10)").unwrap().evaluate(&context).unwrap(),
+            Value::Number(10.0)
+        );
+        assert_eq!(
+            parse("count(1..<10)").unwrap().evaluate(&context).unwrap(),
+            Value::Number(9.0)
+        );
+        assert_eq!(
+            parse("(1..10)[2]").unwrap().evaluate(&context).unwrap(),
+            Value::Number(3.0)
+        );
+        assert_eq!(
+            parse("5 in 1..10").unwrap().evaluate(&context).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            parse("11 in 1..10").unwrap().evaluate(&context).unwrap(),
+            Value::Boolean(false)
+        );
+        assert_eq!(
+            parse("(1..10)[? this > 8]")
+                .unwrap()
+                .evaluate(&context)
+                .unwrap(),
+            numbers(&[9.0, 10.0])
+        );
+    }
+
+    #[test]
+    fn a_range_takes_numbers_at_each_end() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let error = parse("\"a\"..10").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+        let error = parse("1..\"b\"").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+        let error = parse("1..1.5").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+    }
+
+    #[test]
+    fn a_range_beyond_the_output_budget_is_sg_eval_001() {
+        let document = document_from("limits {\n  output: 5\n}\n");
+        let context = Context::new(&document);
+        let error = parse("1..10").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Eval-001");
+    }
+
+    #[test]
+    fn a_quantity_literal_carries_its_significant_figures() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let figures = |source: &str| match parse(source).unwrap().evaluate(&context).unwrap() {
+            Value::Quantity(quantity) => quantity.significant_figures,
+            other => panic!("expected a quantity, got {other:?}"),
+        };
+        assert_eq!(figures("2.5 µg"), Some(2));
+        assert_eq!(figures("0.050 g"), Some(2));
+        assert_eq!(figures("15 %"), Some(2));
+        assert_eq!(figures("100 mg"), Some(3));
+        assert_eq!(figures("2.50 ± 0.1 µg"), Some(3));
+        assert_eq!(figures("0 g"), Some(1));
+        assert_eq!(
+            parse("2.5 ± 0.1 µg").unwrap().evaluate(&context).unwrap(),
+            Value::Quantity(
+                Quantity::new(2.5, "µg")
+                    .with_uncertainty(0.1)
+                    .with_significant_figures(2)
+            )
+        );
+    }
+
+    #[test]
+    fn an_operation_preserves_the_significant_figures_of_a_quantity() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let Value::Quantity(converted) = parse("convert(2.5 µg, to: \"mg\")")
+            .unwrap()
+            .evaluate(&context)
+            .unwrap()
+        else {
+            panic!("convert yields a quantity");
+        };
+        assert_eq!(converted.significant_figures, Some(2));
+        assert!((converted.number - 0.0025).abs() < 1e-12);
+        let Value::Quantity(scaled) = parse("2.5 µg * 2").unwrap().evaluate(&context).unwrap()
+        else {
+            panic!("scale yields a quantity");
+        };
+        assert_eq!(scaled.significant_figures, Some(2));
+        assert_eq!(scaled.number, 5.0);
+    }
+
+    #[test]
+    fn quantities_of_compatible_units_combine_and_convert() {
+        let document = document_from("");
+        let context = Context::new(&document);
+        let Value::Quantity(sum) = parse("1 m + 100 cm").unwrap().evaluate(&context).unwrap()
+        else {
+            panic!("the sum is a quantity");
+        };
+        assert_eq!(sum.unit, "m");
+        assert!((sum.number - 2.0).abs() < 1e-9, "{sum:?}");
+        let Value::Quantity(difference) =
+            parse("1 kg - 500 g").unwrap().evaluate(&context).unwrap()
+        else {
+            panic!("the difference is a quantity");
+        };
+        assert_eq!(difference.unit, "kg");
+        assert!((difference.number - 0.5).abs() < 1e-9, "{difference:?}");
+        let error = parse("1 m + 1 kg").unwrap().evaluate(&context).unwrap_err();
+        assert_eq!(error.code, "SG-Eval-005");
+        assert_eq!(
+            parse("100 cm < 2 m").unwrap().evaluate(&context).unwrap(),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            parse("1 m / 100 cm").unwrap().evaluate(&context).unwrap(),
+            Value::Number(1.0)
+        );
     }
 }

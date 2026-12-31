@@ -191,12 +191,11 @@ use crate::lml::{
 use serde_json::{Map as JsonMap, Value as Json};
 
 pub use crate::canonical::canonical;
+pub(crate) use sourcemap::{table_cells_with_spans, TableCell};
 pub use sourcemap::{OutputPosition, SourceMap, SourceMapEntry, SourceRef};
 pub use theme::Theme;
 
-use sourcemap::{
-    char_to_byte, classify_node, content_kind, table_cells_with_spans, MapBuilder, TableCell,
-};
+use sourcemap::{char_to_byte, classify_node, content_kind, MapBuilder};
 
 mod highlight;
 mod numbering;
