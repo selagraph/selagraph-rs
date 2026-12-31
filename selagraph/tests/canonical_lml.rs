@@ -317,6 +317,11 @@ namespace selm {
 fn the_selm_profile_model_is_published_and_valid() {
     let model = selm_profile::selm_profile_model().expect("the selm model canonicalizes");
     assert!(model.contains("models Selm version \"1.0\""), "{model}");
+    assert_eq!(
+        profile::model_for("selm").as_deref(),
+        Some(model.as_str()),
+        "the embedded selm model is already in canonical form"
+    );
     for class in [
         "Profile",
         "ProfileBlock",
@@ -368,6 +373,7 @@ fn the_selm_profile_model_is_published_and_valid() {
     assert_eq!(info["capabilities"]["native"], true);
     let info = profile::profile_info("primmel").expect("the primmel profile is known");
     assert_eq!(info["profile"]["namespace"], "primmel");
+    assert_eq!(info["profile"]["evaluator"], "primmel");
     assert_eq!(info["capabilities"]["delegated"], true);
     assert!(info["model_lml"]
         .as_str()
@@ -587,7 +593,7 @@ profile m {
 
 #[test]
 fn the_primmel_profile_classes_appear_in_the_vocabulary_and_describe() {
-    let source = "use primmel\n\n{\ntype: primmel.subject\nid: s1\nname: gauge\n}\n";
+    let source = "use primmel\n\n{\ntype: primmel.subject\nname: gauge\nkind: sample\n}\n";
     let document = parser::parse(source).expect("a Primmel data node parses");
     let vocabulary = &document.vocabulary;
     assert!(
@@ -596,11 +602,17 @@ fn the_primmel_profile_classes_appear_in_the_vocabulary_and_describe() {
         vocabulary.type_values()
     );
     assert!(vocabulary.class("primmel.requirement").is_some());
-    assert!(vocabulary
-        .enumeration("primmel.requirement-level")
-        .is_some());
+    assert!(vocabulary.enumeration("primmel.obligation").is_some());
+    assert!(vocabulary.enumeration("primmel.verdict-result").is_some());
     let describe = selagraph::schema::describe(vocabulary, "primmel.requirement");
     assert_eq!(describe["type"], "primmel.requirement", "{describe}");
+    let slots: Vec<&str> = describe["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|slot| slot.as_str())
+        .collect();
+    assert_eq!(slots, vec!["id", "obligation", "statement"], "{describe}");
     let types = selagraph::eval::available_types(&document);
     assert!(
         types.iter().any(|value| value == "primmel.subject"),
@@ -608,11 +620,15 @@ fn the_primmel_profile_classes_appear_in_the_vocabulary_and_describe() {
     );
     let builtin = selagraph::lml::Vocabulary::builtin();
     assert!(builtin.class("primmel.limit").is_some());
+    assert!(builtin.class("primmel.evidence").is_some());
+    assert!(builtin.class("selm.node").is_some());
+    assert!(builtin.class("selm.slot").is_some());
 }
 
 #[test]
 fn a_primmel_executable_construct_is_preserved_and_delegated() {
-    let source = "use primmel\n\n{\ntype: primmel.requirement\nid: r1\ntitle: \"Must hold\"\n}\n";
+    let source =
+        "use primmel\n\n{\ntype: primmel.requirement\nid: r1\nstatement: \"Must hold\"\nobligation: shall\n}\n";
     let output = parser::parse_recovering(source, &parser::ParseOptions::default())
         .expect("the document reads with a diagnostic");
     assert!(

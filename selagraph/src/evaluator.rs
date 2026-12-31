@@ -7,7 +7,8 @@
 //! boundary that delegates to an external evaluator process:
 //!
 //! * the profile manifest's `evaluator` field names the semantics provider
-//!   (`external:primmel`); the provider is configured by the environment
+//!   (`primmel`; `external:primmel` is accepted as the legacy spelling); the
+//!   provider is configured by the environment
 //!   variable [`PRIMMEL_EVALUATOR_ENV`] (or [`EVALUATOR_ENV`]) naming the
 //!   evaluator executable, or a `primmel` executable on `PATH`;
 //! * [`EvaluatorAdapter::invoke`] runs the external evaluator on canonical LML
@@ -91,7 +92,7 @@ impl EvaluatorQuery {
 /// A request to the external evaluator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvaluatorRequest {
-    /// The semantics provider (`external:primmel`).
+    /// The semantics provider (`primmel`).
     pub provider: String,
     /// The query name (`check`, `coverage`, `verdict`, `evaluate`).
     pub query: String,
@@ -172,7 +173,7 @@ impl EvaluatorOutcome {
 /// The external evaluator adapter.
 #[derive(Debug, Clone, Default)]
 pub struct EvaluatorAdapter {
-    /// The provider to delegate to (`external:primmel` by default).
+    /// The provider to delegate to (`primmel` by default).
     pub provider: String,
     /// The evaluator executable, where explicitly configured.
     pub program: Option<PathBuf>,
@@ -595,6 +596,12 @@ fn run_program(program: &Path, payload: &str, timeout: Duration) -> Result<Proce
     })
 }
 
+/// Whether a provider names the Primmel kernel: the reserved evaluator
+/// `primmel` or its legacy spelling `external:primmel`.
+pub fn is_primmel_provider(provider: &str) -> bool {
+    provider == PRIMMEL_EVALUATOR || provider == crate::profile::PRIMMEL_EVALUATOR_ALIAS
+}
+
 /// Whether the evaluator of `provider` is available in this environment.
 pub fn evaluator_available(provider: &str) -> bool {
     if provider == SELM_EVALUATOR {
@@ -609,7 +616,7 @@ pub fn configured_program(provider: &str) -> Option<PathBuf> {
     if provider == SELM_EVALUATOR {
         return None;
     }
-    let candidates: &[&str] = if provider == PRIMMEL_EVALUATOR {
+    let candidates: &[&str] = if is_primmel_provider(provider) {
         &[PRIMMEL_EVALUATOR_ENV, EVALUATOR_ENV]
     } else {
         &[EVALUATOR_ENV]
@@ -621,7 +628,7 @@ pub fn configured_program(provider: &str) -> Option<PathBuf> {
             }
         }
     }
-    if provider == PRIMMEL_EVALUATOR {
+    if is_primmel_provider(provider) {
         return find_on_path(PRIMMEL_PROGRAM);
     }
     None

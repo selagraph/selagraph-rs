@@ -1,11 +1,10 @@
 //! Primmel profile embedding (selagraph/selagraph-rs#163).
 //!
 //! Primmel owns executable smart-standards semantics: requirements, limits,
-//! OCL constraints, conformance tests, verdicts, evidence, processes, state
-//! machines, forms, subjects, fragments and passports. Selagraph embeds the
-//! Primmel canonical LML profile model as an external model library — exactly
-//! like Relaton, Glossarist, PubID or UnitsML — and never reimplements its
-//! executable semantics.
+//! conformance tests, verdicts, evidence, processes, state machines, forms,
+//! subjects and passports. Selagraph embeds the Primmel canonical LML profile
+//! model as an external model library — exactly like Relaton, Glossarist,
+//! PubID or UnitsML — and never reimplements its executable semantics.
 //!
 //! The profile model is a canonical LML model in the `primmel` namespace
 //! (`urn:primmel:vocab:`), published through:
@@ -15,7 +14,7 @@
 //! * a canonical LML file (`PRIMMEL_PROFILE_MODEL`) imported through the
 //!   ordinary `use primmel from "…"` path or the model registry;
 //! * the profile manifest ([`manifest`]) declaring the external evaluator
-//!   (`external:primmel`) and its constructs.
+//!   (`primmel`) and its constructs.
 //!
 //! A document may fill and reference Primmel typed nodes. Primmel-only
 //! constructs are preserved as typed graph data with their source provenance
@@ -36,151 +35,204 @@ use crate::profile::{
     PRIMMEL_PROFILE_PREFIX, PRIMMEL_PROFILE_URI, PRIMMEL_PROFILE_VERSION,
 };
 
-/// The canonical LML Primmel profile model embedded by the engine.
+/// The canonical LML Primmel profile model embedded by the engine: the
+/// published model bytes of `registry/primmel/1.0/model.selm` (mirrored in
+/// `models/primmel/1.0/model.selm` of the conformance suite).
 pub const PRIMMEL_PROFILE_MODEL: &str = r#"lml "1.0"
 
-models primmel version "1.0" {
+models Primmel version "1.0" {
   namespace primmel {
     uri "urn:primmel:vocab:"
-    prefix "primmel"
+    prefix primmel
   }
 
   class Profile {
-    definition "The manifest of the Primmel profile."
-    attribute name, String
-    attribute version, String
-    attribute namespace, String
-    attribute uri, String
-    attribute evaluator, String
-    attribute constructs, String
-  }
+    attribute name {
+      type String
+      cardinality 1
+    }
 
-  enum RequirementLevel {
-    value mandatory
-    value recommended
-    value permitted
-    value prohibited
-  }
+    attribute version {
+      type String
+      cardinality 1
+    }
 
-  enum VerdictStatus {
-    value pass
-    value fail
-    value inconclusive
-    value waived
-  }
+    attribute namespace {
+      type String
+      cardinality 1
+    }
 
-  enum LimitOperator {
-    value lt
-    value lte
-    value gt
-    value gte
-    value eq
-    value ne
+    attribute uri {
+      type String
+      cardinality 1
+    }
+
+    attribute evaluator {
+      type String
+      cardinality 1
+    }
+
+    attribute constructs {
+      type ConstructKind
+      cardinality 0..n
+    }
   }
 
   class Subject {
-    definition "The subject a requirement, limit or test applies to."
-    attribute id, String
-    attribute name, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
     attribute kind, String
   }
 
   class Requirement {
-    definition "An executable requirement: its text, level, subject and condition."
-    attribute id, String
-    attribute title, String
-    attribute text, String
-    attribute level, RequirementLevel
-    attribute subject, String
-    attribute condition, String
-    attribute derived_from, String
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute statement {
+      type String
+      cardinality 1
+    }
+
+    attribute obligation, Obligation
   }
 
   class Limit {
-    definition "A measurable limit on a subject."
-    attribute id, String
-    attribute metric, String
-    attribute operator, LimitOperator
-    attribute value, Float
-    attribute unit, String
-    attribute tolerance, Float
-    attribute subject, String
-  }
+    attribute id {
+      type String
+      cardinality 1
+    }
 
-  class OclConstraint {
-    definition "An OCL constraint attached to a context."
-    attribute id, String
-    attribute context, String
-    attribute expression, String
-    attribute message, String
+    attribute expression {
+      type String
+      cardinality 1
+    }
   }
 
   class ConformanceTest {
-    definition "A conformance test for a requirement or limit."
-    attribute id, String
-    attribute requirement, String
-    attribute input, String
-    attribute expected, String
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute requirement {
+      type String
+      cardinality 1
+    }
+
     attribute method, String
   }
 
-  class Evidence {
-    definition "Evidence supporting or refuting a verdict."
-    attribute id, String
-    attribute kind, String
-    attribute artifact, String
-    attribute hash, String
-    attribute source, String
+  class Verdict {
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute test {
+      type String
+      cardinality 1
+    }
+
+    attribute result, VerdictResult
   }
 
-  class Verdict {
-    definition "The verdict of a conformance test, with its evidence."
-    attribute id, String
-    attribute test, String
-    attribute status, VerdictStatus
-    attribute evidence, String
-    attribute rationale, String
+  class Evidence {
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute verdict {
+      type String
+      cardinality 1
+    }
+
+    attribute artifact, String
   }
 
   class Process {
-    definition "An executable process: its steps and transitions."
-    attribute id, String
-    attribute name, String
-    attribute steps, String
-    attribute states, String
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute state, String
   }
 
   class StateMachine {
-    definition "A state machine with its initial state and transitions."
-    attribute id, String
-    attribute states, String
-    attribute initial_state, String
-    attribute transition, String
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute statement {
+      type String
+      cardinality 1
+    }
   }
 
   class Form {
-    definition "A form: its fields and submission binding."
-    attribute id, String
-    attribute title, String
-    attribute fields, String
-    attribute submission, String
-  }
+    attribute id {
+      type String
+      cardinality 1
+    }
 
-  class Fragment {
-    definition "A reusable fragment of a Primmel package."
-    attribute id, String
-    attribute body, String
-    attribute source, String
+    attribute title, String
   }
 
   class Passport {
-    definition "A subject passport: its subject, assertions, issuer and verdict."
-    attribute id, String
-    attribute subject, String
-    attribute assertions, String
-    attribute issued_by, String
-    attribute issued_at, String
-    attribute verdict, String
+    attribute id {
+      type String
+      cardinality 1
+    }
+
+    attribute subject {
+      type String
+      cardinality 1
+    }
+  }
+
+  enum Obligation {
+    value shall
+
+    value should
+
+    value may
+  }
+
+  enum VerdictResult {
+    value pass
+
+    value fail
+
+    value inconclusive
+  }
+
+  enum ConstructKind {
+    value subject
+
+    value requirement
+
+    value limit
+
+    value "conformance-test"
+
+    value verdict
+
+    value evidence
+
+    value process
+
+    value "state-machine"
+
+    value form
+
+    value passport
   }
 }
 "#;
@@ -206,7 +258,6 @@ pub fn manifest() -> ProfileManifest {
 pub const EXECUTABLE_CONSTRUCTS: &[&str] = &[
     "requirement",
     "limit",
-    "ocl-constraint",
     "conformance-test",
     "verdict",
     "evidence",
@@ -214,7 +265,6 @@ pub const EXECUTABLE_CONSTRUCTS: &[&str] = &[
     "state-machine",
     "form",
     "passport",
-    "expression",
 ];
 
 /// The parsed Primmel model schema (cached).

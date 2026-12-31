@@ -19,14 +19,17 @@
 //! The extension constructs are those of [`crate::model`].
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use lutaml_rs::lml::{
     format_canonical, parse_lml, LmlAttribute, LmlDocument, LmlInstance, LmlLiteral, LmlNamespace,
+    LmlRuntime,
 };
 use serde_json::{json, Value as Json};
 
 use crate::canonical_lml::lml_error_diagnostic;
 use crate::core::{Diagnostic, Span};
+use crate::lml::{ModuleSchema, Vocabulary};
 use crate::model::{
     AssertDecl, ConfigDecl, ConfigOption, ContentEntry, ContentModelDecl, Deprecation,
     Documentation, FunctionDecl, FunctionParam, MetaDecl, MetaSlot, ModelExtension, ModelFile,
@@ -115,6 +118,64 @@ pub fn round_trip(source: &str) -> Result<SelmRoundTrip, Vec<Diagnostic>> {
 /// `lutaml-rs` (returns the canonical text).
 pub fn selm_profile_model() -> Result<String, Vec<Diagnostic>> {
     crate::canonical_lml::canonicalize(SELM_PROFILE_MODEL)
+}
+
+/// The parsed Selagraph profile model schema (cached): the classes and enums
+/// the published `selm` profile model declares (`selm.node`, `selm.slot`,
+/// `selm.region`, …).
+pub fn module_schema() -> ModuleSchema {
+    static SCHEMA: OnceLock<ModuleSchema> = OnceLock::new();
+    SCHEMA
+        .get_or_init(|| {
+            let runtime = LmlRuntime::from_lml(SELM_PROFILE_MODEL)
+                .expect("the embedded Selagraph canonical LML profile model parses");
+            let mut schema = crate::lml::module_from_runtime(SELM_PROFILE_PREFIX, &runtime);
+            schema.original_source = Some(SELM_PROFILE_MODEL.to_string());
+            schema
+        })
+        .clone()
+}
+
+/// The Selagraph profile built-in module entry: `use selm` loads the classes
+/// of the published `selm` profile model into the vocabulary and exposes them
+/// to `types.available` and `model.describe`.
+pub fn builtin_module() -> crate::modules::BuiltinModule {
+    crate::modules::BuiltinModule {
+        name: SELM_PROFILE_PREFIX.to_string(),
+        schema: Some(module_schema()),
+        regions: Default::default(),
+    }
+}
+
+/// Whether a model source declares the Selagraph profile: a `selm` namespace
+/// declaration, a `require "selm/…"` line, or the reserved namespace URI.
+pub fn source_declares_selm(source: &str) -> bool {
+    source.contains(SELM_PROFILE_URI)
+        || source.contains("require \"selm")
+        || source.contains("namespace selm")
+}
+
+/// The vocabulary that includes the Selagraph profile classes (for callers
+/// that want the `selm` types without loading a document).
+pub fn vocabulary() -> Vocabulary {
+    let mut vocabulary = Vocabulary::default();
+    vocabulary
+        .modules
+        .insert(SELM_PROFILE_PREFIX.to_string(), module_schema());
+    vocabulary.resolve_inheritance();
+    vocabulary
+}
+
+/// Whether a module schema declares the Selagraph profile.
+pub fn schema_is_selm(schema: &ModuleSchema) -> bool {
+    schema
+        .namespaces
+        .values()
+        .any(|namespace| namespace.uri.as_deref() == Some(SELM_PROFILE_URI))
+        || schema
+            .original_source
+            .as_deref()
+            .is_some_and(source_declares_selm)
 }
 
 /// The JSON report of the Selagraph profile: manifest, model and capabilities.
@@ -278,7 +339,7 @@ fn encode_extension(extension: &ModelExtension) -> Vec<LmlInstance> {
 }
 
 fn encode_profile(profile: &ProfileDecl) -> LmlInstance {
-    let mut attributes = Vec::new();
+    let mut attributes = vec![string_attr("name", &profile.name)];
     documentation_attrs(&profile.documentation, &mut attributes);
     for projection in &profile.projections {
         attributes.push(child_attr("projection", encode_projection(projection)));
@@ -310,11 +371,7 @@ fn encode_profile(profile: &ProfileDecl) -> LmlInstance {
     for shorthand in &profile.shorthands {
         attributes.push(child_attr("shorthand", encode_shorthand(shorthand)));
     }
-    let mut profile_instance = instance("ProfileBlock", attributes);
-    profile_instance
-        .attributes
-        .push(string_attr("name", &profile.name));
-    profile_instance
+    instance("ProfileBlock", attributes)
 }
 
 fn encode_projection(projection: &ProjectionDecl) -> LmlInstance {

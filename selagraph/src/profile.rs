@@ -52,7 +52,7 @@ pub const SELM_EVALUATOR: &str = "selagraph";
 
 /// The construct names the published `selm` profile model declares (the
 /// `ConstructKind` enum of `models/selm/1.0/model.selm`).
-pub const SELM_PROFILE_CONSTRUCTS: &[&str] = &[
+pub const SELM_MODEL_CONSTRUCTS: &[&str] = &[
     "document",
     "node",
     "slot",
@@ -69,6 +69,11 @@ pub const SELM_PROFILE_CONSTRUCTS: &[&str] = &[
     "evaluation",
     "annotation",
 ];
+
+/// The construct names the published `selm` profile manifest declares (the
+/// `constructs` of `registry/selm/1.0/manifest.lml`): every construct of the
+/// model's `ConstructKind` enum, including `annotation`.
+pub const SELM_PROFILE_CONSTRUCTS: &[&str] = SELM_MODEL_CONSTRUCTS;
 
 /// The construct names the published `primmel` profile model declares (the
 /// `ConstructKind` enum of `models/primmel/1.0/model.selm`).
@@ -93,12 +98,17 @@ pub const PRIMMEL_PROFILE_URI: &str = "urn:primmel:vocab:";
 pub const PRIMMEL_PROFILE_NAME: &str = "primmel";
 /// The version of the Primmel profile.
 pub const PRIMMEL_PROFILE_VERSION: &str = "1.0";
-/// The evaluator the Primmel profile names: the external Primmel kernel.
-pub const PRIMMEL_EVALUATOR: &str = "external:primmel";
+/// The evaluator the Primmel profile manifest names: the external Primmel
+/// kernel (`primmel`, the reserved evaluator of `urn:primmel:vocab:`).
+pub const PRIMMEL_EVALUATOR: &str = "primmel";
 
-/// The Selagraph profile model as canonical LML, byte-identical to the
-/// published model `registry/selm/1.0/model.selm` of
-/// `selagraph/selagraph-models`. It declares the `Profile` manifest, the
+/// The legacy provider identifier the evaluator adapter still accepts for the
+/// Primmel kernel (`external:primmel`).
+pub const PRIMMEL_EVALUATOR_ALIAS: &str = "external:primmel";
+
+/// The Selagraph profile model as canonical LML: the published model bytes of
+/// `registry/selm/1.0/model.selm` (mirrored in `models/selm/1.0/model.selm`
+/// of the conformance suite). It declares the `Profile` manifest, the
 /// Selagraph authoring-lens classes (`ProfileBlock`, `Class`, `ContentModel`,
 /// `Param`, `Function`, `Config`, `ConfigOption`, `Meta`, `MetaSlot`,
 /// `Shorthand`, `SurfaceMember`) and the shared extension classes (`Node`,
@@ -637,8 +647,7 @@ pub struct ProfileManifest {
     pub namespace: String,
     /// The namespace URI of the profile.
     pub uri: String,
-    /// The semantics evaluator the profile names (`selagraph`,
-    /// `external:primmel`, …).
+    /// The semantics evaluator the profile names (`selagraph`, `primmel`).
     pub evaluator: String,
     /// The construct names the profile declares.
     pub constructs: Vec<String>,
@@ -788,12 +797,17 @@ impl ProfileManifest {
                 }
             }
         }
-        if self.namespace == PRIMMEL_PROFILE_PREFIX && self.evaluator == SELM_EVALUATOR {
-            defect(
-                "evaluator",
-                &self.evaluator,
-                "the Primmel profile must name an external evaluator: Selagraph does not reimplement Primmel semantics".to_string(),
-            );
+        if let Some(expected) = reserved_evaluator(&self.namespace) {
+            if self.evaluator != expected {
+                defect(
+                    "evaluator",
+                    &self.evaluator,
+                    format!(
+                        "the profile manifest evaluator `{}` is not the reserved evaluator `{expected}` for `{}`",
+                        self.evaluator, self.namespace
+                    ),
+                );
+            }
         }
         diagnostics
     }
@@ -818,22 +832,20 @@ impl ProfileManifest {
             ..Default::default()
         });
         LmlInstance {
+            name: Some(self.name.clone()),
             r#type: Some(self.instance_type()),
             attributes,
             ..Default::default()
         }
     }
 
-    /// The manifest as a canonical LML document.
+    /// The manifest as a canonical LML document: `require "<profile>/<version>"`
+    /// and the `<prefix>::Profile "<name>"` instance, the published manifest
+    /// form.
     pub fn to_document(&self) -> LmlDocument {
         LmlDocument {
             lml_version: Some(crate::canonical_lml::LML_VERSION.to_string()),
-            namespaces: vec![lutaml_rs::lml::LmlNamespace {
-                name: Some(self.namespace.clone()),
-                prefix: Some(self.namespace.clone()),
-                uri: Some(self.uri.clone()),
-                position: None,
-            }],
+            requires: vec![format!("{}/{}", self.name, self.version)],
             instance: Some(Box::new(self.to_instance())),
             ..Default::default()
         }
@@ -997,8 +1009,18 @@ pub fn reserved_uri(prefix: &str) -> Option<&'static str> {
 /// prefix declares (its `ConstructKind` enum), where the prefix is reserved.
 pub fn reserved_constructs(prefix: &str) -> Option<&'static [&'static str]> {
     match prefix {
-        SELM_PROFILE_PREFIX => Some(SELM_PROFILE_CONSTRUCTS),
+        SELM_PROFILE_PREFIX => Some(SELM_MODEL_CONSTRUCTS),
         PRIMMEL_PROFILE_PREFIX => Some(PRIMMEL_PROFILE_CONSTRUCTS),
+        _ => None,
+    }
+}
+
+/// The reserved evaluator of a built-in profile prefix, where the prefix is
+/// reserved (`selm` → `selagraph`, `primmel` → `primmel`).
+pub fn reserved_evaluator(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        SELM_PROFILE_PREFIX => Some(SELM_EVALUATOR),
+        PRIMMEL_PROFILE_PREFIX => Some(PRIMMEL_EVALUATOR),
         _ => None,
     }
 }
@@ -1284,6 +1306,7 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
         .collect();
     let mut diagnostics = Vec::new();
     let mut foreign = Vec::new();
+    let is_manifest = looks_like_manifest(document);
     for requirement in &requirements {
         match registry().resolve(requirement) {
             Ok(_) => {}
@@ -1295,6 +1318,12 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
                 diagnostics.push(diagnostic);
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
+        }
+        // A manifest is a root instance document (`require` and the
+        // `<prefix>::Profile` instance); the published manifest declares no
+        // `namespace` block, so the namespace check does not apply to it.
+        if is_manifest {
+            continue;
         }
         if let Some(manifest) = registry().manifest(&requirement.profile) {
             let declared = namespaces.iter().any(|namespace| {
@@ -1314,7 +1343,7 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
             }
         }
     }
-    let manifest = if looks_like_manifest(document) {
+    let manifest = if is_manifest {
         match ProfileManifest::from_document(document) {
             Ok(manifest) => Some(manifest),
             Err(errors) => {
