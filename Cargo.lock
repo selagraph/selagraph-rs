@@ -2307,7 +2307,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "aes-gcm",
  "aes-gcm-siv",
@@ -2338,7 +2338,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-cli"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "selagraph",
  "serde_json",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "selagraph-ffi"
-version = "0.0.18"
+version = "0.0.19"
 dependencies = [
  "selagraph",
  "serde_json",
