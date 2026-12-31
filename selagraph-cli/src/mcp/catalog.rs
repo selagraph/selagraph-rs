@@ -766,7 +766,7 @@ pub fn tool_definitions() -> Vec<Json> {
                 },
                 "provider": {
                     "type": "string",
-                    "description": "The semantics provider (external:primmel by default)."
+                    "description": "The semantics provider (primmel by default)."
                 },
                 "subject": {
                     "type": "string",

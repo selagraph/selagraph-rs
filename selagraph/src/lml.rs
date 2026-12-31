@@ -2563,6 +2563,20 @@ fn validate_value(
     }
 }
 
+/// Whether a node fills a class slot of the same name through its structural
+/// keys: the parser keeps `type`, `id` and `locale` on the node itself, and
+/// materialization maps the node identifier into an `id` slot. A profile class
+/// that declares one of these names (the `selm` profile's `Node.type` and the
+/// `primmel` profile's `id` slots) reads the structural value as that slot.
+fn structural_slot_filled(node: &Node, name: &str) -> bool {
+    match name {
+        "type" => node.type_span.is_some(),
+        "id" => node.id.is_some(),
+        "locale" => node.locale.is_some(),
+        _ => false,
+    }
+}
+
 fn validate_slots(
     node: &Node,
     path: &str,
@@ -2575,7 +2589,8 @@ fn validate_slots(
         let filled = node
             .slots
             .get(&slot.name)
-            .is_some_and(|value| !matches!(value, Value::Nil));
+            .is_some_and(|value| !matches!(value, Value::Nil))
+            || structural_slot_filled(node, &slot.name);
         if slot.required && !filled && !skip_required && slot.derive.is_none() {
             diagnostics.push(Diagnostic {
                 constraint: Some(format!("{}.{}: required", class.type_value, slot.name)),

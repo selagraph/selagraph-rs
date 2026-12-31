@@ -3677,13 +3677,17 @@ fn profile_lists_inspects_validates_and_publishes_the_profiles() {
     assert_eq!(value["capabilities"]["delegated"], true, "{value}");
     let model = run(&["profile", "model", "selm"]);
     assert_eq!(model.status.code(), Some(0), "{}", stderr(&model));
-    assert!(stdout(&model).contains("models selm"), "{}", stdout(&model));
+    assert!(stdout(&model).contains("models Selm"), "{}", stdout(&model));
     let manifest = run(&["profile", "manifest", "selm"]);
     assert_eq!(manifest.status.code(), Some(0), "{}", stderr(&manifest));
+    let manifest_text = stdout(&manifest);
     assert!(
-        stdout(&manifest).contains("selm::Profile"),
-        "{}",
-        stdout(&manifest)
+        manifest_text.contains("require \"selm/1.0\""),
+        "{manifest_text}"
+    );
+    assert!(
+        manifest_text.contains("selm::Profile \"selm\""),
+        "{manifest_text}"
     );
 
     let document = TempDocument::new("profile-validate", "");

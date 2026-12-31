@@ -52,7 +52,7 @@ pub const SELM_EVALUATOR: &str = "selagraph";
 
 /// The construct names the published `selm` profile model declares (the
 /// `ConstructKind` enum of `models/selm/1.0/model.selm`).
-pub const SELM_PROFILE_CONSTRUCTS: &[&str] = &[
+pub const SELM_MODEL_CONSTRUCTS: &[&str] = &[
     "document",
     "node",
     "slot",
@@ -68,6 +68,26 @@ pub const SELM_PROFILE_CONSTRUCTS: &[&str] = &[
     "security",
     "evaluation",
     "annotation",
+];
+
+/// The construct names the published `selm` profile manifest declares (the
+/// `constructs` of `registry/selm/1.0/manifest.lml`). The manifest lists every
+/// model construct except `annotation`.
+pub const SELM_PROFILE_CONSTRUCTS: &[&str] = &[
+    "document",
+    "node",
+    "slot",
+    "region",
+    "profile",
+    "template",
+    "view",
+    "rule",
+    "assertion",
+    "surface",
+    "projection",
+    "data",
+    "security",
+    "evaluation",
 ];
 
 /// The construct names the published `primmel` profile model declares (the
@@ -93,114 +113,240 @@ pub const PRIMMEL_PROFILE_URI: &str = "urn:primmel:vocab:";
 pub const PRIMMEL_PROFILE_NAME: &str = "primmel";
 /// The version of the Primmel profile.
 pub const PRIMMEL_PROFILE_VERSION: &str = "1.0";
-/// The evaluator the Primmel profile names: the external Primmel kernel.
-pub const PRIMMEL_EVALUATOR: &str = "external:primmel";
+/// The evaluator the Primmel profile manifest names: the external Primmel
+/// kernel (`primmel`, the reserved evaluator of `urn:primmel:vocab:`).
+pub const PRIMMEL_EVALUATOR: &str = "primmel";
 
-/// The Selagraph profile model as canonical LML. It declares the classes and
-/// attributes of the Selagraph extension constructs (document graph, regions,
-/// profiles, types, templates, views, assertions, surfaces, data, security,
-/// evaluation and projection directives) in the `selm` namespace.
+/// The legacy provider identifier the evaluator adapter still accepts for the
+/// Primmel kernel (`external:primmel`).
+pub const PRIMMEL_EVALUATOR_ALIAS: &str = "external:primmel";
+
+/// The Selagraph profile model as canonical LML: the published model bytes of
+/// `registry/selm/1.0/model.selm` (mirrored in `models/selm/1.0/model.selm`
+/// of the conformance suite). It declares the classes and attributes of the
+/// Selagraph profile constructs (profile, node, slot, region, template, view,
+/// rule, assertion, surface, projection, data, security, evaluation and
+/// annotation) in the `selm` namespace.
 pub const SELM_PROFILE_MODEL: &str = r#"lml "1.0"
 
-models selm {
+models Selm version "1.0" {
   namespace selm {
     uri "https://www.selagraph.org/ns/selm#"
-    prefix "selm"
+    prefix selm
   }
 
   class Profile {
-    definition "The manifest of a canonical LML profile: its name, version, namespace, URI, evaluator and constructs."
-    attribute name, String
-    attribute version, String
-    attribute namespace, String
-    attribute uri, String
-    attribute evaluator, String
-    attribute constructs, String
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute version {
+      type String
+      cardinality 1
+    }
+
+    attribute namespace {
+      type String
+      cardinality 1
+    }
+
+    attribute uri {
+      type String
+      cardinality 1
+    }
+
+    attribute evaluator {
+      type String
+      cardinality 1
+    }
+
+    attribute constructs {
+      type ConstructKind
+      cardinality 0..n
+    }
   }
 
-  class DocumentGraph {
-    definition "A Selagraph document graph: the text model, imported models and their edges."
-    attribute root, String
-    attribute nodes, String
+  class Node {
+    attribute type {
+      type String
+      cardinality 1
+    }
+
+    attribute id, String
+
+    attribute title, String
+
+    attribute locale, String
+
+    attribute role, Role
+
+    attribute slots {
+      type Slot
+      cardinality 0..n
+    }
+
+    attribute parent, Node
+  }
+
+  class Slot {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute value, String
   }
 
   class Region {
-    definition "A localized title region a heading or class delegates to."
-    attribute name, String
-    attribute titles, String
-  }
+    attribute name {
+      type String
+      cardinality 1
+    }
 
-  class ProfileDecl {
-    definition "A Selagraph document profile declaration."
-    attribute name, String
-    attribute projections, String
-    attribute classes, String
-    attribute functions, String
-    attribute templates, String
-    attribute views, String
-    attribute assertions, String
-    attribute surfaces, String
-    attribute config, String
-    attribute meta, String
-    attribute shorthands, String
-  }
+    attribute title, String
 
-  class TypeDecl {
-    definition "A Selagraph type declaration."
-    attribute name, String
-    attribute role, String
-    attribute kind, String
-    attribute nature, String
-    attribute layer, String
-  }
-
-  class Template {
-    definition "A Selagraph template declaration."
-    attribute name, String
-    attribute params, String
-    attribute returns, String
-    attribute body, String
-  }
-
-  class View {
-    definition "A Selagraph view declaration."
-    attribute type_value, String
-    attribute show, String
-  }
-
-  class Assertion {
-    definition "A Selagraph assertion declaration."
-    attribute expression, String
-  }
-
-  class Surface {
-    definition "A Selagraph surface declaration."
-    attribute name, String
-    attribute members, String
-  }
-
-  class DataBlock {
-    definition "A Selagraph data block."
-    attribute format, String
-    attribute schema, String
-  }
-
-  class SecurityDirective {
-    definition "A Selagraph security directive."
-    attribute holder, String
-    attribute capabilities, String
-  }
-
-  class EvaluationDirective {
-    definition "A Selagraph evaluation directive."
-    attribute provider, String
     attribute locale, String
   }
 
-  class ProjectionDirective {
-    definition "A Selagraph projection directive."
+  class Template {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
     attribute target, String
-    attribute name, String
+
+    attribute slots {
+      type String
+      cardinality 0..n
+    }
+  }
+
+  class View {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute show, String
+  }
+
+  class Rule {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute expression {
+      type String
+      cardinality 1
+    }
+  }
+
+  class Assertion {
+    attribute expression {
+      type String
+      cardinality 1
+    }
+
+    attribute message, String
+  }
+
+  class Surface {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute parse, String
+
+    attribute render, String
+  }
+
+  class Projection {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute target {
+      type String
+      cardinality 1
+    }
+  }
+
+  class Data {
+    attribute name {
+      type String
+      cardinality 1
+    }
+
+    attribute format, String
+
+    attribute schema, String
+
+    attribute source, String
+  }
+
+  class Security {
+    attribute classification, String
+
+    attribute algorithm, String
+  }
+
+  class Evaluation {
+    attribute mode, String
+
+    attribute budget, String
+  }
+
+  class Annotation {
+    attribute target, String
+
+    attribute kind, String
+
+    attribute text, String
+  }
+
+  enum ConstructKind {
+    value document
+
+    value node
+
+    value slot
+
+    value region
+
+    value profile
+
+    value template
+
+    value view
+
+    value rule
+
+    value assertion
+
+    value surface
+
+    value projection
+
+    value data
+
+    value security
+
+    value evaluation
+
+    value annotation
+  }
+
+  enum Role {
+    value section
+
+    value block
+
+    value inline
   }
 }
 "#;
@@ -216,8 +362,7 @@ pub struct ProfileManifest {
     pub namespace: String,
     /// The namespace URI of the profile.
     pub uri: String,
-    /// The semantics evaluator the profile names (`selagraph`,
-    /// `external:primmel`, …).
+    /// The semantics evaluator the profile names (`selagraph`, `primmel`).
     pub evaluator: String,
     /// The construct names the profile declares.
     pub constructs: Vec<String>,
@@ -367,12 +512,17 @@ impl ProfileManifest {
                 }
             }
         }
-        if self.namespace == PRIMMEL_PROFILE_PREFIX && self.evaluator == SELM_EVALUATOR {
-            defect(
-                "evaluator",
-                &self.evaluator,
-                "the Primmel profile must name an external evaluator: Selagraph does not reimplement Primmel semantics".to_string(),
-            );
+        if let Some(expected) = reserved_evaluator(&self.namespace) {
+            if self.evaluator != expected {
+                defect(
+                    "evaluator",
+                    &self.evaluator,
+                    format!(
+                        "the profile manifest evaluator `{}` is not the reserved evaluator `{expected}` for `{}`",
+                        self.evaluator, self.namespace
+                    ),
+                );
+            }
         }
         diagnostics
     }
@@ -397,22 +547,20 @@ impl ProfileManifest {
             ..Default::default()
         });
         LmlInstance {
+            name: Some(self.name.clone()),
             r#type: Some(self.instance_type()),
             attributes,
             ..Default::default()
         }
     }
 
-    /// The manifest as a canonical LML document.
+    /// The manifest as a canonical LML document: `require "<profile>/<version>"`
+    /// and the `<prefix>::Profile "<name>"` instance, the published manifest
+    /// form.
     pub fn to_document(&self) -> LmlDocument {
         LmlDocument {
             lml_version: Some(crate::canonical_lml::LML_VERSION.to_string()),
-            namespaces: vec![lutaml_rs::lml::LmlNamespace {
-                name: Some(self.namespace.clone()),
-                prefix: Some(self.namespace.clone()),
-                uri: Some(self.uri.clone()),
-                position: None,
-            }],
+            requires: vec![format!("{}/{}", self.name, self.version)],
             instance: Some(Box::new(self.to_instance())),
             ..Default::default()
         }
@@ -576,8 +724,18 @@ pub fn reserved_uri(prefix: &str) -> Option<&'static str> {
 /// prefix declares (its `ConstructKind` enum), where the prefix is reserved.
 pub fn reserved_constructs(prefix: &str) -> Option<&'static [&'static str]> {
     match prefix {
-        SELM_PROFILE_PREFIX => Some(SELM_PROFILE_CONSTRUCTS),
+        SELM_PROFILE_PREFIX => Some(SELM_MODEL_CONSTRUCTS),
         PRIMMEL_PROFILE_PREFIX => Some(PRIMMEL_PROFILE_CONSTRUCTS),
+        _ => None,
+    }
+}
+
+/// The reserved evaluator of a built-in profile prefix, where the prefix is
+/// reserved (`selm` → `selagraph`, `primmel` → `primmel`).
+pub fn reserved_evaluator(prefix: &str) -> Option<&'static str> {
+    match prefix {
+        SELM_PROFILE_PREFIX => Some(SELM_EVALUATOR),
+        PRIMMEL_PROFILE_PREFIX => Some(PRIMMEL_EVALUATOR),
         _ => None,
     }
 }
@@ -863,6 +1021,7 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
         .collect();
     let mut diagnostics = Vec::new();
     let mut foreign = Vec::new();
+    let is_manifest = looks_like_manifest(document);
     for requirement in &requirements {
         match registry().resolve(requirement) {
             Ok(_) => {}
@@ -874,6 +1033,12 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
                 diagnostics.push(diagnostic);
             }
             Err(diagnostic) => diagnostics.push(diagnostic),
+        }
+        // A manifest is a root instance document (`require` and the
+        // `<prefix>::Profile` instance); the published manifest declares no
+        // `namespace` block, so the namespace check does not apply to it.
+        if is_manifest {
+            continue;
         }
         if let Some(manifest) = registry().manifest(&requirement.profile) {
             let declared = namespaces.iter().any(|namespace| {
@@ -893,7 +1058,7 @@ pub fn parse_document(source: &str) -> Result<ProfileDocument, Vec<Diagnostic>> 
             }
         }
     }
-    let manifest = if looks_like_manifest(document) {
+    let manifest = if is_manifest {
         match ProfileManifest::from_document(document) {
             Ok(manifest) => Some(manifest),
             Err(errors) => {
