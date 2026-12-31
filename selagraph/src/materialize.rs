@@ -180,6 +180,23 @@ impl Materializer<'_> {
                 .push(no_key_value_mapping_diagnostic(node, path));
             return;
         }
+        let mut constraints = Vec::new();
+        for slot in class.slots.values() {
+            if let Some(value) = node.slots.get(&slot.name) {
+                crate::lml::validate_slot_value_constraints(
+                    slot,
+                    value,
+                    &class.type_value,
+                    &format!("{path}.{}", slot.name),
+                    node.slot_span(&slot.name).or(node.span),
+                    &mut constraints,
+                );
+            }
+        }
+        if !constraints.is_empty() {
+            self.diagnostics.extend(constraints);
+            return;
+        }
         let codec = match runtime.codec(&class.name) {
             Ok(codec) => codec,
             Err(error) => {
@@ -361,10 +378,16 @@ fn instance_fields(
 ) -> Result<BTreeMap<String, ModelValue>, Diagnostic> {
     let mut fields = BTreeMap::new();
     for (name, value) in &node.slots {
-        if !class.slots.contains_key(name) {
+        let Some(slot) = class.slots.get(name) else {
             continue;
-        }
-        fields.insert(name.clone(), model_value(document, value, vocabulary)?);
+        };
+        let converted = model_value(document, value, vocabulary)?;
+        let converted = if slot.collection && !matches!(value, Value::List(_)) {
+            ModelValue::list(vec![converted])
+        } else {
+            converted
+        };
+        fields.insert(name.clone(), converted);
     }
     if let Some(id) = &node.id {
         if class.slots.contains_key("id") {

@@ -484,6 +484,179 @@ fn transform_value_tree(
     }
 }
 
+/// The ordered migration chain of a model from version `from` to version
+/// `target` (Core II, *Model versioning and deprecation*): the versioned
+/// transforms (`from-version:` / `to-version:`) declared by the model, applied
+/// in version order. A version gap, a transform that moves past the target or
+/// a cycle is the diagnostic `SG-Model-006`.
+pub fn migration_chain<'a>(
+    vocabulary: &'a Vocabulary,
+    module: &str,
+    from: &str,
+    target: &str,
+) -> Result<Vec<&'a TransformSchema>, Diagnostic> {
+    let Some(schema) = vocabulary.module(module) else {
+        return Err(Diagnostic {
+            code: "SG-Unresolved-001".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(module.to_string()),
+            message: format!("the module `{module}` is not loaded"),
+            span: None,
+        });
+    };
+    let mut versioned: Vec<&TransformSchema> = schema
+        .transforms
+        .values()
+        .filter(|transform| transform.from_version.is_some() && transform.to_version.is_some())
+        .collect();
+    versioned.sort_by(|left, right| {
+        let left_from = left.from_version.as_deref().unwrap_or("");
+        let right_from = right.from_version.as_deref().unwrap_or("");
+        let left_to = left.to_version.as_deref().unwrap_or("");
+        let right_to = right.to_version.as_deref().unwrap_or("");
+        crate::registry::compare_versions(left_from, right_from)
+            .then_with(|| crate::registry::compare_versions(left_to, right_to))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    let mut chain: Vec<&TransformSchema> = Vec::new();
+    let mut current = from.trim().to_string();
+    let target = target.trim();
+    let mut visited: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    loop {
+        let ordering = crate::registry::compare_versions(&current, target);
+        if ordering == std::cmp::Ordering::Equal {
+            break;
+        }
+        if ordering == std::cmp::Ordering::Greater {
+            return Err(migration_diagnostic(
+                module,
+                format!(
+                    "the document is at version `{current}` of `{module}`, past the target version `{target}`"
+                ),
+            ));
+        }
+        let next = versioned
+            .iter()
+            .filter(|transform| {
+                let start = transform.from_version.as_deref().unwrap_or("");
+                let end = transform.to_version.as_deref().unwrap_or("");
+                crate::registry::compare_versions(start, &current) == std::cmp::Ordering::Equal
+                    && crate::registry::compare_versions(end, &current)
+                        == std::cmp::Ordering::Greater
+                    && crate::registry::compare_versions(end, target) != std::cmp::Ordering::Greater
+            })
+            .min_by(|left, right| {
+                let left_to = left.to_version.as_deref().unwrap_or("");
+                let right_to = right.to_version.as_deref().unwrap_or("");
+                crate::registry::compare_versions(left_to, right_to)
+                    .then_with(|| left.name.cmp(&right.name))
+            })
+            .copied();
+        let Some(transform) = next else {
+            return Err(migration_diagnostic(
+                module,
+                format!(
+                    "the model `{module}` declares no migration from version `{current}` to version `{target}`"
+                ),
+            ));
+        };
+        if !visited.insert(transform.name.clone()) {
+            return Err(migration_diagnostic(
+                module,
+                format!(
+                    "the migrations of `{module}` revisit the transform `{}`",
+                    transform.name
+                ),
+            ));
+        }
+        current = transform
+            .to_version
+            .clone()
+            .expect("the transform declares its target version");
+        chain.push(transform);
+    }
+    Ok(chain)
+}
+
+fn migration_diagnostic(module: &str, message: String) -> Diagnostic {
+    Diagnostic {
+        code: "SG-Model-006".to_string(),
+        path: String::new(),
+        slot: None,
+        value: Some(module.to_string()),
+        message,
+        span: None,
+    }
+}
+
+/// The model version a document was written against: the version its `use`
+/// statement names for `module` (`use m@1.0 …`, `use m from "…" version:
+/// "1.0"`), or the version the model declares where the document names none.
+pub fn document_model_version(document: &Document, module: &str) -> Option<String> {
+    for statement in crate::lml::collect_use_statements(&document.root) {
+        if statement.module == module {
+            if let Some(version) = statement.version {
+                return Some(version);
+            }
+        }
+    }
+    document
+        .vocabulary
+        .module(module)
+        .and_then(|schema| schema.version.clone())
+}
+
+/// Migrate a document to `target_version` (Core II, *Model versioning and
+/// deprecation*): for every loaded model that declares versioned migration
+/// transforms, the transformations are applied in version order from the
+/// version the document was written against to `target_version`. A model with
+/// no path to the target is `SG-Model-006`.
+pub fn migrate(document: &Document, target_version: &str) -> Result<Document, Vec<Diagnostic>> {
+    let target_version = target_version.trim();
+    let modules: Vec<String> = document
+        .vocabulary
+        .modules
+        .iter()
+        .filter(|(_, module)| {
+            module
+                .transforms
+                .values()
+                .any(|transform| transform.from_version.is_some() && transform.to_version.is_some())
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if modules.is_empty() {
+        return Err(vec![Diagnostic {
+            code: "SG-Model-006".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(target_version.to_string()),
+            message: format!(
+                "no loaded model declares a versioned migration to version `{target_version}`"
+            ),
+            span: None,
+        }]);
+    }
+    let mut current = document.clone();
+    for module in modules {
+        let Some(from) = document_model_version(&current, &module) else {
+            continue;
+        };
+        let chain = migration_chain(&current.vocabulary, &module, &from, target_version)
+            .map_err(|diagnostic| vec![diagnostic])?;
+        let names: Vec<String> = chain
+            .iter()
+            .map(|transform| transform.name.clone())
+            .collect();
+        for name in names {
+            let next = apply_transform(&current, &name)?;
+            current = next;
+        }
+    }
+    Ok(current)
+}
+
 /// The path of a node in a graph, the form diagnostics use (a helper for
 /// callers reporting a transform diagnostic).
 pub fn node_diagnostic_path(root: &Node, node: &Node) -> String {

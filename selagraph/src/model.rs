@@ -530,8 +530,30 @@ pub struct TransformDecl {
     pub to: Option<String>,
     /// The slot mappings in declaration order.
     pub mappings: Vec<TransformMappingDecl>,
+    /// The source version of a migration transform (`from-version: "1.0"`),
+    /// where declared (Core II, *Model versioning and deprecation*).
+    pub from_version: Option<String>,
+    /// The target version of a migration transform (`to-version: "2.0"`),
+    /// where declared.
+    pub to_version: Option<String>,
     /// The span of the declaration.
     pub span: Span,
+}
+
+/// A named instance declared at the top level of a model (Extension 1,
+/// *Instances, mappings and transforms*; LutaML `instances { … }`): the
+/// instance name, its class where the declaration names one, and the slots it
+/// fills. Top-level instances are read from the LutaML runtime by
+/// [`crate::lml`]; this type describes them for tests and tooling.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopLevelInstanceDecl {
+    /// The class as the model declares it (`Variety`, `m.variety`), where the
+    /// declaration names one.
+    pub class_name: Option<String>,
+    /// The name of the instance (`indica`).
+    pub name: String,
+    /// The slots the instance fills, by slot name.
+    pub slots: BTreeMap<String, crate::core::Value>,
 }
 
 /// The LML-level constructs a model file declares beyond classes and
@@ -891,6 +913,22 @@ fn scan_string(source: &str, start: usize, quote: u8) -> (String, bool, usize) {
         }
     }
     (unescape_string(&raw), false, bytes.len())
+}
+
+/// The version value of a transform body line: the string literal, the word
+/// or the trimmed line text, without an `=` or `:` marker.
+fn transform_version_value(kind: &TokenKind, line_text: &str) -> String {
+    match kind {
+        TokenKind::Str { value, .. } => value.clone(),
+        TokenKind::Word(word) => word.clone(),
+        _ => line_text
+            .trim()
+            .strip_prefix('=')
+            .or_else(|| line_text.trim().strip_prefix(':'))
+            .unwrap_or(line_text.trim())
+            .trim()
+            .to_string(),
+    }
 }
 
 fn tokenize(source: &str) -> Vec<Token> {
@@ -2138,7 +2176,8 @@ impl<'a> Parser<'a> {
                     return Some(self.tokens.len());
                 }
             };
-            let (from, to, mappings) = self.parse_transform_body(open + 1, close);
+            let (from, to, mappings, from_version, to_version) =
+                self.parse_transform_body(open + 1, close);
             let span = crate::core::Span::new(
                 self.tokens[start].span.start,
                 self.tokens[close].span.end,
@@ -2150,6 +2189,8 @@ impl<'a> Parser<'a> {
                 from,
                 to,
                 mappings,
+                from_version,
+                to_version,
                 span,
             });
             self.construct_spans.push((span.start, span.end));
@@ -2174,6 +2215,8 @@ impl<'a> Parser<'a> {
                 from: None,
                 to: None,
                 mappings: Vec::new(),
+                from_version: None,
+                to_version: None,
                 span,
             });
             self.construct_spans.push((span.start, span.end));
@@ -2185,9 +2228,17 @@ impl<'a> Parser<'a> {
         &mut self,
         start: usize,
         end: usize,
-    ) -> (Option<String>, Option<String>, Vec<TransformMappingDecl>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Vec<TransformMappingDecl>,
+        Option<String>,
+        Option<String>,
+    ) {
         let mut from = None;
         let mut to = None;
+        let mut from_version = None;
+        let mut to_version = None;
         let mut mappings = Vec::new();
         let mut index = start;
         while index < end {
@@ -2259,6 +2310,16 @@ impl<'a> Parser<'a> {
                             };
                             to = Some(value);
                         }
+                        "from-version" | "from_version" | "source-version" | "source_version"
+                        | "version-from" => {
+                            from_version =
+                                Some(transform_version_value(&value_token.kind, &line_text));
+                        }
+                        "to-version" | "to_version" | "target-version" | "target_version"
+                        | "version-to" => {
+                            to_version =
+                                Some(transform_version_value(&value_token.kind, &line_text));
+                        }
                         _ => {
                             let expression = match &value_token.kind {
                                 TokenKind::Str { value, .. } if line_last == index => value.clone(),
@@ -2297,7 +2358,7 @@ impl<'a> Parser<'a> {
                 _ => index += 1,
             }
         }
-        (from, to, mappings)
+        (from, to, mappings, from_version, to_version)
     }
 
     fn scan_documentation(&mut self) {

@@ -764,3 +764,1015 @@ fn model_file_kinds_distinguish_schemas_from_plain_lml() {
         ModelFileKind::Schema
     );
 }
+
+// ---------------------------------------------------------------------------
+// Schema import: JSON Schema composition, constraints and external references
+// ---------------------------------------------------------------------------
+
+impl TempModel {
+    fn parse_recovering(&self, document: &str) -> selagraph::parser::ParseOutput {
+        parser::parse_recovering(
+            document,
+            &selagraph::parser::ParseOptions {
+                base: Some(self.base()),
+                ..Default::default()
+            },
+        )
+        .expect("the document recovers")
+    }
+}
+
+#[test]
+fn a_json_schema_all_of_composes_slots_and_inheritance() {
+    let schema = r##"{
+  "title": "sample",
+  "allOf": [
+    {"$ref": "#/$defs/base"},
+    {
+      "type": "object",
+      "properties": {
+        "moisture": {"type": "number"},
+        "note": {"type": "string"}
+      },
+      "required": ["moisture"]
+    }
+  ],
+  "properties": {"code": {"type": "string"}},
+  "required": ["code"],
+  "$defs": {
+    "base": {
+      "type": "object",
+      "properties": {"mass": {"type": "string"}},
+      "required": ["mass"]
+    }
+  }
+}"##;
+    let model = TempModel::with_files(&[("schemas/sample.schema.json", schema)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module.class("sample").expect("the root class is derived");
+    assert_eq!(sample.parent.as_deref(), Some("base"));
+    assert!(sample.slots.contains_key("mass"));
+    assert!(sample.slots["mass"].required);
+    assert!(sample.slots["code"].required);
+    assert!(sample.slots["moisture"].required);
+    assert!(!sample.slots["note"].required);
+
+    let valid = model
+        .parse(
+            "use sample from \"schemas/sample.schema.json\"\n\n{\ntype: sample.sample\nid: s1\nmass: 2 µg\ncode: S1\nmoisture: 4\n}\n",
+        )
+        .expect("the composed class validates");
+    let materialized =
+        materialize::materialize(&valid, "json").expect("the composed class materializes");
+    assert!(
+        materialized[0].text.contains("moisture"),
+        "{}",
+        materialized[0].text
+    );
+    assert!(
+        materialized[0].text.contains("mass"),
+        "{}",
+        materialized[0].text
+    );
+
+    let missing = model
+        .parse("use sample from \"schemas/sample.schema.json\"\n\n{\ntype: sample.sample\nid: s2\nmass: 2 µg\ncode: S1\n}\n")
+        .expect_err("a required slot of an allOf branch is required");
+    assert!(codes(&missing).contains(&"SG-Type-002"), "{missing:?}");
+}
+
+#[test]
+fn a_json_schema_one_of_derives_variants_and_records_the_union() {
+    let schema = r##"{
+  "title": "sample",
+  "type": "object",
+  "properties": {
+    "tag": {"anyOf": [
+      {"type": "string", "enum": ["a", "b"]},
+      {"type": "string", "enum": ["c"]}
+    ]},
+    "detail": {"oneOf": [
+      {"type": "object", "properties": {"width": {"type": "number"}}, "required": ["width"]},
+      {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+    ]}
+  }
+}"##;
+    let model = TempModel::with_files(&[("schemas/sample.schema.json", schema)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module.class("sample").expect("the root class is derived");
+    assert_eq!(sample.slots["tag"].type_name.as_deref(), Some("String"));
+    assert_eq!(sample.slots["tag"].values, vec!["a", "b", "c"]);
+    assert!(
+        sample
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("anyOf")),
+        "{:?}",
+        sample.annotations
+    );
+    let detail = module
+        .class("sample-detail")
+        .expect("the object union derives a class");
+    assert!(
+        detail
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("oneOf")),
+        "{:?}",
+        detail.annotations
+    );
+    assert!(
+        module
+            .classes
+            .values()
+            .any(|class| class.slots.contains_key("width")),
+        "the oneOf object variants are derived as classes"
+    );
+    assert!(
+        module
+            .classes
+            .values()
+            .any(|class| class.slots.contains_key("name")),
+        "the oneOf object variants are derived as classes"
+    );
+}
+
+#[test]
+fn a_json_schema_conditional_derives_optional_slots() {
+    let schema = r##"{
+  "title": "sample",
+  "type": "object",
+  "properties": {"kind": {"type": "string"}},
+  "if": {"properties": {"kind": {"const": "wide"}}},
+  "then": {"properties": {"width": {"type": "number"}}, "required": ["width"]},
+  "else": {"properties": {"height": {"type": "number"}}}
+}"##;
+    let model = TempModel::with_files(&[("schemas/sample.schema.json", schema)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module.class("sample").expect("the root class is derived");
+    assert!(!sample.slots["width"].required);
+    assert!(!sample.slots["height"].required);
+    assert!(
+        sample
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("conditional")),
+        "{:?}",
+        sample.annotations
+    );
+    model
+        .parse("use sample from \"schemas/sample.schema.json\"\n\n{\ntype: sample.sample\nid: s1\nkind: narrow\n}\n")
+        .expect("the conditional does not make its branches required");
+}
+
+#[test]
+fn a_json_schema_derives_tuple_and_bound_constraints() {
+    let schema = r##"{
+  "title": "sample",
+  "type": "object",
+  "properties": {
+    "pair": {
+      "type": "array",
+      "prefixItems": [{"type": "string"}, {"type": "number"}],
+      "items": false,
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "tags": {"type": "array", "items": {"type": "string", "minLength": 2}, "uniqueItems": true},
+    "score": {"type": "number", "minimum": 0, "maximum": 100, "multipleOf": 5},
+    "code": {"type": "string", "minLength": 2, "maxLength": 4},
+    "kind": {"const": "fixed"},
+    "count": {"const": 3}
+  },
+  "required": ["score"]
+}"##;
+    let model = TempModel::with_files(&[("schemas/sample.schema.json", schema)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module.class("sample").expect("the root class is derived");
+    assert!(sample.slots["pair"].collection);
+    assert_eq!(sample.slots["pair"].bounds.min_items, Some(2));
+    assert_eq!(sample.slots["pair"].bounds.max_items, Some(2));
+    assert!(sample.slots["tags"].bounds.unique_items);
+    assert_eq!(sample.slots["tags"].bounds.min_length, Some(2));
+    assert_eq!(sample.slots["score"].bounds.minimum, Some(0.0));
+    assert_eq!(sample.slots["score"].bounds.maximum, Some(100.0));
+    assert_eq!(sample.slots["score"].bounds.multiple_of, Some(5.0));
+    assert_eq!(sample.slots["code"].bounds.min_length, Some(2));
+    assert_eq!(sample.slots["code"].bounds.max_length, Some(4));
+    assert_eq!(
+        sample.slots["kind"].const_value,
+        Some(Value::Text("fixed".into()))
+    );
+    assert_eq!(sample.slots["count"].const_value, Some(Value::Number(3.0)));
+    assert!(
+        sample
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("prefixItems")),
+        "{:?}",
+        sample.annotations
+    );
+
+    let described = eval::evaluate_expression(&document, "model.describe(\"sample.sample\")")
+        .expect("model.describe evaluates");
+    let Value::Map(description) = described else {
+        panic!("expected a map");
+    };
+    let Some(Value::Map(details)) = description.get("slot-details") else {
+        panic!("the description carries slot-details");
+    };
+    let Some(Value::Map(score)) = details.get("score") else {
+        panic!("the score detail is present");
+    };
+    assert_eq!(score.get("minimum"), Some(&Value::Number(0.0)));
+    assert_eq!(score.get("maximum"), Some(&Value::Number(100.0)));
+    assert_eq!(score.get("multiple-of"), Some(&Value::Number(5.0)));
+    let Some(Value::Map(code)) = details.get("code") else {
+        panic!("the code detail is present");
+    };
+    assert_eq!(code.get("min-length"), Some(&Value::Number(2.0)));
+    assert_eq!(code.get("max-length"), Some(&Value::Number(4.0)));
+    let Some(Value::Map(kind)) = details.get("kind") else {
+        panic!("the kind detail is present");
+    };
+    assert_eq!(kind.get("const"), Some(&Value::Text("fixed".into())));
+
+    let schema_json =
+        selagraph::schema::json_schema(&document.vocabulary, "sample.sample").expect("schema");
+    let Some(serde_json::Value::Object(properties)) = schema_json.get("properties") else {
+        panic!("the projection has properties");
+    };
+    let Some(serde_json::Value::Object(score_schema)) = properties.get("score") else {
+        panic!("the score schema is present");
+    };
+    assert_eq!(score_schema.get("minimum"), Some(&serde_json::json!(0.0)));
+    assert_eq!(
+        score_schema.get("multipleOf"),
+        Some(&serde_json::json!(5.0))
+    );
+    let Some(serde_json::Value::Object(code_schema)) = properties.get("code") else {
+        panic!("the code schema is present");
+    };
+    assert_eq!(code_schema.get("minLength"), Some(&serde_json::json!(2)));
+    let Some(serde_json::Value::Object(pair_schema)) = properties.get("pair") else {
+        panic!("the pair schema is present");
+    };
+    assert_eq!(pair_schema.get("minItems"), Some(&serde_json::json!(2)));
+}
+
+#[test]
+fn json_schema_bounds_and_const_are_validated_and_materialized() {
+    let schema = r##"{
+  "title": "sample",
+  "type": "object",
+  "properties": {
+    "score": {"type": "number", "minimum": 0, "maximum": 100, "multipleOf": 5},
+    "code": {"type": "string", "minLength": 2, "maxLength": 4},
+    "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 2, "uniqueItems": true},
+    "kind": {"const": "fixed"}
+  }
+}"##;
+    let model = TempModel::with_files(&[("schemas/sample.schema.json", schema)]);
+    let valid = model
+        .parse(
+            "use sample from \"schemas/sample.schema.json\"\n\n{\ntype: sample.sample\nid: s1\nscore: 25\ncode: AB\nkind: fixed\n}\n",
+        )
+        .expect("the bounded document is valid");
+
+    for (slot_line, expected) in [
+        ("score: 200\ncode: AB\nkind: fixed", "maximum"),
+        ("score: 3\ncode: AB\nkind: fixed", "multiple"),
+        ("score: 25\ncode: A\nkind: fixed", "length"),
+        ("score: 25\ncode: ABCDE\nkind: fixed", "length"),
+        ("score: 25\ncode: AB\nkind: wrong", "constant"),
+    ] {
+        let source = format!(
+            "use sample from \"schemas/sample.schema.json\"\n\n{{\ntype: sample.sample\nid: s1\n{slot_line}\n}}\n"
+        );
+        let output = model.parse_recovering(&source);
+        let reported: Vec<&selagraph::Diagnostic> = output
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| matches!(diagnostic.code.as_str(), "SG-Type-016" | "SG-Type-004"))
+            .collect();
+        assert!(
+            !reported.is_empty(),
+            "{slot_line}: {:?}",
+            output.diagnostics
+        );
+        assert!(
+            reported
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains(expected)),
+            "{slot_line}: {:?}",
+            reported
+                .iter()
+                .map(|diagnostic| &diagnostic.message)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let invalid_items = model
+        .parse_recovering(
+            "use sample from \"schemas/sample.schema.json\"\n\n{\ntype: sample.sample\nid: s1\nscore: 25\ncode: AB\nkind: fixed\ntags: [a, a, b]\n}\n",
+        );
+    assert!(
+        invalid_items
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-Type-016"),
+        "{:?}",
+        invalid_items.diagnostics
+    );
+    let refused = materialize::materialize(&invalid_items.document, "json")
+        .expect_err("materialization refuses a collection beyond its bounds");
+    assert!(codes(&refused).contains(&"SG-Type-016"), "{refused:?}");
+
+    let mut mutated = valid.clone();
+    assert!(set_typed_node_slot(
+        &mut mutated,
+        "sample.sample",
+        "score",
+        Value::Number(200.0)
+    ));
+    let error =
+        materialize::materialize(&mutated, "json").expect_err("materialization checks the bounds");
+    assert!(codes(&error).contains(&"SG-Type-016"), "{error:?}");
+}
+
+fn set_typed_node_slot(
+    document: &mut Document,
+    type_value: &str,
+    slot: &str,
+    new_value: Value,
+) -> bool {
+    fn walk(
+        node: &mut selagraph::core::Node,
+        type_value: &str,
+        slot: &str,
+        new_value: &Value,
+    ) -> bool {
+        if node.type_value == type_value && node.slots.contains_key(slot) {
+            node.slots.insert(slot.to_string(), new_value.clone());
+            return true;
+        }
+        for (_, value) in &mut node.slots {
+            match value {
+                Value::Node(child) => {
+                    if walk(child, type_value, slot, new_value) {
+                        return true;
+                    }
+                }
+                Value::List(items) => {
+                    for item in items {
+                        if let Value::Node(child) = item {
+                            if walk(child, type_value, slot, new_value) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for value in &mut node.content {
+            if let Value::Node(child) = value {
+                if walk(child, type_value, slot, new_value) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    walk(&mut document.root, type_value, slot, &new_value)
+}
+
+#[test]
+fn a_json_schema_resolves_external_references_relative_to_its_file() {
+    let main = r##"{
+  "title": "sample",
+  "type": "object",
+  "properties": {
+    "mass": {"$ref": "common.schema.json#/$defs/quantity"},
+    "grain": {"$ref": "grain.schema.json"}
+  },
+  "required": ["mass"]
+}"##;
+    let common = r##"{
+  "$defs": {
+    "quantity": {"type": "string", "pattern": "^[0-9]+ [a-z]+$"}
+  }
+}"##;
+    let grain = r##"{
+  "title": "Grade",
+  "type": "object",
+  "properties": {"variety": {"type": "string"}},
+  "required": ["variety"]
+}"##;
+    let model = TempModel::with_files(&[
+        ("schemas/main.schema.json", main),
+        ("schemas/common.schema.json", common),
+        ("schemas/grain.schema.json", grain),
+    ]);
+    let document = model
+        .parse("use sample from \"schemas/main.schema.json\"\n")
+        .expect("the schema imports its external references");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module.class("sample").expect("the root class is derived");
+    assert!(sample.slots["mass"].pattern.is_some());
+    assert_eq!(sample.slots["grain"].type_name.as_deref(), Some("Grade"));
+    let grade = module
+        .class("grade")
+        .expect("the external root class is derived");
+    assert!(grade.slots["variety"].required);
+
+    let invalid = model
+        .parse("use sample from \"schemas/main.schema.json\"\n\n{\ntype: sample.sample\nid: s1\nmass: heavy\n}\n")
+        .expect("the document parses");
+    let error = materialize::materialize(&invalid, "json")
+        .expect_err("the pattern of the external definition is applied");
+    assert!(codes(&error).contains(&"SG-Type-005"), "{error:?}");
+
+    let missing = TempModel::with_files(&[(
+        "schemas/main.schema.json",
+        r##"{"title":"sample","type":"object","properties":{"x":{"$ref":"absent.schema.json"}}}"##,
+    )]);
+    let error = missing
+        .parse("use sample from \"schemas/main.schema.json\"\n")
+        .expect_err("a missing external schema cannot be imported");
+    assert!(codes(&error).contains(&"SG-Schema-002"), "{error:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Schema import: XML Schema include/import, groups, substitution groups,
+// simple-type unions and lists, content-model cardinality and simple content
+// ---------------------------------------------------------------------------
+
+const XSD_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="https://example.org/ns/t#">
+  <xs:complexType name="Grain">
+    <xs:sequence>
+      <xs:element name="variety" type="xs:string"/>
+    </xs:sequence>
+  </xs:complexType>
+  <xs:group name="MetaGroup">
+    <xs:sequence>
+      <xs:element name="origin" type="xs:string"/>
+      <xs:element name="year" type="xs:int" minOccurs="0" maxOccurs="unbounded"/>
+    </xs:sequence>
+  </xs:group>
+  <xs:attributeGroup name="CodeAttrs">
+    <xs:attribute name="code" type="xs:string" use="required"/>
+    <xs:attribute name="lang" type="xs:string"/>
+  </xs:attributeGroup>
+</xs:schema>
+"#;
+
+#[test]
+fn an_xml_schema_includes_and_imports_external_files_groups_and_simple_types() {
+    let main = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="https://example.org/ns/s#">
+  <xs:include schemaLocation="types.xsd"/>
+  <xs:simpleType name="codeList">
+    <xs:list itemType="xs:string"/>
+  </xs:simpleType>
+  <xs:simpleType name="measure">
+    <xs:restriction base="xs:decimal">
+      <xs:minInclusive value="0"/>
+      <xs:maxInclusive value="100"/>
+    </xs:restriction>
+  </xs:simpleType>
+  <xs:simpleType name="either">
+    <xs:union memberTypes="xs:int xs:string"/>
+  </xs:simpleType>
+  <xs:element name="sample">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="grain" type="Grain" maxOccurs="unbounded"/>
+        <xs:group ref="MetaGroup" minOccurs="0"/>
+      </xs:sequence>
+      <xs:attributeGroup ref="CodeAttrs"/>
+      <xs:attribute name="mass" type="measure"/>
+      <xs:attribute name="codes" type="codeList"/>
+      <xs:attribute name="either" type="either"/>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
+"#;
+    let model =
+        TempModel::with_files(&[("schemas/main.xsd", main), ("schemas/types.xsd", XSD_TYPES)]);
+    let document = model
+        .parse("use sample from \"schemas/main.xsd\"\n")
+        .expect("the included schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module
+        .class("sample")
+        .expect("the root element class is derived");
+    assert!(sample.slots["grain"].collection);
+    assert!(sample.slots["grain"].required);
+    assert_eq!(sample.slots["grain"].type_name.as_deref(), Some("Grain"));
+    let grain = module
+        .class("grain")
+        .expect("the included complex type is derived");
+    assert!(grain.slots["variety"].required);
+    assert!(
+        !sample.slots["origin"].required,
+        "the group reference is optional"
+    );
+    assert!(sample.slots["year"].collection);
+    assert!(!sample.slots["year"].required);
+    assert!(sample.slots["code"].required);
+    assert!(!sample.slots["lang"].required);
+    assert_eq!(sample.slots["mass"].type_name.as_deref(), Some("Number"));
+    assert_eq!(sample.slots["mass"].bounds.minimum, Some(0.0));
+    assert_eq!(sample.slots["mass"].bounds.maximum, Some(100.0));
+    assert!(sample.slots["codes"].collection);
+    assert!(
+        sample
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("list")),
+        "{:?}",
+        sample.annotations
+    );
+    assert!(
+        sample
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("union")),
+        "{:?}",
+        sample.annotations
+    );
+
+    let valid = model
+        .parse(
+            "use sample from \"schemas/main.xsd\"\n\n{\ntype: sample.sample\nid: s1\ncode: S1\nmass: 50\n\ngrain {\nid: g1\nvariety: Basmati\n}\n}\n",
+        )
+        .expect("the derived bounds accept a valid measure");
+    let materialized = materialize::materialize(&valid, "json");
+    assert!(materialized.is_ok(), "{:?}", materialized.err());
+    let output = model.parse_recovering(
+        "use sample from \"schemas/main.xsd\"\n\n{\ntype: sample.sample\nid: s1\ncode: S1\nmass: 200\n\ngrain {\nid: g1\nvariety: Basmati\n}\n}\n",
+    );
+    assert!(
+        output
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-Type-016"),
+        "{:?}",
+        output.diagnostics
+    );
+
+    let missing = TempModel::with_files(&[(
+        "schemas/main.xsd",
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:include schemaLocation="absent.xsd"/></xs:schema>"#,
+    )]);
+    let error = missing
+        .parse("use sample from \"schemas/main.xsd\"\n")
+        .expect_err("a missing included schema cannot be imported");
+    assert!(codes(&error).contains(&"SG-Schema-002"), "{error:?}");
+
+    let imported = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="https://example.org/ns/i#">
+  <xs:import namespace="https://example.org/ns/t#" schemaLocation="types.xsd"/>
+  <xs:element name="batch">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element name="grain" type="Grain"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
+"#;
+    let imported_model = TempModel::with_files(&[
+        ("schemas/imported.xsd", imported),
+        ("schemas/types.xsd", XSD_TYPES),
+    ]);
+    let imported_document = imported_model
+        .parse("use batch from \"schemas/imported.xsd\"\n")
+        .expect("the imported schema imports");
+    let batch_module = imported_document
+        .vocabulary
+        .module("batch")
+        .expect("the module is loaded");
+    assert!(
+        batch_module.class("grain").is_some(),
+        "the imported complex type is derived: {:?}",
+        batch_module.classes.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn an_xml_schema_substitution_group_member_is_a_subclass_of_its_head() {
+    let schema = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="https://example.org/ns/sh#">
+  <xs:complexType name="ShapeType">
+    <xs:sequence><xs:element name="color" type="xs:string"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="CircleType">
+    <xs:sequence><xs:element name="radius" type="xs:decimal"/></xs:sequence>
+  </xs:complexType>
+  <xs:element name="shape" type="ShapeType" abstract="true"/>
+  <xs:element name="circle" type="CircleType" substitutionGroup="shape"/>
+  <xs:element name="drawing">
+    <xs:complexType>
+      <xs:sequence>
+        <xs:element ref="shape" maxOccurs="unbounded"/>
+      </xs:sequence>
+    </xs:complexType>
+  </xs:element>
+</xs:schema>
+"#;
+    let model = TempModel::with_files(&[("schemas/shapes.xsd", schema)]);
+    let document = model
+        .parse("use shape from \"schemas/shapes.xsd\"\n")
+        .expect("the schema imports");
+    let module = document
+        .vocabulary
+        .module("shape")
+        .expect("the module is loaded");
+    let shape = module
+        .class("shape")
+        .expect("the head element class is derived");
+    assert!(shape.is_abstract);
+    let circle = module
+        .class("circle")
+        .expect("the member element class is derived");
+    assert_eq!(circle.parent.as_deref(), Some("shape"));
+    assert!(
+        module.vocabulary_is_subtype("shape.circle", "shape.shape"),
+        "the substitution group member is a subtype of its head"
+    );
+    assert!(circle.slots.contains_key("radius"));
+    assert!(circle.slots.contains_key("color"));
+    assert!(
+        circle
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("substitution group")),
+        "{:?}",
+        circle.annotations
+    );
+    let drawing = module
+        .class("drawing")
+        .expect("the drawing class is derived");
+    assert_eq!(drawing.slots["shape"].type_name.as_deref(), Some("shape"));
+    assert!(
+        drawing
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("substitution group members: circle")),
+        "{:?}",
+        drawing.annotations
+    );
+
+    model
+        .parse(
+            "use shape from \"schemas/shapes.xsd\"\n\n{\ntype: shape.drawing\nid: d1\n\nshape {\ntype: shape.circle\nid: c1\nradius: 2.5\ncolor: red\n}\n}\n",
+        )
+        .expect("a substitution member fills the head slot");
+    let wrong = model.parse_recovering(
+        "use shape from \"schemas/shapes.xsd\"\n\n{\ntype: shape.drawing\nid: d1\n\nshape {\ntype: shape.drawing\nid: d2\n}\n}\n",
+    );
+    assert!(
+        wrong
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "SG-Type-001"),
+        "{:?}",
+        wrong.diagnostics
+    );
+}
+
+trait VocabularyTestExt {
+    fn vocabulary_is_subtype(&self, subtype: &str, supertype: &str) -> bool;
+}
+
+impl VocabularyTestExt for selagraph::lml::ModuleSchema {
+    fn vocabulary_is_subtype(&self, subtype: &str, supertype: &str) -> bool {
+        let vocabulary = selagraph::lml::Vocabulary {
+            modules: std::iter::once((self.name.clone(), self.clone())).collect(),
+        };
+        vocabulary.is_subtype(subtype, supertype)
+    }
+}
+
+#[test]
+fn an_xml_schema_content_model_and_simple_content_edges_are_derived() {
+    let schema = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="https://example.org/ns/c#">
+  <xs:complexType name="ContentModel">
+    <xs:sequence minOccurs="0" maxOccurs="unbounded">
+      <xs:element name="item" type="xs:string"/>
+    </xs:sequence>
+    <xs:choice maxOccurs="unbounded">
+      <xs:element name="stringValue" type="xs:string"/>
+      <xs:element name="numberValue" type="xs:decimal"/>
+    </xs:choice>
+    <xs:all>
+      <xs:element name="a" type="xs:string" minOccurs="0"/>
+      <xs:element name="b" type="xs:string"/>
+    </xs:all>
+  </xs:complexType>
+  <xs:complexType name="BaseType">
+    <xs:sequence><xs:element name="title" type="xs:string"/></xs:sequence>
+  </xs:complexType>
+  <xs:complexType name="DerivedType">
+    <xs:complexContent>
+      <xs:extension base="BaseType">
+        <xs:sequence><xs:element name="note" type="xs:string" minOccurs="0"/></xs:sequence>
+      </xs:extension>
+    </xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="RestrictedType">
+    <xs:complexContent>
+      <xs:restriction base="BaseType">
+        <xs:sequence><xs:element name="title" type="xs:string"/></xs:sequence>
+      </xs:restriction>
+    </xs:complexContent>
+  </xs:complexType>
+  <xs:complexType name="PriceType">
+    <xs:simpleContent>
+      <xs:extension base="xs:decimal">
+        <xs:attribute name="currency" type="xs:string" use="required"/>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:complexType name="DiscountedPriceType">
+    <xs:simpleContent>
+      <xs:extension base="PriceType">
+        <xs:attribute name="discount" type="xs:decimal"/>
+      </xs:extension>
+    </xs:simpleContent>
+  </xs:complexType>
+  <xs:element name="content" type="ContentModel"/>
+  <xs:element name="derived" type="DerivedType"/>
+  <xs:element name="restricted" type="RestrictedType"/>
+  <xs:element name="price" type="PriceType"/>
+  <xs:element name="discounted" type="DiscountedPriceType"/>
+</xs:schema>
+"#;
+    let model = TempModel::with_files(&[("schemas/content.xsd", schema)]);
+    let document = model
+        .parse("use content from \"schemas/content.xsd\"\n")
+        .expect("the schema imports");
+    let module = document
+        .vocabulary
+        .module("content")
+        .expect("the module is loaded");
+    let content = module
+        .class("content")
+        .expect("the element class is derived");
+    assert!(content.slots["item"].collection);
+    assert!(!content.slots["item"].required);
+    assert!(content.slots["stringValue"].collection);
+    assert!(!content.slots["stringValue"].required);
+    assert!(content.slots["numberValue"].collection);
+    assert!(!content.slots["a"].required);
+    assert!(content.slots["b"].required);
+    let content_model = module
+        .class("content-model")
+        .expect("the content complex type is derived");
+    assert!(
+        content_model
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("choice")),
+        "{:?}",
+        content_model.annotations
+    );
+
+    let derived = module
+        .class("derived-type")
+        .expect("the extended class is derived");
+    assert_eq!(derived.parent.as_deref(), Some("BaseType"));
+    assert!(derived.slots.contains_key("title"));
+    assert!(derived.slots.contains_key("note"));
+    assert!(!derived.slots["note"].required);
+    let derived_element = module
+        .class("derived")
+        .expect("the element class is derived");
+    assert_eq!(derived_element.parent.as_deref(), Some("DerivedType"));
+    assert!(derived_element.slots.contains_key("title"));
+    let restricted = module
+        .class("restricted-type")
+        .expect("the restricted class is derived");
+    assert_eq!(restricted.parent.as_deref(), Some("BaseType"));
+    assert!(
+        restricted
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("restriction")),
+        "{:?}",
+        restricted.annotations
+    );
+
+    let price_type = module
+        .class("price-type")
+        .expect("the simple content class is derived");
+    assert_eq!(
+        price_type.slots["value"].type_name.as_deref(),
+        Some("Number")
+    );
+    assert!(price_type.slots["currency"].required);
+    let discounted = module
+        .class("discounted-price-type")
+        .expect("the simple content extension class is derived");
+    assert_eq!(discounted.parent.as_deref(), Some("PriceType"));
+    assert!(discounted.slots.contains_key("value"));
+    assert!(discounted.slots.contains_key("currency"));
+    assert!(discounted.slots.contains_key("discount"));
+}
+
+// ---------------------------------------------------------------------------
+// Top-level instances, model versions and migration ordering
+// ---------------------------------------------------------------------------
+
+const TOP_LEVEL_INSTANCES_MODEL: &str = r#"lml "1.0"
+
+namespace m {
+  prefix m
+  uri "https://example.org/ns/m#"
+}
+
+models M {
+  class Variety {
+    attribute name, String
+    attribute rank, Number derive: "2"
+  }
+}
+
+instances {
+  Variety "indica" {
+    name = "indica"
+  }
+  m.variety "japonica" {
+    name = "japonica"
+  }
+}
+
+instance m.variety "basmati" {
+  name = "basmati"
+}
+"#;
+
+#[test]
+fn top_level_lml_instances_are_projected_onto_their_classes() {
+    let model = TempModel::new(TOP_LEVEL_INSTANCES_MODEL);
+    let document = model
+        .parse("use m from \"models/m.selm\"\n")
+        .expect("the model imports");
+    let vocabulary = &document.vocabulary;
+    let variety = vocabulary.class("m.variety").expect("the class is loaded");
+    assert!(variety.instances.contains_key("indica"));
+    assert!(variety.instances.contains_key("japonica"));
+    assert!(variety.instances.contains_key("basmati"));
+
+    let instance =
+        eval::evaluate_expression(&document, "model.instance(\"m.variety\", \"indica\")")
+            .expect("the top-level named instance reads");
+    let Value::Node(node) = instance else {
+        panic!("expected a node, got {instance:?}");
+    };
+    assert_eq!(node.type_value, "m.variety");
+    assert_eq!(node.slots.get("name"), Some(&Value::Text("indica".into())));
+    let rank =
+        eval::evaluate_expression(&document, "model.instance(\"m.variety\", \"basmati\").rank")
+            .expect("a derived slot of a top-level instance reads");
+    assert_eq!(rank, Value::Number(2.0));
+    let names = eval::evaluate_expression(&document, "model.instances(\"m.variety\")")
+        .expect("model.instances lists the names");
+    assert_eq!(
+        names,
+        Value::List(vec![
+            Value::Text("basmati".into()),
+            Value::Text("indica".into()),
+            Value::Text("japonica".into()),
+        ])
+    );
+    let described = eval::evaluate_expression(&document, "model.describe(\"m.variety\")")
+        .expect("model.describe evaluates");
+    let Value::Map(description) = described else {
+        panic!("expected a map");
+    };
+    let Some(Value::Map(instances)) = description.get("instances") else {
+        panic!("the description carries instances");
+    };
+    assert!(instances.contains_key("indica"));
+    assert!(instances.contains_key("japonica"));
+    assert!(instances.contains_key("basmati"));
+}
+
+const MIGRATION_MODEL: &str = r#"lml "1.0"
+
+namespace m {
+  prefix m
+  uri "https://example.org/ns/m#"
+}
+
+models M {
+  class ItemV1 {
+    attribute name, String
+  }
+  class ItemV2 {
+    attribute name, String
+    attribute doubled, Number
+  }
+  class ItemV3 {
+    attribute name, String
+    attribute doubled, Number
+    attribute quadrupled, Number
+  }
+}
+
+transform two-to-three {
+  from: m.item-v2
+  to: m.item-v3
+  from-version: "2.0"
+  to-version: "3.0"
+  name: name
+  doubled: doubled
+  quadrupled: doubled * 2
+}
+
+transform one-to-two {
+  from: m.item-v1
+  to: m.item-v2
+  from-version: "1.0"
+  to-version: "2.0"
+  name: name
+  doubled: 2
+}
+"#;
+
+#[test]
+fn migration_transforms_apply_in_version_order() {
+    let model = TempModel::new(MIGRATION_MODEL);
+    let document = model
+        .parse(
+            "use m from \"models/m.selm\" version: \"1.0\"\n\n{\ntype: m.item-v1\nid: i1\nname: Rice\n}\n",
+        )
+        .expect("the document parses");
+    let chain = transform::migration_chain(&document.vocabulary, "m", "1.0", "3.0")
+        .expect("the chain resolves");
+    let names: Vec<&str> = chain
+        .iter()
+        .map(|transform| transform.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["one-to-two", "two-to-three"]);
+
+    let migrated = transform::migrate(&document, "3.0").expect("the document migrates");
+    let node = migrated
+        .root
+        .content
+        .iter()
+        .find_map(|value| match value {
+            Value::Node(node) if node.type_value == "m.item-v3" => Some(node),
+            _ => None,
+        })
+        .expect("the migrated node is in the graph");
+    assert_eq!(node.type_value, "m.item-v3");
+    assert_eq!(node.slots.get("name"), Some(&Value::Text("Rice".into())));
+    assert_eq!(node.slots.get("doubled"), Some(&Value::Number(2.0)));
+    assert_eq!(node.slots.get("quadrupled"), Some(&Value::Number(4.0)));
+
+    let gap = transform::migrate(&document, "4.0").expect_err("no migration reaches 4.0");
+    assert!(codes(&gap).contains(&"SG-Model-006"), "{gap:?}");
+
+    let unchanged =
+        transform::migrate(&document, "1.0").expect("migrating to the current version is a no-op");
+    assert!(unchanged.root.content.iter().any(|value| matches!(
+        value,
+        Value::Node(node) if node.type_value == "m.item-v1"
+    )));
+}
