@@ -432,6 +432,7 @@ fn annotation_module() -> BuiltinModule {
             profiles: Vec::new(),
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),
+            transforms: BTreeMap::new(),
         }),
         regions: BTreeMap::new(),
     }
@@ -593,6 +594,7 @@ fn cham_module() -> BuiltinModule {
             profiles: Vec::new(),
             regions: BTreeMap::new(),
             class_title_regions: BTreeMap::new(),
+            transforms: BTreeMap::new(),
         }),
         regions: BTreeMap::new(),
     }
