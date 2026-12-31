@@ -35,8 +35,108 @@ pub fn check(document: &Document) -> Vec<Diagnostic> {
     checker.run();
     checker
         .diagnostics
+        .extend(deprecation_diagnostics(document));
+    checker
+        .diagnostics
         .extend(crate::security::classify(document).diagnostics);
     checker.diagnostics
+}
+
+/// Report a use of a deprecated class or slot (`SG-Type-013`, R3; Extension 1,
+/// *Versioning*): the message names the replacement the model declares, where
+/// it names one, and the use remains valid. The check runs here, in the static
+/// checker, and not at parse time, so a document using a deprecated
+/// declaration still parses for the formatter and the language server.
+fn deprecation_diagnostics(document: &Document) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    check_node_deprecation(
+        &document.root,
+        "document",
+        &document.vocabulary,
+        &mut diagnostics,
+    );
+    diagnostics
+}
+
+fn check_node_deprecation(
+    node: &Node,
+    path: &str,
+    vocabulary: &Vocabulary,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if !crate::lml::is_table_data_block(node) && !crate::lml::is_unsupported_data_block(node) {
+        if let Some((module_name, class_path)) = node.type_value.split_once('.') {
+            if let Some(module) = vocabulary.module(module_name) {
+                if let Some(class) = module.class(class_path) {
+                    if let Some(deprecation) = &class.deprecation {
+                        diagnostics.push(crate::lml::deprecation_diagnostic(
+                            path,
+                            None,
+                            &node.type_value,
+                            &format!("the class `{}`", node.type_value),
+                            deprecation,
+                            node.type_span_or_span(),
+                        ));
+                    }
+                    for slot in class.slots.values() {
+                        let Some(deprecation) = &slot.deprecation else {
+                            continue;
+                        };
+                        let filled = node
+                            .slots
+                            .get(&slot.name)
+                            .is_some_and(|value| !matches!(value, Value::Nil));
+                        if !filled {
+                            continue;
+                        }
+                        diagnostics.push(crate::lml::deprecation_diagnostic(
+                            &format!("{path}.{}", slot.name),
+                            Some(slot.name.clone()),
+                            &class.type_value,
+                            &format!("the slot `{}` of `{}`", slot.name, class.type_value),
+                            deprecation,
+                            node.slot_span(&slot.name),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (slot, value) in &node.slots {
+        check_value_deprecation(value, &format!("{path}.{slot}"), vocabulary, diagnostics);
+    }
+    for value in &node.content {
+        match value {
+            Value::Node(child) => {
+                check_node_deprecation(child, &child_path(path, child), vocabulary, diagnostics)
+            }
+            other => check_value_deprecation(other, path, vocabulary, diagnostics),
+        }
+    }
+}
+
+fn check_value_deprecation(
+    value: &Value,
+    path: &str,
+    vocabulary: &Vocabulary,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    match value {
+        Value::Node(child) => {
+            check_node_deprecation(child, &child_path(path, child), vocabulary, diagnostics)
+        }
+        Value::List(items) => {
+            for item in items {
+                check_value_deprecation(item, path, vocabulary, diagnostics);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                check_value_deprecation(item, path, vocabulary, diagnostics);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// A static type inferred for an expression.
@@ -2563,5 +2663,34 @@ subject: = item.mass
             document_from("~~ Scope\ntype: iso-standard.section.scope\n\nValue: = \"a\"..5\n");
         let diagnostics = check(&bad);
         assert_eq!(codes(&diagnostics), vec!["SG-Type-001"]);
+    }
+
+    #[test]
+    fn a_deprecated_use_is_sg_type_013_from_the_static_check_not_the_parse() {
+        let unique = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "selagraph-check-deprecation-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("models")).expect("the models directory creates");
+        std::fs::write(
+            dir.join("models/m.selm"),
+            "lml \"1.0\"\n\nmodels M {\n  /// A retired class.\n  @deprecated: \"1.2\", replacement: sample\n  class Legacy {\n    attribute note, String\n  }\n\n  class Sample {\n    attribute mass, String { cardinality 1 }\n    /// A retired slot.\n    @deprecated: \"1.1\", replacement: mass\n    attribute kind, String\n  }\n}\n",
+        )
+        .expect("the model writes");
+        let source = "use m from \"models/m.selm\"\n\n{\ntype: m.legacy\nnote: old\n}\n\n{\ntype: m.sample\nmass: 2.5 µg\nkind: general\n}\n";
+        let document = crate::parser::parse_with_base(source, Some(&dir))
+            .expect("the deprecated uses still parse; the use remains valid");
+        let diagnostics = check(&document);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-013", "SG-Type-013"]);
+        assert_eq!(diagnostics[0].value.as_deref(), Some("m.legacy"));
+        assert_eq!(diagnostics[1].slot.as_deref(), Some("kind"));
+        assert_eq!(diagnostics[1].value.as_deref(), Some("m.sample"));
+        assert!(
+            diagnostics[1].message.contains("mass"),
+            "{}",
+            diagnostics[1].message
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

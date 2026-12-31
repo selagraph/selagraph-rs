@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 
 use lutaml_rs::lml::{CompiledModel, CompiledTypeRef, LmlCardinality, LmlRuntime};
 
-use crate::core::{child_path, node_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{child_path, node_path, Diagnostic, Document, Node, Value};
 use crate::modules::Region;
 
 pub use crate::model::{
@@ -1668,7 +1668,7 @@ fn validate_node(
 /// (Extension 2, *The table format*). The node's type names the type of its
 /// rows; the rows are the instances, so the container's own class checks
 /// (required slots, role and content model) do not apply to it.
-fn is_table_data_block(node: &Node) -> bool {
+pub(crate) fn is_table_data_block(node: &Node) -> bool {
     matches!(
         node.slots.get("format"),
         Some(Value::Text(format)) if format.trim().eq_ignore_ascii_case("table")
@@ -1679,7 +1679,7 @@ fn is_table_data_block(node: &Node) -> bool {
 /// content is preserved as written and its slots are not filled, so the class
 /// checks of the node's type do not apply to it (SG-Surface-002 is reported
 /// by the data reader).
-fn is_unsupported_data_block(node: &Node) -> bool {
+pub(crate) fn is_unsupported_data_block(node: &Node) -> bool {
     matches!(
         node.slots.get("format"),
         Some(Value::Text(format))
@@ -1718,16 +1718,6 @@ fn validate_node_inner(
                     span: node.type_span_or_span(),
                 }),
                 Some(class) if !skip_class => {
-                    if let Some(deprecation) = &class.deprecation {
-                        diagnostics.push(deprecation_diagnostic(
-                            path,
-                            None,
-                            &node.type_value,
-                            &format!("the class `{}`", node.type_value),
-                            deprecation,
-                            node.type_span_or_span(),
-                        ));
-                    }
                     validate_role(node, path, vocabulary, diagnostics);
                     validate_content_model(node, path, vocabulary, diagnostics);
                     validate_surface(node, path, module_name, vocabulary, diagnostics);
@@ -1753,14 +1743,16 @@ fn validate_node_inner(
 
 /// The diagnostic of a used deprecated class or slot (R3, `SG-Type-013`,
 /// Extension 1, *Versioning*): the message names the replacement the model
-/// declares, where it names one; the use remains valid.
-fn deprecation_diagnostic(
+/// declares, where it names one; the use remains valid. Emitted by the static
+/// checker ([`crate::check`]), not at parse time, so a document using a
+/// deprecated declaration still parses.
+pub(crate) fn deprecation_diagnostic(
     path: &str,
     slot: Option<String>,
     value: &str,
     subject: &str,
     deprecation: &Deprecation,
-    span: Option<Span>,
+    span: Option<crate::core::Span>,
 ) -> Diagnostic {
     Diagnostic {
         code: "SG-Type-013".to_string(),
@@ -1772,7 +1764,7 @@ fn deprecation_diagnostic(
     }
 }
 
-fn deprecation_message(subject: &str, deprecation: &Deprecation) -> String {
+pub(crate) fn deprecation_message(subject: &str, deprecation: &Deprecation) -> String {
     let mut message = format!("{subject} is deprecated");
     if let Some(version) = deprecation
         .version
@@ -1853,18 +1845,6 @@ fn validate_slots(
             continue;
         }
         if let Some(value) = node.slots.get(&slot.name) {
-            if let Some(deprecation) = &slot.deprecation {
-                if !matches!(value, Value::Nil) {
-                    diagnostics.push(deprecation_diagnostic(
-                        &format!("{path}.{}", slot.name),
-                        Some(slot.name.clone()),
-                        &class.type_value,
-                        &format!("the slot `{}` of `{}`", slot.name, class.type_value),
-                        deprecation,
-                        node.slot_span(&slot.name),
-                    ));
-                }
-            }
             if let Some(expected) =
                 slot_class_type(vocabulary, &class.type_value, slot.type_name.as_deref())
             {
@@ -2755,15 +2735,16 @@ models M {
     #[test]
     fn a_deprecated_class_is_sg_type_013_with_its_replacement() {
         let (dir, _) = temp_selm(DOCUMENTED_MODEL);
-        let error = crate::parser::parse_with_base(
+        let document = crate::parser::parse_with_base(
             "use m from \"models/m.selm\"\n\n{\ntype: m.legacy-requirement\nnote: old\n}\n",
             Some(&dir),
         )
-        .unwrap_err();
-        let diagnostic = error
+        .expect("a deprecated class still parses; the use remains valid");
+        let diagnostics = crate::check::check(&document);
+        let diagnostic = diagnostics
             .iter()
             .find(|diagnostic| diagnostic.code == "SG-Type-013")
-            .unwrap_or_else(|| panic!("expected SG-Type-013, got {error:?}"));
+            .unwrap_or_else(|| panic!("expected SG-Type-013, got {diagnostics:?}"));
         assert_eq!(diagnostic.slot, None);
         assert_eq!(diagnostic.value.as_deref(), Some("m.legacy-requirement"));
         assert!(
@@ -2778,15 +2759,16 @@ models M {
     #[test]
     fn a_deprecated_slot_is_sg_type_013_with_its_replacement() {
         let (dir, _) = temp_selm(DOCUMENTED_MODEL);
-        let error = crate::parser::parse_with_base(
+        let document = crate::parser::parse_with_base(
             "use m from \"models/m.selm\"\n\n{\ntype: m.requirement\nstatement: Keep it dry\nkind: normative\n}\n",
             Some(&dir),
         )
-        .unwrap_err();
-        let diagnostic = error
+        .expect("a deprecated slot is still a valid slot");
+        let diagnostics = crate::check::check(&document);
+        let diagnostic = diagnostics
             .iter()
             .find(|diagnostic| diagnostic.code == "SG-Type-013")
-            .unwrap_or_else(|| panic!("expected SG-Type-013, got {error:?}"));
+            .unwrap_or_else(|| panic!("expected SG-Type-013, got {diagnostics:?}"));
         assert_eq!(diagnostic.slot.as_deref(), Some("kind"));
         assert_eq!(diagnostic.value.as_deref(), Some("m.requirement"));
         assert!(
@@ -2807,6 +2789,9 @@ models M {
         )
         .expect("the document uses no deprecated declaration");
         assert!(document.vocabulary.class("m.requirement").is_some());
+        assert!(crate::check::check(&document)
+            .iter()
+            .all(|diagnostic| diagnostic.code != "SG-Type-013"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
