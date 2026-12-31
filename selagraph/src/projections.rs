@@ -832,6 +832,10 @@ fn write_json_value(
         }
         Value::Reference(id) => write_json_string(out, &format!("#{id}")),
         Value::Expression(text) => write_json_string(out, &format!("= {text}")),
+        Value::Temporal(temporal) => write_json_string(out, &temporal.render()),
+        Value::Interval(interval) => write_json_string(out, &interval.render()),
+        Value::Version(version) => write_json_string(out, &version.render()),
+        Value::Formula(formula) => write_json_string(out, &formula.render()),
         Value::Node(node) => {
             let child = child_path(path, node);
             write_json_node(out, node, &child, map);
@@ -1122,6 +1126,10 @@ fn value_json(value: &Value) -> Json {
         ),
         Value::Reference(id) => Json::String(format!("#{id}")),
         Value::Expression(text) => Json::String(format!("= {text}")),
+        Value::Temporal(temporal) => Json::String(temporal.render()),
+        Value::Interval(interval) => Json::String(interval.render()),
+        Value::Version(version) => Json::String(version.render()),
+        Value::Formula(formula) => Json::String(formula.render()),
         Value::Node(node) => node_json(node),
     }
 }
@@ -1149,6 +1157,10 @@ fn value_inline(value: &Value) -> String {
             .join("; "),
         Value::Reference(id) => format!("#{id}"),
         Value::Expression(text) => format!("= {text}"),
+        Value::Temporal(temporal) => temporal.render(),
+        Value::Interval(interval) => interval.render(),
+        Value::Version(version) => version.render(),
+        Value::Formula(formula) => formula.render(),
         Value::List(_) | Value::Map(_) | Value::Node(_) => {
             serde_json::to_string(&value_json(value)).unwrap_or_default()
         }
@@ -1263,6 +1275,30 @@ fn write_xml_value(out: &mut String, value: &Value, indent: usize) {
                 xml_text(text)
             ));
         }
+        Value::Temporal(temporal) => {
+            out.push_str(&format!(
+                "{pad}<temporal>{}</temporal>\n",
+                xml_text(&temporal.render())
+            ));
+        }
+        Value::Interval(interval) => {
+            out.push_str(&format!(
+                "{pad}<interval>{}</interval>\n",
+                xml_text(&interval.render())
+            ));
+        }
+        Value::Version(version) => {
+            out.push_str(&format!(
+                "{pad}<version>{}</version>\n",
+                xml_text(&version.render())
+            ));
+        }
+        Value::Formula(formula) => {
+            out.push_str(&format!(
+                "{pad}<formula>{}</formula>\n",
+                xml_text(&formula.render())
+            ));
+        }
         Value::Node(node) => write_xml_node(out, node, indent),
     }
 }
@@ -1330,7 +1366,11 @@ fn collect_value_nodes<'a>(value: &'a Value, out: &mut Vec<&'a Node>) {
         | Value::Nil
         | Value::Localized(_)
         | Value::Reference(_)
-        | Value::Expression(_) => {}
+        | Value::Expression(_)
+        | Value::Temporal(_)
+        | Value::Interval(_)
+        | Value::Version(_)
+        | Value::Formula(_) => {}
     }
 }
 
@@ -1416,6 +1456,72 @@ struct TextRender<'a> {
     map: Option<MapBuilder>,
 }
 
+/// Whether a node is an annotation marker node (`annotation.marker` or
+/// `cham.marker`).
+fn is_annotation_marker_node(node: &Node) -> bool {
+    let leaf = type_segment(&node.type_value);
+    leaf == "marker"
+        && (node.type_value.starts_with("annotation.") || node.type_value.starts_with("cham."))
+}
+
+/// Whether a node is an annotation entry or annotation node
+/// (`annotation.entry`, `cham.annotation`, and a profile's `*.annotation`).
+fn is_annotation_entry_node(node: &Node) -> bool {
+    let leaf = type_segment(&node.type_value);
+    let module = node
+        .type_value
+        .split_once('.')
+        .map(|(m, _)| m)
+        .unwrap_or("");
+    (leaf == "entry" || leaf == "annotation") && matches!(module, "annotation" | "cham")
+}
+
+fn annotation_marker_parts(node: &Node) -> (String, String) {
+    let target = match node.slots.get("target") {
+        Some(Value::Text(text)) => text.clone(),
+        _ => node.id.clone().unwrap_or_default(),
+    };
+    let text = match node.slots.get("text") {
+        Some(Value::Text(text)) => text.clone(),
+        _ => node
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Text(text) => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+    };
+    (target, text)
+}
+
+fn annotation_entry_parts(node: &Node) -> (String, String, String) {
+    let kind = match node.slots.get("kind") {
+        Some(Value::Text(text)) => text.clone(),
+        _ => String::new(),
+    };
+    let target = match node.slots.get("target") {
+        Some(Value::Text(text)) => text.clone(),
+        Some(Value::Reference(id)) => format!("#{id}"),
+        _ => String::new(),
+    };
+    let text = match node.slots.get("text") {
+        Some(Value::Text(text)) => text.clone(),
+        _ => match node.slots.get("parameters") {
+            Some(value) => value_inline(value),
+            None => node
+                .content
+                .iter()
+                .find_map(|value| match value {
+                    Value::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        },
+    };
+    (target, kind, text)
+}
+
 impl<'a> TextRender<'a> {
     fn push_text(
         &mut self,
@@ -1436,6 +1542,24 @@ impl<'a> TextRender<'a> {
         out.begin_node(path, node.span.or(node.type_span));
         let pad = "  ".repeat(indent);
         let start = out.len();
+        if is_annotation_marker_node(node) {
+            let (target, text) = annotation_marker_parts(node);
+            out.push_str(&format!("{pad}marker {target}: {text}\n"));
+            self.push_text("node", path, node.span.or(node.type_span), start, out.len());
+            out.end_node();
+            return;
+        }
+        if is_annotation_entry_node(node) {
+            let (target, kind, text) = annotation_entry_parts(node);
+            if text.is_empty() {
+                out.push_str(&format!("{pad}annotation {kind} -> {target}\n"));
+            } else {
+                out.push_str(&format!("{pad}annotation {kind} -> {target}: {text}\n"));
+            }
+            self.push_text("node", path, node.span.or(node.type_span), start, out.len());
+            out.end_node();
+            return;
+        }
         out.push_str(&format!("{pad}node {}\n", node.type_value));
         self.push_text(
             classify_node(node),
@@ -1540,6 +1664,18 @@ impl<'a> TextRender<'a> {
                 self.push_text("reference", path, span, start, out.len());
             }
             Value::Expression(text) => out.push_str(&format!("{pad}expression: = {text}\n")),
+            Value::Temporal(temporal) => {
+                out.push_str(&format!("{pad}temporal: {}\n", temporal.render()));
+            }
+            Value::Interval(interval) => {
+                out.push_str(&format!("{pad}interval: {}\n", interval.render()));
+            }
+            Value::Version(version) => {
+                out.push_str(&format!("{pad}version: {}\n", version.render()));
+            }
+            Value::Formula(formula) => {
+                out.push_str(&format!("{pad}formula: {}\n", formula.render()));
+            }
             Value::Node(node) => {
                 let child = child_path(path, node);
                 if let Some(xref) = numbering::xref_parts(node) {
@@ -2166,6 +2302,10 @@ impl<'a> HtmlRender<'a> {
             self.write_html_figure(out, node, indent, path, locale);
         } else if kind == "formula" {
             self.write_html_formula(out, node, indent, path, locale);
+        } else if is_annotation_marker_node(node) {
+            self.write_html_annotation_marker(out, node, indent, path, locale);
+        } else if is_annotation_entry_node(node) {
+            self.write_html_annotation(out, node, indent, path, locale);
         } else {
             let tag = if kind == "document" { "article" } else { "div" };
             self.write_html_generic(out, node, indent, tag, path, locale);
@@ -2678,6 +2818,68 @@ impl<'a> HtmlRender<'a> {
         self.close_text(slot, out.len());
     }
 
+    fn write_html_annotation_marker(
+        &mut self,
+        out: &mut StreamOut,
+        node: &Node,
+        indent: usize,
+        path: &str,
+        locale: &str,
+    ) {
+        let pad = "  ".repeat(indent);
+        let (target, text) = annotation_marker_parts(node);
+        let start = out.len();
+        out.push_str(&format!(
+            "{pad}<span class=\"annotation-marker\" data-target=\"{}\"{}>{}</span>\n",
+            html_escape(&target),
+            locale_attrs(locale),
+            html_escape(&text)
+        ));
+        self.push_text("node", path, node.span.or(node.type_span), start, out.len());
+    }
+
+    fn write_html_annotation(
+        &mut self,
+        out: &mut StreamOut,
+        node: &Node,
+        indent: usize,
+        path: &str,
+        locale: &str,
+    ) {
+        let pad = "  ".repeat(indent);
+        let (target, kind, text) = annotation_entry_parts(node);
+        let layer = match node.slots.get("layer") {
+            Some(Value::Text(text)) => format!(" data-layer=\"{}\"", html_escape(text)),
+            _ => String::new(),
+        };
+        let slot = self.open_text("node", path, node.span.or(node.type_span), out.len());
+        out.push_str(&format!(
+            "{pad}<aside class=\"annotation\" data-kind=\"{}\" data-target=\"{}\"{}{}>\n",
+            html_escape(&kind),
+            html_escape(&target),
+            layer,
+            locale_attrs(locale)
+        ));
+        if !text.is_empty() {
+            out.push_str(&format!(
+                "{pad}  <p{}>{}</p>\n",
+                locale_attrs(locale),
+                html_escape(&text)
+            ));
+        }
+        self.write_html_slots(
+            out,
+            node,
+            &["text", "kind", "target", "layer"],
+            indent + 1,
+            path,
+            locale,
+        );
+        self.write_html_content(out, node, indent + 1, path, locale);
+        out.push_str(&format!("{pad}</aside>\n"));
+        self.close_text(slot, out.len());
+    }
+
     fn write_html_generic(
         &mut self,
         out: &mut StreamOut,
@@ -2873,6 +3075,10 @@ impl<'a> HtmlRender<'a> {
             Value::Expression(text) => {
                 out.push_str(&format!("<code{attrs}>= {}</code>", html_escape(text)));
             }
+            Value::Temporal(temporal) => out.push_str(&html_escape(&temporal.render())),
+            Value::Interval(interval) => out.push_str(&html_escape(&interval.render())),
+            Value::Version(version) => out.push_str(&html_escape(&version.render())),
+            Value::Formula(formula) => out.push_str(&html_escape(&formula.render())),
             Value::Node(node) => {
                 let child = child_path(path, node);
                 if out.is_streaming() {

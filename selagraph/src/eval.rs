@@ -477,7 +477,11 @@ fn collect_text_interpolations(
         };
         let inner: String = chars[index + 1..end].iter().collect();
         let trimmed = inner.trim();
-        if !trimmed.is_empty() && !trimmed.starts_with("type:") && !is_annotation_entry(trimmed) {
+        if !trimmed.is_empty()
+            && !trimmed.starts_with("type:")
+            && !crate::annotation::is_entry(trimmed)
+            && !crate::annotation::is_marker_token(trimmed)
+        {
             match expr::parse(trimmed).and_then(|expression| expression.evaluate(context)) {
                 Ok(value) => values.push(value),
                 Err(diagnostic) => {
@@ -517,6 +521,12 @@ fn context_for_traced<'a>(
     // shadows an input of the same name.
     for (name, value) in inputs {
         context.bindings.insert(name.clone(), value.clone());
+    }
+    // The data declarations of the document bind the data their files carry
+    // (Extension 2, *Data from a file*); a `let` binding of the same name
+    // shadows one.
+    for (name, value) in crate::data::data_bindings(&document.root) {
+        context.bindings.insert(name, value);
     }
     let mut let_nodes: Vec<(&Node, Option<String>, Option<String>)> = Vec::new();
     if incremental.is_some() {
@@ -766,6 +776,7 @@ fn evaluate_node_body(
         }
     }
     let type_value = node.type_value.clone();
+    resolve_era_date(node, context.document);
     let content = std::mem::take(&mut node.content);
     let content_spans = node.content_spans.clone();
     node.content = evaluate_content(
@@ -776,6 +787,98 @@ fn evaluate_node_body(
         errors,
         location,
     );
+}
+
+/// Resolve a date expressed in an era against the era model (Extension 6,
+/// *Dates, intervals and eras*): a node of type `date.*` with an `era`,
+/// `year`, `month` and `day` resolves through the matching `era.era` node
+/// of the document and carries the resolved ISO 8601 date in its `date`
+/// slot.
+fn resolve_era_date(node: &mut Node, document: &Document) {
+    if !node.type_value.starts_with("date.") {
+        return;
+    }
+    let Some(Value::Text(era_name)) = node.slots.get("era") else {
+        return;
+    };
+    let Some(Value::Number(year)) = node.slots.get("year") else {
+        return;
+    };
+    let Some(era) = find_era(document, era_name) else {
+        return;
+    };
+    let month = era_number(&node.slots, "month");
+    let day = era_number(&node.slots, "day");
+    let year = if *year >= 0.0 && year.fract() == 0.0 {
+        *year as u32
+    } else {
+        return;
+    };
+    if let Some(date) = era.resolve(year, month, day) {
+        node.slots.insert(
+            "date".to_string(),
+            Value::Temporal(Box::new(crate::algebra::Temporal::Date(date))),
+        );
+    }
+}
+
+fn era_number(slots: &BTreeMap<String, Value>, name: &str) -> Option<u8> {
+    match slots.get(name) {
+        Some(Value::Number(number))
+            if *number >= 0.0 && number.fract() == 0.0 && *number <= 255.0 =>
+        {
+            Some(*number as u8)
+        }
+        _ => None,
+    }
+}
+
+fn find_era(document: &Document, name: &str) -> Option<crate::algebra::Era> {
+    fn date_of(value: Option<&Value>) -> Option<crate::algebra::Date> {
+        match value {
+            Some(Value::Temporal(temporal)) => match temporal.as_ref() {
+                crate::algebra::Temporal::Date(date) => Some(date.clone()),
+                _ => None,
+            },
+            Some(Value::Text(text)) => match crate::algebra::temporal::parse_temporal(text) {
+                Some(crate::algebra::Temporal::Date(date)) => Some(date),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+    fn find(node: &Node, name: &str) -> Option<crate::algebra::Era> {
+        if node.type_value == "era.era" {
+            if let Some(Value::Text(found)) = node.slots.get("name") {
+                if found == name {
+                    let start = date_of(node.slots.get("start"))?;
+                    let end = date_of(node.slots.get("end"))?;
+                    return Some(crate::algebra::Era {
+                        name: found.clone(),
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+        for value in node.slots.values() {
+            if let Some(found) = find_in_value(value, name) {
+                return Some(found);
+            }
+        }
+        node.content
+            .iter()
+            .find_map(|value| find_in_value(value, name))
+    }
+    fn find_in_value(value: &Value, name: &str) -> Option<crate::algebra::Era> {
+        match value {
+            Value::Node(node) => find(node, name),
+            Value::List(items) => items.iter().find_map(|item| find_in_value(item, name)),
+            Value::Map(map) => map.values().find_map(|item| find_in_value(item, name)),
+            _ => None,
+        }
+    }
+    find(&document.root, name)
 }
 
 /// Evaluate the content of a node of `type_value`: code, pseudocode,
@@ -1490,7 +1593,11 @@ fn interpolate_values(text: &str, context: &Context<'_>) -> Result<Vec<Value>, D
         };
         let inner: String = chars[index + 1..end].iter().collect();
         let trimmed = inner.trim();
-        if trimmed.is_empty() || trimmed.starts_with("type:") || is_annotation_entry(trimmed) {
+        if trimmed.is_empty()
+            || trimmed.starts_with("type:")
+            || crate::annotation::is_entry(trimmed)
+            || crate::annotation::is_marker_token(trimmed)
+        {
             literal.extend(&chars[index..=end]);
         } else {
             let expression = expr::parse(trimmed)?;
@@ -1550,15 +1657,6 @@ fn matching_brace(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// A CHAM annotation entry (`{1|pron|…}`): a numeric target then bars.
-fn is_annotation_entry(text: &str) -> bool {
-    let target: String = text
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    !target.is_empty() && text[target.len()..].starts_with('|')
-}
-
 /// Render a value as content text.
 pub fn render_value(value: &Value) -> String {
     match value {
@@ -1571,6 +1669,10 @@ pub fn render_value(value: &Value) -> String {
             }
         }
         Value::Quantity(quantity) => quantity.render(),
+        Value::Temporal(temporal) => temporal.render(),
+        Value::Interval(interval) => interval.render(),
+        Value::Version(version) => version.render(),
+        Value::Formula(formula) => formula.render(),
         Value::Boolean(boolean) => boolean.to_string(),
         Value::Nil => String::new(),
         Value::List(items) => items
@@ -1616,7 +1718,13 @@ fn node_text(node: &Node) -> String {
 fn node_part_text(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => Some(text.clone()),
-        Value::Number(_) | Value::Quantity(_) | Value::Boolean(_) => Some(render_value(value)),
+        Value::Number(_)
+        | Value::Quantity(_)
+        | Value::Temporal(_)
+        | Value::Interval(_)
+        | Value::Version(_)
+        | Value::Formula(_)
+        | Value::Boolean(_) => Some(render_value(value)),
         Value::List(items) => {
             let parts: Vec<String> = items.iter().filter_map(node_part_text).collect();
             (!parts.is_empty()).then(|| parts.join(" "))
@@ -2528,5 +2636,28 @@ mod tests {
             .unwrap_or_else(|| panic!("an expression step: {trace:?}"));
         assert_eq!(step.path, "document.#s1.value");
         assert_eq!(step.value.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn an_era_date_resolves_through_the_era_model() {
+        let document = document_from(
+            "{\ntype: era.era\nid: heisei\nname: Heisei\nstart: 1989-01-08\nend: 2019-04-30\n}\n\n{\ntype: date.han\nid: date-1\nera: \"Heisei\"\nyear: 1\nmonth: 1\nday: 8\n}\n",
+        );
+        let evaluated = evaluate(&document).expect("the document evaluates");
+        let date_node = evaluated
+            .root
+            .content
+            .iter()
+            .find_map(|value| match value {
+                Value::Node(node) if node.id.as_deref() == Some("date-1") => Some(node),
+                _ => None,
+            })
+            .expect("the date node is in the evaluated graph");
+        match date_node.slots.get("date") {
+            Some(Value::Temporal(temporal)) => {
+                assert_eq!(temporal.render(), "1989-01-08");
+            }
+            other => panic!("expected a resolved date, got {other:?}"),
+        }
     }
 }
