@@ -1158,9 +1158,11 @@ pub unsafe extern "C" fn selagraph_render(
 /// and null when `source` (or a non-null `options_json`) is null or not valid
 /// UTF-8.
 ///
-/// On WebAssembly targets the cryptographic pipeline reports
-/// `SG-Security-010` when the document carries security declarations, as the
-/// engine's security stubs do; classification remains available.
+/// WebAssembly targets run the full protection pipeline with the pure-Rust
+/// cryptographic backend. Passphrases are the same as on native targets;
+/// signing keys on WebAssembly use the `selagraph-secret-v1:` /
+/// `selagraph-public-v1:` key envelopes documented in the engine's
+/// `security` module rather than PEM keys.
 ///
 /// # Safety
 ///
@@ -1277,9 +1279,9 @@ pub unsafe extern "C" fn selagraph_protect(
 /// verification; and null when `source` (or a non-null `options_json`) is
 /// null or not valid UTF-8.
 ///
-/// On WebAssembly targets the cryptographic verification reports
-/// `SG-Security-010` when the document carries security declarations, as the
-/// engine's security stubs do.
+/// WebAssembly targets verify chain anchors with the pure-Rust cryptographic
+/// backend, using the `selagraph-public-v1:` / `selagraph-secret-v1:` key
+/// envelopes documented in the engine's `security` module.
 ///
 /// # Safety
 ///
