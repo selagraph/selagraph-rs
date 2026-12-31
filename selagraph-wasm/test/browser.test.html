@@ -36,6 +36,28 @@
         const evaluated = engine.evaluate(
           "~~ Scope\ntype: iso-standard.section.scope\n\nThere are { count(sections) } sections.\n"
         );
+        const diffed = engine.diff(
+          "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\n}\n",
+          "{\ntype: probe.clause\nid: clause-7\nobligation: normative\n}\n"
+        );
+        const merged = engine.merge(
+          "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\n}\n",
+          "{\ntype: probe.clause\nid: clause-7\nobligation: normative\n}\n",
+          "{\ntype: probe.clause\nid: clause-7\nobligation: recommended\n}\n"
+        );
+        const reviewed = engine.review(
+          null,
+          "review(name: ISO, date: 20170101) {\n  target: #change-1\n  state: open\n  text: A note.\n}\n"
+        );
+        const converted = engine.convert("# Title\n\nBody.\n", "markdown");
+        const rendered = engine.render(
+          "~~ Scope\ntype: iso-standard.section.scope\n",
+          "html",
+          { theme: "dark" }
+        );
+        const locked = engine.lock("~~ Scope\ntype: iso-standard.section.scope\n");
+        const protectedDoc = engine.protect("~~ Scope\ntype: iso-standard.section.scope\n");
+        const verified = engine.verifyChain("~~ Scope\ntype: iso-standard.section.scope\n");
         if (!report.ok) throw new Error(JSON.stringify(report));
         const ok =
           report.failed === 0 &&
@@ -49,7 +71,21 @@
           types.ok === true &&
           types.types.includes("rice.sample") &&
           evaluated.ok === true &&
-          JSON.stringify(evaluated.graph).includes("There are 1 sections.");
+          JSON.stringify(evaluated.graph).includes("There are 1 sections.") &&
+          diffed.ok === true &&
+          diffed.equal === false &&
+          merged.ok === true &&
+          Array.isArray(merged.conflicts) &&
+          reviewed.ok === true &&
+          reviewed.reviews[0].reviewer === "ISO" &&
+          converted.ok === true &&
+          rendered.ok === true &&
+          rendered.output.includes("<style") &&
+          locked.ok === true &&
+          Object.keys(locked.entries).length === 0 &&
+          protectedDoc.ok === true &&
+          verified.ok === true &&
+          verified.anchors.length === 0;
         await sendResult({
           ok,
           version: engine.version(),

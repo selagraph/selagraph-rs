@@ -18,58 +18,7 @@ use selagraph::core::{Diagnostic, Value};
 /// `= expression`, and a node `{type, id, locale, slots, content}` with `id`
 /// and `locale` present where the node carries them.
 pub fn value_json(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Text(text) => serde_json::Value::String(text.clone()),
-        Value::Number(number) => serde_json::Number::from_f64(*number)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        Value::Quantity(quantity) => serde_json::Value::String(quantity.render()),
-        Value::Boolean(boolean) => serde_json::Value::Bool(*boolean),
-        Value::Nil => serde_json::Value::Null,
-        Value::Localized(map) => serde_json::Value::Object(
-            map.iter()
-                .map(|(locale, text)| (locale.clone(), serde_json::Value::String(text.clone())))
-                .collect(),
-        ),
-        Value::List(items) => serde_json::Value::Array(items.iter().map(value_json).collect()),
-        Value::Map(map) => serde_json::Value::Object(
-            map.iter()
-                .map(|(key, item)| (key.clone(), value_json(item)))
-                .collect(),
-        ),
-        Value::Reference(id) => serde_json::Value::String(format!("#{id}")),
-        Value::Expression(text) => serde_json::Value::String(format!("= {text}")),
-        Value::Node(node) => {
-            let mut object = serde_json::Map::new();
-            object.insert(
-                "type".to_string(),
-                serde_json::Value::String(node.type_value.clone()),
-            );
-            if let Some(id) = &node.id {
-                object.insert("id".to_string(), serde_json::Value::String(id.clone()));
-            }
-            if let Some(locale) = &node.locale {
-                object.insert(
-                    "locale".to_string(),
-                    serde_json::Value::String(locale.clone()),
-                );
-            }
-            object.insert(
-                "slots".to_string(),
-                serde_json::Value::Object(
-                    node.slots
-                        .iter()
-                        .map(|(key, item)| (key.clone(), value_json(item)))
-                        .collect(),
-                ),
-            );
-            object.insert(
-                "content".to_string(),
-                serde_json::Value::Array(node.content.iter().map(value_json).collect()),
-            );
-            serde_json::Value::Object(object)
-        }
-    }
+    selagraph::change::value_json(value)
 }
 
 /// The line and column a diagnostic message names, where it names one.

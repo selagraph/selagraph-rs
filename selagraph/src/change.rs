@@ -507,8 +507,13 @@ fn change_json(change: &Change) -> Json {
     Json::Object(object)
 }
 
-/// The locale-neutral JSON form of a graph value, in deterministic key order.
-fn value_json(value: &Value) -> Json {
+/// The locale-neutral JSON form of a graph value, in deterministic key order:
+/// text as a string, a number as a JSON number (non-finite as null), a
+/// quantity as its rendered text, a localized value as an object of locale to
+/// text, a list as an array, a map as an object, a reference as `#id`, an
+/// expression as `= expression`, and a node as `{type, id, locale, slots,
+/// content}` with `id` and `locale` present where the node carries them.
+pub fn value_json(value: &Value) -> Json {
     match value {
         Value::Text(text) => Json::String(text.clone()),
         Value::Number(number) => serde_json::Number::from_f64(*number)
