@@ -16,6 +16,7 @@ use std::path::Path;
 
 use serde_json::Value as Json;
 
+use crate::algebra::temporal;
 use crate::core::{Diagnostic, Document, Node, Span, Value};
 
 /// The options of a parse entry point.
@@ -122,27 +123,34 @@ pub fn parse_recovering(
     let source_for_spans = recovered_source.as_deref().unwrap_or(source);
     let mut document = build_document(&shape, source_for_spans, &mut diagnostics);
     let import_diagnostics_start = diagnostics.len();
-    let mut vocabulary = crate::lml::load_imports(&document.root, options.base, &mut diagnostics);
+    let vocabulary = crate::lml::load_imports(&document.root, options.base, &mut diagnostics);
     annotate_import_spans(&document.root, &mut diagnostics[import_diagnostics_start..]);
+    document.vocabulary = vocabulary;
+    // Resolve includes before the vocabulary-dependent passes: the included
+    // root instance takes the include position and its imported models join
+    // the document's vocabulary (Extension 2, *Include*).
+    crate::surface::resolve_includes(&mut document, options, &mut diagnostics);
     let library = crate::modules::ModuleLibrary::builtin();
     let active = active_modules(&library, &document.root, options.modules);
     for module in active.modules() {
         if let Some(schema) = &module.schema {
-            vocabulary
+            document
+                .vocabulary
                 .modules
                 .entry(module.name.clone())
                 .or_insert_with(|| schema.clone());
         }
     }
-    document.vocabulary = vocabulary;
     document.vocabulary.resolve_inheritance();
     crate::lml::resolve_slot_components(&mut document);
     crate::data::read_data_blocks(&mut document, options, &mut diagnostics);
     let locale = document_locale(&document.root);
     resolve_titles(&mut document.root, &active, &document.vocabulary, &locale);
+    crate::annotation::read(&mut document, &mut diagnostics);
     crate::lml::validate(&document, &mut diagnostics);
     crate::collection::validate(&document, options.base, &mut diagnostics);
     crate::projections::validate_fonts(&document, &mut diagnostics);
+    crate::surface::validate_surfaces(&mut document, options.base, &mut diagnostics);
     Ok(ParseOutput {
         document,
         diagnostics,
@@ -563,7 +571,7 @@ fn edition_four_forms(source: &str) -> Vec<Diagnostic> {
     }
     for braced in braced_spans(source) {
         let body = braced.inner.trim();
-        if body.starts_with("type:") || body.starts_with('{') || is_annotation_entry(body) {
+        if body.starts_with("type:") || body.starts_with('{') || crate::annotation::is_entry(body) {
             continue;
         }
         let span = Span::new(braced.start, braced.end, braced.line, braced.column);
@@ -609,17 +617,6 @@ fn is_preamble_marker(trimmed: &str) -> bool {
         })
         .collect();
     !name.is_empty() && rest[name.len()..].trim().is_empty()
-}
-
-/// A CHAM annotation entry: `{1|pron|學而|xué ér}` — a numeric target, then
-/// bars (Extension 9). Its bars are separators of the annotation model, not
-/// pipelines.
-fn is_annotation_entry(body: &str) -> bool {
-    let target: String = body
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    !target.is_empty() && body[target.len()..].starts_with('|')
 }
 
 /// A top-level brace span on one line: its one-based line and character
@@ -1363,6 +1360,35 @@ pub(crate) fn parse_document_structure(source: &str) -> Option<Document> {
     Some(build_document(&shape, source, &mut diagnostics))
 }
 
+/// Read the structure of an included document: the model graph without its
+/// imports, data or validation, which the including document's passes run
+/// over the spliced graph. A syntax error is reported as a diagnostic.
+pub(crate) fn parse_included_structure(
+    source: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Option<Document> {
+    let artifact = match crate::grammar::artifact() {
+        Ok(artifact) => artifact,
+        Err(message) => {
+            diagnostics.push(diagnostic(format!(
+                "the grammar artifact does not load: {message}"
+            )));
+            return None;
+        }
+    };
+    let shape = match artifact.parse_shape("document", source) {
+        Ok(shape) => shape,
+        Err(error) => match artifact.parse_shape_recovering("document", source) {
+            Ok(shape) => shape,
+            Err(_) => {
+                diagnostics.push(syntax_diagnostic(&error, source));
+                return None;
+            }
+        },
+    };
+    Some(build_document(&shape, source, diagnostics))
+}
+
 /// Parse the body of a template declaration a model profile declares into
 /// the declaration node the document template machinery reads. The synthetic
 /// document holds the one template block; no import, validation or evaluation
@@ -1445,6 +1471,60 @@ fn slot_value_span(raw: &str, value: &Value, span: Span, fallback: Span) -> Span
     span
 }
 
+/// Whether `node` is a data block whose content is raw text in its format: a
+/// node carrying a `format` other than `table` (Extension 2, *Data blocks and
+/// formats*).
+fn is_raw_data_block_format(node: &Node) -> bool {
+    matches!(
+        node.slots.get("format"),
+        Some(Value::Text(format)) if !format.trim().eq_ignore_ascii_case("table")
+    )
+}
+
+/// The raw text of an item of a data block: a line as written, or a block
+/// with its head, its raw body and its closing brace (the block span records
+/// only its opening line).
+fn raw_item_text(item: &Item, source: &str) -> Option<String> {
+    match item {
+        Item::GroupBlock { span, body, .. }
+        | Item::BraceBlock { span, body, .. }
+        | Item::MapBlock { span, body, .. } => {
+            let head = source.get(span.start..span.end)?;
+            let body = raw_items_text(body, source);
+            if body.is_empty() {
+                Some(format!("{head}\n}}"))
+            } else {
+                Some(format!("{head}\n{body}\n}}"))
+            }
+        }
+        other => {
+            let span = other.span()?;
+            source
+                .get(span.start..span.end)
+                .map(|text| text.trim_end_matches(['\n', '\r']).to_string())
+        }
+    }
+}
+
+fn raw_items_text(items: &[Item], source: &str) -> String {
+    items
+        .iter()
+        .filter_map(|item| raw_item_text(item, source))
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Whether `item` is a declaration of the head of a data block (`type`,
+/// `format`, `schema`), which is read as a declaration and not as raw data.
+fn is_data_block_meta_declaration(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Declaration { key, .. }
+            if matches!(key.as_str(), "type" | "format" | "schema")
+    )
+}
+
 fn fill(
     node: &mut Node,
     items: &[Item],
@@ -1467,6 +1547,27 @@ fn fill(
             Item::Anchor { id, span } => {
                 pending_anchor = Some((id.clone(), Some(*span)));
                 index += 1;
+            }
+            // A data block in a format other than `table` keeps its content as
+            // written: every content line (a nested brace block, a group, a
+            // declaration) is raw data, not a construct of the document. The
+            // declaration head (`type`, `format`, `schema`) is still read as a
+            // declaration.
+            _ if is_raw_data_block_format(node)
+                && !is_data_block_meta_declaration(&items[index]) =>
+            {
+                if let Some(span) = items[index].span() {
+                    if let Some(raw) = raw_item_text(&items[index], source) {
+                        let raw = raw.trim_end_matches(['\n', '\r']);
+                        if !raw.trim().is_empty() {
+                            node.content.push(Value::Text(raw.to_string()));
+                            node.content_spans.push(Some(span));
+                        }
+                    }
+                    paragraph_open = false;
+                    index += 1;
+                    continue;
+                }
             }
             Item::DocumentTitle { title, title_span } => {
                 node.slots
@@ -1543,7 +1644,7 @@ fn fill(
                 let value = if trimmed.is_empty() {
                     Value::Boolean(true)
                 } else {
-                    parse_value(trimmed)
+                    parse_slot_value(key, trimmed)
                 };
                 let value_span = slot_value_span(trimmed, &value, *value_span, *key_span);
                 match key.as_str() {
@@ -1623,6 +1724,11 @@ fn fill(
                         .unwrap_or_else(|| format!("{{{body}}}"));
                     node.content.push(Value::Text(raw));
                     node.content_spans.push(Some(*span));
+                } else if let Some(entry) =
+                    crate::annotation::entry_node(body, Some(*span), Some(*body_span))
+                {
+                    node.content.push(Value::Node(Box::new(entry)));
+                    node.content_spans.push(Some(*span));
                 } else {
                     match interpolation_line(body) {
                         Some(text) => {
@@ -1631,7 +1737,7 @@ fn fill(
                                 .push(Some(interpolation_content_span(*span, *body_span)));
                         }
                         None => {
-                            if !is_annotation_entry(body.trim()) {
+                            if !crate::annotation::is_entry(body.trim()) {
                                 let (head, _) = split_inline_bar(body);
                                 check_declaration_list(head, *body_span, diagnostics);
                             }
@@ -1965,7 +2071,7 @@ fn attach_declaration(
         }
         "nesting" => {}
         _ => {
-            let parsed = parse_value(value);
+            let parsed = parse_slot_value(key, value);
             let span = slot_value_span(value, &parsed, value_span, key_span);
             insert_slot(node, key, parsed);
             node.slot_spans.entry(slot_name(key)).or_insert(span);
@@ -2282,12 +2388,50 @@ fn parse_value(raw: &str) -> Value {
     if text.starts_with('"') && text.ends_with('"') && text.len() >= 2 {
         return Value::Text(unescape(&text[1..text.len() - 1]));
     }
+    if let Some(value) = parse_temporal_value(text) {
+        return value;
+    }
     if let Ok(number) = text.parse::<f64>() {
         if number.is_finite() {
             return Value::Number(number);
         }
     }
     Value::Text(text.to_string())
+}
+
+/// Parse a temporal literal (`2016-05-01`, `2016-05-01T09:00:00Z`, `P30D`,
+/// `2016-01-01/2017-01-01`) from a phrase. A bare four-digit year is a date
+/// only where the key names a date; elsewhere `2016` stays a number.
+fn parse_temporal_value(text: &str) -> Option<Value> {
+    if let Some(interval) = temporal::parse_interval(text) {
+        return Some(Value::Interval(Box::new(interval)));
+    }
+    let temporal = temporal::parse_temporal(text)?;
+    if matches!(
+        &temporal,
+        temporal::Temporal::Date(date) if date.month.is_none()
+    ) {
+        return None;
+    }
+    Some(Value::Temporal(Box::new(temporal)))
+}
+
+/// Parse a slot value, where the slot key names a date and a bare year is a
+/// date at year precision (`year: 2016`, `date: 2009`).
+fn parse_slot_value(key: &str, raw: &str) -> Value {
+    let text = raw.trim();
+    let key = key.rsplit('.').next().unwrap_or(key);
+    if matches!(
+        key,
+        "date" | "revdate" | "created" | "updated" | "issued" | "year" | "period" | "interval"
+    ) && text.len() == 4
+        && text.chars().all(|character| character.is_ascii_digit())
+    {
+        if let Some(date) = temporal::parse_date(text) {
+            return Value::Temporal(Box::new(temporal::Temporal::Date(date)));
+        }
+    }
+    parse_value(raw)
 }
 
 fn unescape(text: &str) -> String {
@@ -2420,7 +2564,7 @@ fn looks_like_locale(tag: &str) -> bool {
 /// span, evaluated with the enclosing node in scope.
 fn interpolation_line(body: &str) -> Option<String> {
     let trimmed = body.trim();
-    if trimmed.is_empty() || trimmed.starts_with("type:") || is_annotation_entry(trimmed) {
+    if trimmed.is_empty() || trimmed.starts_with("type:") || crate::annotation::is_entry(trimmed) {
         return None;
     }
     let (head, content) = split_inline_bar(trimmed);
@@ -2774,5 +2918,35 @@ mod tests {
     fn a_code_fence_is_not_a_preamble_marker() {
         let document = parse("```\nputs 1\n```\n").expect("the fence parses");
         assert_eq!(document.root.content.len(), 1);
+    }
+
+    #[test]
+    fn temporal_literals_are_read_from_slot_declarations() {
+        let document = parse(
+            "{\ntype: demo.sample\nrevdate: 2016-05-01\ncreated: 2016-05-01T09:00:00Z\nperiod: P30D\ninterval: 2016-01-01/P1Y\ndate: 2009\ncopyright-year: 2026\n}\n",
+        )
+        .expect("the document parses");
+        let sample = match &document.root.content[0] {
+            Value::Node(node) => node,
+            other => panic!("expected a node, got {other:?}"),
+        };
+        let render = |slot: &str| match sample.slots.get(slot) {
+            Some(Value::Temporal(temporal)) => temporal.render(),
+            Some(Value::Interval(interval)) => interval.render(),
+            other => panic!("expected a temporal value in `{slot}`, got {other:?}"),
+        };
+        assert_eq!(render("revdate"), "2016-05-01");
+        assert_eq!(render("created"), "2016-05-01T09:00:00Z");
+        assert_eq!(render("period"), "P30D");
+        assert_eq!(render("interval"), "2016-01-01/P1Y");
+        assert_eq!(render("date"), "2009");
+        assert_eq!(
+            sample.slots.get("copyright-year"),
+            Some(&Value::Number(2026.0)),
+            "a bare year outside a date slot stays a number"
+        );
+        let json = crate::projections::to_json(&document);
+        assert!(json.contains("\"revdate\":\"2016-05-01\""), "{json}");
+        assert!(json.contains("\"period\":\"P30D\""), "{json}");
     }
 }

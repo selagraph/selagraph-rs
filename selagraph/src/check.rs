@@ -39,6 +39,9 @@ pub fn check(document: &Document) -> Vec<Diagnostic> {
     checker
         .diagnostics
         .extend(crate::security::classify(document).diagnostics);
+    checker
+        .diagnostics
+        .extend(crate::annotation::validate(document));
     checker.diagnostics
 }
 
@@ -147,6 +150,13 @@ enum StaticType {
     Quantity,
     Boolean,
     Nil,
+    Date,
+    Time,
+    DateTime,
+    Duration,
+    Interval,
+    Version,
+    Formula,
     List(Box<StaticType>),
     Map,
     Node(NodeType),
@@ -163,6 +173,13 @@ impl StaticType {
             StaticType::Quantity => "a quantity",
             StaticType::Boolean => "a boolean",
             StaticType::Nil => "nil",
+            StaticType::Date => "a date",
+            StaticType::Time => "a time",
+            StaticType::DateTime => "a datetime",
+            StaticType::Duration => "a duration",
+            StaticType::Interval => "an interval",
+            StaticType::Version => "a version",
+            StaticType::Formula => "a formula",
             StaticType::List(_) => "a list",
             StaticType::Map => "a map",
             StaticType::Node(_) => "a node",
@@ -497,6 +514,7 @@ impl<'a> Checker<'a> {
     }
 
     fn walk_node<'n>(&mut self, node: &'n Node, site: &Site<'n>, env: &Env) {
+        self.check_algebra_values(node, &site.path);
         for (slot, value) in &node.slots {
             let slot_base = format!("{}.{}", site.path, slot);
             let span = node.slot_span(slot);
@@ -509,6 +527,131 @@ impl<'a> Checker<'a> {
         for (index, value) in node.content.iter().enumerate() {
             let span = node.content_span(index);
             self.walk_content_value(value, site, env, literal_content, span);
+        }
+    }
+
+    /// Check the values of Extension 6: a version node's scheme and value
+    /// (`SG-Unresolved-005`, `SG-Type-005`), and the units of quantities the
+    /// units model types (`SG-Unresolved-004`).
+    fn check_algebra_values(&mut self, node: &Node, path: &str) {
+        if node.type_value == "version" || node.type_value.ends_with(".version") {
+            if let Some(Value::Text(scheme)) = node.slots.get("scheme") {
+                if !crate::algebra::version::is_known_scheme(scheme) {
+                    self.diagnostics.push(Diagnostic {
+                        code: "SG-Unresolved-005".to_string(),
+                        path: format!("{path}.scheme"),
+                        slot: Some("scheme".to_string()),
+                        value: Some(scheme.clone()),
+                        message: format!(
+                            "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
+                            crate::algebra::version::register_listing()
+                        ),
+                        span: node.slot_span("scheme"),
+                    });
+                } else if let Some(Value::Text(value)) = node.slots.get("value") {
+                    if let Err(crate::algebra::VersionError::Invalid {
+                        scheme,
+                        value,
+                        reason,
+                    }) = crate::algebra::Version::parse(scheme, value)
+                    {
+                        self.diagnostics.push(Diagnostic {
+                            code: "SG-Type-005".to_string(),
+                            path: format!("{path}.value"),
+                            slot: Some("value".to_string()),
+                            value: Some(value.clone()),
+                            message: format!(
+                                "the version string `{value}` does not parse under the `{scheme}` scheme: {reason}"
+                            ),
+                            span: node.slot_span("value"),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(class) = self.vocabulary().class(&node.type_value) {
+            for slot in class.slots.values() {
+                let type_name = slot.type_name.as_deref().unwrap_or("").trim();
+                let base = type_name
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim_end_matches("[]")
+                    .trim();
+                if !base.eq_ignore_ascii_case("quantity") {
+                    continue;
+                }
+                if let Some(value) = node.slots.get(&slot.name) {
+                    self.check_quantity_value(
+                        value,
+                        &format!("{path}.{}", slot.name),
+                        Some(slot.name.clone()),
+                        node.slot_span(&slot.name),
+                    );
+                }
+            }
+        }
+        if node.type_value == "units.quantity" || node.type_value == "unitsml.quantity" {
+            for value in &node.content {
+                if let Value::Text(text) = value {
+                    self.check_quantity_text(text, path, None, node.span);
+                }
+            }
+            if let Some(Value::Text(unit)) = node.slots.get("unit") {
+                self.check_unit(
+                    unit,
+                    &format!("{path}.unit"),
+                    Some("unit".to_string()),
+                    node.slot_span("unit"),
+                );
+            }
+        }
+    }
+
+    fn check_quantity_value(
+        &mut self,
+        value: &Value,
+        path: &str,
+        slot: Option<String>,
+        span: Option<Span>,
+    ) {
+        match value {
+            Value::Quantity(quantity) => {
+                self.check_unit(&quantity.unit, path, slot, span);
+            }
+            Value::Text(text) => {
+                self.check_quantity_text(text, path, slot, span);
+            }
+            Value::List(items) => {
+                for item in items {
+                    self.check_quantity_value(item, path, slot.clone(), span);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_quantity_text(
+        &mut self,
+        text: &str,
+        path: &str,
+        slot: Option<String>,
+        span: Option<Span>,
+    ) {
+        if let Ok(Expr::Quantity(quantity)) = expr::parse(text.trim()) {
+            self.check_unit(&quantity.unit, path, slot, span);
+        }
+    }
+
+    fn check_unit(&mut self, unit: &str, path: &str, slot: Option<String>, span: Option<Span>) {
+        if let Some(unknown) = crate::algebra::units::unknown_unit(unit, self.document) {
+            self.diagnostics.push(Diagnostic {
+                code: "SG-Unresolved-004".to_string(),
+                path: path.to_string(),
+                slot,
+                value: Some(unknown.clone()),
+                message: format!("the unit `{unknown}` resolves to no unit of the units model"),
+                span,
+            });
         }
     }
 
@@ -755,7 +898,10 @@ impl<'a> Checker<'a> {
             };
             let inner: String = chars[index + 1..end].iter().collect();
             let trimmed = inner.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with("type:") && !is_annotation_entry(trimmed)
+            if !trimmed.is_empty()
+                && !trimmed.starts_with("type:")
+                && !crate::annotation::is_entry(trimmed)
+                && !crate::annotation::is_marker_token(trimmed)
             {
                 let inner_start = index + 1;
                 let leading = inner.chars().take_while(|c| c.is_whitespace()).count();
@@ -793,7 +939,22 @@ impl<'a> Checker<'a> {
     ) -> Checked {
         match expression {
             Expr::Number(_) => Checked::new(StaticType::Number),
-            Expr::Quantity(_) => Checked::new(StaticType::Quantity),
+            Expr::Quantity(quantity) => {
+                if let Some(unit) =
+                    crate::algebra::units::unknown_unit(&quantity.unit, self.document)
+                {
+                    self.push_diagnostic(
+                        "SG-Unresolved-004",
+                        path,
+                        None,
+                        Some(unit.clone()),
+                        format!("the unit `{unit}` resolves to no unit of the units model"),
+                    );
+                }
+                Checked::new(StaticType::Quantity)
+            }
+            Expr::Temporal(temporal) => Checked::new(static_type_of_temporal(temporal)),
+            Expr::Interval(_) => Checked::new(StaticType::Interval),
             Expr::Text(_) => Checked::new(StaticType::Text),
             Expr::Boolean(_) => Checked::new(StaticType::Boolean),
             Expr::Nil => Checked::new(StaticType::Nil),
@@ -1164,7 +1325,10 @@ impl<'a> Checker<'a> {
             BinaryOperator::In | BinaryOperator::NotIn => {
                 if !matches!(
                     right_ty,
-                    StaticType::List(_) | StaticType::Text | StaticType::Unknown
+                    StaticType::List(_)
+                        | StaticType::Text
+                        | StaticType::Interval
+                        | StaticType::Unknown
                 ) {
                     self.push_diagnostic(
                         "SG-Type-001",
@@ -1172,7 +1336,7 @@ impl<'a> Checker<'a> {
                         None,
                         None,
                         format!(
-                            "`in` looks in a list or a text, not {}",
+                            "`in` looks in a list, a text or an interval, not {}",
                             right_ty.describe()
                         ),
                     );
@@ -1189,6 +1353,11 @@ impl<'a> Checker<'a> {
                         (StaticType::Number, StaticType::Number)
                             | (StaticType::Text, StaticType::Text)
                             | (StaticType::Quantity, StaticType::Quantity)
+                            | (StaticType::Date, StaticType::Date)
+                            | (StaticType::Time, StaticType::Time)
+                            | (StaticType::DateTime, StaticType::DateTime)
+                            | (StaticType::Duration, StaticType::Duration)
+                            | (StaticType::Version, StaticType::Version)
                     );
                     if !ordered {
                         self.push_diagnostic(
@@ -1236,23 +1405,35 @@ impl<'a> Checker<'a> {
                 }
             }
             BinaryOperator::Range | BinaryOperator::RangeExclusive => {
-                if !matches!(left_ty, StaticType::Number | StaticType::Unknown)
-                    || !matches!(right_ty, StaticType::Number | StaticType::Unknown)
-                {
+                let valid = matches!(
+                    (&left_ty, &right_ty),
+                    (StaticType::Number, StaticType::Number)
+                        | (StaticType::Date, StaticType::Date)
+                        | (StaticType::Unknown, _)
+                        | (_, StaticType::Unknown)
+                );
+                if !valid {
                     self.push_diagnostic(
                         "SG-Type-001",
                         path,
                         None,
                         None,
                         format!(
-                            "`{}` takes a number at each end, not {} and {}",
+                            "`{}` takes a number or a date at both ends, not {} and {}",
                             binary_symbol(operator),
                             left_ty.describe(),
                             right_ty.describe()
                         ),
                     );
                 }
-                Checked::new(StaticType::List(Box::new(StaticType::Number)))
+                let element = if matches!(left_ty, StaticType::Date)
+                    || matches!(right_ty, StaticType::Date)
+                {
+                    StaticType::Date
+                } else {
+                    StaticType::Number
+                };
+                Checked::new(StaticType::List(Box::new(element)))
             }
         }
     }
@@ -1774,30 +1955,16 @@ fn static_type_from_plain_type_name(
         return StaticType::Unknown;
     }
     match name.to_ascii_lowercase().as_str() {
-        "string"
-        | "str"
-        | "text"
-        | "uri"
-        | "token"
-        | "date"
-        | "time"
-        | "datetime"
-        | "date_time"
-        | "email"
-        | "hostname"
-        | "ip"
-        | "qname"
-        | "q_name"
-        | "symbol"
-        | "email_address"
-        | "ip_v4_address"
-        | "ip_v6_address"
-        | "base64_binary"
-        | "hex_binary"
-        | "date_with_timezone"
-        | "date_time_with_timezone"
-        | "day_time_duration"
-        | "year_month_duration" => StaticType::Text,
+        "string" | "str" | "text" | "uri" | "token" | "email" | "hostname" | "ip" | "qname"
+        | "q_name" | "symbol" | "email_address" | "ip_v4_address" | "ip_v6_address"
+        | "base64_binary" | "hex_binary" => StaticType::Text,
+        "date" | "date_with_timezone" => StaticType::Date,
+        "time" => StaticType::Time,
+        "datetime" | "date_time" | "date_time_with_timezone" => StaticType::DateTime,
+        "duration" | "day_time_duration" | "year_month_duration" => StaticType::Duration,
+        "interval" => StaticType::Interval,
+        "version" => StaticType::Version,
+        "formula" => StaticType::Formula,
         "integer"
         | "int"
         | "float"
@@ -1860,11 +2027,24 @@ fn parameter_static_type(vocabulary: &Vocabulary, parameter: &Parameter) -> Stat
     static_type_from_type_name(vocabulary, "", parameter.type_name.as_deref().unwrap_or(""))
 }
 
+fn static_type_of_temporal(temporal: &crate::algebra::Temporal) -> StaticType {
+    match temporal {
+        crate::algebra::Temporal::Date(_) => StaticType::Date,
+        crate::algebra::Temporal::Time(_) => StaticType::Time,
+        crate::algebra::Temporal::DateTime(_) => StaticType::DateTime,
+        crate::algebra::Temporal::Duration(_) => StaticType::Duration,
+    }
+}
+
 fn static_type_of_value(value: &Value, root: &Node) -> StaticType {
     match value {
         Value::Text(_) => StaticType::Text,
         Value::Number(_) => StaticType::Number,
         Value::Quantity(_) => StaticType::Quantity,
+        Value::Temporal(temporal) => static_type_of_temporal(temporal),
+        Value::Interval(_) => StaticType::Interval,
+        Value::Version(_) => StaticType::Version,
+        Value::Formula(_) => StaticType::Formula,
         Value::Boolean(_) => StaticType::Boolean,
         Value::Nil => StaticType::Nil,
         Value::Localized(_) => StaticType::Map,
@@ -1926,6 +2106,34 @@ fn check_static_argument(
             StaticType::Boolean | StaticType::Unknown => Ok(()),
             _ => Err(type_name.to_string()),
         },
+        "date" | "Date" => match ty {
+            StaticType::Date | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
+        "time" | "Time" => match ty {
+            StaticType::Time | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
+        "datetime" | "date_time" | "DateTime" => match ty {
+            StaticType::DateTime | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
+        "duration" | "Duration" => match ty {
+            StaticType::Duration | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
+        "interval" | "Interval" => match ty {
+            StaticType::Interval | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
+        "version" | "Version" => match ty {
+            StaticType::Version | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
+        "formula" | "Formula" => match ty {
+            StaticType::Formula | StaticType::Unknown => Ok(()),
+            _ => Err(type_name.to_string()),
+        },
         "nil" | "null" => match ty {
             StaticType::Nil | StaticType::Unknown => Ok(()),
             _ => Err(type_name.to_string()),
@@ -1983,7 +2191,7 @@ fn arithmetic_result(
     left: &StaticType,
     right: &StaticType,
 ) -> Option<StaticType> {
-    use StaticType::{Number, Quantity, Text, Unknown};
+    use StaticType::{Date, DateTime, Duration, Number, Quantity, Text, Unknown};
     if matches!(left, Unknown) || matches!(right, Unknown) {
         return Some(Unknown);
     }
@@ -1992,11 +2200,18 @@ fn arithmetic_result(
             (Number, Number) => Some(Number),
             (Text, Text) => Some(Text),
             (Quantity, Quantity) => Some(Quantity),
+            (Date, Duration) | (Duration, Date) => Some(Date),
+            (DateTime, Duration) | (Duration, DateTime) => Some(DateTime),
+            (Duration, Duration) => Some(Duration),
             _ => None,
         },
         BinaryOperator::Subtract => match (left, right) {
             (Number, Number) => Some(Number),
             (Quantity, Quantity) => Some(Quantity),
+            (Date, Duration) => Some(Date),
+            (DateTime, Duration) => Some(DateTime),
+            (Date, Date) | (DateTime, DateTime) => Some(Duration),
+            (Duration, Duration) => Some(Duration),
             _ => None,
         },
         BinaryOperator::Multiply => match (left, right) {
@@ -2030,6 +2245,9 @@ fn builtin_function_result(name: &str, args: &[StaticType]) -> StaticType {
         },
         "backrefs" => StaticType::List(Box::new(StaticType::Unknown)),
         "convert" => StaticType::Quantity,
+        "transliterate" => StaticType::Text,
+        "version" => StaticType::Version,
+        "math" => StaticType::Formula,
         _ => StaticType::Unknown,
     }
 }
@@ -2059,7 +2277,7 @@ fn literal_covers(literal: &Value, permitted: &str) -> bool {
 // ---- graph helpers ----
 
 fn find_node_by_id<'n>(node: &'n Node, id: &str) -> Option<&'n Node> {
-    if node.id.as_deref() == Some(id) {
+    if node_has_id(node, id) {
         return Some(node);
     }
     for value in &node.content {
@@ -2073,6 +2291,21 @@ fn find_node_by_id<'n>(node: &'n Node, id: &str) -> Option<&'n Node> {
         }
     }
     None
+}
+
+/// Whether `node` carries `id`: its identifier as written, or an anchor of an
+/// included document under the include name (`#alias#anchor`).
+fn node_has_id(node: &Node, id: &str) -> bool {
+    match node.id.as_deref() {
+        Some(node_id) => {
+            node_id == id
+                || (!id.contains('#')
+                    && node_id
+                        .strip_suffix(&format!("#{id}"))
+                        .is_some_and(|prefix| !prefix.is_empty()))
+        }
+        None => false,
+    }
 }
 
 fn find_node_in_value<'n>(value: &'n Value, id: &str) -> Option<&'n Node> {
@@ -2189,15 +2422,6 @@ fn matching_brace(chars: &[char], start: usize) -> Option<usize> {
         }
     }
     None
-}
-
-/// A CHAM annotation entry (`{1|pron|…}`): a numeric target then bars.
-fn is_annotation_entry(text: &str) -> bool {
-    let target: String = text
-        .chars()
-        .take_while(|character| character.is_ascii_digit())
-        .collect();
-    !target.is_empty() && text[target.len()..].starts_with('|')
 }
 
 #[cfg(test)]
@@ -2692,5 +2916,49 @@ subject: = item.mass
             diagnostics[1].message
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn temporal_version_formula_and_interval_values_are_statically_typed() {
+        let document = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nDate: = 2016-05-01\nOrder: = 2016-05-01 < 2016-06-01\nRange: = 2016-01-01..2016-12-31\nInterval: = 2016-01-01/2017-01-01\nIn: = 2016-05-01 in 2016-01-01/2017-01-01\nVersion: = version(\"1.2.3\") < version(\"1.3.0\")\nText: = transliterate(\"東京\", to: \"Latn\", scheme: \"US:ja-Jpan:ja-Latn:2010\")\nFormula: = math(\"x\") == math(\"x\")\nDuration: = 2016-05-01 + P1Y\n",
+        );
+        let diagnostics = check(&document);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let bad = document_from(
+            "~~ Scope\ntype: iso-standard.section.scope\n\nBad: = 2016-05-01 + 1\nMixed: = 2016-05-01 < 2016-05-01T00:00:00Z\n",
+        );
+        let diagnostics = check(&bad);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-001", "SG-Type-001"]);
+    }
+
+    #[test]
+    fn an_unknown_unit_is_sg_unresolved_004_in_a_slot_and_in_a_let() {
+        let document = document_from("use rice\n\n{\ntype: rice.sample\nmass: 5 blorps\n}\n");
+        let diagnostics = check(&document);
+        assert_eq!(codes(&diagnostics), vec!["SG-Unresolved-004"]);
+        assert_eq!(diagnostics[0].value.as_deref(), Some("blorps"));
+        assert_eq!(diagnostics[0].path, "document.rice.sample.mass");
+        let document = document_from("let a = 5 blorps\n");
+        let diagnostics = check(&document);
+        assert_eq!(codes(&diagnostics), vec!["SG-Unresolved-004"]);
+        let known = document_from("use rice\n\n{\ntype: rice.sample\nmass: 25 °C\n}\n");
+        assert!(check(&known).is_empty(), "{:?}", check(&known));
+    }
+
+    #[test]
+    fn a_version_node_checks_its_scheme_and_value() {
+        let valid = document_from("{\ntype: version\nscheme: semver\nvalue: \"1.2.3\"\n}\n");
+        assert!(check(&valid).is_empty(), "{:?}", check(&valid));
+        let unknown = document_from("{\ntype: version\nscheme: nosuch\nvalue: \"1.2.3\"\n}\n");
+        let diagnostics = check(&unknown);
+        assert_eq!(codes(&diagnostics), vec!["SG-Unresolved-005"]);
+        assert_eq!(diagnostics[0].path, "document.version.scheme");
+        assert!(diagnostics[0].message.contains("semver"));
+        let invalid =
+            document_from("{\ntype: version\nscheme: semver\nvalue: \"one.two.three\"\n}\n");
+        let diagnostics = check(&invalid);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-005"]);
+        assert_eq!(diagnostics[0].path, "document.version.value");
     }
 }

@@ -1607,9 +1607,9 @@ fn resolve_component_value(value: &mut Value, slot_name: &str, expected: &str) {
 ///
 /// Only what the loaded LML declares is checked here: a type value naming no
 /// loaded model and an unknown slot name are left to the full validator. The
-/// document-level constraints — identifiers, resources, references, units,
-/// schemes, CURIEs, language and script registers, cardinality, patterns and
-/// the lexical spans — are reported by [`crate::validate::validate`].
+/// document-level constraints — identifiers, attachment resources, references,
+/// CURIEs, language and script registers, cardinality, patterns and the
+/// lexical spans — are reported by [`crate::validate::validate`].
 pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
     validate_node(
         &document.root,
@@ -1672,10 +1672,26 @@ fn validate_node(
 /// rows; the rows are the instances, so the container's own class checks
 /// (required slots, role and content model) do not apply to it.
 pub(crate) fn is_table_data_block(node: &Node) -> bool {
-    matches!(
-        node.slots.get("format"),
-        Some(Value::Text(format)) if format.trim().eq_ignore_ascii_case("table")
-    )
+    match node.slots.get("format") {
+        Some(Value::Text(format)) if format.trim().eq_ignore_ascii_case("table") => true,
+        Some(Value::Text(format))
+            if matches!(
+                format.trim().to_ascii_lowercase().as_str(),
+                "json" | "yaml" | "lml" | "toml"
+            ) =>
+        {
+            !node.content.is_empty()
+                && node
+                    .content
+                    .iter()
+                    .all(|value| matches!(value, Value::Node(_)))
+                && node
+                    .slots
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "format" | "schema"))
+        }
+        _ => false,
+    }
 }
 
 /// Whether a node is a data block whose format the engine does not read: its
@@ -1688,7 +1704,7 @@ pub(crate) fn is_unsupported_data_block(node: &Node) -> bool {
         Some(Value::Text(format))
             if !matches!(
                 format.trim().to_ascii_lowercase().as_str(),
-                "json" | "yaml" | "xml" | "table"
+                "json" | "yaml" | "xml" | "table" | "lml" | "toml"
             )
     )
 }
@@ -1816,7 +1832,11 @@ fn validate_value(
         | Value::Nil
         | Value::Localized(_)
         | Value::Reference(_)
-        | Value::Expression(_) => {}
+        | Value::Expression(_)
+        | Value::Temporal(_)
+        | Value::Interval(_)
+        | Value::Version(_)
+        | Value::Formula(_) => {}
     }
 }
 
@@ -1871,6 +1891,20 @@ fn validate_slots(
         if slot.values.is_empty() {
             continue;
         }
+        // An annotation section's nature is checked by the annotation profile
+        // as `SG-Unresolved-008` (Extension 8, *Layers, sections and
+        // natures*), not as a plain enum value.
+        if is_annotation_nature_slot(class, slot) {
+            continue;
+        }
+        // A bracket annotation entry (`{1|kind|…}`) carries its kind for the
+        // annotation profile to validate as `SG-Unresolved-008`.
+        if slot.name == "kind"
+            && node.slots.contains_key("parameters")
+            && class.type_value.ends_with(".annotation")
+        {
+            continue;
+        }
         let Some(value) = node.slots.get(&slot.name) else {
             continue;
         };
@@ -1892,6 +1926,15 @@ fn validate_slots(
             }
         }
     }
+}
+
+/// Whether a slot is the nature of an annotation section, whose value the
+/// annotation profile validates.
+fn is_annotation_nature_slot(class: &ClassSchema, slot: &SlotSchema) -> bool {
+    slot.name == "nature"
+        && (class.type_value.ends_with(".annotation-section")
+            || class.type_value == "annotation.section"
+            || class.type_value == "annotation.annotation-section")
 }
 
 /// The structural kind of a node for the role check and the content model:
@@ -2004,7 +2047,12 @@ fn content_entry_class(vocabulary: &Vocabulary, module: &str, entry: &str) -> Op
 
 /// Whether a child node matches a content-model entry: its class (or a
 /// superclass), its role or its structural kind, or the class leaf.
-fn entry_matches_child(entry: &str, child: &Node, module: &str, vocabulary: &Vocabulary) -> bool {
+pub(crate) fn entry_matches_child(
+    entry: &str,
+    child: &Node,
+    module: &str,
+    vocabulary: &Vocabulary,
+) -> bool {
     let entry = entry.trim();
     if entry.is_empty() || entry == "title" {
         return false;
@@ -2267,6 +2315,13 @@ fn collect_meta_nodes_in_value<'a>(value: &'a Value, out: &mut Vec<&'a Node>) {
 }
 
 /// Whether a metadata value fits the declared metadata slot type.
+fn temporal_is(value: &Value, predicate: impl Fn(&crate::algebra::Temporal) -> bool) -> bool {
+    match value {
+        Value::Temporal(temporal) => predicate(temporal.as_ref()),
+        _ => false,
+    }
+}
+
 fn meta_value_matches(
     vocabulary: &Vocabulary,
     module: &str,
@@ -2293,10 +2348,35 @@ fn meta_value_matches(
         };
     }
     match base.to_ascii_lowercase().as_str() {
-        "string" | "str" | "text" | "uri" | "token" | "date" | "time" | "datetime"
-        | "date_time" | "email" | "symbol" => {
+        "string" | "str" | "text" | "uri" | "token" | "email" | "symbol" => {
             matches!(value, Value::Text(_) | Value::Localized(_))
         }
+        "date" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+                || temporal_is(value, |temporal| {
+                    matches!(temporal, crate::algebra::Temporal::Date(_))
+                })
+        }
+        "time" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+                || temporal_is(value, |temporal| {
+                    matches!(temporal, crate::algebra::Temporal::Time(_))
+                })
+        }
+        "datetime" | "date_time" | "date_with_timezone" | "date_time_with_timezone" => {
+            matches!(value, Value::Text(_) | Value::Localized(_))
+                || temporal_is(value, |temporal| {
+                    matches!(temporal, crate::algebra::Temporal::DateTime(_))
+                })
+        }
+        "duration" | "day_time_duration" | "year_month_duration" => {
+            temporal_is(value, |temporal| {
+                matches!(temporal, crate::algebra::Temporal::Duration(_))
+            })
+        }
+        "interval" => matches!(value, Value::Interval(_)),
+        "version" => matches!(value, Value::Version(_)),
+        "formula" => matches!(value, Value::Formula(_)),
         "number" | "integer" | "int" | "float" | "double" | "decimal" => {
             matches!(value, Value::Number(_))
         }
@@ -2436,6 +2516,10 @@ fn value_texts(value: &Value) -> Vec<String> {
         Value::Text(text) => vec![text.clone()],
         Value::Number(number) => vec![number.to_string()],
         Value::Quantity(quantity) => vec![quantity.render()],
+        Value::Temporal(temporal) => vec![temporal.render()],
+        Value::Interval(interval) => vec![interval.render()],
+        Value::Version(version) => vec![version.render()],
+        Value::Formula(formula) => vec![formula.render()],
         Value::Boolean(flag) => vec![flag.to_string()],
         Value::List(items) => items.iter().flat_map(value_texts).collect(),
         Value::Node(_)

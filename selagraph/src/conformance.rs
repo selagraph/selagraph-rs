@@ -1130,6 +1130,26 @@ fn compare_value(actual: &Value, expected: &Yaml) -> Result<(), String> {
         {
             Ok(())
         }
+        (Value::Temporal(temporal), Yaml::String(expected_text))
+            if temporal.render() == *expected_text =>
+        {
+            Ok(())
+        }
+        (Value::Interval(interval), Yaml::String(expected_text))
+            if interval.render() == *expected_text =>
+        {
+            Ok(())
+        }
+        (Value::Version(version), Yaml::String(expected_text))
+            if version.render() == *expected_text =>
+        {
+            Ok(())
+        }
+        (Value::Formula(formula), Yaml::String(expected_text))
+            if formula.render() == *expected_text =>
+        {
+            Ok(())
+        }
         (Value::Boolean(boolean), Yaml::Bool(expected_boolean)) if boolean == expected_boolean => {
             Ok(())
         }
@@ -1250,6 +1270,10 @@ fn describe_value(value: &Value) -> String {
         }
         Value::Reference(id) => format!("#{id}"),
         Value::Expression(text) => format!("= {text}"),
+        Value::Temporal(temporal) => format!("{:?}", temporal.render()),
+        Value::Interval(interval) => format!("{:?}", interval.render()),
+        Value::Version(version) => format!("{:?}", version.render()),
+        Value::Formula(formula) => format!("{:?}", formula.render()),
         Value::Node(node) => format!("node {}", node.type_value),
     }
 }

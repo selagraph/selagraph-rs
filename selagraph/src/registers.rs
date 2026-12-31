@@ -5,8 +5,7 @@
 //! ISO 15924 script codes as embedded data: the code lists are data, not code,
 //! and no register is read at run time. A locale tag is a language subtag, an
 //! optional script subtag and further subtags (region, variant, extension) the
-//! diagnostic does not check; a conversion system code is the four-segment
-//! code of the ISO 24229 registry (`US:ja-Jpan:ja-Latn:2010`).
+//! diagnostic does not check.
 
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -16,9 +15,6 @@ const ISO_639: &str = include_str!("../data/iso639.txt");
 
 /// The ISO 15924 script codes, space-separated.
 const ISO_15924: &str = include_str!("../data/iso15924.txt");
-
-/// The version schemes the engine knows by name.
-const VERSION_SCHEMES: &[&str] = &["semver"];
 
 fn language_codes() -> &'static BTreeSet<&'static str> {
     static CODES: OnceLock<BTreeSet<&'static str>> = OnceLock::new();
@@ -124,42 +120,6 @@ pub fn check_script_code(code: &str) -> Result<(), UnregisteredCode> {
     }
 }
 
-/// Whether `scheme` is an ISO 24229 conversion system code: four
-/// colon-separated segments `country:source:target:year`, where the source and
-/// target each name a script (`Latn`) or a language and its script
-/// (`ja-Jpan`), and the year is four digits.
-pub fn is_conversion_system_code(scheme: &str) -> bool {
-    let parts: Vec<&str> = scheme.trim().split(':').collect();
-    if parts.len() != 4 {
-        return false;
-    }
-    let (country, source, target, year) = (parts[0], parts[1], parts[2], parts[3]);
-    country.len() == 2
-        && country
-            .chars()
-            .all(|character| character.is_ascii_alphabetic())
-        && script_side(source)
-        && script_side(target)
-        && year.len() == 4
-        && year.chars().all(|character| character.is_ascii_digit())
-}
-
-/// A source or target script of a conversion system code: a script code, or a
-/// language code and the script it is written in.
-fn script_side(text: &str) -> bool {
-    match text.split_once('-') {
-        None => is_script_code(text),
-        Some((language, script)) => is_language_code(language) && is_script_code(script),
-    }
-}
-
-/// Whether `scheme` is a known version scheme: one of the named schemes or a
-/// scheme the document declares in a `version-scheme` node.
-pub fn is_version_scheme(scheme: &str, declared: &BTreeSet<String>) -> bool {
-    let scheme = scheme.trim();
-    VERSION_SCHEMES.contains(&scheme) || declared.contains(scheme)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,24 +180,5 @@ mod tests {
                 code: "Hirx".to_string(),
             })
         );
-    }
-
-    #[test]
-    fn a_conversion_system_code_has_four_segments_with_registered_scripts() {
-        assert!(is_conversion_system_code("US:ja-Jpan:ja-Latn:2010"));
-        assert!(is_conversion_system_code("UN:ja-Jpan:Latn:2017"));
-        assert!(!is_conversion_system_code("US:ja-Hirx:ja-Latn:2010"));
-        assert!(!is_conversion_system_code("US:ja-Jpan:ja-Latn"));
-        assert!(!is_conversion_system_code("USA:ja-Jpan:ja-Latn:2010"));
-        assert!(!is_conversion_system_code("semver"));
-    }
-
-    #[test]
-    fn a_version_scheme_is_known_or_declared() {
-        let mut declared = BTreeSet::new();
-        assert!(is_version_scheme("semver", &declared));
-        assert!(!is_version_scheme("calver", &declared));
-        declared.insert("calver".to_string());
-        assert!(is_version_scheme("calver", &declared));
     }
 }

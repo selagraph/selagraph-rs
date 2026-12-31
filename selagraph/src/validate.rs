@@ -6,7 +6,6 @@
 //!
 //! * `SG-Lex-005` — a declaration line of an inline construct has no key, no
 //!   colon, or an invalid key;
-//! * `SG-Lex-006` — an annotation marker `{N}` is opened and not closed;
 //! * `SG-Lex-007` — a triple-braced span `{{{` is opened and not closed;
 //! * `SG-Lex-009` — a table row has a different number of cells from its
 //!   header row;
@@ -14,12 +13,10 @@
 //!   admits;
 //! * `SG-Type-005` — a value does not match the pattern of its slot;
 //! * `SG-Ref-003` — two nodes carry the same identifier;
-//! * `SG-Ref-004` — two resources carry the same identifier;
+//! * `SG-Ref-004` — two attachments carry the same resource identifier (the
+//!   resource groups are checked by [`crate::surface::validate_surfaces`]);
 //! * `SG-Ref-005` — a reference names a node of a type the reference does not
 //!   admit;
-//! * `SG-Unresolved-004` — a unit resolves to no unit of the units model;
-//! * `SG-Unresolved-005` — a scheme resolves to no conversion system or
-//!   version scheme;
 //! * `SG-Unresolved-007` — a CURIE names a prefix with no binding;
 //! * `SG-Unresolved-009` — a language code or script code is not in its
 //!   register.
@@ -29,8 +26,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Quantity, Span, Value};
-use crate::eval::expr::Expr;
+use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
 use crate::lml::{slot_class_type, SlotSchema};
 use crate::registers;
 
@@ -43,20 +39,18 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
         identifiers: BTreeMap::new(),
         resources: BTreeMap::new(),
         prefixes: collect_prefixes(document),
-        schemes: collect_version_schemes(&document.root),
     };
     validator.node(&document.root, "document");
 }
 
 /// The state of one validation pass: the graph, the diagnostics collected and
-/// the identifier, prefix and scheme registries the graph declares.
+/// the identifier, resource and prefix registries the graph declares.
 struct Validator<'a> {
     document: &'a Document,
     diagnostics: &'a mut Vec<Diagnostic>,
     identifiers: BTreeMap<String, String>,
     resources: BTreeMap<String, String>,
     prefixes: BTreeSet<String>,
-    schemes: BTreeSet<String>,
 }
 
 impl Validator<'_> {
@@ -108,7 +102,6 @@ impl Validator<'_> {
                 if code_like {
                     self.check_triple_braces(text, span, path);
                 } else if !data_block {
-                    self.check_annotation_markers(text, span, path);
                     self.check_inline_constructs(text, span, path);
                 }
             }
@@ -144,11 +137,6 @@ impl Validator<'_> {
                     self.check_locale_code(locale, name, path, span);
                 }
             }
-            Value::Quantity(quantity) => {
-                if self.slot_is_quantity(node, name) {
-                    self.check_unit(quantity, name, path, span);
-                }
-            }
             Value::List(items) => {
                 for item in items {
                     self.slot_value(node, path, name, span, item);
@@ -164,24 +152,20 @@ impl Validator<'_> {
                 self.node_with_parent(child, &child_path, node.id.as_deref());
             }
             Value::Number(_)
+            | Value::Quantity(_)
             | Value::Boolean(_)
             | Value::Nil
             | Value::Reference(_)
-            | Value::Expression(_) => {}
+            | Value::Expression(_)
+            | Value::Temporal(_)
+            | Value::Interval(_)
+            | Value::Version(_)
+            | Value::Formula(_) => {}
         }
     }
 
-    /// Whether the slot `name` of `node` is declared with a quantity type.
-    fn slot_is_quantity(&self, node: &Node, name: &str) -> bool {
-        self.document
-            .vocabulary
-            .class(&node.type_value)
-            .and_then(|class| class.slots.get(name))
-            .is_some_and(|slot| is_quantity_type(slot.type_name.as_deref()))
-    }
-
-    /// The slot-level checks of a text value: language, script, locale and
-    /// scheme codes.
+    /// The slot-level checks of a text value: language, script and locale
+    /// codes.
     fn check_slot_text(&mut self, text: &str, name: &str, path: &str, span: Option<Span>) {
         match name {
             "locale" | "language" => self.check_locale_code(text, name, path, span),
@@ -190,7 +174,6 @@ impl Validator<'_> {
                     self.unregistered_code(&error, name, path, span);
                 }
             }
-            "scheme" => self.check_scheme(text, name, path, span),
             _ => {}
         }
     }
@@ -223,36 +206,6 @@ impl Validator<'_> {
             message: format!(
                 "the {} code `{}` is not in the {register} register",
                 error.field, error.code
-            ),
-            span,
-        });
-    }
-
-    /// Check a `scheme` value: a version scheme (`semver`, or a scheme the
-    /// document declares) or an ISO 24229 conversion system code; anything
-    /// else is `SG-Unresolved-005`.
-    fn check_scheme(&mut self, scheme: &str, slot: &str, path: &str, span: Option<Span>) {
-        let scheme = scheme.trim();
-        if scheme.is_empty() {
-            return;
-        }
-        let resolved = if scheme.contains(':') {
-            registers::is_conversion_system_code(scheme)
-        } else {
-            registers::is_version_scheme(scheme, &self.schemes)
-        };
-        if resolved {
-            return;
-        }
-        self.diagnostics.push(Diagnostic {
-            code: "SG-Unresolved-005".to_string(),
-            path: path.to_string(),
-            slot: Some(slot.to_string()),
-            value: Some(scheme.to_string()),
-            message: format!(
-                "the scheme `{scheme}` resolves to no conversion system or version scheme: \
-                 a conversion system code reads `CC:source:target:YYYY` (ISO 24229) and the \
-                 version schemes are semver and the schemes the document declares"
             ),
             span,
         });
@@ -321,8 +274,10 @@ impl Validator<'_> {
         }
     }
 
-    /// Duplicate resource identifiers (`SG-Ref-004`, R3): a `resource <id>`
-    /// group and an `attachment` node both carry a resource identifier.
+    /// Duplicate attachment resource identifiers (`SG-Ref-004`, R3). The
+    /// `resource <id>` groups are checked by
+    /// [`crate::surface::validate_surfaces`]; an attachment is a resource too
+    /// and carries its identifier in `id`.
     fn check_resource(&mut self, node: &Node, path: &str) {
         let Some(id) = resource_identifier(node) else {
             return;
@@ -335,7 +290,7 @@ impl Validator<'_> {
                 slot: Some("id".to_string()),
                 value: Some(id.clone()),
                 message: format!(
-                    "the resource identifier `{id}` is carried by both `{first}` and `{path}`; \
+                    "the attachment identifier `{id}` is carried by both `{first}` and `{path}`; \
                      rename one of the resource identifiers"
                 ),
                 span: node.slot_span("id").or(node.span),
@@ -346,8 +301,7 @@ impl Validator<'_> {
     }
 
     /// The class-slot constraints of the node: cardinality (`SG-Type-003`),
-    /// pattern (`SG-Type-005`), quantity unit (`SG-Unresolved-004`) and
-    /// reference target type (`SG-Ref-005`).
+    /// pattern (`SG-Type-005`) and reference target type (`SG-Ref-005`).
     fn check_class_slots(&mut self, node: &Node, path: &str) {
         if crate::lml::is_table_data_block(node) || crate::lml::is_unsupported_data_block(node) {
             return;
@@ -366,11 +320,6 @@ impl Validator<'_> {
             let span = node.slot_span(&slot.name).or(node.span);
             self.check_cardinality(slot, &class.type_value, value, &slot_path, span);
             self.check_pattern(slot, &class.type_value, value, &slot_path, span);
-            if is_quantity_type(slot.type_name.as_deref()) {
-                for quantity in quantity_values(value) {
-                    self.check_unit(&quantity, &slot.name, &slot_path, span);
-                }
-            }
             if let Some(expected) = slot_class_type(
                 &self.document.vocabulary,
                 &node.type_value,
@@ -460,23 +409,6 @@ impl Validator<'_> {
         }
     }
 
-    fn check_unit(&mut self, quantity: &Quantity, slot: &str, path: &str, span: Option<Span>) {
-        if crate::eval::expr::unit_resolves(&quantity.unit) {
-            return;
-        }
-        self.diagnostics.push(Diagnostic {
-            code: "SG-Unresolved-004".to_string(),
-            path: path.to_string(),
-            slot: Some(slot.to_string()),
-            value: Some(quantity.unit.clone()),
-            message: format!(
-                "the unit `{}` resolves to no unit of the units model",
-                quantity.unit
-            ),
-            span,
-        });
-    }
-
     fn check_reference_type(
         &mut self,
         reference: &str,
@@ -513,29 +445,6 @@ impl Validator<'_> {
             ),
             span,
         });
-    }
-
-    /// An annotation marker `{N}` opened and not closed before the end of the
-    /// text is `SG-Lex-006` (Extension 8, *Text blocks and markers*; R3).
-    fn check_annotation_markers(&mut self, text: &str, span: Option<Span>, path: &str) {
-        for (id, start, length) in unclosed_annotation_markers(text) {
-            let marker_span = span.and_then(|span| span.subspan(text, start, length));
-            let message = match marker_span {
-                Some(span) => format!(
-                    "line {}: annotation marker `{{{id}}}` is opened and not closed",
-                    span.line
-                ),
-                None => format!("annotation marker `{{{id}}}` is opened and not closed"),
-            };
-            self.diagnostics.push(Diagnostic {
-                code: "SG-Lex-006".to_string(),
-                path: path.to_string(),
-                slot: None,
-                value: Some(id),
-                message,
-                span: marker_span.or(span),
-            });
-        }
     }
 
     /// A triple-braced span `{{{` opened and not closed before the end of the
@@ -735,47 +644,6 @@ fn type_leaf(node: &Node) -> &str {
         .unwrap_or(node.type_value.as_str())
 }
 
-/// Whether a slot type name is a quantity (`quantity`, `Quantity`,
-/// `quantity[]`).
-fn is_quantity_type(type_name: Option<&str>) -> bool {
-    let Some(type_name) = type_name else {
-        return false;
-    };
-    let type_name = type_name.trim();
-    let base = type_name.strip_suffix("[]").unwrap_or(type_name).trim();
-    base.eq_ignore_ascii_case("quantity")
-}
-
-/// The quantity values of a slot value: a `Value::Quantity`, or a text value
-/// that reads as a quantity literal (`2.5 µg`, `5 blorps`).
-fn quantity_values(value: &Value) -> Vec<Quantity> {
-    let mut out = Vec::new();
-    collect_quantities(value, &mut out);
-    out
-}
-
-fn collect_quantities(value: &Value, out: &mut Vec<Quantity>) {
-    match value {
-        Value::Quantity(quantity) => out.push(quantity.clone()),
-        Value::Text(text) => {
-            if let Ok(Expr::Quantity(quantity)) = crate::eval::expr::parse(text) {
-                out.push(quantity);
-            }
-        }
-        Value::List(items) => {
-            for item in items {
-                collect_quantities(item, out);
-            }
-        }
-        Value::Map(map) => {
-            for item in map.values() {
-                collect_quantities(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// The text values of a slot value, in order.
 fn text_values(value: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -833,28 +701,13 @@ fn cardinality_bound(token: Option<&str>) -> Option<usize> {
     token.parse::<usize>().ok()
 }
 
-/// The identifier a resource node carries: its `id`, or the name a
-/// `resource <name> { … }` group writes after `resource`.
+/// The identifier an attachment carries (`id`); the `resource <name>` groups
+/// are checked by [`crate::surface::validate_surfaces`].
 fn resource_identifier(node: &Node) -> Option<String> {
-    let leaf = type_leaf(node);
-    if leaf != "resource" && leaf != "attachment" {
+    if type_leaf(node) != "attachment" {
         return None;
     }
-    if let Some(id) = &node.id {
-        return Some(id.clone());
-    }
-    if let Some(Value::Text(head)) = node.slots.get("head") {
-        let rest = head
-            .trim()
-            .strip_prefix("resource")
-            .map(str::trim)
-            .unwrap_or("");
-        let name = rest.split_whitespace().next().unwrap_or("");
-        if !name.is_empty() {
-            return Some(name.to_string());
-        }
-    }
-    None
+    node.id.clone()
 }
 
 /// The node carrying the identifier `id`, where the graph holds one.
@@ -940,44 +793,6 @@ fn collect_prefix_value(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
-/// The version schemes the document declares in `version-scheme` nodes.
-fn collect_version_schemes(root: &Node) -> BTreeSet<String> {
-    let mut schemes = BTreeSet::new();
-    collect_schemes_in_node(root, &mut schemes);
-    schemes
-}
-
-fn collect_schemes_in_node(node: &Node, out: &mut BTreeSet<String>) {
-    if type_leaf(node) == "version-scheme" {
-        if let Some(id) = &node.id {
-            out.insert(id.clone());
-        }
-    }
-    for value in node.slots.values() {
-        collect_schemes_in_value(value, out);
-    }
-    for value in &node.content {
-        collect_schemes_in_value(value, out);
-    }
-}
-
-fn collect_schemes_in_value(value: &Value, out: &mut BTreeSet<String>) {
-    match value {
-        Value::Node(child) => collect_schemes_in_node(child, out),
-        Value::List(items) => {
-            for item in items {
-                collect_schemes_in_value(item, out);
-            }
-        }
-        Value::Map(map) => {
-            for item in map.values() {
-                collect_schemes_in_value(item, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// The prefix of a CURIE `prefix:local` (draft Extension 1, *CURIE*), where
 /// the local name is a name and not an IRI path; a URI scheme, a time or a
 /// path is not a CURIE.
@@ -1014,60 +829,6 @@ fn curie_prefix(text: &str) -> Option<&str> {
         return None;
     }
     Some(prefix)
-}
-
-/// The annotation markers `{N}` of a text that have no closing `{/N}` before
-/// the end of the text: the marker identifier, its character offset and its
-/// character length.
-fn unclosed_annotation_markers(text: &str) -> Vec<(String, usize, usize)> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut open: Vec<(String, usize, usize)> = Vec::new();
-    let mut index = 0usize;
-    while index < chars.len() {
-        if chars[index] == '\\' {
-            index += 2;
-            continue;
-        }
-        if chars[index] != '{' {
-            index += 1;
-            continue;
-        }
-        let escaped_script = index > 0 && matches!(chars[index - 1], '^' | '_');
-        if !escaped_script {
-            let mut cursor = index + 1;
-            let closing = chars.get(cursor) == Some(&'/');
-            if closing {
-                cursor += 1;
-            }
-            let digits_start = cursor;
-            while cursor < chars.len() && chars[cursor].is_ascii_digit() {
-                cursor += 1;
-            }
-            if cursor > digits_start && chars.get(cursor) == Some(&'}') {
-                let id: String = chars[digits_start..cursor].iter().collect();
-                let length = cursor + 1 - index;
-                if closing {
-                    if let Some(position) = open.iter().rposition(|(open_id, _, _)| *open_id == id)
-                    {
-                        open.remove(position);
-                    }
-                } else {
-                    open.push((id, index, length));
-                }
-                index = cursor + 1;
-                continue;
-            }
-        }
-        // A brace span that is not a marker (an inline construct, an
-        // interpolation, a script subscript) is skipped as a whole: annotation
-        // markers inside it are not markers of the text.
-        if let Some(end) = matching_brace(&chars, index) {
-            index = end + 1;
-        } else {
-            index += 1;
-        }
-    }
-    open
 }
 
 /// The first triple-braced span `{{{` of a text with no closing `}}}`: its
@@ -1315,28 +1076,6 @@ mod tests {
     }
 
     #[test]
-    fn an_unclosed_annotation_marker_is_sg_lex_006() {
-        let source = "子曰{1}學而時習之\n";
-        let diagnostics = diagnostics(source);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["SG-Lex-006"]
-        );
-        assert_eq!(diagnostics[0].value.as_deref(), Some("1"));
-        assert!(diagnostics[0].message.contains("{1}"));
-        assert!(diagnostics[0].span.is_some());
-    }
-
-    #[test]
-    fn a_closed_annotation_marker_is_clean() {
-        let source = "子曰{1}學{/1}而時習之\n";
-        assert!(codes(source).is_empty());
-    }
-
-    #[test]
     fn an_unclosed_triple_brace_span_in_a_code_block_is_sg_lex_007() {
         let source = "{\ntype: code\n\nputs{{{x\n}\n";
         let diagnostics = diagnostics(source);
@@ -1519,76 +1258,6 @@ mod tests {
         );
         assert!(diagnostics[0].message.contains("JSON"));
         assert!(diagnostics[0].span.is_some());
-    }
-
-    #[test]
-    fn a_quantity_literal_with_an_unknown_unit_is_sg_unresolved_004() {
-        let document = crate::parser::parse("~~ Scope\n").expect("the document parses");
-        let error = crate::eval::evaluate_expression(&document, "5 blorps")
-            .expect_err("the unit does not resolve");
-        assert_eq!(error[0].code, "SG-Unresolved-004");
-        assert!(error[0].message.contains("blorps"));
-    }
-
-    #[test]
-    fn a_conversion_to_an_unknown_unit_is_sg_unresolved_004() {
-        let document = crate::parser::parse("~~ Scope\n").expect("the document parses");
-        let error = crate::eval::evaluate_expression(&document, "convert(2.5 µg, to: \"blorps\")")
-            .expect_err("the unit does not resolve");
-        assert_eq!(error[0].code, "SG-Unresolved-004");
-        assert!(error[0].message.contains("blorps"));
-    }
-
-    #[test]
-    fn a_compound_unit_expression_resolves() {
-        let document = crate::parser::parse("~~ Scope\n").expect("the document parses");
-        let value = crate::eval::evaluate_expression(&document, "1 m/s²")
-            .expect("the unit expression resolves");
-        assert_eq!(crate::eval::render_value(&value), "1 m/s²");
-    }
-
-    #[test]
-    fn an_unresolved_unit_in_a_quantity_slot_is_sg_unresolved_004() {
-        let dir = temp_model(
-            "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, Quantity\n  }\n}\n",
-            "m.lml",
-        );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 5 blorps\n}\n";
-        let diagnostics = model_codes(source, &dir);
-        assert_eq!(
-            diagnostics
-                .iter()
-                .map(|d| d.code.as_str())
-                .collect::<Vec<_>>(),
-            vec!["SG-Unresolved-004"]
-        );
-        assert_eq!(diagnostics[0].value.as_deref(), Some("blorps"));
-        assert_eq!(diagnostics[0].slot.as_deref(), Some("mass"));
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_unit_of_the_units_model_is_clean() {
-        let dir = temp_model(
-            "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, Quantity\n  }\n}\n",
-            "m.lml",
-        );
-        let source = "use m from \"models/m.lml\"\n\n{\ntype: m.sample\nmass: 2.5 µg\n}\n";
-        let diagnostics = model_codes(source, &dir);
-        assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn an_unknown_scheme_is_sg_unresolved_005() {
-        let source = "{\ntype: version\nscheme: calver\nvalue: \"2026.1\"\n}\n";
-        assert_eq!(codes(source), vec!["SG-Unresolved-005"]);
-    }
-
-    #[test]
-    fn a_known_version_scheme_and_conversion_system_code_are_clean() {
-        let source = "{\ntype: version\nscheme: semver\nvalue: \"1.2.3\"\n}\n\n{\ntype: version\nscheme: \"US:ja-Jpan:ja-Latn:2010\"\nvalue: \"1.2.3\"\n}\n";
-        assert!(codes(source).is_empty());
     }
 
     #[test]

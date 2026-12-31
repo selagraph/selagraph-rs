@@ -530,6 +530,10 @@ fn value_json(value: &Value) -> Json {
         ),
         Value::Reference(id) => Json::String(format!("#{id}")),
         Value::Expression(text) => Json::String(format!("= {text}")),
+        Value::Temporal(temporal) => Json::String(temporal.render()),
+        Value::Interval(interval) => Json::String(interval.render()),
+        Value::Version(version) => Json::String(version.render()),
+        Value::Formula(formula) => Json::String(formula.render()),
         Value::Node(node) => node_json(node),
     }
 }
@@ -2017,6 +2021,10 @@ fn value_text(value: &Value) -> Option<String> {
         Value::Map(_) => serde_json::to_string(&value_json(value)).ok(),
         Value::Reference(id) => Some(format!("#{id}")),
         Value::Expression(text) => Some(text.clone()),
+        Value::Temporal(temporal) => Some(temporal.render()),
+        Value::Interval(interval) => Some(interval.render()),
+        Value::Version(version) => Some(version.render()),
+        Value::Formula(formula) => Some(formula.render()),
         Value::Node(node) => serde_json::to_string(&node_json(node)).ok(),
     }
 }

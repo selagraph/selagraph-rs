@@ -73,13 +73,13 @@
   "SG-Security-009": "{detail}",
   "SG-Security-010": "cryptographic protection is not available in this build",
   "SG-Security-011": "{detail}",
-  "SG-Lex-006": "{detail}",
+  "SG-Lex-006": "annotation marker `{value}` is opened and not closed",
   "SG-Lex-007": "{detail}",
   "SG-Ref-003": "two nodes carry the same identifier `{value}`",
-  "SG-Ref-004": "two resources carry the same identifier `{value}`",
+  "SG-Ref-004": "two resources carry the identifier `{value}`",
   "SG-Ref-005": "{detail}",
   "SG-Unresolved-005": "the scheme `{value}` resolves to no conversion system or version scheme",
   "SG-Surface-004": "includes form a cycle",
-  "SG-Surface-005": "{detail}",
-  "SG-Surface-006": "{detail}"
+  "SG-Surface-005": "the included root does not fit its position",
+  "SG-Surface-006": "the identifier `{value}` does not parse under its flavour"
 }
