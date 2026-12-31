@@ -113,7 +113,7 @@ fn main() -> ExitCode {
         Some("round-trip") => run_round_trip(&args[1..]),
         Some("lock") => run_lock(&args[1..]),
         Some("lsp") => lsp::run(),
-        Some("mcp") => mcp::run(),
+        Some("mcp") => mcp::run(&args[1..]),
         Some("repl") => repl::run(&args[1..]),
         Some("explain") => explain::run(&args[1..]),
         Some("new") => run_new(&args[1..]),
@@ -2429,13 +2429,22 @@ Protocol, Content-Length framed).
         }
         "mcp" => {
             "\
-selagraph mcp
+selagraph mcp [--root <dir>]...
 
 Run the Model Context Protocol server over stdin and stdout (JSON-RPC 2.0,
-one JSON message per line). It implements `initialize`, `ping`,
-`tools/list`, `tools/call`, `shutdown` and `exit`, exposing the engine tools
-selagraph_parse, selagraph_check, selagraph_evaluate, selagraph_project,
-selagraph_describe, selagraph_matrix, selagraph_round_trip and selagraph_test.
+one JSON message per line, the MCP stdio transport). It negotiates the
+protocol version (2025-11-25, 2025-06-18, 2025-03-26, 2024-11-05), declares
+the tools, resources and prompts capabilities, and returns server
+instructions from initialize. It implements `initialize`, `ping`,
+`tools/list`, `tools/call`, `resources/list`, `resources/templates/list`,
+`resources/read`, `prompts/list`, `prompts/get`, `shutdown` and `exit`. The
+tools expose every engine verb (parse, check, fmt, diff, merge, review,
+evaluate, materialize, project, render, convert, matrix, round-trip, lock,
+test, protect, verify-chain, describe and types) with inputSchema,
+outputSchema, structuredContent and annotations.
+
+  --root <dir>  confine `file`, `base`, `dir`, model imports and includes to
+                <dir>; repeatable. Without it file access is unrestricted.
 "
         }
         "repl" => {
@@ -2544,7 +2553,7 @@ fn print_help() {
     println!("Suite and interop:");
     println!("  test --conformance <dir> [--class <c>]  run the conformance suite");
     println!("  lsp                          run the language server over stdin and stdout");
-    println!("  mcp                          run the Model Context Protocol server over stdio");
+    println!("  mcp [--root <dir>]...        run the Model Context Protocol server over stdio");
     println!("  completions <bash|zsh|fish>  print a shell completion script");
     println!("  help [verb]                  print the help of a verb");
     println!();

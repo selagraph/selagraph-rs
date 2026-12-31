@@ -112,6 +112,34 @@ pub fn template(locale: &str, code: &str) -> Option<&'static str> {
     None
 }
 
+/// The whole message catalogue of `locale`: every template of the catalogue by
+/// diagnostic code, with the same fallback chain as [`template`] (exact tag,
+/// lowercased tag, primary language, English). `None` is returned only when
+/// no shipped catalogue holds the locale.
+pub fn catalog(locale: &str) -> Option<&'static BTreeMap<String, String>> {
+    let catalogs = catalogs();
+    let normalized = normalize(locale);
+    let lowercased = normalized.to_ascii_lowercase();
+    let language = lowercased.split('-').next().unwrap_or("");
+    for tag in [normalized.as_str(), lowercased.as_str(), language, "en"] {
+        if !tag.is_empty() {
+            if let Some(catalog) = catalogs.get(tag) {
+                return Some(catalog);
+            }
+        }
+    }
+    None
+}
+
+/// Every diagnostic code the shipped English catalogue holds, in code order.
+pub fn codes() -> Vec<&'static str> {
+    let catalogs = catalogs();
+    catalogs
+        .get("en")
+        .map(|catalog| catalog.keys().map(String::as_str).collect())
+        .unwrap_or_default()
+}
+
 /// The value of a template placeholder, where the name is known.
 fn placeholder(name: &str, diagnostic: &Diagnostic, detail: &str) -> Option<String> {
     match name {

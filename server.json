@@ -1,0 +1,30 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.selagraph/selagraph",
+  "title": "Selagraph",
+  "description": "Parse, check, evaluate, project, render, convert, diff, merge and protect Selagraph documents.",
+  "version": "0.0.19",
+  "websiteUrl": "https://www.selagraph.org/",
+  "repository": {
+    "url": "https://github.com/selagraph/selagraph-rs",
+    "source": "github",
+    "id": "1514398587"
+  },
+  "packages": [
+    {
+      "registryType": "cargo",
+      "identifier": "selagraph-cli",
+      "version": "0.0.19",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp",
+          "valueHint": "verb"
+        }
+      ]
+    }
+  ]
+}

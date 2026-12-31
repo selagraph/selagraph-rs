@@ -114,7 +114,7 @@ the usage page of a verb.
 | `lock <file>` | resolve model imports and write `selagraph.lock` |
 | `test --conformance <dir> [--class <class>]` | run the conformance suite (R8); `--class` runs one conformance class (`reader`, `evaluator`, `validator`, `projector` or `engine`, the default: every case) |
 | `lsp` | the language server over stdin and stdout |
-| `mcp` | the Model Context Protocol server over stdio |
+| `mcp [--root <dir>]...` | the Model Context Protocol server over stdio (tools, resources, prompts; `--root` confines paths and imports) |
 | `repl [file]` | evaluate expressions interactively (`.type <name>`, `.load <file>`, `.doc`, `.help`, `.quit`) |
 | `explain <file> [--expr <e> \| --slot <p>]` | print the evaluation trace: every step, rule/template application and value |
 | `new <dir> [--model]` | scaffold a project: `document.sel`, `selagraph.lock`, and with `--model` a sample LML model |
@@ -135,33 +135,76 @@ selagraph completions zsh > _selagraph
 ### The MCP server
 
 `selagraph mcp` speaks JSON-RPC 2.0 over stdin and stdout (one JSON message
-per line, the MCP stdio transport): `initialize`,
-`notifications/initialized`, `ping`, `tools/list`, `tools/call`, `shutdown`
-and `exit`. The tools expose the engine to an agent:
+per line, the MCP stdio transport). It negotiates the protocol version from the
+advertised list (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`,
+newest first: a supported requested version is answered as requested, any
+other version is answered with the latest supported version instead of being
+echoed), declares the `tools`, `resources` and `prompts` capabilities, and
+returns server instructions from `initialize`. The server is stateless and
+never writes files. It serves `initialize`,
+`notifications/initialized`, `ping`, `tools/list`, `tools/call`,
+`resources/list`, `resources/templates/list`, `resources/read`,
+`prompts/list`, `prompts/get`, `shutdown` and `exit`.
+
+The tools expose every engine verb applicable to a tool call. Every tool has a
+JSON Schema `inputSchema` and `outputSchema`, `title`, annotations
+(`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), and
+returns its result both as `structuredContent` and as the same JSON in a text
+content block:
 
 | Tool | Result |
 |---|---|
 | `selagraph_parse` | the model graph JSON and the parse diagnostics |
 | `selagraph_check` | the diagnostics of parsing, static checking and evaluation |
+| `selagraph_fmt` | the canonical form, whether it changed, a unified diff and `check` mode |
+| `selagraph_diff` | the canonical semantic diff of two documents (Extension 10) |
+| `selagraph_merge` | a three-way merge: merged text and graph, or the unresolved conflicts (`SG-Diff-002`) |
+| `selagraph_review` | the review annotations (and optional baseline diff, `SG-Diff-003`) |
 | `selagraph_evaluate` | the evaluated graph JSON |
+| `selagraph_materialize` | model instances written through the model's own wire mapping (`json`, `yaml`, `xml`, `toml`, `key_value`) |
 | `selagraph_project` | the projected output of a target (`json` by default) |
-| `selagraph_describe` | `model.describe(<type>)` and the class's JSON Schema |
+| `selagraph_render` | a rendered target with theme/highlight, source map, streaming chunks and a security view |
+| `selagraph_convert` | a conversion between Selagraph and AsciiDoc/Markdown/reStructuredText/CHAM/Pandoc JSON, with the loss report and round trip |
 | `selagraph_matrix` | the projection matrix rows |
 | `selagraph_round_trip` | the loss report of the canonical round trip |
-| `selagraph_test` | the conformance suite report (`dir` or in-memory `files`) |
+| `selagraph_lock` | the resolved lockfile text and entries (read-only) |
+| `selagraph_test` | the conformance suite report (`dir` or in-memory `files`, optional `class`) |
+| `selagraph_protect` | the Extension 7 protection pipeline result (classifications, anchors, muted, protected) |
+| `selagraph_verify_chain` | the chain-anchor verification statuses |
+| `selagraph_describe` | `model.describe(<type>)` and the class's JSON Schema |
+| `selagraph_types` | the available type values and loaded modules (`types.available`) |
 
 Every document tool takes `file` or `text` (and an optional `base` directory
-for model imports); a tool result is a structured JSON object in the text
-content block, and diagnostics carry the same `{file, code, path, slot, value,
-message, span}` shape as `check --format json`.
+for model imports); `diff` and `merge` take nested `left`/`right` and
+`base`/`ours`/`theirs` source objects; diagnostics carry the same `{file, code,
+path, slot, value, constraint, message, suggestion, span}` shape as `check
+--format json`.
+
+Resources serve the specification index (`selagraph://docs/index`) and every
+specification entry (`selagraph://docs/<id>`, the Core, Extensions, R1–R8 and
+G1–G5), the built-in models and type values (`selagraph://models`,
+`selagraph://models/<module>`, `selagraph://types`, and the template
+`selagraph://types/{type}` with `model.describe` and JSON Schema), and the
+shipped diagnostic catalogues (`selagraph://diagnostics` and the template
+`selagraph://diagnostics/{code}`). Prompts provide the common workflows
+`validate`, `fix`, `project`, `convert`, `protect` and `review`, each with
+arguments (such as `file`, `target`, `from`, `to`, `holder`, `baseline`).
+
+`selagraph mcp --root <dir>` (repeatable) confines `file`, `base`, `dir` and
+every declared model-import and include path (scanned recursively) to the
+named directories; a path outside them is refused before the engine reads it.
+The discovery manifest is `server.json` at the repository root (MCP Registry
+schema `2025-12-11`, name `io.github.selagraph/selagraph`).
 
 ```sh
 printf '%s\n' \
-  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}' \
   '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"selagraph_describe","arguments":{"type":"rice.sample"}}}' \
-  '{"jsonrpc":"2.0","id":4,"method":"shutdown"}' \
+  '{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"selagraph://docs/core-1"}}' \
+  '{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"validate","arguments":{"file":"doc.sel"}}}' \
+  '{"jsonrpc":"2.0","id":6,"method":"shutdown"}' \
   '{"jsonrpc":"2.0","method":"exit"}' | selagraph mcp
 ```
 
