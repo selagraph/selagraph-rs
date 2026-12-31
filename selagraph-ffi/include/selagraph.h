@@ -39,9 +39,22 @@ char *selagraph_parse_json(const char *source);
  * not valid UTF-8. Free the result with selagraph_string_free. */
 char *selagraph_check(const char *source);
 
-/* Evaluate a Selagraph document; returns the evaluated graph as JSON:
- * {"ok":true,"graph":{…}} or {"ok":false,"diagnostics":[…]}. `options_json`
- * is reserved for the evaluation options; pass NULL. */
+/* Evaluate a Selagraph document; returns the evaluated model graph as JSON:
+ * {"ok":true,"graph":{…}} or {"ok":false,"diagnostics":[…]}.
+ *
+ * `options_json` is optional: NULL evaluates with the engine defaults.
+ * Otherwise it is a JSON object with the optional fields:
+ *   "limits": {"steps": N, "iterations": N, "depth": N, "output": N}
+ *       — the evaluator's baseline budgets (Core II); a `limits { … }` node of
+ *       the document overrides the fields it names;
+ *   "inputs": {"name": <JSON value>, …}
+ *       — external input bindings in scope before the document's own `let`
+ *       bindings (null, boolean, number, string, array and object become the
+ *       corresponding model values; JSON objects are maps).
+ * A locale is not an evaluation option: the document's own `locale` selects
+ * message localization, and diagnostics carry locale-neutral fields.
+ * Returns {"ok":false,"error":"…"} when `options_json` is not a JSON object
+ * of recognized options (or a field has the wrong type). */
 char *selagraph_evaluate(const char *source, const char *options_json);
 
 /* Project a Selagraph document to a target (`json` today): returns
@@ -123,6 +136,165 @@ char *selagraph_types(const char *source);
  * {"ok":false,"diagnostics":[…]}, and null when `source` or `format` is null
  * or not valid UTF-8. */
 char *selagraph_materialize(const char *source, const char *format);
+
+/* Semantic diff of two Selagraph documents (Extension 10, *The diff*): nodes
+ * are matched by identity, slots by name, and every change is one operation in
+ * the canonical order of Extension 10.
+ *
+ * Returns {"ok":true,"equal":true,"diff":[]} when the graphs are equal,
+ * {"ok":true,"equal":false,"diff":[{…}, …]} where `diff` is the canonical
+ * diff list (`kind`, `target` and the operation's fields: `type` for
+ * node-added, `slot`/`from`/`to` for slot-changed), {"ok":false,
+ * "diagnostics":[…]} when a document does not parse or the graphs do not
+ * share a root type (SG-Diff-004), and NULL when `base` or `source` is NULL
+ * or not valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_diff(const char *base, const char *source);
+
+/* Three-way merge of `ours` and `theirs` against a common `base` (Extension
+ * 10, *Three-way merge*).
+ *
+ * `policy` is optional: NULL or "" leaves conflicts unresolved; "ours",
+ * "theirs" or "both" resolves each conflict with our value, their value or
+ * both values (a slot conflict becomes the list of both values, a content
+ * conflict their concatenation, a removal conflict keeps the changed node).
+ * An unknown policy returns {"ok":false,"error":"…"}.
+ *
+ * A clean or policy-resolved merge returns {"ok":true,"conflicts":[{id,
+ * target, slot, ours, theirs, resolution}, …],"text":"…","document":{…}} —
+ * the conflicts (resolved ones carry the policy name, others null), the
+ * graph's text projection and the merged graph as the canonical graph JSON
+ * object. Unresolved conflicts return {"ok":false,"diagnostics":[…SG-Diff-002
+ * …],"conflicts":[{…}]} (one diagnostic per unresolved conflict naming both
+ * sides; no merged document). A document that does not parse or a side whose
+ * root type differs from the base (SG-Diff-004) returns {"ok":false,
+ * "diagnostics":[…]}.
+ *
+ * Returns NULL when `base`, `ours`, `theirs` or a non-NULL `policy` is NULL
+ * or not valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_merge(const char *base, const char *ours, const char *theirs,
+                      const char *policy);
+
+/* List the review annotations of a document (Extension 10, *Review
+ * annotation*).
+ *
+ * `source` is the reviewed document; `base` is an optional baseline document.
+ * When both are given, the result also carries the semantic diff from `base`
+ * to `source` (`equal` and `diff`, as selagraph_diff reports it). When
+ * `source` is NULL and `base` is not, `base` is reviewed alone with no diff.
+ * Both NULL returns NULL.
+ *
+ * Returns {"ok":true,"reviews":[{path, reviewer, date, target, state, text},
+ * …]} (a missing field is null), with `equal` and `diff` when a baseline was
+ * given; {"ok":false,"diagnostics":[…],"reviews":[…]} when a review
+ * annotation's state is missing or outside open, accepted, rejected, resolved
+ * (SG-Diff-003), or when a document does not parse or the baseline and the
+ * source do not share a root type (SG-Diff-004); NULL when a non-NULL
+ * argument is not valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_review(const char *base, const char *source);
+
+/* Convert a document between surfaces (Extension 2, *Surfaces and data*).
+ *
+ * `from_surface` and `to_surface` name a surface: "sel", "asciidoc" ("adoc"),
+ * "markdown" ("md") or "pandoc-json" ("pandoc"). Importing (asciidoc,
+ * markdown or pandoc-json to sel) produces a Selagraph document; projecting
+ * (sel to asciidoc or markdown) projects the model graph back to the surface.
+ * `to_surface` may be NULL or "" to default to "sel". An unknown surface
+ * returns {"ok":false,"error":"…"}.
+ *
+ * Returns {"ok":true,"text":"…","losses":[{"path","reason"}, …],
+ * "diagnostics":[…]} — the converted text, the loss report of the conversion
+ * and any diagnostics the source parse recovered from — or {"ok":false,
+ * "diagnostics":[…]} when the conversion fails; NULL when `source` or
+ * `from_surface` (or a non-NULL `to_surface`) is NULL or not valid UTF-8.
+ * Free the result with selagraph_string_free. */
+char *selagraph_convert(const char *source, const char *from_surface,
+                        const char *to_surface);
+
+/* Render a document to a projection target with the options of `selagraph
+ * render`.
+ *
+ * `target` names a projection target (json, yaml, xml, csv, text, jsonld,
+ * html, pdf, svg). `options_json` is optional (NULL for defaults); otherwise
+ * it is a JSON object with any of:
+ *   "theme": "default"|"light"|"dark"|"print"  — the html stylesheet;
+ *   "highlight": bool                          — html syntax highlighting;
+ *   "stream": bool                             — stream the projection; the
+ *       result also carries "chunks": [{event, path, span, chunk}, …];
+ *   "source_map": bool                         — include "source_map" (the
+ *       shape SourceMap::to_json writes); cannot be combined with "stream";
+ *   "locale": "<tag>"                          — localize diagnostics in the
+ *       en/ja/fr message catalogue (engine messages otherwise);
+ *   "view": "full"|"protected"|"sanitized"     — security materialization
+ *       view (any of view/holder/capabilities/keys/now makes the view
+ *       explicit and defaults it to "protected", as the CLI does);
+ *   "holder": "<name>", "capabilities": {"role": "holder" | ["holder", …]} or
+ *       ["role=holder", …], "keys": {"name": "material"}, "now": "<instant>".
+ * Unknown options or malformed values return {"ok":false,"error":"…"}.
+ *
+ * Returns {"ok":true,"output":"…","losses":[{"path","reason"}, …]} — the
+ * projected output text when the bytes are valid UTF-8 (otherwise "output"
+ * is null and "output_hex" is the lowercase hex of the bytes) and the loss
+ * report
+ * (empty for a lossless target) — with "source_map" or "chunks" where
+ * requested; {"ok":false,"diagnostics":[…]} when the document does not parse
+ * or evaluate, the target is unknown (SG-Unresolved-006) or a view fails;
+ * NULL when `source`, `target` or a non-NULL `options_json` is NULL or not
+ * valid UTF-8. Free the result with selagraph_string_free. */
+char *selagraph_render(const char *source, const char *target,
+                       const char *options_json);
+
+/* Protect a document (Extension 7): classify its nodes, encrypt protected
+ * content, mute muted content into the declared store and sign its chain
+ * anchors.
+ *
+ * `options_json` is optional (NULL for defaults); otherwise a JSON object
+ * with any of "holder", "capabilities" (an object of role to holder or
+ * holders, or an array of "role=holder" strings), "keys" (an object of key
+ * name to key material), "now" (ISO date or RFC 3339 instant) and "target"
+ * (the projection target of the protected document, "json" by default).
+ * Unknown options return {"ok":false,"error":"…"}.
+ *
+ * Returns {"ok":true,"target":"…","output":"…","classifications":{path:
+ * level},"anchors":[{id, path, ok, reason}, …],"muted":{path: address},
+ * "protected":[path, …]} where "output" is the protected document projected
+ * to `target` (output text when the bytes are valid UTF-8, else "output"
+ * null and "output_hex" set); {"ok":false,
+ * "diagnostics":[…]} when the document does not parse or evaluate, a security
+ * declaration fails validation, key material is missing (SG-Security-011) or
+ * the target is unknown; NULL when `source` or a non-NULL `options_json` is
+ * NULL or not valid UTF-8. On WebAssembly targets the cryptographic pipeline
+ * returns SG-Security-010 for a document with security declarations, as the
+ * engine's security stubs do. Free the result with selagraph_string_free. */
+char *selagraph_protect(const char *source, const char *options_json);
+
+/* Verify the chain anchors of a document (Extension 7): parents, signer,
+ * payload hash, signature and monotonic timestamps.
+ *
+ * `options_json` is optional (NULL for defaults); otherwise a JSON object
+ * with any of "holder", "capabilities", "keys" and "now", as selagraph_protect
+ * documents. Unknown options return {"ok":false,"error":"…"}.
+ *
+ * Returns {"ok":true,"anchors":[{id, path, ok, reason}, …]} (empty when the
+ * document carries no chain anchor) or {"ok":false,"diagnostics":[…SG-
+ * Security-007…]} when an anchor fails verification; NULL when `source` or a
+ * non-NULL `options_json` is NULL or not valid UTF-8. On WebAssembly targets
+ * verification returns SG-Security-010 for a document with security
+ * declarations. Free the result with selagraph_string_free. */
+char *selagraph_verify_chain(const char *source, const char *options_json);
+
+/* Resolve the model imports of a document into the lockfile content the CLI
+ * `selagraph lock` verb would write, in memory (no file is written).
+ *
+ * The existing selagraph.lock in the working directory (the installed virtual
+ * file map on wasm) is read when present and its entries verified against the
+ * resolved models; the new entries are rendered as the deterministic lockfile
+ * text. Returns {"ok":true,"lock":"<yaml>","entries":{<module>:{version,
+ * location, checksum}, …}} or {"ok":false,"diagnostics":[…]} when the
+ * document does not parse, a model does not resolve or verify (SG-Model-*,
+ * SG-IO-*) or the existing lockfile is malformed (SG-IO-003); NULL when
+ * `source` is NULL or not valid UTF-8. Free the result with
+ * selagraph_string_free. */
+char *selagraph_lock(const char *source);
 
 /* Free a string the engine returned. Null is admitted. */
 void selagraph_string_free(char *text);

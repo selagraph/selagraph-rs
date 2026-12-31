@@ -55,12 +55,20 @@ import { loadEngine, TARGETS } from "selagraph/browser";
 
 const engine = await loadEngine("/wasm/selagraph.wasm");
 
-engine.version();                       // "0.0.9"
+engine.version();                       // "0.0.17"
 const parsed = engine.parseJson(source); // { ok: true, graph } | { ok: false, diagnostics }
 const checked = engine.check(source);    // { ok: true, diagnostics: [] } | { ok: false, diagnostics }
 const live = engine.diagnostics(source); // parse recovery + static check + evaluation
-const evaluated = engine.evaluate(source);
+const evaluated = engine.evaluate(source, { limits: { steps: 1000 } });
 const projected = engine.project(source, "html"); // { ok: true, output } | { ok: false, diagnostics }
+const diff = engine.diff(base, source);  // { ok: true, equal, diff } | { ok: false, diagnostics }
+const merged = engine.merge(base, ours, theirs, "ours"); // { ok: true, conflicts, text, document }
+const reviewed = engine.review(null, source); // { ok: true, reviews } — or review(base, source)
+const converted = engine.convert("# Title\n\nBody.\n", "markdown"); // { ok: true, text, losses, diagnostics }
+const rendered = engine.render(source, "html", { theme: "dark", highlight: true });
+const protectedDoc = engine.protect(source, { holder: "alice", keys: { alice: "…" } });
+const verified = engine.verifyChain(source); // { ok: true, anchors }
+const locked = engine.lock(source);      // { ok: true, lock, entries }
 const formatted = engine.fmt(source);             // { ok: true, text } | { ok: false, diagnostics }
 const matrix = engine.matrix(source);             // { ok: true, matrix: [{type, model, projection, target}] }
 const roundTrip = engine.roundTrip(source);       // { ok: true, lossless, differences }
@@ -68,6 +76,62 @@ const described = engine.describe("rice.sample"); // { ok: true, description }
 const available = engine.types();                 // { ok: true, types }
 const materialized = engine.materialize(source, "json"); // { ok: true, instances: [{path, type, text}] }
 ```
+
+### Change verbs (Extension 10)
+
+`diff(base, source)` returns `{ ok: true, equal, diff }` where `diff` is the
+canonical diff list (each `{kind, target, …}`), or `{ ok: false, diagnostics }`
+when a document does not parse or the root types differ (`SG-Diff-004`).
+
+`merge(base, ours, theirs, policy?)` returns `{ ok: true, conflicts, text,
+document }` for a clean or policy-resolved merge (`policy` is `"ours"`,
+`"theirs"` or `"both"`; `conflicts` carries each conflict's both sides and
+resolution, `document` is the canonical graph object); unresolved conflicts
+return `{ ok: false, diagnostics, conflicts }` with one `SG-Diff-002`
+diagnostic per unresolved conflict.
+
+`review(base, source)` lists the review annotations of `source` as
+`{ ok: true, reviews }`; when a baseline `base` is also given the result
+carries `equal` and `diff` from `base` to `source`. Pass `null` as `base` to
+review one document. A state outside `open`, `accepted`, `rejected`,
+`resolved` is `SG-Diff-003` (`{ ok: false, diagnostics, reviews }`).
+
+### Convert and render (Extensions 2 and 3)
+
+`convert(source, from, to?)` converts between the surfaces `sel`, `asciidoc`
+(`adoc`), `markdown` (`md`) and `pandoc-json` (`pandoc`); `to` defaults to
+`sel`. It returns `{ ok: true, text, losses, diagnostics }`.
+
+`render(source, target, options?)` takes the options of `selagraph render` as
+a JS object: `theme` (`default`, `light`, `dark`, `print`), `highlight`
+(boolean), `stream` (boolean; adds `chunks: [{event, path, span, chunk}]`),
+`source_map` (boolean; adds `source_map`, cannot be combined with `stream`),
+`locale` (localizes diagnostics: `en`, `ja`, `fr`), and the security view
+options `view` (`full`, `protected`, `sanitized`), `holder`, `capabilities`,
+`keys`, `now`. It returns `{ ok: true, output, losses }` (`output` is the
+projected text when the bytes are valid UTF-8 — the sample PDF projections are
+ASCII — and otherwise `output` is `null` with `output_hex` holding the
+lower-case hex of the bytes) or `{ ok: false, diagnostics }`; unknown options
+return
+`{ ok: false, error }`.
+
+### Security and lock (Extensions 1 and 7)
+
+`protect(source, options?)` runs the protection pipeline and returns
+`{ ok: true, target, output, classifications, anchors, muted, protected }`;
+`verifyChain(source, options?)` (alias `verify_chain`) returns `{ ok: true,
+anchors }`. The options are `holder`, `capabilities` (an object of role to
+holder or holders, or an array of `role=holder` strings), `keys` (key name to
+key material), `now` and (for `protect`) `target`. On the wasm build the
+cryptographic calls return `SG-Security-010` when the document carries security
+declarations, as the engine's security stubs do; a document without security
+declarations classifies and verifies cleanly.
+
+`lock(source)` resolves the document's model imports — against the installed
+file map on wasm — and returns `{ ok: true, lock, entries }`, the deterministic
+lockfile text and entries the CLI `selagraph lock` would write, computed in
+memory without writing a file (`{ ok: false, diagnostics }` when an import
+cannot resolve or verify).
 
 `loadEngine(source)` accepts the URL of `selagraph.wasm` (the default is
 `selagraph.wasm` beside the module), a `Response`, a `WebAssembly.Module`, or
@@ -117,7 +181,10 @@ is not a suite. Both the Node test and the browser smoke page run the full
 
 The module exposes each verb under the snake_case name of the C ABI and its
 camelCase alias: `parse_json` / `parseJson`, `round_trip` / `roundTrip`,
-`test_files` / `testFiles`, `install_files` / `installFiles`.
+`test_files` / `testFiles`, `install_files` / `installFiles`,
+`verify_chain` / `verifyChain` (`diff`, `merge`, `review`, `convert`,
+`render`, `protect` and `lock` are one word). Options objects (and the JSON
+text of one) are passed to `evaluate`, `render`, `protect` and `verifyChain`.
 
 ## The C ABI behind the module
 
@@ -137,8 +204,21 @@ sha256-pinned consumption path still reads `selagraph_version`,
 | `selagraph_types(source)` | `{"ok":true,"types":[…]}` — `types.available`; `source` may be NULL for the built-in vocabulary |
 | `selagraph_materialize(source, format)` | `{"ok":true,"instances":[{"path","type","text"}]}` |
 | `selagraph_install_files(files_json)` | installs the virtual file map (`{"ok":true,"files":N}`) |
+| `selagraph_diff(base, source)` | `{"ok":true,"equal":bool,"diff":[…]}` — the semantic diff (Extension 10) |
+| `selagraph_merge(base, ours, theirs, policy)` | `{"ok":true,"conflicts":[…],"text":"…","document":{…}}` or `{"ok":false,"diagnostics":[…],"conflicts":[…]}` |
+| `selagraph_review(base, source)` | `{"ok":true,"reviews":[…]}`, with `equal`/`diff` when a baseline is given |
+| `selagraph_convert(source, from_surface, to_surface)` | `{"ok":true,"text":"…","losses":[…],"diagnostics":[…]}` |
+| `selagraph_render(source, target, options_json)` | `{"ok":true,"output":"…","losses":[…]}`, with `source_map` or `chunks`; bytes that are not UTF-8 use `output_hex` |
+| `selagraph_protect(source, options_json)` | `{"ok":true,"target","output","classifications","anchors","muted","protected"}` |
+| `selagraph_verify_chain(source, options_json)` | `{"ok":true,"anchors":[{"id","path","ok","reason"}]}` |
+| `selagraph_lock(source)` | `{"ok":true,"lock":"<yaml>","entries":{…}}` — lockfile content computed in memory |
 
 Every result is a JSON object; an engine failure is `{"ok":false,"diagnostics":[…]}`.
+A malformed argument (an unknown surface, merge policy, render option or
+evaluation option) is `{"ok":false,"error":"…"}`. `selagraph_evaluate` accepts
+the optional `options_json` object `{"limits":{…},"inputs":{…}}`; `render`,
+`protect` and `verify_chain` document their options in
+`selagraph-ffi/include/selagraph.h`.
 Relative model imports resolve against the working directory (the installed
 files on wasm).
 

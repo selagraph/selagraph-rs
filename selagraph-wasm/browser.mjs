@@ -120,8 +120,8 @@ function invoker(exports) {
  *
  * Every verb returns the engine's JSON result parsed into an object; the
  * verbs are the snake_case names of the C ABI (`parse_json`, `round_trip`,
- * `test_files`, `install_files`) and their camelCase aliases (`parseJson`,
- * `roundTrip`, `testFiles`, `installFiles`).
+ * `test_files`, `install_files`, `verify_chain`) and their camelCase aliases
+ * (`parseJson`, `roundTrip`, `testFiles`, `installFiles`, `verifyChain`).
  */
 export function createEngine(exports) {
   const { memory, selagraph_version } = exports;
@@ -143,13 +143,50 @@ export function createEngine(exports) {
     return invoke(exports.selagraph_diagnostics, [source]);
   }
   function evaluate(source, options) {
-    return invoke(exports.selagraph_evaluate, [
-      source,
-      options == null ? null : JSON.stringify(options),
-    ]);
+    return invoke(exports.selagraph_evaluate, [source, optionsJson(options)]);
   }
   function project(source, target) {
     return invoke(exports.selagraph_project, [source, target]);
+  }
+  function diff(base, source) {
+    return invoke(exports.selagraph_diff, [base, source]);
+  }
+  function merge(base, ours, theirs, policy) {
+    return invoke(exports.selagraph_merge, [
+      base,
+      ours,
+      theirs,
+      policy == null ? null : String(policy),
+    ]);
+  }
+  function review(base, source) {
+    return invoke(exports.selagraph_review, [
+      base == null ? null : base,
+      source == null ? null : source,
+    ]);
+  }
+  function convert(source, from, to) {
+    return invoke(exports.selagraph_convert, [
+      source,
+      from,
+      to == null ? null : to,
+    ]);
+  }
+  function render(source, target, options) {
+    return invoke(exports.selagraph_render, [
+      source,
+      target,
+      optionsJson(options),
+    ]);
+  }
+  function protect(source, options) {
+    return invoke(exports.selagraph_protect, [source, optionsJson(options)]);
+  }
+  function verifyChain(source, options) {
+    return invoke(exports.selagraph_verify_chain, [source, optionsJson(options)]);
+  }
+  function lock(source) {
+    return invoke(exports.selagraph_lock, [source]);
   }
   function fmt(source) {
     return invoke(exports.selagraph_fmt, [source]);
@@ -189,6 +226,15 @@ export function createEngine(exports) {
     diagnostics,
     evaluate,
     project,
+    diff,
+    merge,
+    review,
+    convert,
+    render,
+    protect,
+    verifyChain,
+    verify_chain: verifyChain,
+    lock,
     fmt,
     matrix,
     roundTrip,
@@ -201,6 +247,12 @@ export function createEngine(exports) {
     testFiles,
     test_files: testFiles,
   };
+}
+
+/** Serialize options for a C ABI verb: null when absent, JSON text otherwise. */
+function optionsJson(options) {
+  if (options == null) return null;
+  return typeof options === "string" ? options : JSON.stringify(options);
 }
 
 async function compileWasm(source) {

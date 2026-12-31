@@ -100,6 +100,20 @@ pub fn evaluate_with_limits(
     evaluate_traced_with_limits(document, limits, None).0
 }
 
+/// Evaluate a document with external input bindings and explicit budgets.
+///
+/// The inputs are bound before the document's own `let` bindings, as in
+/// [`evaluate_with_inputs`]; `limits` is the baseline budgets, overridden by a
+/// `limits { … }` node of the document, as in [`evaluate_with_limits`]. The
+/// evaluation is otherwise [`evaluate`].
+pub fn evaluate_with_inputs_and_limits(
+    document: &Document,
+    inputs: &BTreeMap<String, Value>,
+    limits: &Limits,
+) -> Result<Document, Vec<Diagnostic>> {
+    evaluate_inner(document, limits, None, None, inputs).0
+}
+
 /// Evaluate a document over its own graph and record its evaluation steps.
 ///
 /// The trace records the `let` bindings the evaluation binds, every rule and
@@ -2332,6 +2346,26 @@ mod tests {
         };
         let error = evaluate_with_limits(&document, &limits).unwrap_err();
         assert_eq!(error[0].code, "SG-Eval-001");
+    }
+
+    #[test]
+    fn evaluate_with_inputs_and_limits_binds_inputs_and_applies_the_budget() {
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\n\n{ count(sections) }\n");
+        let limits = Limits {
+            steps: 1,
+            ..Limits::default()
+        };
+        let error =
+            evaluate_with_inputs_and_limits(&document, &BTreeMap::new(), &limits).unwrap_err();
+        assert_eq!(error[0].code, "SG-Eval-001");
+        let document =
+            document_from("~~ Scope\ntype: iso-standard.section.scope\n\nvalue: = name\n");
+        let mut inputs = BTreeMap::new();
+        inputs.insert("name".to_string(), Value::Text("World".to_string()));
+        let evaluated =
+            evaluate_with_inputs_and_limits(&document, &inputs, &Limits::default()).unwrap();
+        assert!(crate::projections::to_json(&evaluated).contains("World"));
     }
 
     #[test]
