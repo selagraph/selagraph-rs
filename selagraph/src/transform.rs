@@ -567,6 +567,8 @@ pub fn migration_chain<'a>(
             slot: None,
             value: Some(module.to_string()),
             message: format!("the module `{module}` is not loaded"),
+            constraint: None,
+            suggestion: None,
             span: None,
         });
     };
@@ -651,6 +653,8 @@ fn migration_diagnostic(module: &str, message: String) -> Diagnostic {
         slot: None,
         value: Some(module.to_string()),
         message,
+        constraint: None,
+        suggestion: None,
         span: None,
     }
 }
@@ -700,6 +704,8 @@ pub fn migrate(document: &Document, target_version: &str) -> Result<Document, Ve
             message: format!(
                 "no loaded model declares a versioned migration to version `{target_version}`"
             ),
+            constraint: None,
+            suggestion: None,
             span: None,
         }]);
     }

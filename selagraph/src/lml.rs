@@ -2491,6 +2491,8 @@ pub(crate) fn validate_slot_value_constraints(
                     slot.name,
                     class_type_value
                 ),
+                constraint: None,
+                suggestion: None,
                 span,
             });
         }
@@ -2525,6 +2527,8 @@ fn check_bounds_value(
             slot: Some(slot.name.clone()),
             value: Some(value_text),
             message,
+            constraint: None,
+            suggestion: None,
             span,
         });
     };
