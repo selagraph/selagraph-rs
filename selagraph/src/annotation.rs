@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::core::{child_path, Diagnostic, Document, Node, Span, Value};
+use crate::core::{child_path, nearest_candidate, Diagnostic, Document, Node, Span, Value};
 use crate::lml::Vocabulary;
 
 /// The annotation kinds of the CHAM profile and the parameters each kind
@@ -1634,6 +1634,29 @@ fn collect_declared_hierarchy_in_value(value: &Value, profile: &Profile, out: &m
     }
 }
 
+/// A suggestion naming the nearest node identifier in the document for an
+/// unresolved reference target (`SG-Ref-001`).
+fn reference_suggestion(context: &ValidationContext<'_>, target: &str) -> Option<String> {
+    let mut ids = BTreeSet::new();
+    collect_ids(&context.document.root, &mut ids);
+    nearest_candidate(target, ids.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+/// A suggestion naming the nearest marker of the text for an unresolved
+/// bracket-entry target (`SG-Ref-001`).
+fn marker_suggestion(context: &ValidationContext<'_>, target: &str) -> Option<String> {
+    nearest_candidate(target, context.marker_targets.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
+/// A suggestion naming the nearest permitted value of an enum-like set
+/// (`SG-Unresolved-008`).
+fn candidate_suggestion(value: &str, allowed: &[String]) -> Option<String> {
+    nearest_candidate(value, allowed.iter().map(String::as_str))
+        .map(|nearest| format!("Use \"{nearest}\"."))
+}
+
 fn find_node_by_id<'a>(node: &'a Node, id: &str) -> Option<&'a Node> {
     if node.id.as_deref() == Some(id) {
         return Some(node);
@@ -1832,6 +1855,8 @@ fn validate_registry_node(
     for kind in slot_strings(node, "kinds") {
         if !allowed_kinds.iter().any(|candidate| candidate == &kind) {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!("kind: enum({})", allowed_kinds.join(", "))),
+                suggestion: candidate_suggestion(&kind, &allowed_kinds),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.kinds"),
                 slot: Some("kinds".to_string()),
@@ -1857,6 +1882,8 @@ fn validate_registry_node(
     for nature in slot_strings(node, "natures") {
         if !allowed_natures.iter().any(|candidate| candidate == &nature) {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!("nature: enum({})", allowed_natures.join(", "))),
+                suggestion: candidate_suggestion(&nature, &allowed_natures),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.natures"),
                 slot: Some("natures".to_string()),
@@ -1885,6 +1912,8 @@ fn validate_annotation_section(
     };
     if !allowed.iter().any(|candidate| candidate == &nature) {
         diagnostics.push(Diagnostic {
+            constraint: Some(format!("nature: enum({})", allowed.join(", "))),
+            suggestion: candidate_suggestion(&nature, &allowed),
             code: "SG-Unresolved-008".to_string(),
             path: format!("{path}.nature"),
             slot: Some("nature".to_string()),
@@ -1931,6 +1960,8 @@ fn validate_annotation_node(
         if let Some(allowed) = check_kind {
             if !allowed.iter().any(|candidate| candidate == kind) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some(format!("kind: enum({})", allowed.join(", "))),
+                    suggestion: candidate_suggestion(kind, &allowed),
                     code: "SG-Unresolved-008".to_string(),
                     path: format!("{path}.kind"),
                     slot: Some("kind".to_string()),
@@ -1948,6 +1979,8 @@ fn validate_annotation_node(
         if let Some(Value::Text(target)) = node.slots.get("target") {
             if !context.marker_targets.contains(target) {
                 diagnostics.push(Diagnostic {
+                    constraint: Some("target: a marker of the text".to_string()),
+                    suggestion: marker_suggestion(context, target),
                     code: "SG-Ref-001".to_string(),
                     path: format!("{path}.target"),
                     slot: Some("target".to_string()),
@@ -1968,19 +2001,20 @@ fn validate_annotation_node(
                     .unwrap_or_default();
                 if let Some(name) = parameters.first() {
                     if !context.registry_names.contains(name) {
+                        let names: Vec<&str> =
+                            context.registry_names.iter().map(String::as_str).collect();
+                        let suggestion = nearest_candidate(name, names.iter().copied())
+                            .map(|nearest| format!("Use \"{nearest}\"."));
                         diagnostics.push(Diagnostic {
+                            constraint: Some(format!("name: registry({})", names.join(", "))),
+                            suggestion,
                             code: "SG-Unresolved-008".to_string(),
                             path: format!("{path}.parameters"),
                             slot: Some("parameters".to_string()),
                             value: Some(name.clone()),
                             message: format!(
                                 "the name `{name}` is not in the annotation registry: {}",
-                                context
-                                    .registry_names
-                                    .iter()
-                                    .cloned()
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
+                                names.join(", ")
                             ),
                             span: node.slot_span("parameters"),
                         });
@@ -1993,6 +2027,8 @@ fn validate_annotation_node(
         if let Some(Value::Reference(target)) = node.slots.get("target") {
             if find_node_by_id(&context.document.root, target).is_none() {
                 diagnostics.push(Diagnostic {
+                    constraint: Some("target: a node identifier of the document".to_string()),
+                    suggestion: reference_suggestion(context, target),
                     code: "SG-Ref-001".to_string(),
                     path: format!("{path}.target"),
                     slot: Some("target".to_string()),
@@ -2007,6 +2043,8 @@ fn validate_annotation_node(
         if let Some(Value::Reference(overrides)) = node.slots.get("overrides") {
             if find_node_by_id(&context.document.root, overrides).is_none() {
                 diagnostics.push(Diagnostic {
+                    constraint: Some("overrides: a node identifier of the document".to_string()),
+                    suggestion: reference_suggestion(context, overrides),
                     code: "SG-Ref-001".to_string(),
                     path: format!("{path}.overrides"),
                     slot: Some("overrides".to_string()),
@@ -2034,6 +2072,11 @@ fn validate_hierarchy_node(
             .any(|candidate| candidate == &level)
         {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "level: enum({})",
+                    context.hierarchy_levels.join(", ")
+                )),
+                suggestion: candidate_suggestion(&level, &context.hierarchy_levels),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.levels"),
                 slot: Some("levels".to_string()),
@@ -2061,6 +2104,11 @@ fn validate_frontmatter_node(
             .any(|candidate| candidate == &level)
         {
             diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "level: enum({})",
+                    context.hierarchy_levels.join(", ")
+                )),
+                suggestion: candidate_suggestion(&level, &context.hierarchy_levels),
                 code: "SG-Unresolved-008".to_string(),
                 path: format!("{path}.hierarchy"),
                 slot: Some("hierarchy".to_string()),
@@ -2093,6 +2141,8 @@ fn validate_reference_node(
     };
     if !resolved {
         diagnostics.push(Diagnostic {
+            constraint: Some("target: a node identifier or hierarchy path".to_string()),
+            suggestion: reference_suggestion(context, &target),
             code: "SG-Ref-001".to_string(),
             path: format!("{path}.target"),
             slot: Some("target".to_string()),

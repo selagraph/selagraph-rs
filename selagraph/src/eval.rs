@@ -467,6 +467,8 @@ fn collect_text_interpolations(
         }
         let Some(end) = matching_brace(&chars, index) else {
             errors.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Lex-004".to_string(),
                 path: String::new(),
                 slot: None,
@@ -635,7 +637,7 @@ fn evaluate_let_incrementally(
     match lookup {
         incremental::LetLookup::Reuse { value, usage } => {
             *context.usage.borrow_mut() += usage;
-            value
+            *value
         }
         incremental::LetLookup::Evaluate => {
             let before = context.usage.borrow().clone();
@@ -1198,6 +1200,8 @@ fn loop_object(index: usize, length: usize) -> Value {
 
 fn loop_diagnostic(message: impl Into<String>) -> Diagnostic {
     Diagnostic {
+        constraint: None,
+        suggestion: None,
         code: "SG-Eval-005".to_string(),
         path: String::new(),
         slot: None,
@@ -1463,6 +1467,8 @@ fn expand_if(
         Ok(Value::Boolean(true)) => push_body(child, context, errors, out),
         Ok(Value::Boolean(false)) => {}
         Ok(other) => errors.push(Diagnostic {
+            constraint: Some("condition: boolean".to_string()),
+            suggestion: Some("Write an expression that yields `true` or `false`.".to_string()),
             code: "SG-Type-010".to_string(),
             path: String::new(),
             slot: None,
@@ -1588,14 +1594,7 @@ fn interpolate_values(text: &str, context: &Context<'_>) -> Result<Vec<Value>, D
             continue;
         }
         let Some(end) = matching_brace(&chars, index) else {
-            return Err(Diagnostic {
-                code: "SG-Lex-004".to_string(),
-                path: String::new(),
-                slot: None,
-                value: None,
-                message: "a brace span is opened and not closed".to_string(),
-                span: None,
-            });
+            return Err(expr::unterminated_span_diagnostic());
         };
         let inner: String = chars[index + 1..end].iter().collect();
         let trimmed = inner.trim();
@@ -1767,6 +1766,8 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
         match expr::parse(text).and_then(|expression| expression.evaluate(context)) {
             Ok(Value::Boolean(true)) => {}
             Ok(Value::Boolean(false)) => errors.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Eval-002".to_string(),
                 path: String::new(),
                 slot: None,
@@ -1775,6 +1776,8 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
                 span,
             }),
             Ok(other) => errors.push(Diagnostic {
+                constraint: None,
+                suggestion: None,
                 code: "SG-Eval-002".to_string(),
                 path: String::new(),
                 slot: None,
@@ -1794,7 +1797,7 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
                 }
                 match expr::parse(text).and_then(|expression| expression.evaluate(context)) {
                     Ok(Value::Boolean(true)) => {}
-                    Ok(Value::Boolean(false)) => errors.push(Diagnostic {
+                    Ok(Value::Boolean(false)) => errors.push(Diagnostic { constraint: None, suggestion: None,
                         code: "SG-Eval-002".to_string(),
                         path: "document".to_string(),
                         slot: None,
@@ -1805,7 +1808,7 @@ fn check_assertions(document: &Document, context: &Context<'_>, errors: &mut Vec
                         ),
                         span: None,
                     }),
-                    Ok(other) => errors.push(Diagnostic {
+                    Ok(other) => errors.push(Diagnostic { constraint: None, suggestion: None,
                         code: "SG-Eval-002".to_string(),
                         path: "document".to_string(),
                         slot: None,
