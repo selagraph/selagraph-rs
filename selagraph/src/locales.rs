@@ -251,6 +251,7 @@ mod tests {
         "SG-Type-012",
         "SG-Type-013",
         "SG-Type-014",
+        "SG-Type-015",
         "SG-Ref-001",
         "SG-Ref-004",
         "SG-Unresolved-001",
@@ -263,6 +264,8 @@ mod tests {
         "SG-Unresolved-010",
         "SG-Unresolved-011",
         "SG-Unresolved-012",
+        "SG-Unresolved-013",
+        "SG-Unresolved-014",
         "SG-Eval-001",
         "SG-Eval-002",
         "SG-Eval-003",
@@ -534,6 +537,9 @@ mod tests {
     fn the_gap_codes_have_a_template_in_each_shipped_locale() {
         for code in [
             "SG-Type-013",
+            "SG-Type-015",
+            "SG-Unresolved-013",
+            "SG-Unresolved-014",
             "SG-Eval-006",
             "SG-Surface-002",
             "SG-Surface-003",
