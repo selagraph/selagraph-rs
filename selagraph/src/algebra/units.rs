@@ -310,11 +310,206 @@ fn base_unit(symbol: &str) -> Option<UnitDef> {
             factor: 1.0,
             offset: 0.0,
         },
-        "Ω" | "ohm" => UnitDef {
-            // The ohm in the base units of the engine is not modelled; it is
-            // a distinct dimensionless scale so it does not fold into another.
-            dimension: Dimension::NONE,
+        "Hz" => UnitDef {
+            dimension: Dimension::time().scaled(-1),
             factor: 1.0,
+            offset: 0.0,
+        },
+        "N" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 1,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "Pa" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: -1,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "J" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "W" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -3,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "C" => UnitDef {
+            dimension: Dimension {
+                current: 1,
+                time: 1,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "V" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -3,
+                current: -1,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "F" => UnitDef {
+            dimension: Dimension {
+                mass: -1,
+                length: -2,
+                time: 4,
+                current: 2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "Ω" | "ohm" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -3,
+                current: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "S" => UnitDef {
+            dimension: Dimension {
+                mass: -1,
+                length: -2,
+                time: 3,
+                current: 2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "Wb" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -2,
+                current: -1,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "T" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                time: -2,
+                current: -1,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "H" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -2,
+                current: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "lm" => UnitDef {
+            dimension: Dimension::luminous_intensity(),
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "lx" => UnitDef {
+            dimension: Dimension {
+                length: -2,
+                luminous_intensity: 1,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "Bq" => UnitDef {
+            dimension: Dimension::time().scaled(-1),
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "Gy" | "Sv" => UnitDef {
+            dimension: Dimension {
+                length: 2,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "kat" => UnitDef {
+            dimension: Dimension {
+                amount: 1,
+                time: -1,
+                ..Dimension::NONE
+            },
+            factor: 1.0,
+            offset: 0.0,
+        },
+        "Å" | "angstrom" => UnitDef {
+            dimension: Dimension::length(),
+            factor: 1e-10,
+            offset: 0.0,
+        },
+        "bar" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: -1,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 1e5,
+            offset: 0.0,
+        },
+        "eV" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: 2,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 1.602_176_634e-19,
+            offset: 0.0,
+        },
+        "atm" => UnitDef {
+            dimension: Dimension {
+                mass: 1,
+                length: -1,
+                time: -2,
+                ..Dimension::NONE
+            },
+            factor: 101_325.0,
             offset: 0.0,
         },
         _ => return None,
@@ -369,9 +564,20 @@ fn prefix_factor(prefix: &str) -> Option<f64> {
         "n" => 1e-9,
         "p" => 1e-12,
         "f" => 1e-15,
+        "a" => 1e-18,
+        "z" => 1e-21,
+        "y" => 1e-24,
+        "r" => 1e-27,
+        "q" => 1e-30,
         "M" => 1e6,
         "G" => 1e9,
         "T" => 1e12,
+        "P" => 1e15,
+        "E" => 1e18,
+        "Z" => 1e21,
+        "Y" => 1e24,
+        "R" => 1e27,
+        "Q" => 1e30,
         _ => return None,
     })
 }
@@ -392,7 +598,8 @@ fn lookup_symbol(symbol: &str, extra: &BTreeMap<String, UnitExpr>) -> Option<Uni
     }
     // An SI prefix on a base unit: `kg`, `mg`, `µg`, `km`, `cm`, `mL`, `ms`.
     const PREFIXES: &[&str] = &[
-        "da", "k", "h", "d", "c", "m", "µ", "u", "n", "p", "f", "M", "G", "T",
+        "da", "k", "h", "d", "c", "m", "µ", "u", "n", "p", "f", "a", "z", "y", "r", "q", "M", "G",
+        "T", "P", "E", "Z", "Y", "R", "Q",
     ];
     for prefix in PREFIXES {
         let Some(rest) = symbol.strip_prefix(prefix) else {
@@ -404,7 +611,9 @@ fn lookup_symbol(symbol: &str, extra: &BTreeMap<String, UnitExpr>) -> Option<Uni
         // Only the multiplicative base units take a prefix (an affine unit
         // such as `°C` does not).
         let base = match rest {
-            "g" | "m" | "s" | "L" | "l" | "K" | "A" | "mol" | "cd" => base_unit(rest)?,
+            "g" | "m" | "s" | "L" | "l" | "K" | "A" | "mol" | "cd" | "Hz" | "N" | "Pa" | "J"
+            | "W" | "C" | "V" | "F" | "Ω" | "ohm" | "S" | "Wb" | "T" | "H" | "lm" | "lx" | "Bq"
+            | "Gy" | "Sv" | "kat" | "bar" | "eV" => base_unit(rest)?,
             _ => continue,
         };
         let factor = prefix_factor(prefix)?;
@@ -828,5 +1037,172 @@ mod tests {
             dimension_of("ml", &document),
             Some(Dimension::length().scaled(3))
         );
+    }
+
+    #[test]
+    fn the_si_derived_units_and_prefixes_resolve() {
+        let document = empty_document();
+        let cases = [
+            ("Hz", Dimension::time().scaled(-1)),
+            (
+                "N",
+                Dimension {
+                    mass: 1,
+                    length: 1,
+                    time: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "Pa",
+                Dimension {
+                    mass: 1,
+                    length: -1,
+                    time: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "J",
+                Dimension {
+                    mass: 1,
+                    length: 2,
+                    time: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "W",
+                Dimension {
+                    mass: 1,
+                    length: 2,
+                    time: -3,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "C",
+                Dimension {
+                    current: 1,
+                    time: 1,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "V",
+                Dimension {
+                    mass: 1,
+                    length: 2,
+                    time: -3,
+                    current: -1,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "F",
+                Dimension {
+                    mass: -1,
+                    length: -2,
+                    time: 4,
+                    current: 2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "Ω",
+                Dimension {
+                    mass: 1,
+                    length: 2,
+                    time: -3,
+                    current: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "S",
+                Dimension {
+                    mass: -1,
+                    length: -2,
+                    time: 3,
+                    current: 2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "Wb",
+                Dimension {
+                    mass: 1,
+                    length: 2,
+                    time: -2,
+                    current: -1,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "T",
+                Dimension {
+                    mass: 1,
+                    time: -2,
+                    current: -1,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "H",
+                Dimension {
+                    mass: 1,
+                    length: 2,
+                    time: -2,
+                    current: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            ("lm", Dimension::luminous_intensity()),
+            (
+                "lx",
+                Dimension {
+                    length: -2,
+                    luminous_intensity: 1,
+                    ..Dimension::NONE
+                },
+            ),
+            ("Bq", Dimension::time().scaled(-1)),
+            (
+                "Gy",
+                Dimension {
+                    length: 2,
+                    time: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "Sv",
+                Dimension {
+                    length: 2,
+                    time: -2,
+                    ..Dimension::NONE
+                },
+            ),
+            (
+                "kat",
+                Dimension {
+                    amount: 1,
+                    time: -1,
+                    ..Dimension::NONE
+                },
+            ),
+        ];
+        for (symbol, dimension) in cases {
+            assert_eq!(dimension_of(symbol, &document), Some(dimension), "{symbol}");
+        }
+        // SI prefixes on the derived units, including quetta and quecto.
+        assert!((parse_unit_in("kPa", &document).unwrap().factor - 1e3).abs() < 1e-9);
+        assert!((parse_unit_in("MHz", &document).unwrap().factor - 1e6).abs() < 1e3);
+        assert!((parse_unit_in("QJ", &document).unwrap().factor - 1e30).abs() < 1e15);
+        assert!((parse_unit_in("qHz", &document).unwrap().factor - 1e-30).abs() < 1e-45);
+        assert!((parse_unit_in("Å", &document).unwrap().factor - 1e-10).abs() < 1e-25);
+        assert!((parse_unit_in("bar", &document).unwrap().factor - 1e5).abs() < 1e-9);
+        assert!((parse_unit_in("atm", &document).unwrap().factor - 101_325.0).abs() < 1e-9);
+        assert!((parse_unit_in("eV", &document).unwrap().factor - 1.602_176_634e-19).abs() < 1e-34);
     }
 }

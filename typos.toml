@@ -8,8 +8,8 @@ extend-exclude = [
     "testsuite/",
     "selagraph/grammar/edition-4/",
     "selagraph/locales/fr.json",
-    # The ISO 639 and ISO 15924 code registers are code lists, not English
-    # prose: the English spell checker does not read them.
+    # The ISO 639, ISO 15924 and ISO 24229 code registers are code lists, not
+    # English prose: the English spell checker does not read them.
     "selagraph/data/",
 ]
 
@@ -35,3 +35,10 @@ ba = "ba"
 myu = "myu"
 gya = "gya"
 fo = "fo"
+
+# Thai romanization and the ISO 639 code of Thai in the ISO 24229 register
+ue = "ue"
+tha = "tha"
+
+# The OpenMath error element `<OME>`
+ome = "ome"

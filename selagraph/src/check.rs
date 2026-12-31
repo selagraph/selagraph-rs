@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::algebra::version::{Version, VersionError};
 use crate::core::{
     child_path, nearest_candidate, node_path, Diagnostic, Document, Node, Span, Value,
 };
@@ -413,9 +414,50 @@ impl<'a> Checker<'a> {
         }
         self.check_templates(&env);
         self.check_model_functions();
+        self.check_version_schemes();
         let root_site = Site::node(&document.root, None, "document".to_string());
         self.check_model_assertions(&root_site, &env);
         self.walk_node(&document.root, &root_site, &env);
+    }
+
+    /// Check the version-scheme declarations of the document (Extension 6,
+    /// *Versions*): a scheme needs an identifier and a valid pattern
+    /// (`SG-Type-002` for a missing required slot, `SG-Type-005` for a pattern
+    /// or order that does not hold).
+    fn check_version_schemes(&mut self) {
+        let nodes = crate::algebra::version::scheme_nodes(self.document);
+        for node in nodes {
+            if let Err(error) = crate::algebra::VersionScheme::from_node(node) {
+                let path =
+                    node_path(&self.document.root, node).unwrap_or_else(|| "document".to_string());
+                let code = if error.value.is_none() {
+                    "SG-Type-002"
+                } else {
+                    "SG-Type-005"
+                };
+                self.diagnostics.push(Diagnostic {
+                    constraint: Some(if error.value.is_none() {
+                        format!("version.scheme.{}: required", error.slot)
+                    } else {
+                        format!("version.scheme.{}: a valid value", error.slot)
+                    }),
+                    suggestion: Some(match error.slot {
+                        "id" => "Give the scheme an identifier.".to_string(),
+                        "pattern" => {
+                            "Write a pattern naming the components, e.g. major.minor.patch."
+                                .to_string()
+                        }
+                        _ => "Name components of the pattern in comparison order.".to_string(),
+                    }),
+                    code: code.to_string(),
+                    path: format!("{path}.{}", error.slot),
+                    slot: Some(error.slot.to_string()),
+                    value: error.value,
+                    message: error.message,
+                    span: node.slot_span(error.slot).or(node.span),
+                });
+            }
+        }
     }
 
     /// Statically check the bodies of the functions the loaded model profiles
@@ -557,29 +599,29 @@ impl<'a> Checker<'a> {
     fn check_algebra_values(&mut self, node: &Node, path: &str) {
         if node.type_value == "version" || node.type_value.ends_with(".version") {
             if let Some(Value::Text(scheme)) = node.slots.get("scheme") {
-                if !crate::algebra::version::is_known_scheme(scheme) {
-                    let schemes = crate::algebra::version::VERSION_SCHEMES;
-                    let suggestion = nearest_candidate(scheme, schemes.iter().copied())
+                let registry = crate::algebra::VersionRegistry::from_document(self.document);
+                if !registry.is_known(scheme) {
+                    let listing = registry.listing();
+                    let suggestion = nearest_candidate(scheme, listing.split(", "))
                         .map(|nearest| format!("Use \"{nearest}\"."));
                     self.diagnostics.push(Diagnostic {
-                        constraint: Some(format!("scheme: enum({})", schemes.join(", "))),
+                        constraint: Some(format!("scheme: enum({listing})")),
                         suggestion,
                         code: "SG-Unresolved-005".to_string(),
                         path: format!("{path}.scheme"),
                         slot: Some("scheme".to_string()),
                         value: Some(scheme.clone()),
                         message: format!(
-                            "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {}",
-                            crate::algebra::version::register_listing()
+                            "the scheme `{scheme}` resolves to no version scheme; registered version schemes: {listing}"
                         ),
                         span: node.slot_span("scheme"),
                     });
                 } else if let Some(Value::Text(value)) = node.slots.get("value") {
-                    if let Err(crate::algebra::VersionError::Invalid {
+                    if let Err(VersionError::Invalid {
                         scheme,
                         value,
                         reason,
-                    }) = crate::algebra::Version::parse(scheme, value)
+                    }) = Version::parse_in(&registry, scheme, value)
                     {
                         self.diagnostics.push(Diagnostic {
                             constraint: Some(format!("version({scheme})")),
@@ -2283,12 +2325,13 @@ fn arithmetic_result(
         BinaryOperator::Multiply => match (left, right) {
             (Number, Number) => Some(Number),
             (Number, Quantity) | (Quantity, Number) => Some(Quantity),
+            (Quantity, Quantity) => Some(Quantity),
             _ => None,
         },
         BinaryOperator::Divide => match (left, right) {
             (Number, Number) => Some(Number),
             (Quantity, Number) => Some(Quantity),
-            (Quantity, Quantity) => Some(Number),
+            (Quantity, Quantity) => Some(Unknown),
             _ => None,
         },
         BinaryOperator::Modulo | BinaryOperator::Power => match (left, right) {
@@ -2314,6 +2357,10 @@ fn builtin_function_result(name: &str, args: &[StaticType]) -> StaticType {
         "transliterate" => StaticType::Text,
         "version" => StaticType::Version,
         "math" => StaticType::Formula,
+        "number" => StaticType::Number,
+        "string" => StaticType::Text,
+        "date" => StaticType::Date,
+        "round" => StaticType::Number,
         _ => StaticType::Unknown,
     }
 }
@@ -3026,5 +3073,33 @@ subject: = item.mass
         let diagnostics = check(&invalid);
         assert_eq!(codes(&diagnostics), vec!["SG-Type-005"]);
         assert_eq!(diagnostics[0].path, "document.version.value");
+    }
+
+    #[test]
+    fn a_version_scheme_node_checks_its_declaration() {
+        let valid = document_from(
+            "{\ntype: version.scheme\nid: release\npattern: \"major.minor.patch\"\norder: [minor, major, patch]\n}\n",
+        );
+        assert!(check(&valid).is_empty(), "{:?}", check(&valid));
+        let missing = document_from("{\ntype: version.scheme\nid: release\norder: [major]\n}\n");
+        let diagnostics = check(&missing);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-002"]);
+        assert_eq!(diagnostics[0].path, "document.#release.pattern");
+        assert_eq!(diagnostics[0].slot.as_deref(), Some("pattern"));
+        let empty_pattern =
+            document_from("{\ntype: version.scheme\nid: release\npattern: \"\"\n}\n");
+        let diagnostics = check(&empty_pattern);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-005"]);
+        assert_eq!(diagnostics[0].slot.as_deref(), Some("pattern"));
+        let bad_order = document_from(
+            "{\ntype: version.scheme\nid: release\npattern: \"major.minor\"\norder: [patch]\n}\n",
+        );
+        let diagnostics = check(&bad_order);
+        assert_eq!(codes(&diagnostics), vec!["SG-Type-005"]);
+        assert_eq!(diagnostics[0].slot.as_deref(), Some("order"));
+        let version = document_from(
+            "{\ntype: version.scheme\nid: release\npattern: \"major.minor.patch\"\n}\n\n{\ntype: version\nscheme: release\nvalue: \"1.2.3\"\n}\n",
+        );
+        assert!(check(&version).is_empty(), "{:?}", check(&version));
     }
 }

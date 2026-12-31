@@ -8,8 +8,9 @@
 //!
 //! This slice of the projector (selagraph/selagraph#20) serves the flattening
 //! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text`,
-//! `jsonld`, `toml`, `lml`, `urn` and `rdf` — the formula targets `mathml`
-//! and `latex`, and the presentation targets `html`, `pdf` and `svg`: the
+//! `jsonld`, `toml`, `lml`, `urn` and `rdf` — the formula targets `mathml`,
+//! `latex`, `omml` and `openmath`, and the presentation targets `html`, `pdf`
+//! and `svg`: the
 //! target table (`TARGETS`) dispatches them, and [`project`] resolves them
 //! all. The remaining presentation target (`rxl`) is a projection of the hub
 //! and is not served here: an unknown target is the diagnostic
@@ -248,7 +249,7 @@ pub struct ProjectOptions {
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
     "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn",
-    "rdf", "mathml", "latex",
+    "rdf", "mathml", "latex", "omml", "openmath",
 ];
 
 /// One entry of the target table: the name of a target and the functions
@@ -375,6 +376,28 @@ static TARGET_SPECS: &[TargetSpec] = &[
         project: |document, _| to_latex(document).into_bytes(),
         project_with_map: None,
         project_text: Some(math::escape_latex_text),
+    },
+    TargetSpec {
+        name: "omml",
+        project: |document, _| to_omml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<m:oMath xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><m:r><m:t>{}</m:t></m:r></m:oMath>",
+                math::escape_markup(text)
+            )
+        }),
+    },
+    TargetSpec {
+        name: "openmath",
+        project: |document, _| to_openmath(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<OMOBJ xmlns=\"http://www.openmath.org/OpenMath\"><OMSTR>{}</OMSTR></OMOBJ>",
+                math::escape_markup(text)
+            )
+        }),
     },
 ];
 
@@ -2054,6 +2077,20 @@ pub fn to_mathml(document: &Document) -> String {
 /// newlines.
 pub fn to_latex(document: &Document) -> String {
     formula_projection(document, "latex")
+}
+
+/// Project a document's formulas to OMML (R4, *Mathematics and units*:
+/// `math.formula → omml`), the same formulas as [`to_mathml`], separated by
+/// newlines.
+pub fn to_omml(document: &Document) -> String {
+    formula_projection(document, "omml")
+}
+
+/// Project a document's formulas to OpenMath (R4, *Mathematics and units*:
+/// `math.formula → openmath`), the same formulas as [`to_mathml`], separated
+/// by newlines.
+pub fn to_openmath(document: &Document) -> String {
+    formula_projection(document, "openmath")
 }
 
 fn formula_projection(document: &Document, target: &str) -> String {
@@ -5851,6 +5888,39 @@ models rice {
         assert!(latex.contains("^{2}"), "{latex}");
         assert_eq!(to_latex(&document), latex, "LaTeX is deterministic");
         assert_eq!(project(&document, "latex").unwrap(), latex.into_bytes());
+    }
+
+    #[test]
+    fn a_formula_projects_to_omml_and_openmath() {
+        let document = formula_document();
+        let omml = to_omml(&document);
+        assert!(omml.starts_with("<m:oMath"), "{omml}");
+        assert!(omml.contains("<m:f>"), "{omml}");
+        assert!(omml.contains("<m:sSup>"), "{omml}");
+        assert_eq!(to_omml(&document), omml, "OMML is deterministic");
+        assert_eq!(project(&document, "omml").unwrap(), omml.into_bytes());
+        let openmath = to_openmath(&document);
+        assert!(openmath.starts_with("<OMOBJ"), "{openmath}");
+        assert!(openmath.contains("arith1"), "{openmath}");
+        assert!(openmath.contains("divide"), "{openmath}");
+        assert_eq!(
+            to_openmath(&document),
+            openmath,
+            "OpenMath is deterministic"
+        );
+        assert_eq!(
+            project(&document, "openmath").unwrap(),
+            openmath.into_bytes()
+        );
+        // A formula value of another surface projects through the same model.
+        let document = crate::parser::parse("{\ntype: math.formula\nsurface: umath\n\nx²\n}\n")
+            .expect("the formula parses");
+        assert!(
+            to_omml(&document).contains("<m:sSup>"),
+            "{:?}",
+            to_omml(&document)
+        );
+        assert!(to_openmath(&document).contains("<OMOBJ"));
     }
 
     #[test]
