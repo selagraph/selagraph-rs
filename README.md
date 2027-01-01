@@ -150,8 +150,9 @@ selagraph completions zsh > _selagraph
 ### Accessibility, localization and provenance
 
 * **Accessibility.** `selagraph a11y document.sel --target all --format acr`
-  prints the Accessibility Conformance Report (the accessibility gate
-  publishes the generated ACR as the `accessibility-acr.md` artifact). The SVG projection
+  prints the Accessibility Conformance Report (committed example:
+  [docs/accessibility-acr.md](docs/accessibility-acr.md); the accessibility
+  gate publishes the generated `accessibility-acr.md` artifact). The SVG projection
   carries `role="img"`, `aria-labelledby`, `lang` and `<title>`/`<desc>` when
   the document declares `output { svg { accessible: true } }`; the default SVG
   bytes stay opt-in for the R8 conformance-suite pins (the recorded default
@@ -173,8 +174,9 @@ selagraph completions zsh > _selagraph
   inline notes; `selagraph l10n import` applies translations back and
   reconstructs the inline markup; `selagraph l10n mf2 --locale <tag>` prints
   a MessageFormat 2 bundle (inline markup escaped); `selagraph l10n guide`
-  prints the generated localization guide (the accessibility gate publishes
-  the generated `localization-guide.md` artifact).
+  prints the generated localization guide (committed copy:
+  [docs/localization-guide.md](docs/localization-guide.md); the accessibility
+  gate publishes the generated `localization-guide.md` artifact).
 * **Provenance.** `selagraph provenance create document.sel --target html
   --out out.html --manifest manifest.json --sign-key key.pem` emits a signed
   manifest; `selagraph provenance verify manifest.json --projection out.html

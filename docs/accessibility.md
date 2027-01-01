@@ -77,8 +77,11 @@ The `pdf` projection writes `%PDF-2.0` and is tagged and structured:
   marked-content sequence with its own MCID.
 * **Figure and formula alternative text.** A figure is a `Figure` structure
   element whose `/Alt` carries the localized `alt` slot; a formula is a
-  `Formula` structure element whose `/Alt` carries the formula text. Figure
-  and table captions are `Caption` structure elements.
+  `Formula` structure element whose `/Alt` carries the formula text. Captions
+  are `Caption` structure elements: a table caption is the first child of
+  its `Table` element, and a numbered figure caption is the `Figure` element
+  carrying `/Alt`. Outline entries use structure destinations targeting the
+  heading structure elements (PDF/UA-2, 8.8).
 * **Pagination artifacts.** Running heads and page numbers are
   `/Artifact << /Type /Pagination /Subtype /Header >> BDC … EMC` and
   `/Artifact << /Type /Pagination /Subtype /Footer >> BDC … EMC` artifacts.
@@ -120,9 +123,10 @@ accessibility/localization code, on `main`, weekly and on demand on the pinned
 1. runs `selagraph a11y <fixture> --target all --format json` and records
    `measured_gaps` per target in `a11y-gate.json`;
 2. generates the ACR (`accessibility-acr.md`) and the localization guide
-   (`localization-guide.md`) and uploads them as gate artifacts (pass
-   `--acr-out docs/accessibility-acr.md --guide-out docs/localization-guide.md`
-   to write them into the repository);
+   (`localization-guide.md`), checks they match the committed copies
+   ([docs/accessibility-acr.md](accessibility-acr.md),
+   [docs/localization-guide.md](localization-guide.md)) and uploads them as
+   gate artifacts;
 3. validates the projected PDF with **veraPDF 1.30.4** (`--flavour ua2`,
    downloaded from Maven Central, installer SHA-256
    `3365a20890e042ec1b89553e9685b68e1707fcde3f3aa520a581a698f4a6980e`);
@@ -210,13 +214,14 @@ mf2_diagnostic_bundle}`.
   checks (Supports / Partially supports / Does not support / Not evaluated),
   the PDF/UA-2 structural check results, and the measured gaps per target
   with the external validation gate reference. The accessibility gate
-  generates the ACR from `scripts/fixtures/a11y-demo.sel` and uploads it as
-  the `accessibility-acr.md` artifact.
+  generates the ACR from `scripts/fixtures/a11y-demo.sel`; the committed
+  example is [docs/accessibility-acr.md](accessibility-acr.md).
 * **Localization guide.** `selagraph l10n guide` prints the generated guide:
   the shipped locales and their direction, the diagnostic catalogue coverage,
   the XLIFF 2.2 conventions (segments, notes, inline placeholders) and the
-  MF2 message rendering. The accessibility gate generates it and uploads it
-  as the `localization-guide.md` artifact.
+  MF2 message rendering. The committed copy is
+  [docs/localization-guide.md](localization-guide.md), checked against the
+  generator by the gate.
 
 ## Using the checks in CI
 
