@@ -3405,7 +3405,11 @@ mod tests {
             let Some(end) = after.find("\nendstream") else {
                 break;
             };
-            out.push(after[..end].to_string());
+            // Only page content streams carry text objects; the embedded
+            // Type 3 glyph streams and the ToUnicode CMaps are not pages.
+            if after[..end].contains("BT\n") {
+                out.push(after[..end].to_string());
+            }
             rest = &after[end..];
         }
         out

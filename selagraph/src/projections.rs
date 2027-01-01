@@ -7536,8 +7536,14 @@ models rice {
             text.contains("/F2 20 Tf"),
             "the heading is Helvetica-Bold at level 1: {text}"
         );
-        assert!(text.contains("(Sample | Moisture) Tj"), "{text}");
-        assert!(text.contains("(A | 14.2 %) Tj"), "{text}");
+        assert!(
+            text.contains("(Sample) Tj") && text.contains("(Moisture) Tj"),
+            "{text}"
+        );
+        assert!(
+            text.contains("(A) Tj") && text.contains("(14.2 %) Tj"),
+            "{text}"
+        );
         assert!(text.contains("/F3 9 Tf"), "code is Courier: {text}");
         assert!(
             text.contains("(puts \\\"x\\\") Tj") || text.contains("(puts \"x\") Tj"),
@@ -8035,7 +8041,12 @@ models rice {
             let end = find_bytes(&pdf[content_start..], b"\nendstream")
                 .map(|index| content_start + index)
                 .unwrap_or(pdf.len());
-            streams.push(pdf[content_start..end].to_vec());
+            // Page content streams carry text objects; skip the embedded
+            // Type 3 glyph streams and ToUnicode CMaps.
+            let body = &pdf[content_start..end];
+            if body.windows(3).any(|window| window == b"BT\n") {
+                streams.push(body.to_vec());
+            }
             start = end;
         }
         streams
