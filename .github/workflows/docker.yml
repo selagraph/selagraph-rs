@@ -1,0 +1,97 @@
+# Build, smoke-test and publish the official Selagraph Docker image
+# (selagraph/selagraph-rs#154).
+#
+# The image (Dockerfile) carries the native command line and the WebAssembly
+# builds (the browser C ABI wasm and the WASI CLI). Every run builds the image
+# and smoke-tests it (`selagraph --version`, `selagraph check` on a document,
+# and the wasm artifacts in /usr/share/selagraph). Releases and pushes to main
+# publish the image to ghcr.io/selagraph/selagraph (the release version, the
+# `latest` tag, and `main` for main-branch pushes).
+name: Docker Image
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "scripts/ci/**"
+      - ".github/workflows/docker.yml"
+  push:
+    branches: [main]
+    paths:
+      - "Dockerfile"
+      - ".dockerignore"
+      - "scripts/ci/**"
+      - ".github/workflows/docker.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/selagraph/selagraph
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build and test the Selagraph image
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'selagraph-v') || startsWith(github.event.release.tag_name, 'selagraph-cli-v')
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: selagraph:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test the image
+        run: |
+          docker run --rm selagraph:test --version | grep -q '^selagraph '
+          mkdir -p /tmp/docker-smoke
+          printf '~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n' > /tmp/docker-smoke/doc.sel
+          docker run --rm -v /tmp/docker-smoke:/work -w /work selagraph:test check doc.sel
+          docker run --rm -v /tmp/docker-smoke:/work -w /work selagraph:test fmt doc.sel | grep -q '^~~ Scope$'
+          docker run --rm --entrypoint sh selagraph:test -c \
+            'test -s /usr/share/selagraph/selagraph.wasm && test -s /usr/share/selagraph/selagraph-cli.wasm'
+      - name: Resolve the image tags
+        id: tags
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          tags=""
+          if [ -n "$RELEASE_TAG" ]; then
+            version="${RELEASE_TAG#selagraph-cli-v}"
+            version="${version#selagraph-v}"
+            tags="${IMAGE}:${version},${IMAGE}:latest"
+          elif [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            tags="${IMAGE}:main"
+          fi
+          echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+      - name: Log in to the container registry
+        if: steps.tags.outputs.tags != ''
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the image
+        if: steps.tags.outputs.tags != ''
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: |
+          for tag in $(printf '%s' "$TAGS" | tr ',' ' '); do
+            docker tag selagraph:test "$tag"
+            docker push "$tag"
+          done
