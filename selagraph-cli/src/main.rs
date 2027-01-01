@@ -119,6 +119,10 @@ fn main() -> ExitCode {
             println!("selagraph {}", env!("CARGO_PKG_VERSION"));
             ExitCode::from(0)
         }
+        Some("--abi-version") => {
+            println!("{}", selagraph::ABI_VERSION);
+            ExitCode::from(0)
+        }
         Some("--help") | Some("-h") | None => {
             print_help();
             ExitCode::from(0)
@@ -1085,13 +1089,8 @@ fn run_materialize(args: &[String]) -> ExitCode {
     };
     match selagraph::projections::project(&evaluated, &target) {
         Ok(bytes) => {
-            let mut stdout = std::io::stdout();
-            if let Err(error) = stdout.write_all(&bytes) {
-                eprintln!("selagraph materialize: {error}");
+            if write_output_stdout(&bytes, "materialize").is_err() {
                 return ExitCode::from(1);
-            }
-            if !bytes.ends_with(b"\n") {
-                let _ = stdout.write_all(b"\n");
             }
             ExitCode::from(0)
         }
@@ -1108,6 +1107,23 @@ fn run_materialize(args: &[String]) -> ExitCode {
 ///
 /// The target names a projection of the engine (Extension 3), the same
 /// targets `render` serves; the projected bytes go to standard output.
+/// Write projected bytes to standard output: a text projection ends with a
+/// newline; a binary projection (a target whose bytes are not UTF-8, such as
+/// `epub`) is written exactly as the engine produced it — no newline is
+/// appended, so the archive stays valid.
+fn write_output_stdout(bytes: &[u8], verb: &str) -> Result<(), ()> {
+    let mut stdout = std::io::stdout();
+    if let Err(error) = stdout.write_all(bytes) {
+        eprintln!("selagraph {verb}: {error}");
+        return Err(());
+    }
+    if std::str::from_utf8(bytes).is_ok() && !bytes.ends_with(b"\n") {
+        let _ = stdout.write_all(b"\n");
+    }
+    let _ = stdout.flush();
+    Ok(())
+}
+
 fn run_project(args: &[String]) -> ExitCode {
     const USAGE: &str = "selagraph project [--locale <tag>] [--root <dir>]... <file> --target <target> [--provenance <file>] [--sign-key <file>]";
     let mut file: Option<String> = None;
@@ -1253,13 +1269,8 @@ fn run_project(args: &[String]) -> ExitCode {
                     return ExitCode::from(1);
                 }
             }
-            let mut stdout = std::io::stdout();
-            if let Err(error) = stdout.write_all(&bytes) {
-                eprintln!("selagraph project: {error}");
+            if write_output_stdout(&bytes, "project").is_err() {
                 return ExitCode::from(1);
-            }
-            if !bytes.ends_with(b"\n") {
-                let _ = stdout.write_all(b"\n");
             }
             ExitCode::from(0)
         }
@@ -1582,15 +1593,9 @@ fn render_one(
         }
     }
     let Some(directory) = out else {
-        let mut stdout = std::io::stdout();
-        if let Err(error) = stdout.write_all(&bytes) {
-            eprintln!("selagraph render: {error}");
+        if write_output_stdout(&bytes, "render").is_err() {
             return ExitCode::from(1);
         }
-        if !bytes.ends_with(b"\n") {
-            let _ = stdout.write_all(b"\n");
-        }
-        let _ = stdout.flush();
         return ExitCode::from(0);
     };
     if let Err(error) = fs::create_dir_all(directory) {
@@ -2357,13 +2362,8 @@ fn run_protect(args: &[String]) -> ExitCode {
         }
         return ExitCode::from(0);
     }
-    let mut stdout = std::io::stdout();
-    if let Err(error) = stdout.write_all(&bytes) {
-        eprintln!("selagraph protect: {error}");
+    if write_output_stdout(&bytes, "protect").is_err() {
         return ExitCode::from(1);
-    }
-    if !bytes.ends_with(b"\n") {
-        let _ = stdout.write_all(b"\n");
     }
     ExitCode::from(0)
 }
@@ -3749,8 +3749,8 @@ Evaluate a document and print its projection to the target on standard output.
 The target names a projection of the engine (json, yaml, xml, csv, text,
 jsonld, html, pdf, svg, epub, toml, lml, urn, rdf, mathml, latex, omml,
 openmath, cml, skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
-shacl, owl, xliff, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps,
-png, apng, mng and jng are recognised and diagnosed as unsupported.
+shacl, owl, xliff, mermaid, plantuml, gml, ps, png). The R4 targets cgm, emf,
+wmf, apng, mng and jng are recognised and diagnosed as unsupported.
 --provenance <file> writes a provenance manifest of the projection beside it
 (signed with --sign-key <file> where given).
 "
@@ -3767,7 +3767,7 @@ of a lossy target are reported on standard error.
                          jsonld, html, pdf, svg, epub, toml, lml, urn, rdf,
                          mathml, latex, omml, openmath, cml, skos, rxl,
                          niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
-                         shacl, owl, xliff, mermaid, plantuml, gml)
+                         shacl, owl, xliff, mermaid, plantuml, gml, ps, png)
   --out, -o <dir>        write the output into a directory
   --watch                render again when the document changes
   --stream               write the projected nodes in graph order as they are produced
@@ -4010,7 +4010,11 @@ fn print_help() {
     println!("  l10n <xliff|import|mf2|guide> ...  XLIFF 2.2 export/import, MF2 bundles and the localization guide");
     println!("  provenance <create|verify> ...  signed content provenance manifests (NISO TRACE / C2PA compatibility)");
     println!();
-    println!("Global option:");
+    println!("Global options:");
+    println!("  --version                    print the engine release version");
+    println!(
+        "  --abi-version                print the C ABI major version (SELAGRAPH_ABI_VERSION)"
+    );
     println!("  --root <dir>                 confine file, base, import and include paths to <dir> (repeatable; default unrestricted)");
     println!();
     println!("Authoring:");

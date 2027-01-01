@@ -13,7 +13,14 @@
 // browser, pass the URL of `selagraph.wasm` (or nothing when the wasm sits
 // beside this module).
 
-/** The projection targets the engine serves (selagraph::projections::TARGETS). */
+/** The C ABI major version this bundle binds (`SELAGRAPH_ABI_VERSION` of
+ * selagraph-ffi/include/selagraph.h); a wasm of a different ABI major is
+ * refused at load. */
+export const ABI_VERSION = 1;
+
+/** The projection targets the engine serves (selagraph::projections::TARGETS).
+ * `epub` and `png` are binary targets: `project` and `render` return their
+ * bytes as `output_hex`. */
 export const TARGETS = [
   "json",
   "yaml",
@@ -24,6 +31,7 @@ export const TARGETS = [
   "html",
   "pdf",
   "svg",
+  "epub",
   "toml",
   "lml",
   "urn",
@@ -156,6 +164,12 @@ export function createEngine(exports) {
   function version() {
     return readCString(memory, selagraph_version());
   }
+  function abiVersion() {
+    if (typeof exports.selagraph_abi_version !== "function") {
+      throw new Error("selagraph: the engine wasm has no selagraph_abi_version export");
+    }
+    return exports.selagraph_abi_version();
+  }
   function parse(source) {
     return invoke(exports.selagraph_parse, [source]);
   }
@@ -266,6 +280,8 @@ export function createEngine(exports) {
 
   return {
     version,
+    abiVersion,
+    abi_version: abiVersion,
     parse,
     parseJson,
     parse_json: parseJson,
@@ -349,5 +365,12 @@ export async function loadEngine(source = new URL("./selagraph.wasm", import.met
   const memoryRef = { memory: null };
   const instance = await WebAssembly.instantiate(module, wasmImports(memoryRef));
   memoryRef.memory = instance.exports.memory;
-  return createEngine(instance.exports);
+  const engine = createEngine(instance.exports);
+  const abi = engine.abiVersion();
+  if (abi !== ABI_VERSION) {
+    throw new Error(
+      `selagraph: the engine wasm implements C ABI ${abi}, but this bundle binds C ABI ${ABI_VERSION}`
+    );
+  }
+  return engine;
 }

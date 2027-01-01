@@ -10,7 +10,7 @@
 //! module that declares a model contributes its classes to the document's
 //! vocabulary and is validated against.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::core::Span;
 use crate::lml::{
@@ -218,6 +218,7 @@ fn class(name: &str, type_value: &str, slots: &[SlotSchema]) -> ClassSchema {
         instances: BTreeMap::new(),
         annotations: Vec::new(),
         closed: false,
+        acyclic: BTreeSet::new(),
     }
 }
 

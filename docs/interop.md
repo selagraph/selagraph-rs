@@ -298,10 +298,14 @@ an `--out` path ending in `.iirds`; the library entry points are
 names the same surfaces; `selagraph_render(source, target, options)` and
 `selagraph_project(source, target)` accept the new targets. The browser
 bundle (`selagraph-wasm/browser.mjs`) exposes `engine.convert`,
-`engine.project`, `engine.render` and the extended `TARGETS` list over the
-same C ABI. The C ABI `selagraph_convert` takes text surfaces: the binary
-`.iirds` container is a CLI and library surface, not a text conversion
-input.
+`engine.project`, `engine.render` and the extended `TARGETS` list (36 targets,
+including the binary `epub` and `png`) over the same C ABI. `project` and
+`render` return one output shape: text projections carry `output`; a binary
+target (`epub`, `png`) carries `output: null` with `output_hex` (the lowercase
+hex of the bytes), so the TypeScript and browser runtimes reach binary
+projections through both verbs without a `render` workaround. The C ABI
+`selagraph_convert` takes text surfaces: the binary `.iirds` container is a
+CLI and library surface, not a text conversion input.
 
 ## Fixtures and tests
 

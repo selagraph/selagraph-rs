@@ -367,7 +367,7 @@ fn the_selm_profile_model_is_published_and_valid() {
     assert_eq!(model, profile::SELM_PROFILE_MODEL);
     assert_eq!(
         selagraph::registry::checksum_of(profile::SELM_PROFILE_MODEL.as_bytes()),
-        "sha3-256:4294a48d68c7adf4707907d9b5a3ba1a7ccb83e20b8f75ff87431a1144437788"
+        "sha3-256:777bfc6136577ac67f6371ab9d3150331e659958c78d39110fb43238489e161e"
     );
     let info = selm_profile::selm_profile_info();
     assert_eq!(info["profile"]["namespace"], "selm");
@@ -476,6 +476,7 @@ profile m {
     kind: enum(a, b)
     nature: enum(normative, informative)
     layer: enum(core, extension)
+    acyclic: [title]
   }
 
   /// A function.
@@ -591,6 +592,58 @@ profile m {
             "the lens sample emits selm::{expected}: {seen:?}"
         );
     }
+}
+
+#[test]
+fn the_selm_lens_round_trips_an_acyclic_profile_class() {
+    // The `acyclic` declaration of a profile class block is the native
+    // surface of the `acyclic` attribute of `selm::Class` (Extension 12): it
+    // survives the canonical LML round trip even when the embedded profile
+    // model does not declare the attribute yet.
+    let source = r#"lml "1.0"
+
+namespace m {
+  prefix m
+  uri "https://example.org/ns/m#"
+}
+
+models M {
+  class Concept {
+    attribute broader, Concept
+  }
+}
+
+profile m {
+  class Concept {
+    acyclic: [broader]
+  }
+}
+"#;
+    let canonical = selm_profile::selm_to_canonical(source).expect("the selm lens compiles");
+    assert!(canonical.contains("selm::Class"), "{canonical}");
+    assert!(canonical.contains("acyclic"), "{canonical}");
+    let parsed = CanonicalLml::parse(&canonical)
+        .unwrap_or_else(|errors| panic!("the canonical lens parses: {errors:?}\n{canonical}"));
+    assert!(parsed.is_fixed_point(), "{canonical}");
+    let decoded = selm_profile::canonical_to_selm(&canonical).expect("decodes to selm");
+    assert!(decoded.contains("acyclic: [broader]"), "{decoded}");
+    assert_eq!(
+        selm_profile::selm_to_canonical(&decoded).expect("re-encodes"),
+        canonical
+    );
+    let round_trip = selm_profile::round_trip(source).expect("the selm model round-trips");
+    assert!(round_trip.fixed_point && round_trip.lossless);
+    // The published selm model declares the `acyclic` attribute of
+    // `selm::Class`, the canonical surface of the declaration.
+    let describe = selm_profile::selm_profile_info();
+    let model = describe["model_lml"].as_str().expect("the model text");
+    assert!(model.contains("attribute acyclic"), "{model}");
+    let vocabulary = selm_profile::vocabulary();
+    assert!(vocabulary
+        .class("selm.class")
+        .expect("selm.class is declared")
+        .slots
+        .contains_key("acyclic"));
 }
 
 #[test]

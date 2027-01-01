@@ -23,7 +23,7 @@ or its WebAssembly build, and no runtime re-implements a rule of the language.
 
 **One conformance suite.** [selagraph/testsuite](https://github.com/selagraph/testsuite)
 is the suite every runtime runs, as the `testsuite/` submodule of this
-repository (527 cases on main; the 0.0.20 release ships the 508-case suite).
+repository (686 cases on main; the 0.0.20 release ships the 508-case suite).
 A runtime conforms to a clause when every case of that clause passes.
 
 ## The organization
@@ -106,7 +106,8 @@ cargo run -p selagraph-cli -- --version
 ### The command line
 
 `selagraph <verb> [args]`; `selagraph help <verb>` (or `<verb> --help`) prints
-the usage page of a verb.
+the usage page of a verb. `selagraph --version` prints the engine release
+version and `selagraph --abi-version` the C ABI major (`SELAGRAPH_ABI_VERSION`).
 
 | Verb | What it does |
 |---|---|
@@ -295,6 +296,45 @@ char *result = selagraph_parse("~~ Scope\ntype: iso-standard.section.scope\n");
 /* {"ok":true} — or {"ok":false,"diagnostics":[{"code":"SG-Lex-001",…}]} when it does not read */
 selagraph_string_free(result);
 ```
+
+### C ABI compatibility (Edition 1.0)
+
+The C ABI major is `SELAGRAPH_ABI_VERSION` in
+[`selagraph-ffi/include/selagraph.h`](selagraph-ffi/include/selagraph.h), an
+integer constant that is `1` for the ABI of Edition 1.0. It is independent of
+the engine release version `selagraph_version()`, which follows the crate
+release and may change in any 1.x revision without an ABI change. The library
+reports the major it implements with `unsigned int selagraph_abi_version(void)`;
+a binding compares it with the macro and refuses a library whose major differs.
+`selagraph --abi-version` prints the same major.
+
+| ABI major | Edition | Policy |
+|---|---|---|
+| `1` | Edition 1.0 | additive in 1.x |
+
+The compatibility rules for a fixed `SELAGRAPH_ABI_VERSION` are:
+
+| Change | Effect on the ABI major |
+|---|---|
+| add an export, a JSON result field or a diagnostic field | unchanged (additive; a caller ignores a field it does not know) |
+| remove or rename an export or a field, change a parameter or return type, or change the meaning of an existing field or result | increments `SELAGRAPH_ABI_VERSION`: a new ABI major, with the runtime bindings updated in the same release |
+| change the engine release version (`selagraph_version()`) | unchanged: the release version is independent of the ABI major |
+
+The ownership rule is stable: a returned string is freed with
+`selagraph_string_free`, and the string returned by `selagraph_version()` is
+static and never freed. The exports of the WebAssembly build follow the same
+version and rules. `selagraph_project` and `selagraph_render` share one output
+shape: text projections return `{"ok":true,"output":"…"}`, and a binary target
+(`epub`) returns `{"ok":true,"output":null,"output_hex":"…"}` with the
+lowercase hex of the bytes.
+
+`selagraph-ffi/build.rs` reads the header macro and the tests assert it equals
+`selagraph::ABI_VERSION` and the value `selagraph_abi_version()` returns; a
+regression test pins every ABI 1.x export declared by the header.
+
+The policy is Selagraph P1, *The C ABI*, in `selagraph/docs`
+(`sources/policy/document.adoc`); the release-side procedure is in
+[docs/RELEASE-RUNBOOK.md](docs/RELEASE-RUNBOOK.md).
 
 ## Canonical LML, profiles and Primmel delegation
 
@@ -537,7 +577,7 @@ reads the sealed grammar artifact, LML and schema import runs through
 lutaml-rs, the evaluator covers expressions, rules, templates and views, the
 projections and flattening serve every target, the security pipeline (including
 its pure-Rust WebAssembly cryptography backend) is implemented, and the
-conformance runner runs the 527-case suite on main (the 0.0.20 release ships
+conformance runner runs the 686-case suite on main (the 0.0.20 release ships
 the 508-case suite). The Ruby, Python and TypeScript
 runtimes bind the same engine through `selagraph-ffi` or its WebAssembly build;
 no runtime re-implements a rule of the language.

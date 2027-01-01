@@ -83,6 +83,18 @@
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The major version of the C ABI (`SELAGRAPH_ABI_VERSION` in
+/// `selagraph-ffi/include/selagraph.h`).
+///
+/// The ABI version is independent of [`VERSION`]: the engine release follows
+/// its own versioning and may change in any 1.x revision without an ABI
+/// change. It is `1` for the ABI of Edition 1.0 and is bumped only by an
+/// incompatible ABI change — a removed or renamed export, a changed parameter
+/// or return type, or a changed meaning of an existing field. Additions in
+/// 1.x (a new export, a new field of a result, a new diagnostic field) keep
+/// the same major.
+pub const ABI_VERSION: u32 = 1;
+
 pub mod a11y;
 pub mod algebra;
 pub mod annotation;
@@ -141,5 +153,12 @@ mod tests {
     fn the_version_is_the_crate_version() {
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert_eq!(VERSION.split('.').count(), 3);
+    }
+
+    #[test]
+    fn the_abi_version_is_the_edition_1_major() {
+        // The C ABI major is independent of the crate version: 1 for the ABI
+        // of Edition 1.0, and additions in 1.x do not bump it.
+        assert_eq!(ABI_VERSION, 1);
     }
 }

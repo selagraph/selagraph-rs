@@ -114,7 +114,11 @@ pub const PRIMMEL_EVALUATOR_ALIAS: &str = "external:primmel";
 /// `Shorthand`, `SurfaceMember`) and the shared extension classes (`Node`,
 /// `Slot`, `Region`, `Template`, `View`, `Rule`, `Assertion`, `Surface`,
 /// `Projection`, `Data`, `Security`, `Evaluation`, `Annotation`) in the
-/// `selm` namespace, together with the `ConstructKind` and `Role` enums.
+/// `selm` namespace, together with the `ConstructKind` and `Role` enums. The
+/// `Class` class carries the `acyclic` attribute: the reference slots whose
+/// chains the class forbids to cycle (Extension 1, *Constraints*; Extension
+/// 12, *The Selagraph profile model*), whose native surface is
+/// `acyclic: [slot, …]` in a profile class block.
 pub const SELM_PROFILE_MODEL: &str = r#"lml "1.0"
 
 models Selm version "1.0" {
@@ -242,6 +246,11 @@ models Selm version "1.0" {
     }
 
     attribute attributes, String
+
+    attribute acyclic {
+      type String
+      cardinality 0..n
+    }
 
     attribute description, String
 

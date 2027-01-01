@@ -53,12 +53,36 @@ fn version_and_help_answer() {
     assert_eq!(version.status.code(), Some(0));
     assert!(stdout(&version).starts_with("selagraph "));
 
+    // The C ABI major is reported independently of the release version and
+    // matches the macro of the header and the engine crate's constant.
+    let abi = run(&["--abi-version"]);
+    assert_eq!(abi.status.code(), Some(0));
+    assert_eq!(stdout(&abi).trim(), selagraph::ABI_VERSION.to_string());
+    assert_eq!(stdout(&abi).trim(), "1");
+    let header = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../selagraph-ffi/include/selagraph.h"
+    ))
+    .expect("the C ABI header reads");
+    let macro_line = header
+        .lines()
+        .find(|line| line.trim().starts_with("#define SELAGRAPH_ABI_VERSION "))
+        .expect("the header declares SELAGRAPH_ABI_VERSION");
+    assert_eq!(
+        macro_line.split_whitespace().last().unwrap(),
+        stdout(&abi).trim()
+    );
+
     let help = run(&["--help"]);
     assert_eq!(help.status.code(), Some(0));
     let text = stdout(&help);
     for verb in ["check", "fmt", "evaluate", "materialize", "lock", "test"] {
         assert!(text.contains(verb), "help misses {verb}: {text}");
     }
+    assert!(
+        text.contains("--abi-version"),
+        "help misses --abi-version: {text}"
+    );
 }
 
 #[test]
@@ -177,6 +201,40 @@ fn project_prints_the_target_to_stdout() {
         "{}",
         stderr(&unknown)
     );
+}
+
+#[test]
+fn project_writes_binary_epub_bytes_exactly() {
+    let document = TempDocument::new("epub", "~~ Scope\ntype: iso-standard.section.scope\n");
+    let output = run(&[
+        "project",
+        document.path.to_str().unwrap(),
+        "--target",
+        "epub",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        &output.stdout[..4],
+        &[0x50, 0x4b, 0x03, 0x04],
+        "an EPUB is a ZIP archive"
+    );
+    assert!(output
+        .stdout
+        .windows(b"application/epub+zip".len())
+        .any(|window| window == b"application/epub+zip"));
+    // No newline is appended to binary output: the end-of-central-directory
+    // record is the last 22 bytes of the exact projection bytes.
+    let end = &output.stdout[output.stdout.len() - 22..];
+    assert_eq!(&end[..4], &[0x50, 0x4b, 0x05, 0x06]);
+
+    let rendered = run(&[
+        "render",
+        document.path.to_str().unwrap(),
+        "--target",
+        "epub",
+    ]);
+    assert_eq!(rendered.status.code(), Some(0), "{}", stderr(&rendered));
+    assert_eq!(rendered.stdout, output.stdout);
 }
 
 #[test]
@@ -816,10 +874,10 @@ fn test_runs_the_conformance_suite_by_class() {
     let directory = suite.to_str().unwrap();
     for (class, cases) in [
         ("reader", 25),
-        ("evaluator", 49),
-        ("validator", 114),
-        ("projector", 151),
-        ("engine", 527),
+        ("evaluator", 54),
+        ("validator", 131),
+        ("projector", 197),
+        ("engine", 686),
     ] {
         let output = run(&["test", "--conformance", directory, "--class", class]);
         assert_eq!(
@@ -839,7 +897,7 @@ fn test_runs_the_conformance_suite_by_class() {
     let equals = run(&["test", &conformance, "--class=evaluator"]);
     assert_eq!(equals.status.code(), Some(0), "{}", stderr(&equals));
     assert!(
-        stdout(&equals).contains("0 failed, 49 passed"),
+        stdout(&equals).contains("0 failed, 54 passed"),
         "{}",
         stdout(&equals)
     );

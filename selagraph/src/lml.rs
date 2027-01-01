@@ -221,6 +221,12 @@ pub struct ClassSchema {
     /// slot the class does not declare on a node of a closed class is
     /// `SG-Unresolved-002`.
     pub closed: bool,
+    /// The reference slots of the class whose chains the model declares
+    /// acyclic (`acyclic: [slot, …]` in a profile class block; Extension 1,
+    /// *Constraints*): a reference chain that follows such a slot and revisits
+    /// a node is `SG-Ref-002` (Extension 5, *The constraints checked*). Empty
+    /// when the model declares no acyclic slot for the class.
+    pub acyclic: BTreeSet<String>,
 }
 
 /// An enum of an imported model: its values and its documentation.
@@ -520,6 +526,32 @@ impl Vocabulary {
             }
         }
         None
+    }
+
+    /// The reference slots the model declares acyclic for `type_value`: the
+    /// slots whose chains must not revisit a node (Extension 1,
+    /// *Constraints*). They are declared by profile class blocks
+    /// (`acyclic: [slot, …]`), inherited along the profile class parent chain
+    /// and the model superclass chain; a model that declares no acyclic slot
+    /// admits every reference chain, including a bidirectional one (Core II,
+    /// *References and back-references*).
+    pub fn class_acyclic_slots(&self, type_value: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some((module_name, class_path)) = type_value.split_once('.') {
+            out.extend(profile_acyclic_in_chain(self, module_name, class_path));
+        }
+        if let Some(class) = self.class(type_value) {
+            out.extend(class.acyclic.iter().cloned());
+        }
+        for ancestor in self.superclasses(type_value) {
+            if let Some((module_name, class_path)) = ancestor.split_once('.') {
+                out.extend(profile_acyclic_in_chain(self, module_name, class_path));
+            }
+            if let Some(class) = self.class(&ancestor) {
+                out.extend(class.acyclic.iter().cloned());
+            }
+        }
+        out
     }
 
     /// The functions the loaded models declare in their document profiles,
@@ -1045,6 +1077,9 @@ fn merge_profile_class_decl(class: &mut ClassSchema, declaration: &ProfileClassD
     for (name, type_text) in &declaration.attributes {
         add_profile_slot(class, name, profile_type_slot(name, type_text));
     }
+    if let Some(slots) = &declaration.acyclic {
+        class.acyclic.extend(slots.iter().cloned());
+    }
 }
 
 /// Synthesize the classes an annotation profile declares without a
@@ -1073,6 +1108,7 @@ fn synthesize_profile_classes(schema: &mut ModuleSchema) {
                 instances: BTreeMap::new(),
                 annotations: Vec::new(),
                 closed: false,
+                acyclic: BTreeSet::new(),
             });
             if class.type_value.is_empty() {
                 class.type_value = type_value;
@@ -1148,6 +1184,38 @@ fn profile_content_in_chain(
             .map(|parent| profile_parent_path(module, parent));
     }
     None
+}
+
+/// The slots a profile class declares acyclic (`acyclic: [slot, …]`),
+/// following the profile class `parent` chain.
+fn profile_acyclic_in_chain(
+    vocabulary: &Vocabulary,
+    module_name: &str,
+    path: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut current = Some((module_name.to_string(), path.to_string()));
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    while let Some((module, path)) = current {
+        if !seen.insert(format!("{module}.{path}")) {
+            break;
+        }
+        let Some(schema) = vocabulary.modules.get(&module) else {
+            break;
+        };
+        let Some(class) = profile_class_by_path(schema, &path) else {
+            break;
+        };
+        if let Some(slots) = &class.acyclic {
+            out.extend(slots.iter().cloned());
+        }
+        current = class.parent.as_deref().and_then(|parent| {
+            let resolved = resolve_profile_parent(vocabulary, &module, parent)?;
+            let (next_module, next_path) = resolved.split_once('.')?;
+            Some((next_module.to_string(), next_path.to_string()))
+        });
+    }
+    out
 }
 
 /// A configuration default written in a profile `config` block as a value.
@@ -1245,6 +1313,7 @@ fn merge_inheritance(class: &mut ClassSchema, ancestors: &[&ClassSchema]) {
     let own_order = std::mem::take(&mut class.slot_order);
     let own_mappings = std::mem::take(&mut class.field_mappings);
     for ancestor in ancestors.iter().rev() {
+        class.acyclic.extend(ancestor.acyclic.iter().cloned());
         for (name, slot) in &ancestor.slots {
             class.slots.insert(name.clone(), slot.clone());
         }
@@ -1437,6 +1506,7 @@ fn module_from_runtime_with(
                 instances: BTreeMap::new(),
                 annotations: Vec::new(),
                 closed: false,
+                acyclic: BTreeSet::new(),
             },
         );
     }
@@ -2103,7 +2173,41 @@ fn load_module(
     if !construct_diagnostics.is_empty() {
         return Err(construct_diagnostics);
     }
+    let acyclic_diagnostics = validate_profile_acyclic(&schema, location);
+    if !acyclic_diagnostics.is_empty() {
+        return Err(acyclic_diagnostics);
+    }
     Ok(schema)
+}
+
+/// Check that every slot a profile class block declares `acyclic` names a
+/// slot of the class (Extension 1, *Constraints*): a name that is not a slot
+/// of the class is `SG-Model-004`.
+fn validate_profile_acyclic(schema: &ModuleSchema, location: &str) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::new();
+    for profile in &schema.profiles {
+        for declaration in &profile.classes {
+            let Some(names) = &declaration.acyclic else {
+                continue;
+            };
+            let path = class_path(&declaration.name);
+            let class = schema.classes.get(&path);
+            for name in names {
+                let declared = class.is_some_and(|class| class.slots.contains_key(name));
+                if !declared {
+                    diagnostics.push(import_diagnostic(
+                        "SG-Model-004",
+                        location,
+                        format!(
+                            "`use {} from \"{location}\"`: the `acyclic` declaration of profile class `{}` names `{name}`, which is not a slot of the class",
+                            schema.name, declaration.name
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    diagnostics
 }
 
 /// Check that every derived slot and named instance declaration of a model
