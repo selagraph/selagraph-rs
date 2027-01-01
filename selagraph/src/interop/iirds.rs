@@ -67,10 +67,8 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
                 if let Some(title) = first_literal(&graph, metadata_node, &iirds("has-title")) {
                     doc.title = Some(title.value.clone());
                     if let Some(language) = &title.language {
-                        doc.root_slots.push((
-                            "title-lang".to_string(),
-                            inline::quote_sel_string(language),
-                        ));
+                        doc.root_slots
+                            .push(("title-lang".to_string(), inline::quote_sel_string(language)));
                     }
                 }
                 if let Some(identifier) = first_identifier(&graph, metadata_node, &mut handled) {
