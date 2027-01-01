@@ -156,9 +156,10 @@ fn mermaid_id(id: &str) -> String {
 
 fn unquote(text: &str) -> String {
     let trimmed = text.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+    let quoted = trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')));
+    if quoted {
         trimmed[1..trimmed.len() - 1].to_string()
     } else {
         trimmed.to_string()
@@ -282,10 +283,10 @@ fn split_label(text: &str) -> (&str, Option<String>) {
 
 fn split_multiplicity_left(text: &str) -> (String, Option<String>) {
     let trimmed = text.trim();
-    if trimmed.ends_with('"') {
-        if let Some(open) = trimmed[..trimmed.len() - 1].rfind('"') {
-            let name = trimmed[..open].trim();
-            let multiplicity = trimmed[open + 1..trimmed.len() - 1].to_string();
+    if let Some(stripped) = trimmed.strip_suffix('"') {
+        if let Some(open) = stripped.rfind('"') {
+            let name = stripped[..open].trim();
+            let multiplicity = stripped[open + 1..].to_string();
             if !name.is_empty() {
                 return (unquote(name), Some(multiplicity));
             }
@@ -296,10 +297,10 @@ fn split_multiplicity_left(text: &str) -> (String, Option<String>) {
 
 fn split_multiplicity_right(text: &str) -> (String, Option<String>) {
     let trimmed = text.trim();
-    if trimmed.starts_with('"') {
-        if let Some(close) = trimmed[1..].find('"') {
-            let multiplicity = trimmed[1..1 + close].to_string();
-            let name = trimmed[1 + close + 1..].trim();
+    if let Some(stripped) = trimmed.strip_prefix('"') {
+        if let Some(close) = stripped.find('"') {
+            let multiplicity = stripped[..close].to_string();
+            let name = stripped[close + 1..].trim();
             if !name.is_empty() {
                 return (unquote(name), Some(multiplicity));
             }
@@ -1007,7 +1008,8 @@ fn parse_mermaid_flow(lines: &[(usize, &str)]) -> Result<Diagram, DiagramError> 
             ));
         };
         let mut previous = first_node.id.clone();
-        builder.node(&first_node.id, "node", Some(&first_node.label));
+        let first_label = (first_node.label != first_node.id).then_some(first_node.label.as_str());
+        builder.node(&first_node.id, "node", first_label);
         cursor = cursor[consumed..].trim_start();
         if cursor.is_empty() {
             continue;
@@ -1039,7 +1041,8 @@ fn parse_mermaid_flow(lines: &[(usize, &str)]) -> Result<Diagram, DiagramError> 
                     format!("expected a target node in the flow diagram line `{line}`"),
                 ));
             };
-            builder.node(&next_node.id, "node", Some(&next_node.label));
+            let next_label = (next_node.label != next_node.id).then_some(next_node.label.as_str());
+            builder.node(&next_node.id, "node", next_label);
             let dashed = arrow == "-.->";
             builder.edge(DiagramEdge {
                 from: previous,
@@ -1774,12 +1777,21 @@ fn render_message_edge(edge: &DiagramEdge, plantuml: bool) -> String {
             (true, _) => "-->>",
         }
     };
-    let mut out = format!(
-        "{}{}{}",
-        mermaid_id(&edge.from),
-        arrow,
-        mermaid_id(&edge.to)
-    );
+    let mut out = if plantuml {
+        format!(
+            "{} {} {}",
+            mermaid_id(&edge.from),
+            arrow,
+            mermaid_id(&edge.to)
+        )
+    } else {
+        format!(
+            "{}{}{}",
+            mermaid_id(&edge.from),
+            arrow,
+            mermaid_id(&edge.to)
+        )
+    };
     if let Some(label) = &edge.label {
         if !label.is_empty() {
             out.push_str(&format!(": {label}"));
@@ -1822,11 +1834,7 @@ impl Diagram {
             "class" => {
                 out.push_str("classDiagram\n");
                 for node in &self.nodes {
-                    let keyword = if node.kind == "enum" {
-                        "class"
-                    } else {
-                        "class"
-                    };
+                    let keyword = "class";
                     if node.members.is_empty()
                         && !matches!(node.kind.as_str(), "interface" | "abstract")
                         && node.label == node.id

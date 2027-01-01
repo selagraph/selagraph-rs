@@ -271,7 +271,7 @@ fn the_r4_visual_targets_are_served_or_documented_unsupported() {
 #[test]
 fn an_output_directive_for_an_unsupported_visual_target_is_diagnosed() {
     let error = selagraph::parser::parse(
-        "document {\n  output {\n    cgm { }\n  }\n}\n\n~~ Scope\n\nBody.\n",
+        "document {\n  output {\n    cgm {\n      tone: sepia\n    }\n  }\n}\n\n~~ Scope\n\nBody.\n",
     )
     .expect_err("the unsupported output target is diagnosed");
     assert!(
@@ -370,7 +370,7 @@ fn a_mermaid_class_diagram_with_members_round_trips() {
 }
 
 #[test]
-fn diagram_values_are_stable_across_evluation() {
+fn diagram_values_are_stable_across_evaluation() {
     let document = document(MERMAID_SEQUENCE);
     let evaluated = selagraph::eval::evaluate(&document).expect("the document evaluates");
     let found = evaluated
