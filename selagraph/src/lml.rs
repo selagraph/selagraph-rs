@@ -1977,24 +1977,23 @@ pub(crate) fn load_imports_uncached(
     let mut model_loads = 0u64;
     let mut cacheable = true;
     let lock = crate::registry::read_lockfile_for(base, &mut diagnostics);
-    let registry = crate::registry::registry_dir();
+    let config = crate::registry::effective_config();
     let builtin = crate::modules::ModuleLibrary::builtin();
+    let local_registries = crate::registry::local_registry_dirs(base, &config);
     for statement in statements {
         watch_import(
             statement,
-            base,
-            &lock,
-            registry.as_deref(),
-            &builtin,
-            &mut files,
-            &mut cacheable,
+            &mut ImportWatch {
+                base,
+                lock: &lock,
+                config: &config,
+                local_registries: &local_registries,
+                builtin: &builtin,
+                files: &mut files,
+                cacheable: &mut cacheable,
+            },
         );
-        match crate::registry::resolve_import_with_registry(
-            statement,
-            base,
-            &lock,
-            registry.as_deref(),
-        ) {
+        match crate::registry::resolve_import_with_config(statement, base, &lock, &config) {
             Ok(crate::registry::ImportResolution::Resolved(resolved)) => {
                 model_loads += 1;
                 if !files.contains(&resolved.path) {
@@ -2027,18 +2026,31 @@ pub(crate) fn load_imports_uncached(
     }
 }
 
+/// The state the import watcher reads and updates.
+struct ImportWatch<'a> {
+    base: Option<&'a Path>,
+    lock: &'a BTreeMap<String, crate::registry::LockEntry>,
+    config: &'a crate::registry::RegistryConfig,
+    local_registries: &'a [(PathBuf, crate::registry::RegistrySource)],
+    builtin: &'a crate::modules::ModuleLibrary,
+    files: &'a mut Vec<PathBuf>,
+    cacheable: &'a mut bool,
+}
+
 /// Record the file path a `use` statement depends on, even where the file is
 /// missing so its creation invalidates the cache, and mark the load uncacheable
 /// where a named import may resolve through the model registry.
-fn watch_import(
-    statement: &UseStatement,
-    base: Option<&Path>,
-    lock: &BTreeMap<String, crate::registry::LockEntry>,
-    registry: Option<&Path>,
-    builtin: &crate::modules::ModuleLibrary,
-    files: &mut Vec<PathBuf>,
-    cacheable: &mut bool,
-) {
+fn watch_import(statement: &UseStatement, watch: &mut ImportWatch<'_>) {
+    let ImportWatch {
+        base,
+        lock,
+        config,
+        local_registries,
+        builtin,
+        files,
+        cacheable,
+    } = watch;
+    let base = *base;
     if let Some(from) = statement.from.as_deref() {
         if is_import_path(from) {
             if let Some(path) = crate::registry::from_path(from, base) {
@@ -2050,18 +2062,22 @@ fn watch_import(
         return;
     }
     if builtin.has_module(&statement.module) {
-        let registry_has_module = registry
-            .map(|directory| directory.join(&statement.module).is_dir())
-            .unwrap_or(false);
+        let registry_has_module = local_registries
+            .iter()
+            .any(|(directory, _)| directory.join(&statement.module).is_dir());
         if !registry_has_module && !lock.contains_key(&statement.module) {
             return;
         }
     }
-    if registry.is_some() {
-        *cacheable = false;
+    if !local_registries.is_empty() || config.url.is_some() {
+        **cacheable = false;
         return;
     }
     if let Some(entry) = lock.get(&statement.module) {
+        if crate::registry::registry_is_http_url(&entry.location) {
+            **cacheable = false;
+            return;
+        }
         let path = crate::registry::model_path(&entry.location, base);
         if !files.contains(&path) {
             files.push(path);

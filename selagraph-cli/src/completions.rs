@@ -291,7 +291,50 @@ const VERBS: &[Verb] = &[
     Verb {
         name: "lock",
         description: "resolve model imports and write selagraph.lock",
-        flags: &[],
+        flags: &[
+            Flag {
+                name: "--registry",
+                description: "local model registry directory",
+            },
+            Flag {
+                name: "--registry-url",
+                description: "remote model registry base URL",
+            },
+            Flag {
+                name: "--registry-cache",
+                description: "content-addressed registry cache directory",
+            },
+            Flag {
+                name: "--offline",
+                description: "disable network access",
+            },
+        ],
+    },
+    Verb {
+        name: "registry",
+        description: "resolve models, verify the registry and inspect the cache",
+        flags: &[
+            Flag {
+                name: "--registry",
+                description: "local model registry directory",
+            },
+            Flag {
+                name: "--registry-url",
+                description: "remote model registry base URL",
+            },
+            Flag {
+                name: "--registry-cache",
+                description: "content-addressed registry cache directory",
+            },
+            Flag {
+                name: "--offline",
+                description: "disable network access",
+            },
+            Flag {
+                name: "--base",
+                description: "base directory of the document",
+            },
+        ],
     },
     Verb {
         name: "import",
