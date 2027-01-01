@@ -8047,7 +8047,10 @@ models rice {
             if body.windows(3).any(|window| window == b"BT\n") {
                 streams.push(body.to_vec());
             }
-            start = end;
+            start = end + b"\nendstream".len();
+            if start >= pdf.len() {
+                break;
+            }
         }
         streams
     }

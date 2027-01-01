@@ -2835,6 +2835,13 @@ struct BlockPlacement {
     first_text_start: usize,
 }
 
+/// The owner map of a structure tree: `(page index, MCID)` to node index.
+type StructureOwnerMap = BTreeMap<(usize, usize), usize>;
+/// The layout block index to structure node index map.
+type BlockNodeMap = BTreeMap<usize, usize>;
+/// The structure tree: its nodes, the MCID owner map and the block map.
+type StructureTree = (Vec<StructNode>, StructureOwnerMap, BlockNodeMap);
+
 /// One node of the PDF structure tree: its standard structure type, the
 /// alternative text of a `Figure` or `Formula`, its parent and children, and
 /// the marked-content references `(page index, mcid)` it owns.
@@ -2853,14 +2860,7 @@ struct StructNode {
 /// cells (selagraph/selagraph-rs#181). The returned owner map resolves a
 /// `(page index, mcid)` to the structure node that owns it, for the
 /// `/ParentTree`.
-fn build_structure_tree(
-    layout: &[PdfBlock],
-    page_marks: &[Vec<ContentMark>],
-) -> (
-    Vec<StructNode>,
-    BTreeMap<(usize, usize), usize>,
-    BTreeMap<usize, usize>,
-) {
+fn build_structure_tree(layout: &[PdfBlock], page_marks: &[Vec<ContentMark>]) -> StructureTree {
     let mut nodes: Vec<StructNode> = vec![StructNode {
         tag: "Document".to_string(),
         alt: None,
@@ -2868,8 +2868,8 @@ fn build_structure_tree(
         children: Vec::new(),
         mcr: Vec::new(),
     }];
-    let mut owner: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    let mut block_nodes: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut owner: StructureOwnerMap = BTreeMap::new();
+    let mut block_nodes: BlockNodeMap = BTreeMap::new();
     let mut current_table: Option<(usize, usize)> = None;
     let add_node = |nodes: &mut Vec<StructNode>, tag: &str, alt: Option<String>, parent: usize| {
         let index = nodes.len();
@@ -3135,10 +3135,8 @@ fn write_pdf(
     if let Some(root_id) = outline_root_id {
         debug_assert_eq!(objects.len(), root_id - 1);
         objects.push(outline_root_dict(&tree, &item_id).into_bytes());
-        for index in 0..tree.items.len() {
-            let dest = block_nodes
-                .get(&outline[index].block)
-                .map(|node| node_id(*node));
+        for (index, entry) in outline.iter().enumerate() {
+            let dest = block_nodes.get(&entry.block).map(|node| node_id(*node));
             objects.push(
                 outline_item_dict(&tree, index, root_id, base_page_id, &item_id, dest).into_bytes(),
             );
@@ -3410,7 +3408,7 @@ mod tests {
             if after[..end].contains("BT\n") {
                 out.push(after[..end].to_string());
             }
-            rest = &after[end..];
+            rest = &after[end + "\nendstream".len()..];
         }
         out
     }
