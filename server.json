@@ -3,7 +3,7 @@
   "name": "io.github.selagraph/selagraph",
   "title": "Selagraph",
   "description": "Parse, check, evaluate, project, render, convert, diff, merge and protect Selagraph documents; import and export canonical LML, inspect canonical LML profiles and delegate Primmel semantics to an external evaluator.",
-  "version": "0.0.20",
+  "version": "0.0.21",
   "websiteUrl": "https://www.selagraph.org/",
   "repository": {
     "url": "https://github.com/selagraph/selagraph-rs",
@@ -14,7 +14,7 @@
     {
       "registryType": "cargo",
       "identifier": "selagraph-cli",
-      "version": "0.0.20",
+      "version": "0.0.21",
       "transport": {
         "type": "stdio"
       },
