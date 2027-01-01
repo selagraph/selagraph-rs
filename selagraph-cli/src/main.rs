@@ -583,6 +583,15 @@ fn check_once(paths: &[PathBuf], format: CheckFormat, locale: Option<&str>) -> b
 /// else its static check diagnostics, else the diagnostics of evaluating it,
 /// localized in `locale` (defaulting to the document's own locale).
 fn diagnostics_for(path: &Path, locale: Option<&str>) -> Vec<Diagnostic> {
+    if let Err(diagnostic) = confinement::check_path(path, "file") {
+        return vec![diagnostic];
+    }
+    let base = path.parent().filter(|base| !base.as_os_str().is_empty());
+    if let Some(base) = base {
+        if let Err(diagnostic) = confinement::check_path(base, "base") {
+            return vec![diagnostic];
+        }
+    }
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
@@ -590,12 +599,18 @@ fn diagnostics_for(path: &Path, locale: Option<&str>) -> Vec<Diagnostic> {
             return selagraph::locales::localize_all(locale.unwrap_or("en"), &[diagnostic]);
         }
     };
+    if let Err(diagnostic) = confinement::check_references(&source, base) {
+        return vec![diagnostic];
+    }
     let source = match read_through_surface(path, &source) {
         Ok(source) => source,
         Err(diagnostics) => {
             return selagraph::locales::localize_all(locale.unwrap_or("en"), &diagnostics);
         }
     };
+    if let Err(diagnostic) = confinement::check_references(&source, base) {
+        return vec![diagnostic];
+    }
     let options = selagraph::ParseOptions {
         base: path.parent(),
         ..selagraph::ParseOptions::default()
@@ -778,6 +793,11 @@ fn run_fmt(args: &[String]) -> ExitCode {
     };
     let mut stdout = std::io::stdout();
     for path in files {
+        if let Err(diagnostic) = confinement::check_path(&path, "file") {
+            print_errors(&path, &[diagnostic]);
+            failed = true;
+            continue;
+        }
         let source = match fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) => {
@@ -786,6 +806,19 @@ fn run_fmt(args: &[String]) -> ExitCode {
                 continue;
             }
         };
+        let base = path.parent().filter(|base| !base.as_os_str().is_empty());
+        if let Some(base) = base {
+            if let Err(diagnostic) = confinement::check_path(base, "base") {
+                print_errors(&path, &[diagnostic]);
+                failed = true;
+                continue;
+            }
+        }
+        if let Err(diagnostic) = confinement::check_references(&source, base) {
+            print_errors(&path, &[diagnostic]);
+            failed = true;
+            continue;
+        }
         match selagraph::fmt::format_with_base(&source, path.parent()) {
             Err(diagnostics) => {
                 print_errors(&path, &diagnostics);
