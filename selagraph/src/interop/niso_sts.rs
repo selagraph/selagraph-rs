@@ -3,7 +3,7 @@
 //!
 //! [`parse`] reads a NISO STS `<standard>` (`http://www.niso.org/schemas/sts/1.2`):
 //! the `std-meta` title, designation and identifiers (`docnumber`), the
-//! `body` sections and blocks and the `back` references. [`write`] projects a
+//! `body` sections and blocks and the `back` references. [`write()`] projects a
 //! model graph to a NISO STS standard.
 //!
 //! Survives a round trip: section nesting, identifiers and titles, paragraphs

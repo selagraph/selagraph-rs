@@ -9,7 +9,7 @@
 //! `shacl.shapes-graph` document carrying `shacl.prefix`,
 //! `shacl.node-shape` and `shacl.property-shape` nodes.
 //!
-//! [`write`] projects a `shacl.shapes-graph` document back to equivalent
+//! [`write()`] projects a `shacl.shapes-graph` document back to equivalent
 //! Turtle, and projects any other model graph to SHACL 1.2 shapes generated
 //! from its loaded model classes and slots (or, where the document loads no
 //! model, from the types and slots its graph uses): one `sh:NodeShape` per

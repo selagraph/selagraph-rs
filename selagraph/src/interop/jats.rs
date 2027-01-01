@@ -5,7 +5,7 @@
 //! `http://jats.nlm.nih.gov/ns/archiving/1.4/`): the front matter
 //! (`article-title`, `journal-title`, `article-id`, volume, issue, pages,
 //! year, `abstract`), the `body` sections and blocks and the `back`
-//! references. [`write`] projects a model graph to a JATS 1.4 article.
+//! references. [`write()`] projects a model graph to a JATS 1.4 article.
 //!
 //! Survives a round trip: section nesting, identifiers and titles, paragraphs
 //! with emphasis, strong, code, cross-references, links, footnotes and inline

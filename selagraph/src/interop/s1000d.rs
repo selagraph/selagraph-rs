@@ -5,7 +5,7 @@
 //! module code, language, issue and date metadata and its `content`
 //! (`description`, `levelledPara`, `para`, tables, figures, lists, notes,
 //! `verbatim`) — or a S1000D `<brex>` whose `structureObjectRule` and
-//! `objectUseRule` rules become typed `s1000d.brex-rule` nodes. [`write`]
+//! `objectUseRule` rules become typed `s1000d.brex-rule` nodes. [`write()`]
 //! projects a model graph to an S1000D Issue 6 data module, or to a BREX when
 //! the document carries `s1000d.brex-rule` nodes or the `s1000d-kind: brex`
 //! metadata.

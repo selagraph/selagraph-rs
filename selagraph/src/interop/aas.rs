@@ -11,7 +11,7 @@
 //! `category`, value children (submodel element collections and lists,
 //! multi-language strings) and its language strings.
 //!
-//! [`write`] projects an `aas.environment` document back to IDTA 02099-1 JSON
+//! [`write()`] projects an `aas.environment` document back to IDTA 02099-1 JSON
 //! (rebuilding the shell, submodel, submodel elements and concept
 //! descriptions from their typed nodes, with opaque `extra-*` slots restored
 //! to JSON), and projects any other model graph to an AAS environment: one

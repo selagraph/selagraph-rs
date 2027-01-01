@@ -10,7 +10,7 @@
 //! `owl.object-property`, `owl.datatype-property`, `owl.annotation-property`
 //! and `owl.named-individual` nodes.
 //!
-//! [`write`] projects an `owl.ontology` document back to equivalent Turtle,
+//! [`write()`] projects an `owl.ontology` document back to equivalent Turtle,
 //! and projects any other model graph to an OWL 2 ontology generated from its
 //! loaded model classes and slots (or, where the document loads no model,
 //! from the types and slots its graph uses): classes become `owl:Class`

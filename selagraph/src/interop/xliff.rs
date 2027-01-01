@@ -6,7 +6,7 @@
 //! `unit` with its segment `source` and `target`, into an `xliff.document`
 //! root carrying `xliff.unit` nodes.
 //!
-//! [`write`] projects an `xliff.document` back to XLIFF 2.2 (preserving every
+//! [`write()`] projects an `xliff.document` back to XLIFF 2.2 (preserving every
 //! unit's file, identifier, name, source and target), and projects any other
 //! model graph to an XLIFF 2.2 document by flattening its titles, paragraphs,
 //! list items, table cells and code text into translation units whose `name`

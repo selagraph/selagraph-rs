@@ -9,7 +9,7 @@
 //! `iirds:relates-to-information-unit`) into an `iirds.package` document
 //! carrying `iirds.document` and `iirds.topic` nodes.
 //!
-//! [`write`] projects an `iirds.package` document back to equivalent iiRDS
+//! [`write()`] projects an `iirds.package` document back to equivalent iiRDS
 //! Turtle, and projects any other model graph to an iiRDS package metadata
 //! graph in which the document becomes an `iirds:Document`, each section
 //! becomes an `iirds:Topic` with its title, and the section hierarchy becomes

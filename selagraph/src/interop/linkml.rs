@@ -10,7 +10,7 @@
 //! `linkml.slot`, `linkml.slot-usage`, `linkml.attribute`, `linkml.enum`,
 //! `linkml.permissible-value` and `linkml.type` nodes.
 //!
-//! [`write`] projects a `linkml.schema` document back to the LinkML schema
+//! [`write()`] projects a `linkml.schema` document back to the LinkML schema
 //! YAML, and projects any other model graph to a LinkML schema generated from
 //! its loaded model classes, slots and enums (or, where the document loads no
 //! model, from the types and slots its graph uses): each class becomes a

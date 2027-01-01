@@ -5,7 +5,7 @@
 //! or the 2.0 preview namespace) or a DITA `<map>` with its `topicref`s. A
 //! topic becomes the ISO document model with nested sections, paragraphs,
 //! lists, tables, figures, code blocks, notes and quotes; a map becomes the
-//! document title and typed `dita.topicref` nodes. [`write`] projects a model
+//! document title and typed `dita.topicref` nodes. [`write()`] projects a model
 //! graph to a DITA 1.3 topic, or to a map when the document carries
 //! `dita.topicref` nodes or the `dita-kind: map` metadata.
 //!
