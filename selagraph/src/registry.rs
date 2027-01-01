@@ -2357,7 +2357,11 @@ mod tests {
         let error = resolve_module_with_config("m", Some("3"), Some(&doc_dir), &lock, &config)
             .expect_err("an unsatisfied constraint is SG-Model-003");
         assert_eq!(error.code, "SG-Model-003");
-        assert!(error.message.contains("`1.0.0`"), "{}", error.message);
+        assert!(
+            error.message.contains("available: 1.0.0, 1.2.0, 2.0.0"),
+            "{}",
+            error.message
+        );
         let error = resolve_module_with_config("nosuch", Some("1"), Some(&doc_dir), &lock, &config)
             .expect_err("an unknown module is SG-Model-001");
         assert_eq!(error.code, "SG-Model-001");
