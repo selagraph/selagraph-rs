@@ -4590,3 +4590,398 @@ fn root_confinement_is_enforced_on_the_cli_mcp_and_lsp() {
         "{records:?}"
     );
 }
+
+// --- model registry: remote/default lookup, cache and verification -----------
+
+mod registry_http {
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+
+    pub struct TestServer {
+        pub base: String,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl TestServer {
+        pub fn start(routes: BTreeMap<String, Vec<u8>>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("the test server binds");
+            let address = listener.local_addr().expect("the test server address");
+            listener
+                .set_nonblocking(true)
+                .expect("the test server is non-blocking");
+            let routes = Arc::new(Mutex::new(routes));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_routes = Arc::clone(&routes);
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || loop {
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buffer = [0u8; 4096];
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..read]);
+                        let path = request
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let body = thread_routes.lock().unwrap().get(&path).cloned();
+                        let response = match body {
+                            Some(body) => {
+                                let mut out = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                )
+                                .into_bytes();
+                                out.extend_from_slice(&body);
+                                out
+                            }
+                            None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            });
+            Self {
+                base: format!("http://{address}"),
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        pub fn stop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+}
+
+fn run_clean(args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_selagraph"));
+    command
+        .args(args)
+        .env_remove("SELAGRAPH_REGISTRY")
+        .env_remove("SELAGRAPH_REGISTRY_URL")
+        .env_remove("SELAGRAPH_REGISTRY_CACHE")
+        .env_remove("SELAGRAPH_OFFLINE");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("the selagraph binary runs")
+}
+
+const REGISTRY_MODEL: &str = "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n  }\n}\n";
+
+#[test]
+fn registry_remote_lookup_cache_verify_and_offline_fallback() {
+    let root = TempDocument::new(
+        "registry-remote",
+        "use m@1\n\n~~ Scope\ntype: m.sample\nmass: 2.5 µg\n",
+    );
+    let base_dir = root.directory.clone();
+    let cache = base_dir.join("cache");
+    let model = format!("{REGISTRY_MODEL}// 1.0.0\n");
+    let checksum = selagraph::registry::checksum_of(model.as_bytes());
+    let index = format!(
+        "registry: test\nmodels:\n- module: m\n  version: \"1.0.0\"\n  checksum: {checksum}\n  path: registry/m/1.0.0/model.selm\n"
+    );
+    let mut routes = std::collections::BTreeMap::new();
+    routes.insert("/index.yaml".to_string(), index.into_bytes());
+    routes.insert("/m/1.0.0/model.selm".to_string(), model.into_bytes());
+    let mut server = registry_http::TestServer::start(routes);
+    let base = server.base.clone();
+    let cache_text = cache.display().to_string();
+    let base_text = base_dir.display().to_string();
+
+    let resolve = run_clean(
+        &[
+            "registry",
+            "resolve",
+            "m@1",
+            "--base",
+            &base_text,
+            "--registry-url",
+            &base,
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(resolve.status.code(), Some(0), "{}", stderr(&resolve));
+    let resolved: serde_json::Value = serde_json::from_str(stdout(&resolve).trim()).unwrap();
+    assert_eq!(resolved["ok"], true, "{resolved}");
+    assert_eq!(resolved["module"], "m", "{resolved}");
+    assert_eq!(resolved["version"], "1.0.0", "{resolved}");
+    assert_eq!(resolved["source"], "remote", "{resolved}");
+    assert_eq!(resolved["transparency"], "absent", "{resolved}");
+    assert_eq!(resolved["checksum"], checksum.as_str(), "{resolved}");
+    assert_eq!(resolved["cached"], false, "{resolved}");
+    let cached_path = cache
+        .join("sha3-256")
+        .join(checksum.trim_start_matches("sha3-256:"));
+    assert!(cached_path.is_file(), "the verified model is cached");
+
+    // `lock` with the remote registry records the URL location and checksum.
+    let lock = run_clean(
+        &[
+            "lock",
+            root.path.to_str().unwrap(),
+            "--registry-url",
+            &base,
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(lock.status.code(), Some(0), "{}", stderr(&lock));
+    let lock_text = fs::read_to_string(base_dir.join("selagraph.lock")).unwrap();
+    assert!(
+        lock_text.contains(&format!("location: {base}/m/1.0.0/model.selm")),
+        "{lock_text}"
+    );
+    assert!(
+        lock_text.contains(&format!("checksum: {checksum}")),
+        "{lock_text}"
+    );
+
+    // Verification of the remote registry index and model.
+    let verify = run_clean(
+        &[
+            "registry",
+            "verify",
+            "m@1",
+            "--registry-url",
+            &base,
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(verify.status.code(), Some(0), "{}", stderr(&verify));
+    let verified: serde_json::Value = serde_json::from_str(stdout(&verify).trim()).unwrap();
+    assert_eq!(verified["ok"], true, "{verified}");
+    assert_eq!(verified["verification"]["entries"], 1, "{verified}");
+    assert_eq!(
+        verified["verification"]["checksum"],
+        checksum.as_str(),
+        "{verified}"
+    );
+
+    // Cache inspection and configuration info.
+    let cache_report = run_clean(&["registry", "cache", "--registry-cache", &cache_text], &[]);
+    assert_eq!(
+        cache_report.status.code(),
+        Some(0),
+        "{}",
+        stderr(&cache_report)
+    );
+    let cache_json: serde_json::Value = serde_json::from_str(stdout(&cache_report).trim()).unwrap();
+    assert_eq!(cache_json["ok"], true, "{cache_json}");
+    assert_eq!(cache_json["cache"]["entries"].as_array().unwrap().len(), 1);
+    let info = run_clean(
+        &[
+            "registry",
+            "info",
+            "--registry-url",
+            &base,
+            "--offline",
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    let info_json: serde_json::Value = serde_json::from_str(stdout(&info).trim()).unwrap();
+    assert_eq!(info_json["config"]["url"], base.as_str(), "{info_json}");
+    assert_eq!(info_json["config"]["offline"], true, "{info_json}");
+
+    // The server stops: the lockfile pin resolves offline from the cache.
+    server.stop();
+    let offline = run_clean(
+        &[
+            "check",
+            root.path.to_str().unwrap(),
+            "--offline",
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(
+        offline.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&offline),
+        stderr(&offline)
+    );
+
+    // Even without `--offline`, a network failure falls back to the cache.
+    let fallback = run_clean(
+        &[
+            "check",
+            root.path.to_str().unwrap(),
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(
+        fallback.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&fallback),
+        stderr(&fallback)
+    );
+
+    // A corrupt cached model fails closed with SG-Model-002.
+    fs::write(&cached_path, b"corrupt").unwrap();
+    let corrupt = run_clean(
+        &[
+            "check",
+            root.path.to_str().unwrap(),
+            "--offline",
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(corrupt.status.code(), Some(1));
+    assert!(
+        stdout(&corrupt).contains("SG-Model-002") || stderr(&corrupt).contains("SG-Model-002"),
+        "{}{}",
+        stdout(&corrupt),
+        stderr(&corrupt)
+    );
+}
+
+#[test]
+fn registry_local_directory_takes_precedence_over_the_remote_url() {
+    let root = TempDocument::new(
+        "registry-precedence",
+        "use m@1\n\n~~ Scope\ntype: m.sample\nmass: 2.5 µg\n",
+    );
+    let base_dir = root.directory.clone();
+    let local = base_dir.join("local-registry");
+    fs::create_dir_all(local.join("m/1.1.0")).unwrap();
+    let local_model = format!("{REGISTRY_MODEL}// local 1.1.0\n");
+    fs::write(local.join("m/1.1.0/model.selm"), &local_model).unwrap();
+    let local_checksum = selagraph::registry::checksum_of(local_model.as_bytes());
+
+    let remote_model = format!("{REGISTRY_MODEL}// remote 1.0.0\n");
+    let remote_checksum = selagraph::registry::checksum_of(remote_model.as_bytes());
+    let index = format!(
+        "registry: test\nmodels:\n- module: m\n  version: \"1.0.0\"\n  checksum: {remote_checksum}\n  path: registry/m/1.0.0/model.selm\n"
+    );
+    let mut routes = std::collections::BTreeMap::new();
+    routes.insert("/index.yaml".to_string(), index.into_bytes());
+    routes.insert("/m/1.0.0/model.selm".to_string(), remote_model.into_bytes());
+    let server = registry_http::TestServer::start(routes);
+    let cache = base_dir.join("cache");
+    let cache_text = cache.display().to_string();
+    let local_text = local.display().to_string();
+    let base_text = base_dir.display().to_string();
+
+    let resolve = run_clean(
+        &[
+            "registry",
+            "resolve",
+            "m@1",
+            "--base",
+            &base_text,
+            "--registry",
+            &local_text,
+            "--registry-url",
+            &server.base,
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[],
+    );
+    assert_eq!(resolve.status.code(), Some(0), "{}", stderr(&resolve));
+    let resolved: serde_json::Value = serde_json::from_str(stdout(&resolve).trim()).unwrap();
+    assert_eq!(resolved["source"], "local-registry", "{resolved}");
+    assert_eq!(resolved["version"], "1.1.0", "{resolved}");
+    assert_eq!(resolved["checksum"], local_checksum.as_str(), "{resolved}");
+
+    // The environment variable is the fallback when no --registry is given.
+    let via_env = run_clean(
+        &[
+            "registry",
+            "resolve",
+            "m@1",
+            "--base",
+            &base_text,
+            "--registry-url",
+            &server.base,
+            "--registry-cache",
+            &cache_text,
+        ],
+        &[("SELAGRAPH_REGISTRY", &local_text)],
+    );
+    let resolved_env: serde_json::Value = serde_json::from_str(stdout(&via_env).trim()).unwrap();
+    assert_eq!(resolved_env["source"], "local-registry", "{resolved_env}");
+    assert_eq!(resolved_env["version"], "1.1.0", "{resolved_env}");
+
+    // `--offline` with no cache and no local registry reports a clear
+    // diagnostic for an explicit URL.
+    let offline = run_clean(
+        &[
+            "registry",
+            "resolve",
+            "m@1",
+            "--base",
+            &base_text,
+            "--registry-url",
+            &server.base,
+            "--registry-cache",
+            &cache_text,
+            "--offline",
+        ],
+        &[],
+    );
+    assert_eq!(offline.status.code(), Some(1));
+    let failed: serde_json::Value = serde_json::from_str(stdout(&offline).trim()).unwrap();
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["diagnostics"][0]["code"], "SG-IO-002", "{failed}");
+    assert!(
+        failed["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("offline"),
+        "{failed}"
+    );
+}
+
+#[test]
+fn registry_usage_errors_exit_two() {
+    let output = run_clean(&["registry"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("usage: selagraph registry"));
+    let output = run_clean(&["registry", "resolve"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+    let output = run_clean(&["registry", "bogus"], &[]);
+    assert_eq!(output.status.code(), Some(2));
+}

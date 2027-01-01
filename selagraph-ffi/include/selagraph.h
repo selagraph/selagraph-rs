@@ -336,6 +336,46 @@ char *selagraph_verify_chain(const char *source, const char *options_json);
  * selagraph_string_free. */
 char *selagraph_lock(const char *source);
 
+/* Resolve the model imports of a document into lockfile content with the
+ * registry options of `options_json`, without writing any file.
+ *
+ * `options_json` is optional (NULL for the environment configuration) or a
+ * JSON object with any of "registry" (local registry directory),
+ * "registry_url" (remote registry base URL), "cache_dir" (content-addressed
+ * cache directory) and "offline" (boolean). Returns the same shape as
+ * selagraph_lock; {"ok":false,"error":"…"} for an unknown or ill-typed
+ * option; NULL when `source` or a non-NULL `options_json` is NULL or not
+ * valid UTF-8. */
+char *selagraph_lock_options(const char *source, const char *options_json);
+
+/* Remote/default model registry lookup, content-addressed cache and
+ * transparency verification (selagraph/selagraph-rs#186).
+ *
+ * selagraph_registry_resolve resolves one model through the lockfile pin,
+ * the local registry (SELAGRAPH_REGISTRY / "registry"), the project-local
+ * registry/ directory beside "base" and the remote registry
+ * (SELAGRAPH_REGISTRY_URL / "registry_url"), verifying the SHA3-256 checksum
+ * against the index and checking the registry transparency record. The
+ * request is a JSON object with the required "module" string, optional
+ * "constraint", "base" and the registry options; the result is
+ * {"ok":true,"module":"…","version":"…","location":"…","checksum":"…",
+ * "path":"…","source":"…","transparency":"…","cached":false,…} or
+ * {"ok":false,"diagnostics":[…]}.
+ *
+ * selagraph_registry_verify verifies the registry index, its transparency
+ * record and (where "module" is named) the model checksum; the result is
+ * {"ok":true,"verification":{…}} or {"ok":false,"diagnostics":[…]}.
+ *
+ * selagraph_registry_cache lists the content-addressed cache entries and
+ * registry indexes and reports corrupt entries: {"ok":true,"cache":{…}}.
+ *
+ * Every request returns {"ok":false,"error":"…"} for an unknown or ill-typed
+ * field and NULL when a required string argument is NULL or not valid UTF-8.
+ * Free every result with selagraph_string_free. */
+char *selagraph_registry_resolve(const char *request_json);
+char *selagraph_registry_verify(const char *request_json);
+char *selagraph_registry_cache(const char *request_json);
+
 /* Canonical LML 1.0 interchange, canonical LML profiles and the external
  * evaluator boundary (selagraph/selagraph-rs#161-#165).
  *

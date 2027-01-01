@@ -201,6 +201,31 @@ pub fn resolve_for_check(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(&absolute) {
         return canonical;
     }
+    // A path that does not exist yet (a cache directory, an output file)
+    // resolves through its nearest existing ancestor so a symlinked root
+    // (macOS `/var` -> `/private/var`) still admits the child.
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = absolute.as_path();
+    while let Some(name) = cursor.file_name() {
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        if parent.exists() {
+            if let Ok(canonical_parent) = std::fs::canonicalize(parent) {
+                let mut resolved = canonical_parent;
+                for component in suffix.iter().rev() {
+                    resolved.push(component);
+                }
+                return normalize_lexically(&resolved);
+            }
+            break;
+        }
+        cursor = parent;
+    }
     normalize_lexically(&absolute)
 }
 

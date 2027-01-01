@@ -67,6 +67,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "selagraph_matrix",
     "selagraph_round_trip",
     "selagraph_lock",
+    "selagraph_registry",
     "selagraph_test",
     "selagraph_protect",
     "selagraph_verify_chain",
@@ -557,13 +558,91 @@ pub fn tool_definitions() -> Vec<Json> {
         tool(
             "selagraph_lock",
             "Resolve model imports into a lockfile",
-            "Resolve the model imports of a document, verify them against an existing selagraph.lock and return the deterministic lockfile text and entries without writing a file.",
-            source_input_schema(json!({})),
+            "Resolve the model imports of a document, verify them against an existing selagraph.lock and return the deterministic lockfile text and entries without writing a file. The optional `registry`, `registry_url`, `cache_dir` and `offline` options configure the registry lookup for the call.",
+            source_input_schema(json!({
+                "registry": {
+                    "type": "string",
+                    "description": "Local model registry directory (confined to --root when configured)."
+                },
+                "registry_url": {
+                    "type": "string",
+                    "description": "Remote model registry base URL."
+                },
+                "cache_dir": {
+                    "type": "string",
+                    "description": "Content-addressed registry cache directory (confined to --root when configured)."
+                },
+                "offline": {
+                    "type": "boolean",
+                    "description": "Disable network access for the lookup."
+                }
+            })),
             output_schema(
                 json!({
                     "lock": {"type": "string"},
                     "lockfile": {"type": "string"},
                     "entries": {"type": "object"}
+                }),
+                &[]
+            ),
+        ),
+        tool(
+            "selagraph_registry",
+            "Model registry lookup, cache and verification",
+            "Resolve a model through the lockfile pin, the local registry, the project-local registry/ directory and the remote/default registry (SELAGRAPH_REGISTRY_URL); verify the registry index, transparency record and model checksum; inspect the content-addressed cache.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["resolve", "verify", "cache", "info"],
+                        "description": "The registry operation."
+                    },
+                    "module": {
+                        "type": "string",
+                        "description": "The model module name (required for resolve, optional for verify)."
+                    },
+                    "constraint": {
+                        "type": "string",
+                        "description": "The version constraint (e.g. 1, 1.0, 1.0.0); the latest admitted version when omitted."
+                    },
+                    "base": {
+                        "type": "string",
+                        "description": "Base directory for the lockfile and project-local registry/ (confined to --root when configured)."
+                    },
+                    "registry": {
+                        "type": "string",
+                        "description": "Local model registry directory (confined to --root when configured)."
+                    },
+                    "registry_url": {
+                        "type": "string",
+                        "description": "Remote model registry base URL."
+                    },
+                    "cache_dir": {
+                        "type": "string",
+                        "description": "Content-addressed registry cache directory (confined to --root when configured)."
+                    },
+                    "offline": {
+                        "type": "boolean",
+                        "description": "Disable network access for the lookup."
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            output_schema(
+                json!({
+                    "module": {"type": "string"},
+                    "version": {"type": "string"},
+                    "location": {"type": "string"},
+                    "checksum": {"type": "string"},
+                    "path": {"type": "string"},
+                    "source": {"type": "string"},
+                    "transparency": {"type": "string"},
+                    "cached": {"type": "boolean"},
+                    "verification": {"type": "object"},
+                    "cache": {"type": "object"},
+                    "config": {"type": "object"}
                 }),
                 &[]
             ),

@@ -2,10 +2,36 @@
 //! the lockfile*).
 //!
 //! A `use <module>` declaration without `from` resolves through the model
-//! registry: the local registry directory named by the `SELAGRAPH_REGISTRY`
-//! environment variable. The registry layout is
-//! `<module>/<version>/model.selm`: each version of a model is a directory named
-//! for its version holding its `model.selm` file.
+//! registry. The lookup order is:
+//!
+//! 1. a built-in module resolves before any remote lookup (a local registry
+//!    directory that carries the module shadows it, as before);
+//! 2. a lockfile entry pins the resolution: its recorded version and checksum
+//!    are verified and its bytes are found at the recorded local location, in
+//!    the local registry, in the content-addressed cache, or (when online) at
+//!    the recorded URL;
+//! 3. the explicit local registry directory (`SELAGRAPH_REGISTRY` or
+//!    `--registry`), then a project-local `registry/` directory beside the
+//!    document;
+//! 4. the remote registry named by `SELAGRAPH_REGISTRY_URL` or
+//!    `--registry-url` (the compiled [`DEFAULT_REGISTRY_URL`] is unset until
+//!    the owner pins the canonical base URL), fetching `<base>/index.yaml`,
+//!    verifying the optional `<base>/transparency.yaml` hash chain against the
+//!    index, resolving the version constraint, fetching
+//!    `<base>/<module>/<version>/model.selm`, verifying its SHA3-256 against
+//!    the index (and the lockfile where pinned) and caching it by content
+//!    address (`sha3-256:<hex>`) under the user cache directory;
+//! 5. offline fallback: a network failure uses the cached index and the
+//!    content-addressed model cache; with no cached copy the failure is a
+//!    clear `SG-IO-002` diagnostic. `SELAGRAPH_OFFLINE` or `--offline`
+//!    disables network access outright.
+//!
+//! The local registry layout is `<module>/<version>/model.selm`: each version
+//! of a model is a directory named for its version holding its `model.selm`
+//! file. Where the registry carries `index.yaml` (the selagraph-models
+//! registry layout) the index is authoritative and every loaded model is
+//! verified against its indexed checksum; a registry whose `transparency.yaml`
+//! is present is verified against its hash chain as well.
 //!
 //! A version constraint is matched by components. `@1` admits every version
 //! whose first component is `1` (`1.0.0`, `1.2.0`), `@1.2` admits every version
@@ -32,14 +58,25 @@
 //! `version`, `location`, `checksum`, so the same inputs always produce the
 //! same bytes.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{OnceLock, RwLock};
 
 use sha3::{Digest, Sha3_256};
 
 use crate::core::{Diagnostic, Document};
 use crate::lml::{self, UseStatement};
+
+mod remote;
+
+pub use remote::{
+    cache_report, cache_report_json, default_cache_dir, verification_json, CachedModel,
+    CachedRegistry, RegistryCacheReport, RegistryConfig, RegistryVerification, TransparencyState,
+    DEFAULT_REGISTRY_URL, OFFLINE_ENV, REGISTRY_CACHE_ENV, REGISTRY_URL_ENV,
+};
+pub(crate) use remote::{is_http_url as registry_is_http_url, verify_local, verify_remote};
 
 /// The name of the lockfile written next to a document.
 pub const LOCKFILE_NAME: &str = "selagraph.lock";
@@ -57,6 +94,71 @@ pub const REGISTRY_ENV: &str = "SELAGRAPH_REGISTRY";
 #[cfg(test)]
 pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+thread_local! {
+    /// The per-thread registry configuration installed by [`with_config`]
+    /// (the C ABI options, the MCP tool options and tests).
+    static THREAD_CONFIG: RefCell<Vec<RegistryConfig>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The process-wide registry configuration installed by the command line or
+/// the MCP server startup (`--registry`, `--registry-url`,
+/// `SELAGRAPH_REGISTRY`, ...).
+static PROCESS_CONFIG: OnceLock<RwLock<Option<RegistryConfig>>> = OnceLock::new();
+
+fn process_config() -> &'static RwLock<Option<RegistryConfig>> {
+    PROCESS_CONFIG.get_or_init(|| RwLock::new(None))
+}
+
+/// Install the process-wide registry configuration of the command line or the
+/// MCP server; the environment is used when nothing is installed.
+pub fn install_config(config: RegistryConfig) {
+    let mut slot = process_config()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = Some(config);
+}
+
+/// Clear a process-wide configuration installed by [`install_config`].
+pub fn clear_installed_config() {
+    let mut slot = process_config()
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *slot = None;
+}
+
+/// The effective registry configuration: the thread-local override of
+/// [`with_config`], else the installed process configuration, else the
+/// environment.
+pub fn effective_config() -> RegistryConfig {
+    if let Some(config) = THREAD_CONFIG.with(|slot| slot.borrow().last().cloned()) {
+        return config;
+    }
+    if let Some(config) = process_config()
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return config;
+    }
+    RegistryConfig::from_env()
+}
+
+/// Run `f` with `config` as the registry configuration of this thread,
+/// restoring the previous configuration afterwards (even on panic).
+pub fn with_config<T>(config: RegistryConfig, f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            THREAD_CONFIG.with(|slot| {
+                slot.borrow_mut().pop();
+            });
+        }
+    }
+    THREAD_CONFIG.with(|slot| slot.borrow_mut().push(config));
+    let _guard = Guard;
+    f()
+}
+
 /// A lockfile entry: the version, location and checksum a model resolved to
 /// (Extension 1, *The lockfile*).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -64,7 +166,9 @@ pub struct LockEntry {
     /// The resolved version of the model.
     pub version: String,
     /// Where the model resolved: the location as written in a `use`
-    /// declaration, or the path of a registry model's `model.selm`.
+    /// declaration, the path of a local registry model's `model.selm`, or the
+    /// URL of a remote registry model. A URL location resolves offline from
+    /// the content-addressed cache by the lockfile checksum.
     pub location: String,
     /// The canonical checksum of the model: `sha3-256:<lowercase hex>`.
     pub checksum: String,
@@ -264,8 +368,9 @@ pub struct ResolvedModel {
     pub module: String,
     /// The resolved version.
     pub version: String,
-    /// The recorded location: the `from` location as written, or the path of
-    /// a registry model's `model.selm`.
+    /// The recorded location: the `from` location as written, the path of a
+    /// local registry model's `model.selm`, or the URL of a remote registry
+    /// model.
     pub location: String,
     /// The checksum of the model bytes: `sha3-256:<lowercase hex>`.
     pub checksum: String,
@@ -288,8 +393,10 @@ pub enum ImportResolution {
 }
 
 /// Resolve a `use` declaration: a `from` location is a file path relative to
-/// `base`; a named module resolves through `SELAGRAPH_REGISTRY`, or through a
-/// lock entry whose location is a readable path.
+/// `base`; a named module resolves through the lockfile, the local registry
+/// (`SELAGRAPH_REGISTRY`, `--registry` or a project-local `registry/` beside
+/// the document), or the remote registry (`SELAGRAPH_REGISTRY_URL`,
+/// `--registry-url`).
 ///
 /// A locked model whose bytes do not match the lock entry's checksum is
 /// `SG-Model-002` and the model is not loaded. A locked version that does not
@@ -299,33 +406,126 @@ pub fn resolve_import(
     base: Option<&Path>,
     lock: &BTreeMap<String, LockEntry>,
 ) -> Result<ImportResolution, Diagnostic> {
-    resolve_import_with_registry(statement, base, lock, registry_dir().as_deref())
+    let config = effective_config();
+    resolve_import_with_config(statement, base, lock, &config)
 }
 
+#[cfg(test)]
 pub(crate) fn resolve_import_with_registry(
     statement: &UseStatement,
     base: Option<&Path>,
     lock: &BTreeMap<String, LockEntry>,
     registry: Option<&Path>,
 ) -> Result<ImportResolution, Diagnostic> {
-    if let Some(from) = statement.from.as_deref() {
-        if !lml::is_import_path(from) {
-            return Ok(ImportResolution::Skipped);
-        }
-        return resolve_from_location(statement, from, base, lock).map(ImportResolution::Resolved);
-    }
-    if crate::modules::ModuleLibrary::builtin().has_module(&statement.module) {
-        let registry_has_module = registry
-            .map(|directory| directory.join(&statement.module).is_dir())
-            .unwrap_or(false);
-        if !registry_has_module && !lock.contains_key(&statement.module) {
-            return Ok(ImportResolution::Skipped);
-        }
-    }
-    match resolve_named(statement, base, lock, registry)? {
-        Some(model) => Ok(ImportResolution::Resolved(model)),
+    let config = RegistryConfig {
+        local: registry.map(Path::to_path_buf),
+        url: None,
+        cache_dir: None,
+        offline: true,
+        url_explicit: false,
+    };
+    resolve_import_with_config(statement, base, lock, &config)
+}
+
+pub(crate) fn resolve_import_with_config(
+    statement: &UseStatement,
+    base: Option<&Path>,
+    lock: &BTreeMap<String, LockEntry>,
+    config: &RegistryConfig,
+) -> Result<ImportResolution, Diagnostic> {
+    match resolve_import_details(statement, base, lock, config)? {
+        Some(details) => Ok(ImportResolution::Resolved(details.model)),
         None => Ok(ImportResolution::Skipped),
     }
+}
+
+/// A resolution with the provenance of the bytes (the source that supplied
+/// the model, the transparency status and whether the content-addressed
+/// cache served the bytes).
+#[derive(Debug, Clone)]
+pub struct ResolutionDetails {
+    /// The resolved model.
+    pub model: ResolvedModel,
+    /// The registry source that served the model.
+    pub source: RegistrySource,
+    /// The transparency record status of the registry looked up.
+    pub transparency: TransparencyState,
+    /// The head hash of the transparency record where verified.
+    pub transparency_head: Option<String>,
+    /// Whether the content-addressed cache served the model bytes.
+    pub cached: bool,
+    /// The registry base URL or directory looked up, where applicable.
+    pub registry: Option<String>,
+}
+
+/// The source a model resolution came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegistrySource {
+    /// An explicit `from "<path>"` location.
+    Path,
+    /// A lockfile pin resolved from its recorded local location or the cache.
+    Lockfile,
+    /// The explicit local registry directory (`SELAGRAPH_REGISTRY` /
+    /// `--registry`).
+    LocalRegistry,
+    /// The project-local `registry/` directory beside the document.
+    ProjectRegistry,
+    /// The content-addressed cache served the model bytes.
+    Cache,
+    /// The remote registry served the model bytes.
+    Remote,
+}
+
+impl RegistrySource {
+    /// The report name of the source.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RegistrySource::Path => "path",
+            RegistrySource::Lockfile => "lockfile",
+            RegistrySource::LocalRegistry => "local-registry",
+            RegistrySource::ProjectRegistry => "project-registry",
+            RegistrySource::Cache => "cache",
+            RegistrySource::Remote => "remote",
+        }
+    }
+}
+
+fn resolve_import_details(
+    statement: &UseStatement,
+    base: Option<&Path>,
+    lock: &BTreeMap<String, LockEntry>,
+    config: &RegistryConfig,
+) -> Result<Option<ResolutionDetails>, Diagnostic> {
+    if let Some(from) = statement.from.as_deref() {
+        if !lml::is_import_path(from) {
+            return Ok(None);
+        }
+        let model = resolve_from_location(statement, from, base, lock)?;
+        return Ok(Some(ResolutionDetails {
+            model,
+            source: RegistrySource::Path,
+            transparency: TransparencyState::NotChecked,
+            transparency_head: None,
+            cached: false,
+            registry: None,
+        }));
+    }
+    let local_dirs = local_registry_dirs(base, config);
+    if crate::modules::ModuleLibrary::builtin().has_module(&statement.module) {
+        let registry_has_module = local_dirs
+            .iter()
+            .any(|(directory, _)| directory.join(&statement.module).is_dir());
+        if !registry_has_module && !lock.contains_key(&statement.module) {
+            return Ok(None);
+        }
+    }
+    resolve_named_details(
+        &statement.module,
+        statement.version.as_deref(),
+        base,
+        lock,
+        config,
+    )
 }
 
 /// Resolve every model import the document declares into lockfile entries,
@@ -555,16 +755,6 @@ fn lock_diagnostic(path: &Path, message: String) -> Diagnostic {
     }
 }
 
-/// The model registry directory the [`REGISTRY_ENV`] variable names, where it
-/// is set.
-pub(crate) fn registry_dir() -> Option<PathBuf> {
-    let value = std::env::var_os(REGISTRY_ENV)?;
-    if value.is_empty() {
-        return None;
-    }
-    Some(PathBuf::from(value))
-}
-
 fn resolve_from_location(
     statement: &UseStatement,
     from: &str,
@@ -611,106 +801,184 @@ fn resolve_from_location(
     })
 }
 
-fn resolve_named(
-    statement: &UseStatement,
+/// The local registry directories in precedence order: the explicit
+/// `SELAGRAPH_REGISTRY` / `--registry` directory, then the project-local
+/// `registry/` directory beside the document.
+pub(crate) fn local_registry_dirs(
+    base: Option<&Path>,
+    config: &RegistryConfig,
+) -> Vec<(PathBuf, RegistrySource)> {
+    let mut directories = Vec::new();
+    if let Some(local) = &config.local {
+        directories.push((local.clone(), RegistrySource::LocalRegistry));
+    }
+    if let Some(base) = base {
+        let project = base.join("registry");
+        if project.is_dir() && config.local.as_ref() != Some(&project) {
+            directories.push((project, RegistrySource::ProjectRegistry));
+        }
+    }
+    directories
+}
+
+fn resolve_named_details(
+    module: &str,
+    constraint: Option<&str>,
     base: Option<&Path>,
     lock: &BTreeMap<String, LockEntry>,
-    registry: Option<&Path>,
-) -> Result<Option<ResolvedModel>, Diagnostic> {
-    let module = &statement.module;
-    let constraint = statement.version.as_deref();
+    config: &RegistryConfig,
+) -> Result<Option<ResolutionDetails>, Diagnostic> {
     if let Some(entry) = lock.get(module) {
-        if let Some(constraint) = constraint {
-            if !version_matches(constraint, &entry.version) {
-                return Err(version_unsatisfied(
-                    module,
-                    constraint,
-                    &format!("the locked version `{}` does not satisfy it", entry.version),
-                ));
+        return resolve_locked_details(module, constraint, entry, base, config).map(Some);
+    }
+    let mut first_error: Option<Diagnostic> = None;
+    for (directory, source) in local_registry_dirs(base, config) {
+        match resolve_local_registry(module, constraint, &directory) {
+            Ok(local) => {
+                return Ok(Some(ResolutionDetails {
+                    model: local.model,
+                    source,
+                    transparency: local.transparency,
+                    transparency_head: local.head,
+                    cached: false,
+                    registry: Some(directory.display().to_string()),
+                }));
             }
+            Err(error) if error.code == "SG-Model-001" => {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
+            Err(error) => return Err(error),
         }
-        if let Some(path) = readable_location(&entry.location, base) {
-            let bytes = read_model_bytes(&path).map_err(|error| {
-                lml::import_diagnostic(
-                    "SG-IO-002",
-                    &entry.location,
-                    format!(
-                        "`use {module}`: the locked model {} cannot be read: {error}",
-                        path.display()
-                    ),
-                )
-            })?;
-            let checksum = checksum_of(&bytes);
-            verify_checksum(module, &entry.location, &entry.checksum, &checksum)?;
-            return Ok(Some(ResolvedModel {
-                module: module.clone(),
+    }
+    if config.url.is_some() {
+        if let Some(resolved) = remote::resolve_remote(module, constraint, config)? {
+            return Ok(Some(ResolutionDetails {
+                model: resolved.model,
+                source: if resolved.cached {
+                    RegistrySource::Cache
+                } else {
+                    RegistrySource::Remote
+                },
+                transparency: resolved.transparency,
+                transparency_head: resolved.transparency_head,
+                cached: resolved.cached,
+                registry: Some(resolved.registry),
+            }));
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+struct LocalResolution {
+    model: ResolvedModel,
+    transparency: TransparencyState,
+    head: Option<String>,
+}
+
+fn resolve_local_registry(
+    module: &str,
+    constraint: Option<&str>,
+    registry: &Path,
+) -> Result<LocalResolution, Diagnostic> {
+    if let Some(local_index) = remote::local_registry_index(registry)? {
+        let entries = local_index.entries;
+        let transparency = local_index.transparency;
+        let head = local_index.head;
+        let module_entries: Vec<&remote::IndexEntry> = entries
+            .iter()
+            .filter(|entry| entry.module == module)
+            .collect();
+        if module_entries.is_empty() {
+            return Err(registry_diagnostic(
+                "SG-Model-001",
+                module,
+                constraint,
+                format!(
+                    "the model `{module}` does not resolve in the registry `{}` for version constraint `{}`",
+                    registry.display(),
+                    constraint_label(constraint)
+                ),
+            ));
+        }
+        let mut matching: Vec<&remote::IndexEntry> = module_entries
+            .into_iter()
+            .filter(|entry| {
+                constraint.is_none_or(|constraint| version_matches(constraint, &entry.version))
+            })
+            .collect();
+        if matching.is_empty() {
+            let mut available: Vec<String> = entries
+                .iter()
+                .filter(|entry| entry.module == module)
+                .map(|entry| entry.version.clone())
+                .collect();
+            available.sort();
+            return Err(registry_diagnostic(
+                "SG-Model-003",
+                module,
+                constraint,
+                format!(
+                    "no version of the model `{module}` in the registry `{}` satisfies the constraint `{}` (available: {})",
+                    registry.display(),
+                    constraint_label(constraint),
+                    available.join(", ")
+                ),
+            ));
+        }
+        matching.sort_by(|left, right| {
+            compare_versions(&left.version, &right.version)
+                .then_with(|| left.version.cmp(&right.version))
+        });
+        let entry = matching.pop().expect("a matching version is present");
+        let path = remote::local_entry_path(registry, entry);
+        if !path.is_file() {
+            return Err(lml::import_diagnostic(
+                "SG-IO-002",
+                &path.display().to_string(),
+                format!(
+                    "`use {module}`: the registry model {} does not exist",
+                    path.display()
+                ),
+            ));
+        }
+        let bytes = read_model_bytes(&path).map_err(|error| {
+            lml::import_diagnostic(
+                "SG-IO-002",
+                &path.display().to_string(),
+                format!(
+                    "`use {module}`: the registry model {} cannot be read: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        let checksum = checksum_of(&bytes);
+        if checksum != entry.checksum {
+            return Err(index_checksum_mismatch(
+                module,
+                &path.display().to_string(),
+                &entry.checksum,
+                &checksum,
+            ));
+        }
+        let location = path.display().to_string();
+        return Ok(LocalResolution {
+            model: ResolvedModel {
+                module: module.to_string(),
                 version: entry.version.clone(),
-                location: entry.location.clone(),
+                location,
                 checksum,
                 path,
                 bytes,
-            }));
-        }
-        if let Some(registry) = registry {
-            let exact = registry
-                .join(module)
-                .join(&entry.version)
-                .join("model.selm");
-            if exact.is_file() {
-                let bytes = read_model_bytes(&exact).map_err(|error| {
-                    lml::import_diagnostic(
-                        "SG-IO-002",
-                        &entry.location,
-                        format!(
-                            "`use {module}`: the locked model {} cannot be read: {error}",
-                            exact.display()
-                        ),
-                    )
-                })?;
-                let checksum = checksum_of(&bytes);
-                verify_checksum(module, &entry.location, &entry.checksum, &checksum)?;
-                return Ok(Some(ResolvedModel {
-                    module: module.clone(),
-                    version: entry.version.clone(),
-                    location: entry.location.clone(),
-                    checksum,
-                    path: exact,
-                    bytes,
-                }));
-            }
-            let resolved = resolve_registry(statement, registry)?;
-            if resolved.checksum != entry.checksum {
-                return Err(checksum_mismatch(
-                    module,
-                    &resolved.location,
-                    &entry.checksum,
-                    &resolved.checksum,
-                ));
-            }
-            return Ok(Some(ResolvedModel {
-                module: module.clone(),
-                version: entry.version.clone(),
-                location: entry.location.clone(),
-                checksum: resolved.checksum,
-                path: resolved.path,
-                bytes: resolved.bytes,
-            }));
-        }
-        // No readable location and no registry: leave the current behaviour.
-        return Ok(None);
+            },
+            transparency,
+            head,
+        });
     }
-    if let Some(registry) = registry {
-        return resolve_registry(statement, registry).map(Some);
-    }
-    Ok(None)
-}
-
-fn resolve_registry(
-    statement: &UseStatement,
-    registry: &Path,
-) -> Result<ResolvedModel, Diagnostic> {
-    let module = &statement.module;
-    let constraint = statement.version.as_deref();
     let module_dir = registry.join(module);
     let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&module_dir) {
@@ -793,14 +1061,367 @@ fn resolve_registry(
     })?;
     let checksum = checksum_of(&bytes);
     let location = path.display().to_string();
-    Ok(ResolvedModel {
-        module: module.clone(),
-        version,
-        location,
-        checksum,
-        path,
-        bytes,
+    Ok(LocalResolution {
+        model: ResolvedModel {
+            module: module.to_string(),
+            version,
+            location,
+            checksum,
+            path,
+            bytes,
+        },
+        transparency: TransparencyState::NotChecked,
+        head: None,
     })
+}
+
+fn resolve_locked_details(
+    module: &str,
+    constraint: Option<&str>,
+    entry: &LockEntry,
+    base: Option<&Path>,
+    config: &RegistryConfig,
+) -> Result<ResolutionDetails, Diagnostic> {
+    if let Some(constraint) = constraint {
+        if !version_matches(constraint, &entry.version) {
+            return Err(version_unsatisfied(
+                module,
+                constraint,
+                &format!("the locked version `{}` does not satisfy it", entry.version),
+            ));
+        }
+    }
+    // 1. The recorded location as a readable path, relative to the document.
+    if let Some(path) = readable_location(&entry.location, base) {
+        let bytes = read_model_bytes(&path).map_err(|error| {
+            lml::import_diagnostic(
+                "SG-IO-002",
+                &entry.location,
+                format!(
+                    "`use {module}`: the locked model {} cannot be read: {error}",
+                    path.display()
+                ),
+            )
+        })?;
+        let checksum = checksum_of(&bytes);
+        verify_checksum(module, &entry.location, &entry.checksum, &checksum)?;
+        return Ok(ResolutionDetails {
+            model: ResolvedModel {
+                module: module.to_string(),
+                version: entry.version.clone(),
+                location: entry.location.clone(),
+                checksum,
+                path,
+                bytes,
+            },
+            source: RegistrySource::Lockfile,
+            transparency: TransparencyState::NotChecked,
+            transparency_head: None,
+            cached: false,
+            registry: None,
+        });
+    }
+    // 2. A local registry that carries the locked version.
+    for (directory, source) in local_registry_dirs(base, config) {
+        match resolve_local_registry(module, Some(&entry.version), &directory) {
+            Ok(local) => {
+                verify_checksum(
+                    module,
+                    &entry.location,
+                    &entry.checksum,
+                    &local.model.checksum,
+                )?;
+                return Ok(ResolutionDetails {
+                    model: ResolvedModel {
+                        module: module.to_string(),
+                        version: entry.version.clone(),
+                        location: entry.location.clone(),
+                        checksum: local.model.checksum,
+                        path: local.model.path,
+                        bytes: local.model.bytes,
+                    },
+                    source,
+                    transparency: local.transparency,
+                    transparency_head: local.head,
+                    cached: false,
+                    registry: Some(directory.display().to_string()),
+                });
+            }
+            Err(error) if error.code == "SG-Model-002" => return Err(error),
+            Err(_) => continue,
+        }
+    }
+    // 3. The content-addressed cache, offline-capable by checksum.
+    if let Some((path, bytes)) = remote::cache_read(config, &entry.checksum)? {
+        return Ok(ResolutionDetails {
+            model: ResolvedModel {
+                module: module.to_string(),
+                version: entry.version.clone(),
+                location: entry.location.clone(),
+                checksum: entry.checksum.clone(),
+                path,
+                bytes,
+            },
+            source: RegistrySource::Lockfile,
+            transparency: TransparencyState::NotChecked,
+            transparency_head: None,
+            cached: true,
+            registry: None,
+        });
+    }
+    // 4. The remote registry, unless offline.
+    let mut remote_errors: Vec<String> = Vec::new();
+    if !config.offline {
+        if remote::is_http_url(&entry.location) {
+            match remote::fetch_model_bytes(&entry.location, module, &entry.checksum, config, false)
+            {
+                Ok((path, bytes, cached)) => {
+                    return Ok(ResolutionDetails {
+                        model: ResolvedModel {
+                            module: module.to_string(),
+                            version: entry.version.clone(),
+                            location: entry.location.clone(),
+                            checksum: entry.checksum.clone(),
+                            path,
+                            bytes,
+                        },
+                        source: if cached {
+                            RegistrySource::Cache
+                        } else {
+                            RegistrySource::Remote
+                        },
+                        transparency: TransparencyState::NotChecked,
+                        transparency_head: None,
+                        cached,
+                        registry: Some(entry.location.clone()),
+                    });
+                }
+                Err(error) if error.code == "SG-Model-002" => return Err(error),
+                Err(error) => remote_errors.push(error.message),
+            }
+        }
+        if config.url.is_some() {
+            match remote::load_registry_index(config) {
+                Ok(Some(loaded)) => {
+                    let index_entry = loaded.entries.iter().find(|candidate| {
+                        candidate.module == module && candidate.version == entry.version
+                    });
+                    match index_entry {
+                        Some(index_entry) => {
+                            if index_entry.checksum != entry.checksum {
+                                return Err(index_checksum_mismatch(
+                                    module,
+                                    &entry.location,
+                                    &entry.checksum,
+                                    &index_entry.checksum,
+                                ));
+                            }
+                            let url = remote::model_url_for_entry(&loaded.base, index_entry);
+                            match remote::fetch_model_bytes(
+                                &url,
+                                module,
+                                &entry.checksum,
+                                config,
+                                false,
+                            ) {
+                                Ok((path, bytes, cached)) => {
+                                    return Ok(ResolutionDetails {
+                                        model: ResolvedModel {
+                                            module: module.to_string(),
+                                            version: entry.version.clone(),
+                                            location: entry.location.clone(),
+                                            checksum: entry.checksum.clone(),
+                                            path,
+                                            bytes,
+                                        },
+                                        source: if cached {
+                                            RegistrySource::Cache
+                                        } else {
+                                            RegistrySource::Remote
+                                        },
+                                        transparency: loaded.transparency,
+                                        transparency_head: loaded.transparency_head,
+                                        cached,
+                                        registry: Some(loaded.base),
+                                    });
+                                }
+                                Err(error) if error.code == "SG-Model-002" => return Err(error),
+                                Err(error) => remote_errors.push(error.message),
+                            }
+                        }
+                        None => remote_errors.push(format!(
+                            "the remote registry `{}` has no entry for `{module}@{}`",
+                            loaded.base, entry.version
+                        )),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) if error.code == "SG-Model-002" => return Err(error),
+                Err(error) => remote_errors.push(error.message),
+            }
+        }
+    }
+    // 5. A clear diagnostic of every source that was tried.
+    let cache_path = config
+        .cache_dir
+        .as_ref()
+        .and_then(|directory| remote::cache_path(directory, &entry.checksum));
+    let cache_note = match cache_path {
+        Some(path) => format!("no cached copy exists at {}", path.display()),
+        None => "no content-addressed cache directory is configured".to_string(),
+    };
+    let offline_note = if config.offline {
+        "offline mode is enabled; ".to_string()
+    } else if remote_errors.is_empty() {
+        String::new()
+    } else {
+        format!("remote fetch failed: {}; ", remote_errors.join("; "))
+    };
+    Err(lml::import_diagnostic(
+        "SG-IO-002",
+        &entry.location,
+        format!(
+            "the locked model `{module}` (version `{}`, location `{}`) cannot be resolved: the recorded location is not a readable file, no local registry provides the version, and {offline_note}{cache_note}",
+            entry.version, entry.location
+        ),
+    ))
+}
+
+fn index_checksum_mismatch(
+    module: &str,
+    location: &str,
+    expected: &str,
+    actual: &str,
+) -> Diagnostic {
+    Diagnostic {
+        constraint: None,
+        suggestion: None,
+        code: "SG-Model-002".to_string(),
+        path: String::new(),
+        slot: None,
+        value: Some(module.to_string()),
+        message: format!(
+            "the registry checksum for model `{module}` is `{expected}`, but `{location}` has checksum `{actual}`"
+        ),
+        span: None,
+    }
+}
+
+/// A registry resolution report for the CLI, FFI and MCP surfaces.
+#[derive(Debug, Clone)]
+pub struct RegistryResolution {
+    /// The module name.
+    pub module: String,
+    /// The resolved version.
+    pub version: String,
+    /// The recorded location (a file path or URL).
+    pub location: String,
+    /// The verified SHA3-256 checksum.
+    pub checksum: String,
+    /// The file the verified bytes were read from (or the cache path).
+    pub path: PathBuf,
+    /// The verified model bytes.
+    pub bytes: Vec<u8>,
+    /// The registry source (`path`, `lockfile`, `local-registry`,
+    /// `project-registry`, `cache` or `remote`).
+    pub source: String,
+    /// The transparency record status (`verified`, `absent` or
+    /// `not-checked`).
+    pub transparency: String,
+    /// The head hash of the transparency record where verified.
+    pub transparency_head: Option<String>,
+    /// Whether the content-addressed cache served the bytes.
+    pub cached: bool,
+    /// Whether offline mode was in effect.
+    pub offline: bool,
+    /// The registry base URL or directory looked up, where applicable.
+    pub registry: Option<String>,
+}
+
+/// Resolve a named model against the configured registry with an explicit
+/// configuration, returning the full resolution report.
+pub fn resolve_module_with_config(
+    module: &str,
+    constraint: Option<&str>,
+    base: Option<&Path>,
+    lock: &BTreeMap<String, LockEntry>,
+    config: &RegistryConfig,
+) -> Result<RegistryResolution, Diagnostic> {
+    let statement = UseStatement {
+        module: module.to_string(),
+        from: None,
+        version: constraint.map(str::to_string),
+    };
+    match resolve_import_details(&statement, base, lock, config)? {
+        Some(details) => Ok(RegistryResolution {
+            module: details.model.module,
+            version: details.model.version,
+            location: details.model.location,
+            checksum: details.model.checksum,
+            path: details.model.path,
+            bytes: details.model.bytes,
+            source: details.source.as_str().to_string(),
+            transparency: details.transparency.as_str().to_string(),
+            transparency_head: details.transparency_head,
+            cached: details.cached,
+            offline: config.offline,
+            registry: details.registry,
+        }),
+        None => Err(registry_diagnostic(
+            "SG-Model-001",
+            module,
+            constraint,
+            format!(
+                "the model `{module}` does not resolve in any configured registry for version constraint `{}`",
+                constraint_label(constraint)
+            ),
+        )),
+    }
+}
+
+/// A JSON summary of a [`RegistryResolution`] for the CLI, FFI and MCP.
+pub fn resolution_json(resolution: &RegistryResolution) -> serde_json::Value {
+    serde_json::json!({
+        "module": resolution.module,
+        "version": resolution.version,
+        "location": resolution.location,
+        "checksum": resolution.checksum,
+        "path": resolution.path.display().to_string(),
+        "size": resolution.bytes.len(),
+        "source": resolution.source,
+        "transparency": resolution.transparency,
+        "transparency_head": resolution.transparency_head,
+        "cached": resolution.cached,
+        "offline": resolution.offline,
+        "registry": resolution.registry,
+    })
+}
+
+/// Verify the configured registry (local registry first, then the
+/// project-local `registry/` beside `base`, then the remote registry).
+pub fn verify_registry(
+    module: Option<&str>,
+    constraint: Option<&str>,
+    base: Option<&Path>,
+    config: &RegistryConfig,
+) -> Result<RegistryVerification, Diagnostic> {
+    if let Some(local) = &config.local {
+        return verify_local(module, constraint, local);
+    }
+    if let Some(base) = base {
+        let project = base.join("registry");
+        if project.is_dir() {
+            return verify_local(module, constraint, &project);
+        }
+    }
+    if config.url.is_some() {
+        return verify_remote(module, constraint, config);
+    }
+    Err(lml::import_diagnostic(
+        "SG-IO-002",
+        "registry",
+        "no registry is configured: set SELAGRAPH_REGISTRY or SELAGRAPH_REGISTRY_URL, or pass --registry or --registry-url".to_string(),
+    ))
 }
 
 pub(crate) fn compare_versions(left: &str, right: &str) -> Ordering {
@@ -1443,6 +2064,538 @@ mod tests {
         let document = crate::parser::parse_with_base(source, Some(&doc_dir))
             .expect("an unknown module without a registry is not an error");
         assert!(!document.vocabulary.has_module("math"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+    // --- remote/default registry lookup (selagraph/selagraph-rs#186) --------
+
+    use crate::registry::remote::test_support::TestServer;
+
+    fn model_bytes(marker: &str) -> Vec<u8> {
+        format!("{MODEL}// {marker}\n").into_bytes()
+    }
+
+    fn index_yaml(entries: &[(&str, &str, &str)]) -> String {
+        let mut text = String::from("registry: test\nmodels:\n");
+        for (module, version, checksum) in entries {
+            text.push_str(&format!(
+                "- module: {module}\n  version: \"{version}\"\n  checksum: {checksum}\n  path: registry/{module}/{version}/model.selm\n"
+            ));
+        }
+        text
+    }
+
+    fn transparency_yaml(entries: &[(&str, &str, &str)], head_override: Option<&str>) -> String {
+        let genesis = format!("sha3-256:{}", "0".repeat(64));
+        let mut previous = genesis.clone();
+        let mut records = String::new();
+        for (position, (module, version, checksum)) in entries.iter().enumerate() {
+            let seq = (position + 1) as u64;
+            let path = format!("registry/{module}/{version}/model.selm");
+            let record_hash =
+                remote::transparency_record_hash(seq, module, version, checksum, &path, &previous);
+            records.push_str(&format!(
+                "- seq: {seq}\n  module: {module}\n  version: \"{version}\"\n  checksum: {checksum}\n  path: {path}\n  prev: {previous}\n  record_hash: {record_hash}\n"
+            ));
+            previous = record_hash;
+        }
+        let head = head_override.unwrap_or(&previous);
+        format!(
+            "transparency: test\nschema: 1\nhash: sha3-256\ngenesis: {genesis}\nentries:\n{records}head: {head}\n"
+        )
+    }
+
+    fn remote_routes(
+        entries: &[(&str, &str, Vec<u8>)],
+        transparency_head: Option<&str>,
+    ) -> (BTreeMap<String, Vec<u8>>, BTreeMap<String, Vec<u8>>) {
+        let mut checksums = Vec::new();
+        let mut route_list = Vec::new();
+        for (module, version, bytes) in entries {
+            let checksum = checksum_of(bytes);
+            checksums.push((*module, *version, checksum));
+            route_list.push((module.to_string(), version.to_string(), bytes.clone()));
+        }
+        let index = index_yaml(
+            &checksums
+                .iter()
+                .map(|(module, version, checksum)| (*module, *version, checksum.as_str()))
+                .collect::<Vec<_>>(),
+        );
+        let transparency = transparency_yaml(
+            &checksums
+                .iter()
+                .map(|(module, version, checksum)| (*module, *version, checksum.as_str()))
+                .collect::<Vec<_>>(),
+            transparency_head,
+        );
+        let mut routes = BTreeMap::new();
+        for (module, version, bytes) in route_list {
+            routes.insert(format!("/{module}/{version}/model.selm"), bytes);
+        }
+        let model_routes = routes.clone();
+        routes.insert("/index.yaml".to_string(), index.into_bytes());
+        routes.insert("/transparency.yaml".to_string(), transparency.into_bytes());
+        (routes, model_routes)
+    }
+
+    fn remote_config(url: &str, cache: &Path, offline: bool) -> RegistryConfig {
+        RegistryConfig {
+            local: None,
+            url: Some(url.to_string()),
+            cache_dir: Some(cache.to_path_buf()),
+            offline,
+            url_explicit: true,
+        }
+    }
+
+    fn write_local_registry(directory: &Path, entries: &[(&str, &str, Vec<u8>)], with_index: bool) {
+        for (module, version, bytes) in entries {
+            let path = directory.join(module).join(version).join("model.selm");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+        }
+        if with_index {
+            let checksums: Vec<(&str, &str, String)> = entries
+                .iter()
+                .map(|(module, version, bytes)| (*module, *version, checksum_of(bytes)))
+                .collect();
+            std::fs::write(
+                directory.join("index.yaml"),
+                index_yaml(
+                    &checksums
+                        .iter()
+                        .map(|(module, version, checksum)| (*module, *version, checksum.as_str()))
+                        .collect::<Vec<_>>(),
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                directory.join("transparency.yaml"),
+                transparency_yaml(
+                    &checksums
+                        .iter()
+                        .map(|(module, version, checksum)| (*module, *version, checksum.as_str()))
+                        .collect::<Vec<_>>(),
+                    None,
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn remote_registry_resolves_verifies_caches_and_falls_back_offline() {
+        let root = temp_dir("remote-resolve");
+        let doc_dir = root.join("doc");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let bytes = model_bytes("1.0.0");
+        let (routes, _) = remote_routes(&[("m", "1.0.0", bytes.clone())], None);
+        let mut server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let lock = BTreeMap::new();
+
+        let resolution = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the remote registry resolves the model");
+        assert_eq!(resolution.version, "1.0.0");
+        assert_eq!(
+            resolution.location,
+            format!("{}/m/1.0.0/model.selm", server.base)
+        );
+        assert_eq!(resolution.checksum, checksum_of(&bytes));
+        assert_eq!(resolution.source, "remote");
+        assert_eq!(resolution.transparency, "verified");
+        assert!(!resolution.cached);
+        let cache_path = remote::cache_path(&cache, &resolution.checksum)
+            .expect("the checksum names a cache path");
+        assert_eq!(std::fs::read(&cache_path).unwrap(), bytes);
+        assert!(server.requests().iter().any(|path| path == "/index.yaml"));
+        assert!(server
+            .requests()
+            .iter()
+            .any(|path| path == "/transparency.yaml"));
+        assert!(server
+            .requests()
+            .iter()
+            .any(|path| path == "/m/1.0.0/model.selm"));
+
+        let report =
+            verify_remote(Some("m"), Some("1"), &config).expect("the remote registry verifies");
+        assert_eq!(report.entries, 1);
+        assert_eq!(report.transparency, "verified");
+        assert_eq!(report.module.as_deref(), Some("m"));
+        assert_eq!(report.version.as_deref(), Some("1.0.0"));
+        assert_eq!(report.checksum, Some(resolution.checksum.clone()));
+
+        // A cached model is served without any request after the server stops.
+        server.stop();
+        let offline = remote_config(&server.base, &cache, true);
+        let cached = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &offline)
+            .expect("the cache resolves the model offline");
+        assert_eq!(cached.source, "cache");
+        assert!(cached.cached);
+        assert_eq!(cached.checksum, resolution.checksum);
+        assert_eq!(cached.transparency, "verified");
+
+        // Online with the server down: the cached index and model are the
+        // offline fallback.
+        let fallback = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the cache is the offline fallback");
+        assert_eq!(fallback.source, "cache");
+        assert!(fallback.cached);
+
+        // With the cached model removed and the server down, the diagnostic
+        // names the offline fallback and the cache path.
+        std::fs::remove_file(&cache_path).unwrap();
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &offline)
+            .expect_err("no cached copy is a clear offline diagnostic");
+        assert_eq!(error.code, "SG-IO-002");
+        assert!(error.message.contains("offline"), "{}", error.message);
+        assert!(error.message.contains("cache"), "{}", error.message);
+
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("the server is down and the cache is empty");
+        assert_eq!(error.code, "SG-IO-002");
+        assert!(
+            error.message.contains("offline fallback"),
+            "{}",
+            error.message
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remote_registry_rejects_a_tampered_index_model_or_transparency() {
+        let root = temp_dir("remote-tampered");
+        let doc_dir = root.join("doc");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let bytes = model_bytes("1.0.0");
+        let checksum = checksum_of(&bytes);
+        let lock = BTreeMap::new();
+
+        // The index checksum does not match the served model.
+        let mut routes = BTreeMap::new();
+        routes.insert(
+            "/index.yaml".to_string(),
+            index_yaml(&[(
+                "m",
+                "1.0.0",
+                "sha3-256:0000000000000000000000000000000000000000000000000000000000000000",
+            )])
+            .into_bytes(),
+        );
+        routes.insert("/m/1.0.0/model.selm".to_string(), bytes.clone());
+        let server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("an index checksum mismatch fails closed");
+        assert_eq!(error.code, "SG-Model-002");
+        assert!(
+            !cache
+                .join("sha3-256")
+                .join(checksum.trim_start_matches("sha3-256:"))
+                .exists(),
+            "a model failing verification is not cached"
+        );
+
+        // A valid index and model, but the served model differs from the
+        // index checksum.
+        let (mut routes, _) = remote_routes(&[("m", "1.0.0", bytes.clone())], None);
+        routes.insert("/m/1.0.0/model.selm".to_string(), model_bytes("tampered"));
+        let server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("a tampered model fails closed");
+        assert_eq!(error.code, "SG-Model-002");
+        assert!(
+            !cache
+                .join("sha3-256")
+                .join(checksum.trim_start_matches("sha3-256:"))
+                .exists(),
+            "a tampered model is not cached"
+        );
+
+        // A tampered transparency head fails verification of the index.
+        let (routes, _) = remote_routes(
+            &[("m", "1.0.0", bytes.clone())],
+            Some("sha3-256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+        );
+        let server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("a tampered transparency record fails closed");
+        assert_eq!(error.code, "SG-Model-002");
+        assert!(error.message.contains("transparency"), "{}", error.message);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn remote_registry_reports_constraints_and_unknown_modules() {
+        let root = temp_dir("remote-constraints");
+        let doc_dir = root.join("doc");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let (routes, _) = remote_routes(
+            &[
+                ("m", "1.0.0", model_bytes("1.0.0")),
+                ("m", "1.2.0", model_bytes("1.2.0")),
+                ("m", "2.0.0", model_bytes("2.0.0")),
+            ],
+            None,
+        );
+        let server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let lock = BTreeMap::new();
+
+        let latest = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the latest 1.x version resolves");
+        assert_eq!(latest.version, "1.2.0");
+        let exact = resolve_module_with_config("m", Some("1.0.0"), Some(&doc_dir), &lock, &config)
+            .expect("the exact version resolves");
+        assert_eq!(exact.version, "1.0.0");
+        let error = resolve_module_with_config("m", Some("3"), Some(&doc_dir), &lock, &config)
+            .expect_err("an unsatisfied constraint is SG-Model-003");
+        assert_eq!(error.code, "SG-Model-003");
+        assert!(
+            error.message.contains("available: 1.0.0, 1.2.0, 2.0.0"),
+            "{}",
+            error.message
+        );
+        let error = resolve_module_with_config("nosuch", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("an unknown module is SG-Model-001");
+        assert_eq!(error.code, "SG-Model-001");
+        assert!(error.message.contains(&server.base), "{}", error.message);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn local_and_project_registries_take_precedence_over_the_remote_registry() {
+        let root = temp_dir("registry-precedence");
+        let doc_dir = root.join("doc");
+        let cache = root.join("cache");
+        let local = root.join("local-registry");
+        let project = doc_dir.join("registry");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let remote_bytes = model_bytes("remote-1.0.0");
+        let (routes, _) = remote_routes(&[("m", "1.0.0", remote_bytes.clone())], None);
+        let server = TestServer::start(routes);
+        let lock = BTreeMap::new();
+
+        // The explicit local registry (SELAGRAPH_REGISTRY / --registry) wins
+        // over the remote registry without a request.
+        write_local_registry(&local, &[("m", "1.1.0", model_bytes("local-1.1.0"))], false);
+        let mut config = remote_config(&server.base, &cache, false);
+        config.local = Some(local.clone());
+        let resolution = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the local registry resolves the model");
+        assert_eq!(resolution.version, "1.1.0");
+        assert_eq!(resolution.source, "local-registry");
+        assert!(server.requests().is_empty(), "{:?}", server.requests());
+
+        // The project-local registry/ beside the document wins over the
+        // remote registry when no explicit local registry is configured.
+        write_local_registry(
+            &project,
+            &[("m", "1.0.0", model_bytes("project-1.0.0"))],
+            false,
+        );
+        let config = remote_config(&server.base, &cache, false);
+        let resolution = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the project-local registry resolves the model");
+        assert_eq!(resolution.source, "project-registry");
+        assert_eq!(
+            resolution.checksum,
+            checksum_of(&model_bytes("project-1.0.0"))
+        );
+        assert!(server.requests().is_empty(), "{:?}", server.requests());
+        std::fs::remove_dir_all(&project).ok();
+
+        // A lockfile pin wins over the registry version resolution: the
+        // locked 1.0.0 remote model is fetched, not the local/project 1.1.0
+        // and 1.0.0 models.
+        write_local_registry(&local, &[("m", "1.1.0", model_bytes("local-1.1.0"))], false);
+        let mut pinned = BTreeMap::new();
+        pinned.insert(
+            "m".to_string(),
+            LockEntry {
+                version: "1.0.0".to_string(),
+                location: format!("{}/m/1.0.0/model.selm", server.base),
+                checksum: checksum_of(&remote_bytes),
+                profile: None,
+                edition: None,
+            },
+        );
+        let mut config = remote_config(&server.base, &cache, false);
+        config.local = Some(local.clone());
+        let resolution =
+            resolve_module_with_config("m", Some("1"), Some(&doc_dir), &pinned, &config)
+                .expect("the lockfile pin resolves");
+        assert_eq!(resolution.version, "1.0.0");
+        assert_eq!(resolution.checksum, checksum_of(&remote_bytes));
+        assert_eq!(resolution.source, "remote");
+        assert_eq!(
+            resolution.path,
+            remote::cache_path(&cache, &resolution.checksum).unwrap()
+        );
+
+        // A local registry model that differs from the lockfile checksum is
+        // SG-Model-002 and is not loaded.
+        write_local_registry(&local, &[("m", "1.0.0", model_bytes("local-1.0.0"))], false);
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &pinned, &config)
+            .expect_err("a local model differing from the pin fails closed");
+        assert_eq!(error.code, "SG-Model-002");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn local_registry_index_and_transparency_are_verified() {
+        let root = temp_dir("local-index");
+        let doc_dir = root.join("doc");
+        let registry = root.join("registry");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let bytes = model_bytes("1.0.0");
+        write_local_registry(&registry, &[("m", "1.0.0", bytes.clone())], true);
+        let lock = BTreeMap::new();
+        let config = RegistryConfig {
+            local: Some(registry.clone()),
+            ..RegistryConfig::default()
+        };
+        let resolution = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the indexed local registry resolves");
+        assert_eq!(resolution.checksum, checksum_of(&bytes));
+        assert_eq!(resolution.transparency, "verified");
+
+        let report = verify_registry(Some("m"), Some("1"), Some(&doc_dir), &config)
+            .expect("the local registry verifies");
+        assert_eq!(report.entries, 1);
+        assert_eq!(report.transparency, "verified");
+        assert_eq!(report.version.as_deref(), Some("1.0.0"));
+
+        // A model differing from the index checksum fails closed even
+        // without a lockfile.
+        std::fs::write(registry.join("m/1.0.0/model.selm"), model_bytes("tampered")).unwrap();
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("a tampered local model is SG-Model-002");
+        assert_eq!(error.code, "SG-Model-002");
+        let error = verify_registry(Some("m"), Some("1"), Some(&doc_dir), &config)
+            .expect_err("verification reports the tampered model");
+        assert_eq!(error.code, "SG-Model-002");
+
+        // A tampered transparency record fails closed too.
+        std::fs::write(registry.join("m/1.0.0/model.selm"), &bytes).unwrap();
+        let checksum = checksum_of(&bytes);
+        std::fs::write(
+            registry.join("transparency.yaml"),
+            transparency_yaml(
+                &[("m", "1.0.0", checksum.as_str())],
+                Some("sha3-256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"),
+            ),
+        )
+        .unwrap();
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("a tampered local transparency record fails closed");
+        assert_eq!(error.code, "SG-Model-002");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_lockfile_pin_resolves_offline_from_the_content_addressed_cache() {
+        let root = temp_dir("lock-offline-cache");
+        let doc_dir = root.join("doc");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let bytes = model_bytes("1.0.0");
+        let (routes, _) = remote_routes(&[("m", "1.0.0", bytes.clone())], None);
+        let mut server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let lock = BTreeMap::new();
+        let resolution = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the remote registry resolves the model");
+        server.stop();
+
+        let mut pinned = BTreeMap::new();
+        pinned.insert(
+            "m".to_string(),
+            LockEntry {
+                version: resolution.version.clone(),
+                location: resolution.location.clone(),
+                checksum: resolution.checksum.clone(),
+                profile: None,
+                edition: None,
+            },
+        );
+        // No registry URL and no local registry: the lockfile pin alone finds
+        // the content-addressed cache and stays offline.
+        let offline = RegistryConfig {
+            local: None,
+            url: None,
+            cache_dir: Some(cache.clone()),
+            offline: true,
+            url_explicit: false,
+        };
+        let from_lock = resolve_module_with_config("m", None, Some(&doc_dir), &pinned, &offline)
+            .expect("the lockfile resolves from the cache offline");
+        assert_eq!(from_lock.source, "lockfile");
+        assert!(from_lock.cached);
+        assert_eq!(from_lock.checksum, resolution.checksum);
+        assert_eq!(from_lock.version, "1.0.0");
+
+        // A cache file whose content does not match the lock checksum fails
+        // closed.
+        let cache_path = remote::cache_path(&cache, &resolution.checksum).unwrap();
+        std::fs::write(&cache_path, model_bytes("corrupt")).unwrap();
+        let error = resolve_module_with_config("m", None, Some(&doc_dir), &pinned, &offline)
+            .expect_err("a corrupt cache entry is SG-Model-002");
+        assert_eq!(error.code, "SG-Model-002");
+
+        // With no cached copy and offline, the diagnostic is clear.
+        std::fs::remove_file(&cache_path).unwrap();
+        let error = resolve_module_with_config("m", None, Some(&doc_dir), &pinned, &offline)
+            .expect_err("a missing cache copy offline is a clear diagnostic");
+        assert_eq!(error.code, "SG-IO-002");
+        assert!(error.message.contains("offline mode"), "{}", error.message);
+        assert!(
+            error.message.contains("no cached copy exists"),
+            "{}",
+            error.message
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_registry_cache_report_lists_entries_and_detects_corruption() {
+        let root = temp_dir("cache-report");
+        let doc_dir = root.join("doc");
+        let cache = root.join("cache");
+        std::fs::create_dir_all(&doc_dir).unwrap();
+        let bytes = model_bytes("1.0.0");
+        let (routes, _) = remote_routes(&[("m", "1.0.0", bytes.clone())], None);
+        let server = TestServer::start(routes);
+        let config = remote_config(&server.base, &cache, false);
+        let lock = BTreeMap::new();
+        resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect("the remote registry resolves the model");
+
+        let report = cache_report(&config);
+        assert_eq!(report.cache_dir, Some(cache.clone()));
+        assert_eq!(report.entries.len(), 1);
+        assert!(report.entries[0].valid);
+        assert_eq!(report.entries[0].checksum, checksum_of(&bytes));
+        assert!(report.corrupt.is_empty());
+        assert_eq!(report.registries.len(), 1);
+        assert_eq!(report.registries[0].base, server.base);
+        assert!(report.registries[0].index_present);
+        assert!(report.registries[0].transparency_present);
+
+        let cache_path = remote::cache_path(&cache, &checksum_of(&bytes)).unwrap();
+        std::fs::write(&cache_path, b"corrupt").unwrap();
+        let report = cache_report(&config);
+        assert_eq!(report.corrupt, vec![checksum_of(&bytes)]);
+        assert!(!report.entries[0].valid);
+        let error = resolve_module_with_config("m", Some("1"), Some(&doc_dir), &lock, &config)
+            .expect_err("a corrupt cache entry is SG-Model-002 even when online");
+        assert_eq!(error.code, "SG-Model-002");
         std::fs::remove_dir_all(&root).ok();
     }
 }
