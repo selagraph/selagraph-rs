@@ -3739,7 +3739,7 @@ fn evaluator_degrades_explicitly_when_unavailable() {
 fn rich_document() -> TempDocument {
     TempDocument::new(
         "a11y",
-        "~~ Scope\n\
+        "document {\n  output {\n    svg {\n      accessible: true\n    }\n  }\n}\n\n~~ Scope\n\
          type: iso-standard.section.scope\n\
          id: scope\n\
          locale: en\n\n\

@@ -255,6 +255,10 @@ pub const TARGETS: &[&str] = &[
     "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl",
 ];
 
+/// The targets whose output is a binary container and cannot be handed
+/// through the text-based streaming API ([`project_stream`]): `epub`.
+pub const BINARY_TARGETS: &[&str] = &["epub"];
+
 /// One entry of the target table: the name of a target and the functions
 /// that project a document to it, project it with a source map, and encode
 /// a text value produced by a chained projection.
@@ -5394,7 +5398,12 @@ fn svg_lines(blocks: &[FlowBlock]) -> Vec<SvgLine> {
 /// pixel wide canvas whose height is derived from the line count (22 pixels
 /// per line). Headings are larger and bold (sized by their level), paragraphs
 /// and table rows (` | `-joined cells) are body text, code lines are
-/// monospace, and raw blocks are skipped. Where the document numbers its
+/// monospace, and raw blocks are skipped. When the document declares
+/// `output { svg { accessible: true } }` the root carries `role="img"`,
+/// `aria-labelledby="svg-title svg-desc"` and `lang` / `xml:lang`, and a
+/// `<title id="svg-title">` and `<desc id="svg-desc">` precede the content
+/// (Extension 3, *Accessible projections*); without the directive the SVG
+/// bytes are unchanged. Where the document numbers its
 /// sections, figures, tables and formulas, their numbers prefix headings and
 /// captions and cross-references resolve to their labels; where the
 /// document's `output` directive sets `toc: true`, a table of contents listing
@@ -5435,28 +5444,29 @@ fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder
     let lines = svg_lines(&blocks);
     let mut map = with_map.then(MapBuilder::default);
     let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
-    let title = document_title(&document.root, &locale);
-    let heading_count = lines
-        .iter()
-        .filter(|line| matches!(line.kind, SvgKind::Heading(_)))
-        .count();
-    let description = format!(
-        "{title} — {heading_count} heading(s), {} line(s).",
-        lines.len()
-    );
-    let mut out = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" role=\"img\" aria-labelledby=\"svg-title svg-desc\" lang=\"{}\" xml:lang=\"{}\">\n",
-        html_escape(&locale),
-        html_escape(&locale)
-    );
-    out.push_str(&format!(
-        "<title id=\"svg-title\">{}</title>\n",
-        html_escape(&title)
-    ));
-    out.push_str(&format!(
-        "<desc id=\"svg-desc\">{}</desc>\n",
-        html_escape(&description)
-    ));
+    let accessible = numbering::svg_accessible(document);
+    let mut out = if accessible {
+        let title = document_title(&document.root, &locale);
+        let heading_count = lines
+            .iter()
+            .filter(|line| matches!(line.kind, SvgKind::Heading(_)))
+            .count();
+        let description = format!(
+            "{title} — {heading_count} heading(s), {} line(s).",
+            lines.len()
+        );
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" role=\"img\" aria-labelledby=\"svg-title svg-desc\" lang=\"{}\" xml:lang=\"{}\">\n<title id=\"svg-title\">{}</title>\n<desc id=\"svg-desc\">{}</desc>\n",
+            html_escape(&locale),
+            html_escape(&locale),
+            html_escape(&title),
+            html_escape(&description),
+        )
+    } else {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\">\n"
+        )
+    };
     out.push_str(&format!(
         "<rect width=\"{WIDTH}\" height=\"{height}\" fill=\"#ffffff\"/>\n"
     ));

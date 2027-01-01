@@ -16,7 +16,7 @@ fn evaluate(source: &str) -> Document {
 
 fn rich_document() -> Document {
     evaluate(
-        "~~ Scope\n\
+        "document {\n  output {\n    svg {\n      accessible: true\n    }\n  }\n}\n\n~~ Scope\n\
          type: iso-standard.section.scope\n\
          id: scope\n\
          locale: en\n\n\

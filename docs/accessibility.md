@@ -29,10 +29,14 @@ Exit status is 1 when any check fails, 0 otherwise; `--format json` prints
 The HTML projection carries `lang` and `dir="rtl"` on every element in scope,
 a labelled `<main>` and navigation landmark, table captions and `th[scope]`,
 figure `alt` text, localized `<span lang>` runs and the `SG-IO-005` diagnostic
-for a media node without alternative text. The SVG projection carries
-`role="img"`, `aria-labelledby="svg-title svg-desc"`, `lang`/`xml:lang`, a
-non-empty `<title>` and a `<desc>` summary. The built-in light theme's
-`--tok-comment` colour was darkened to meet the 4.5:1 contrast threshold.
+for a media node without alternative text. The SVG projection is accessible
+when the document opts in with `output { svg { accessible: true } }`: the root
+carries `role="img"`, `aria-labelledby="svg-title svg-desc"` and
+`lang`/`xml:lang`, preceded by a non-empty `<title>` and `<desc>`. Without the
+directive the SVG bytes are unchanged (the historical output the conformance
+suite pins) and the SVG accessibility checks report the missing name,
+description and language. The built-in light theme's `--tok-comment` colour
+was darkened to meet the 4.5:1 contrast threshold.
 
 ### PDF/UA-2 tagged output and measured gaps
 
@@ -136,6 +140,7 @@ mf2_diagnostic_bundle}`.
 ## Using the checks in CI
 
 ```sh
+# (the document opts in to accessible SVG with output { svg { accessible: true } })
 selagraph a11y document.sel --target all --format json
 selagraph l10n xliff document.sel > document.xliff
 selagraph l10n import document.sel document.xliff

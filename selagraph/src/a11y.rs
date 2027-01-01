@@ -133,9 +133,10 @@ fn opening_tags<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
             index += 1;
             continue;
         }
-        let mut start = index + 1;
+        let start = index + 1;
         if start < bytes.len() && bytes[start] == b'/' {
-            start += 1;
+            index += 1;
+            continue;
         }
         let remaining = &text[start..];
         if remaining.len() >= name.len()

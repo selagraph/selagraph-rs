@@ -25,7 +25,7 @@
 //! ```
 //!
 //! * **Source identity.** `source.hash` is the SHA3-256 digest of the
-//!   canonical serialization of the document graph ([`crate::canonical`]);
+//!   canonical serialization of the document graph ([`crate::canonical::canonical`]);
 //!   `source.pid` is the persistent identifier derived from it,
 //!   `urn:selagraph:document:sha3-256:<hex>`. A node identifier declared in
 //!   the graph (the root `id`, or an `identifier` / `docnumber` slot) is kept

@@ -3085,7 +3085,7 @@ mod tests {
         let pdf_text = binary["output"]
             .as_str()
             .expect("the PDF bytes of the sample are valid UTF-8");
-        assert!(pdf_text.starts_with("%PDF-1.4"), "{pdf_text}");
+        assert!(pdf_text.starts_with("%PDF-2.0"), "{pdf_text}");
 
         // A locale localizes diagnostics without changing their stable fields.
         let broken = CString::new("{\ntype: note\n").unwrap();

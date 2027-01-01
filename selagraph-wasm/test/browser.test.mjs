@@ -313,7 +313,7 @@ test("render serves theme, highlight, stream, source map and binary output", () 
   const pdf = engine.render(source, "pdf");
   assert.equal(pdf.ok, true);
   assert.ok(
-    pdf.output.startsWith("%PDF-1.4") ||
+    pdf.output.startsWith("%PDF-2.0") ||
       (pdf.output === null && pdf.output_hex.startsWith("25504446")),
     JSON.stringify(pdf)
   );

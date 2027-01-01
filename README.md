@@ -143,7 +143,10 @@ selagraph completions zsh > _selagraph
 ### Accessibility, localization and provenance
 
 * **Accessibility.** `selagraph a11y document.sel --target all --format acr`
-  prints the Accessibility Conformance Report. The PDF projection is tagged
+  prints the Accessibility Conformance Report. The SVG projection carries
+  `role="img"`, `aria-labelledby`, `lang` and `<title>`/`<desc>` when the
+  document declares `output { svg { accessible: true } }` (the default SVG
+  bytes are unchanged for compatibility). The PDF projection is tagged
   PDF 2.0 (`struct tree`, `MarkInfo`, `Lang`, XMP `pdfuaid:part 2`) and its
   documented measured gaps (embedded fonts, table cell structure, figure
   alternative text) are listed in [docs/accessibility.md](docs/accessibility.md).
