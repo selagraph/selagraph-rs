@@ -953,7 +953,7 @@ fn attach_rendition_content(blocks: &mut [Block], entry: &str, text: &str) -> bo
 
 fn rendition_source_exists(blocks: &[Block], entry: &str) -> bool {
     for block in blocks {
-        match block {
+        let nested: &[Block] = match block {
             Block::Typed {
                 type_value,
                 slots,
@@ -967,19 +967,16 @@ fn rendition_source_exists(blocks: &[Block], entry: &str) -> bool {
                         }
                     }
                 }
-                if rendition_source_exists(blocks, entry) {
-                    return true;
-                }
+                blocks.as_slice()
             }
             Block::Section { blocks, .. }
             | Block::Admonition { blocks, .. }
             | Block::Example { blocks, .. }
-            | Block::Quote { blocks, .. } => {
-                if rendition_source_exists(blocks, entry) {
-                    return true;
-                }
-            }
-            _ => {}
+            | Block::Quote { blocks, .. } => blocks.as_slice(),
+            _ => continue,
+        };
+        if rendition_source_exists(nested, entry) {
+            return true;
         }
     }
     false

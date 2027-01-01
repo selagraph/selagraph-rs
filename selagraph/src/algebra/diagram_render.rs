@@ -634,9 +634,9 @@ impl Canvas {
         for (index, character) in text.chars().enumerate() {
             let bits = glyph(character).unwrap_or([0x7F, 0x41, 0x5D, 0x41, 0x7F]);
             let origin = start + index * advance as usize;
-            for column in 0..5 {
+            for (column, column_bits) in bits.iter().enumerate() {
                 for row in 0..7 {
-                    if bits[column] & (1 << row) == 0 {
+                    if column_bits & (1 << row) == 0 {
                         continue;
                     }
                     let px = origin + column * scale;

@@ -104,7 +104,7 @@ fn surface_from_root(root: &Element) -> Result<SurfaceDoc, String> {
                 if let Some(state) = segment.attribute("state") {
                     segment_slots.push(("state".to_string(), inline::quote_sel_string(state)));
                 }
-                for (key, _value) in &segment.attributes {
+                for key in segment.attributes.keys() {
                     if !matches!(key.as_str(), "id" | "state" | "xml:space") {
                         doc.losses.push(Loss {
                             path: format!("{file_id}.{id}.segment[{segment_index}]"),
@@ -134,7 +134,7 @@ fn surface_from_root(root: &Element) -> Result<SurfaceDoc, String> {
                 });
             }
             for notes in element_children(unit, "notes") {
-                for note in element_children(&notes, "note") {
+                for note in element_children(notes, "note") {
                     let markup = inner_markup(note);
                     let mut note_slots =
                         vec![("text".to_string(), inline::quote_sel_string(&markup))];

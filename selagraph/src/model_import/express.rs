@@ -593,10 +593,12 @@ impl ExpressParser {
                     let element = self.parse_type_spec()?;
                     let collection = upper.map(|upper| upper > 1).unwrap_or(true);
                     let required = lower > 0;
-                    let mut bounds = SlotBounds::default();
-                    bounds.min_items = Some(lower as u64);
-                    bounds.max_items = upper.map(|upper| upper as u64);
-                    bounds.unique_items = unique;
+                    let bounds = SlotBounds {
+                        min_items: Some(lower as u64),
+                        max_items: upper.map(|upper| upper as u64),
+                        unique_items: unique,
+                        ..Default::default()
+                    };
                     return Ok(ExpressType::Collection {
                         collection,
                         required,

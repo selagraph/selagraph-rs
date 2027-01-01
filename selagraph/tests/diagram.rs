@@ -271,8 +271,8 @@ fn the_r4_visual_targets_are_served_or_documented_unsupported() {
 
 #[test]
 fn a_diagram_document_projects_to_png_and_ps() {
-    let document = document(MERMAID_SEQUENCE);
-    let png = project(&document, "png").expect("png projects");
+    let doc = document(MERMAID_SEQUENCE);
+    let png = project(&doc, "png").expect("png projects");
     assert_eq!(
         &png[..8],
         &[137, 80, 78, 71, 13, 10, 26, 10],
@@ -283,11 +283,11 @@ fn a_diagram_document_projects_to_png_and_ps() {
     let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
     assert_eq!(width, 800);
     assert!(height > 48, "the sequence diagram has a positive height");
-    assert_eq!(png, project(&document, "png").unwrap(), "deterministic");
+    assert_eq!(png, project(&doc, "png").unwrap(), "deterministic");
     let diagram = Diagram::parse("mermaid", &source_text(MERMAID_SEQUENCE)).unwrap();
     assert_eq!(png, diagram.to_png());
 
-    let ps = String::from_utf8(project(&document, "ps").expect("ps projects")).unwrap();
+    let ps = String::from_utf8(project(&doc, "ps").expect("ps projects")).unwrap();
     assert!(ps.starts_with("%!PS-Adobe-3.0\n"), "{ps}");
     assert!(ps.contains("%%BoundingBox: 0 0 800 "), "{ps}");
     assert!(ps.contains("(Author)"), "{ps}");
@@ -308,8 +308,8 @@ fn a_diagram_document_projects_to_png_and_ps() {
 
 #[test]
 fn the_document_svg_embeds_the_diagram_model_svg() {
-    let document = document(MERMAID_SEQUENCE);
-    let svg = String::from_utf8(project(&document, "svg").expect("svg projects")).unwrap();
+    let doc = document(MERMAID_SEQUENCE);
+    let svg = String::from_utf8(project(&doc, "svg").expect("svg projects")).unwrap();
     assert!(svg.contains("<g class=\"diagram\""), "{svg}");
     assert!(svg.contains(">Author<"), "{svg}");
     assert!(svg.contains(">declare<"), "{svg}");
@@ -317,7 +317,7 @@ fn the_document_svg_embeds_the_diagram_model_svg() {
         !svg.contains("sequenceDiagram"),
         "the raw diagram source is not text flow: {svg}"
     );
-    assert_eq!(svg, selagraph::projections::to_svg(&document));
+    assert_eq!(svg, selagraph::projections::to_svg(&doc));
 }
 
 #[test]
