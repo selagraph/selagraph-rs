@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Accessibility, provenance and security hardening (#150, #151, #152) ([#171](https://github.com/selagraph/selagraph-rs/pull/171))
+- Interoperability adapters for NISO STS, JATS, DITA, S1000D, iiRDS, AAS, LinkML, SHACL, OWL and XLIFF 2.2 ([#173](https://github.com/selagraph/selagraph-rs/pull/173))
+- Complete Extension 1 schema import and Extension 2 diagram surfaces with R4 visual targets ([#172](https://github.com/selagraph/selagraph-rs/pull/172))
+- Benchmark report, distribution channels, complete LSP and engine-pin automation ([#170](https://github.com/selagraph/selagraph-rs/pull/170))
+- Embed the complete selm profile model and align the lens to it ([#169](https://github.com/selagraph/selagraph-rs/pull/169))
+- Canonical LML profiles, Primmel embedding, evaluator adapter and API surface ([#166](https://github.com/selagraph/selagraph-rs/pull/166))
+- Upgrade MCP server to current standards with full engine coverage ([#160](https://github.com/selagraph/selagraph-rs/pull/160))
+
+### Fixed
+
+- Align embedded selm and primmel models with the published models ([#168](https://github.com/selagraph/selagraph-rs/pull/168))
+
+### Other
+
+- Run the canonical LML interchange cases ([#167](https://github.com/selagraph/selagraph-rs/pull/167))
+- Add the rice reference document to the sample corpus ([#158](https://github.com/selagraph/selagraph-rs/pull/158))
+
+### Added
+
 - Complete Extension 2 surfaces with reStructuredText and CHAM ([#140](https://github.com/selagraph/selagraph-rs/pull/140))
 - Complete Extension 8 annotation profiles and CHAM ([#135](https://github.com/selagraph/selagraph-rs/pull/135))
 - Add the R4 domain targets and validate font selector registers ([#136](https://github.com/selagraph/selagraph-rs/pull/136))
