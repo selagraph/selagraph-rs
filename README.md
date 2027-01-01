@@ -23,8 +23,8 @@ or its WebAssembly build, and no runtime re-implements a rule of the language.
 
 **One conformance suite.** [selagraph/testsuite](https://github.com/selagraph/testsuite)
 is the suite every runtime runs, as the `testsuite/` submodule of this
-repository (508 cases at 0.0.19). A runtime conforms to a clause when every
-case of that clause passes.
+repository (527 cases on main; the 0.0.20 release ships the 508-case suite).
+A runtime conforms to a clause when every case of that clause passes.
 
 ## The organization
 
@@ -529,12 +529,13 @@ labelled `auto-merge`, approved and green, merges itself. See
 
 ## Status
 
-The 0.0.19 engine implements the edition-5 language end to end: the parser
+The 0.0.20 engine implements the edition-5 language end to end: the parser
 reads the sealed grammar artifact, LML and schema import runs through
 lutaml-rs, the evaluator covers expressions, rules, templates and views, the
 projections and flattening serve every target, the security pipeline (including
 its pure-Rust WebAssembly cryptography backend) is implemented, and the
-conformance runner runs the 508-case suite. The Ruby, Python and TypeScript
+conformance runner runs the 527-case suite on main (the 0.0.20 release ships
+the 508-case suite). The Ruby, Python and TypeScript
 runtimes bind the same engine through `selagraph-ffi` or its WebAssembly build;
 no runtime re-implements a rule of the language.
 

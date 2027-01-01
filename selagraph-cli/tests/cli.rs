@@ -815,11 +815,11 @@ fn test_runs_the_conformance_suite_by_class() {
     }
     let directory = suite.to_str().unwrap();
     for (class, cases) in [
-        ("reader", 18),
-        ("evaluator", 38),
-        ("validator", 101),
-        ("projector", 137),
-        ("engine", 508),
+        ("reader", 25),
+        ("evaluator", 49),
+        ("validator", 114),
+        ("projector", 151),
+        ("engine", 527),
     ] {
         let output = run(&["test", "--conformance", directory, "--class", class]);
         assert_eq!(
@@ -839,7 +839,7 @@ fn test_runs_the_conformance_suite_by_class() {
     let equals = run(&["test", &conformance, "--class=evaluator"]);
     assert_eq!(equals.status.code(), Some(0), "{}", stderr(&equals));
     assert!(
-        stdout(&equals).contains("0 failed, 38 passed"),
+        stdout(&equals).contains("0 failed, 49 passed"),
         "{}",
         stdout(&equals)
     );
