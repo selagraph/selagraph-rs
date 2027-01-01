@@ -1714,12 +1714,12 @@ fn xliff_preserves_segments_inline_markup_and_notes() {
     );
     let source = slot_text(segments[0], "source").unwrap_or_default();
     assert!(
-        source.contains("<ph id=\"p1\" equiv-text=\"{code}\"/>"),
+        source.contains("<ph equiv-text=\"{code}\" id=\"p1\"/>"),
         "{source}"
     );
     let target = slot_text(segments[0], "target").unwrap_or_default();
     assert!(
-        target.contains("<pc id=\"p2\" equiv-text=\"{code}\">仕様</pc>"),
+        target.contains("<pc equiv-text=\"{code}\" id=\"p2\">仕様</pc>"),
         "{target}"
     );
     let notes = nodes_of_type(&document, "xliff.note");
@@ -1748,11 +1748,11 @@ fn xliff_preserves_segments_inline_markup_and_notes() {
         "{xml}"
     );
     assert!(
-        xml.contains("<source>Rice <ph id=\"p1\" equiv-text=\"{code}\"/> specification</source>"),
+        xml.contains("<source>Rice <ph equiv-text=\"{code}\" id=\"p1\"/> specification</source>"),
         "{xml}"
     );
     assert!(
-        xml.contains("<target>米 <pc id=\"p2\" equiv-text=\"{code}\">仕様</pc></target>"),
+        xml.contains("<target>米 <pc equiv-text=\"{code}\" id=\"p2\">仕様</pc></target>"),
         "{xml}"
     );
     assert!(xml.contains("<source>Second segment.</source>"), "{xml}");

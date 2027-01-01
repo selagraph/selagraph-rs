@@ -257,9 +257,9 @@ pub const TARGETS: &[&str] = &[
     "plantuml", "gml", "ps", "png",
 ];
 
-/// The targets whose output is a binary container and cannot be handed
-/// through the text-based streaming API ([`project_stream`]): `epub`.
-pub const BINARY_TARGETS: &[&str] = &["epub"];
+/// The targets whose output is binary and cannot be handed through the
+/// text-based streaming API ([`project_stream`]): `epub` and `png`.
+pub const BINARY_TARGETS: &[&str] = &["epub", "png"];
 
 /// The R4 visual and domain projection targets this processor recognises but
 /// does not render: the documented unsupported-target set. A projection or

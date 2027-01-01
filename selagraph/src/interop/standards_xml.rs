@@ -1246,7 +1246,15 @@ fn write_s1000d(document: &Document, export: &mut Export) {
         export
             .out
             .push_str("    </nonContextRules>\n  </content>\n</brex>\n");
-        report_unused_meta(export, &meta, &used_meta);
+        report_unused_meta(
+            export,
+            &meta
+                .iter()
+                .filter(|(key, _)| !key.starts_with("dmcode-"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &used_meta,
+        );
         return;
     }
     let dmodule_id = document
