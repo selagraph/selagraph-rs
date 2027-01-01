@@ -4625,6 +4625,7 @@ mod registry_http {
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                         let mut buffer = [0u8; 4096];
                         let read = stream.read(&mut buffer).unwrap_or(0);
