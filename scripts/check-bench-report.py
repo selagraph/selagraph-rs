@@ -194,9 +194,23 @@ def check(root, release=None, json_out=None):
     expected = release or workspace_version(root) or latest_git_tag(root)
     actual = version_from_toolchain(report)
     if expected and actual and actual != expected:
-        errors.append(
-            f"benchmarks/report.json records Selagraph {actual}, but the latest release/workspace is {expected}"
+        released = subprocess.run(
+            ["git", "tag", "--list", f"selagraph-v{actual}"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
         )
+        is_released = bool(released.stdout.decode().strip())
+        if release is None and is_released and latest_git_tag(root) == actual:
+            warnings.append(
+                f"benchmarks/report.json records the last released Selagraph {actual}; "
+                f"the workspace is {expected} (regenerate the benchmark report after release)"
+            )
+        else:
+            errors.append(
+                f"benchmarks/report.json records Selagraph {actual}, but the latest release/workspace is {expected}"
+            )
     elif expected and not actual:
         errors.append("benchmarks/report.json toolchain.selagraph carries no version")
 
