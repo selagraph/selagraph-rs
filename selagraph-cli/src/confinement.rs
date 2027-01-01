@@ -218,10 +218,15 @@ mod tests {
 
     #[test]
     fn extract_roots_pulls_the_root_options_out_of_the_arguments() {
-        let args: Vec<String> = ["check", "--root", "/tmp", "a.sel", "--root=/tmp"]
-            .iter()
-            .map(|argument| argument.to_string())
-            .collect();
+        let root = std::env::temp_dir();
+        let root = root.to_string_lossy().to_string();
+        let args: Vec<String> = vec![
+            "check".to_string(),
+            "--root".to_string(),
+            root.clone(),
+            "a.sel".to_string(),
+            format!("--root={root}"),
+        ];
         let (confinement, rest) = extract_roots(&args).expect("the roots resolve");
         assert_eq!(
             confinement.roots().len(),
@@ -233,10 +238,14 @@ mod tests {
 
     #[test]
     fn parse_server_options_reads_root_and_audit_log() {
-        let args: Vec<String> = ["--root", "/tmp", "--audit-log", "/tmp/audit.jsonl"]
-            .iter()
-            .map(|argument| argument.to_string())
-            .collect();
+        let root = std::env::temp_dir();
+        let audit_path = root.join("audit.jsonl");
+        let args: Vec<String> = vec![
+            "--root".to_string(),
+            root.to_string_lossy().to_string(),
+            "--audit-log".to_string(),
+            audit_path.to_string_lossy().to_string(),
+        ];
         let (confinement, audit) = parse_server_options(&args, "usage").expect("the options parse");
         assert!(!confinement.is_unrestricted());
         assert!(audit.path.is_some());

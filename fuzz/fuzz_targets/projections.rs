@@ -35,7 +35,7 @@ fn declares_limits(document: &Document) -> bool {
 }
 
 fn exercise(document: &Document, evaluated: bool) {
-    for target in TARGETS {
+    for &target in TARGETS {
         let bytes = project(document, target).unwrap_or_default();
         let _ = loss_report(document, target);
         if target == "html" {
