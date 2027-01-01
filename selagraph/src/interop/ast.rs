@@ -15,8 +15,14 @@ use crate::projections::Loss;
 pub struct SurfaceDoc {
     /// The modules the document uses (`iso-standard`).
     pub uses: Vec<String>,
+    /// The type value of the document root, where the surface defines its own
+    /// model (`linkml.schema`, `shacl.shapes-graph`, `aas.environment`);
+    /// `None` for the ISO document model (`iso-standard.document`).
+    pub root_type: Option<String>,
     /// The document title, where the surface declares one.
     pub title: Option<String>,
+    /// Further root slots, as `(key, Sel value text)`.
+    pub root_slots: Vec<(String, String)>,
     /// The document metadata declarations, as `(key, Sel value text)`.
     pub meta: Vec<(String, String)>,
     /// The blocks of the document, in document order.
@@ -180,7 +186,13 @@ pub fn render_sel(doc: &SurfaceDoc) -> (String, Vec<Loss>) {
             crate::interop::inline::quote_sel_string(title.trim())
         ));
     }
-    out.push_str("type: iso-standard.document\n");
+    out.push_str(&format!(
+        "type: {}\n",
+        doc.root_type.as_deref().unwrap_or("iso-standard.document")
+    ));
+    for (key, value) in &doc.root_slots {
+        out.push_str(&format!("{key}: {value}\n"));
+    }
     if !doc.meta.is_empty() {
         out.push_str("\nmeta {\n");
         for (key, value) in &doc.meta {

@@ -35,6 +35,16 @@ export const TARGETS = [
   "cml",
   "skos",
   "rxl",
+  "niso-sts",
+  "jats",
+  "dita",
+  "s1000d",
+  "iirds",
+  "aas-json",
+  "linkml",
+  "shacl",
+  "owl",
+  "xliff",
 ];
 
 const encoder = new TextEncoder();

@@ -250,7 +250,8 @@ pub struct ProjectOptions {
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
     "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn",
-    "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl",
+    "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita",
+    "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff",
 ];
 
 /// One entry of the target table: the name of a target and the functions
@@ -432,6 +433,66 @@ static TARGET_SPECS: &[TargetSpec] = &[
                 xml_text(text)
             )
         }),
+    },
+    TargetSpec {
+        name: "niso-sts",
+        project: |document, _| crate::interop::niso_sts::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("<text>{}</text>\n", xml_text(text))),
+    },
+    TargetSpec {
+        name: "jats",
+        project: |document, _| crate::interop::jats::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("<text>{}</text>\n", xml_text(text))),
+    },
+    TargetSpec {
+        name: "dita",
+        project: |document, _| crate::interop::dita::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("<text>{}</text>\n", xml_text(text))),
+    },
+    TargetSpec {
+        name: "s1000d",
+        project: |document, _| crate::interop::s1000d::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("<text>{}</text>\n", xml_text(text))),
+    },
+    TargetSpec {
+        name: "iirds",
+        project: |document, _| crate::interop::iirds::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("\"{}\"", rdf_literal_escape(text))),
+    },
+    TargetSpec {
+        name: "aas-json",
+        project: |document, _| crate::interop::aas::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| serde_json::to_string(text).unwrap_or_default()),
+    },
+    TargetSpec {
+        name: "linkml",
+        project: |document, _| crate::interop::linkml::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| serde_yaml_ng::to_string(text).unwrap_or_default()),
+    },
+    TargetSpec {
+        name: "shacl",
+        project: |document, _| crate::interop::shacl::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("\"{}\"", rdf_literal_escape(text))),
+    },
+    TargetSpec {
+        name: "owl",
+        project: |document, _| crate::interop::owl::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("\"{}\"", rdf_literal_escape(text))),
+    },
+    TargetSpec {
+        name: "xliff",
+        project: |document, _| crate::interop::xliff::write(document).0.into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| format!("<text>{}</text>\n", xml_text(text))),
     },
 ];
 
@@ -5557,6 +5618,16 @@ pub fn loss_report(document: &Document, target: &str) -> Result<Vec<Loss>, Vec<D
             is_bibliographic_node,
             &mut losses,
         ),
+        "niso-sts" => losses.extend(crate::interop::niso_sts::write(document).1),
+        "jats" => losses.extend(crate::interop::jats::write(document).1),
+        "dita" => losses.extend(crate::interop::dita::write(document).1),
+        "s1000d" => losses.extend(crate::interop::s1000d::write(document).1),
+        "iirds" => losses.extend(crate::interop::iirds::write(document).1),
+        "aas-json" => losses.extend(crate::interop::aas::write(document).1),
+        "linkml" => losses.extend(crate::interop::linkml::write(document).1),
+        "shacl" => losses.extend(crate::interop::shacl::write(document).1),
+        "owl" => losses.extend(crate::interop::owl::write(document).1),
+        "xliff" => losses.extend(crate::interop::xliff::write(document).1),
         _ => {}
     }
     Ok(losses)

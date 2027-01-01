@@ -195,11 +195,11 @@ char *selagraph_review(const char *base, const char *source);
 /* Convert a document between surfaces (Extension 2, *Surfaces and data*).
  *
  * `from_surface` and `to_surface` name a surface: "sel", "asciidoc" ("adoc"),
- * "markdown" ("md"), "rst", "cham" or "pandoc-json" ("pandoc"). Importing
- * (asciidoc, markdown, rst, cham or pandoc-json to sel) produces a Selagraph
- * document; projecting
- * (sel to asciidoc, markdown, rst or cham) projects the model graph back to the
- * surface.
+ * "markdown" ("md"), "rst", "cham", "pandoc-json" ("pandoc"), "niso-sts",
+ * "jats", "dita", "s1000d", "iirds", "aas-json" ("aas"), "linkml", "shacl",
+ * "owl" ("turtle") or "xliff". Importing (any surface to sel) produces a
+ * Selagraph document; projecting (sel to any export surface) projects the
+ * model graph back to the surface.
  * `to_surface` may be NULL or "" to default to "sel". An unknown surface
  * returns {"ok":false,"error":"…"}.
  *
@@ -217,7 +217,8 @@ char *selagraph_convert(const char *source, const char *from_surface,
  *
  * `target` names a projection target (json, yaml, xml, csv, text, jsonld,
  * html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml,
- * skos, rxl). `options_json` is optional (NULL for defaults); otherwise
+ * skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl,
+ * owl, xliff). `options_json` is optional (NULL for defaults); otherwise
  * it is a JSON object with any of:
  *   "theme": "default"|"light"|"dark"|"print"  — the html stylesheet;
  *   "highlight": bool                          — html syntax highlighting;

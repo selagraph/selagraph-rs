@@ -2553,6 +2553,101 @@ fn convert_prints_and_writes_the_converted_text() {
 }
 
 #[test]
+fn convert_handles_the_interoperability_surfaces_and_targets() {
+    let document = TempDocument::new("interop", "");
+    let jats_path = document.directory.join("sample.jats.xml");
+    fs::write(
+        &jats_path,
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<article article-type="research-article" dtd-version="1.4" xmlns="http://jats.nlm.nih.gov/ns/archiving/1.4/">
+  <front><article-meta><title-group><article-title>Rice article</article-title></title-group></article-meta></front>
+  <body><sec id="scope"><title>Scope</title><p>This article specifies rice.</p></sec></body>
+</article>
+"#,
+    )
+    .expect("the JATS fixture writes");
+    let imported = run(&["convert", jats_path.to_str().unwrap(), "--to", "sel"]);
+    assert_eq!(imported.status.code(), Some(0), "{}", stderr(&imported));
+    let sel = stdout(&imported);
+    assert!(sel.contains("type: iso-standard.document"), "{sel}");
+    assert!(sel.contains("Rice article"), "{sel}");
+    assert!(sel.contains("iso-standard.section.scope"), "{sel}");
+
+    // A generic .xml is detected by its root element.
+    let plain_path = document.directory.join("plain.xml");
+    fs::write(&plain_path, fs::read_to_string(&jats_path).unwrap()).unwrap();
+    let detected = run(&["convert", plain_path.to_str().unwrap(), "--to", "sel"]);
+    assert_eq!(detected.status.code(), Some(0), "{}", stderr(&detected));
+    assert!(
+        stdout(&detected).contains("Rice article"),
+        "{}",
+        stdout(&detected)
+    );
+
+    let sel_document = TempDocument::new("interop-sel", &sel);
+    let exported = run(&[
+        "convert",
+        sel_document.path.to_str().unwrap(),
+        "--from",
+        "sel",
+        "--to",
+        "jats",
+    ]);
+    assert_eq!(exported.status.code(), Some(0), "{}", stderr(&exported));
+    assert!(
+        stdout(&exported).contains("<article "),
+        "{}",
+        stdout(&exported)
+    );
+    assert!(
+        stdout(&exported).contains("<article-title>Rice article</article-title>"),
+        "{}",
+        stdout(&exported)
+    );
+
+    for (target, needle) in [
+        ("aas-json", "assetAdministrationShells"),
+        ("xliff", "urn:oasis:names:tc:xliff:document:2.0"),
+        ("iirds", "iirds:Package"),
+        ("shacl", "sh:NodeShape"),
+        ("owl", "owl:Ontology"),
+        ("linkml", "classes:"),
+    ] {
+        let projected = run(&[
+            "project",
+            sel_document.path.to_str().unwrap(),
+            "--target",
+            target,
+        ]);
+        assert_eq!(
+            projected.status.code(),
+            Some(0),
+            "{target}: {}",
+            stderr(&projected)
+        );
+        assert!(
+            stdout(&projected).contains(needle),
+            "{target}: {}",
+            stdout(&projected)
+        );
+    }
+
+    let unknown = run(&[
+        "convert",
+        sel_document.path.to_str().unwrap(),
+        "--from",
+        "nope",
+    ]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(stderr(&unknown).contains("unknown surface `nope`"));
+    assert!(
+        stderr(&unknown).contains("niso-sts"),
+        "{}",
+        stderr(&unknown)
+    );
+}
+
+#[test]
 fn convert_reports_an_unknown_surface() {
     let document = TempDocument::new("unknown", "~~ Scope\n");
     let output = run(&["convert", document.path.to_str().unwrap(), "--from", "nope"]);

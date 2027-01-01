@@ -11,6 +11,9 @@ extend-exclude = [
     # The ISO 639, ISO 15924 and ISO 24229 code registers are code lists, not
     # English prose: the English spell checker does not read them.
     "selagraph/data/",
+    # The interoperability fixtures are excerpts of published standards and
+    # HTTP namespaces; their vocabulary is the standards', not English prose.
+    "selagraph/tests/fixtures/interop/",
 ]
 
 [default.extend-words]
@@ -22,6 +25,37 @@ lutaml = "lutaml"
 LML = "LML"
 parsanol = "parsanol"
 Parsanol = "Parsanol"
+
+# Interoperability standard names and identifiers
+iirds = "iirds"
+Iirds = "Iirds"
+LinkML = "LinkML"
+linkml = "linkml"
+SHACL = "SHACL"
+shacl = "shacl"
+XLIFF = "XLIFF"
+xliff = "xliff"
+Xliff = "Xliff"
+DITA = "DITA"
+dita = "dita"
+S1000D = "S1000D"
+s1000d = "s1000d"
+IDTA = "IDTA"
+NISO = "NISO"
+Niso = "Niso"
+JATS = "JATS"
+jats = "jats"
+dmodule = "dmodule"
+submodel = "submodel"
+submodels = "submodels"
+idShort = "idShort"
+idShort = "idShort"
+idShorts = "idShorts"
+modelType = "modelType"
+submodelElements = "submodelElements"
+levelledPara = "levelledPara"
+topicref = "topicref"
+topicrefs = "topicrefs"
 
 # Software engineering terms
 eval = "eval"

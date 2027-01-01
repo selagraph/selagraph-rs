@@ -1037,10 +1037,11 @@ impl Server {
         let from = match string_argument(arguments, "from")? {
             Some(name) => Surface::parse_name(&name).ok_or_else(|| {
                 ToolError::Params(format!(
-                    "unknown surface `{name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
+                    "unknown surface `{name}` (expected {})",
+                    Surface::names()
                 ))
             })?,
-            None => Surface::from_path(Path::new(&source.file)).ok_or_else(|| {
+            None => Surface::detect(Path::new(&source.file), &source.text).ok_or_else(|| {
                 ToolError::Params(format!(
                     "the surface of `{}` is not named by its extension; pass `from`",
                     source.file
@@ -1048,24 +1049,21 @@ impl Server {
             })?,
         };
         let to = match string_argument(arguments, "to")? {
-            Some(name) if !name.trim().is_empty() => Surface::parse_name(&name).ok_or_else(|| {
-                ToolError::Params(format!(
-                    "unknown surface `{name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
-                ))
-            })?,
+            Some(name) if !name.trim().is_empty() => {
+                Surface::parse_name(&name).ok_or_else(|| {
+                    ToolError::Params(format!(
+                        "unknown surface `{name}` (expected {})",
+                        Surface::names()
+                    ))
+                })?
+            }
             _ => Surface::Sel,
         };
         let round_trip = bool_argument(arguments, "round_trip")?.unwrap_or(false);
         if round_trip {
-            if from != Surface::Sel
-                || !matches!(
-                    to,
-                    Surface::AsciiDoc | Surface::Markdown | Surface::Rst | Surface::Cham
-                )
-            {
+            if from != Surface::Sel || !to.has_projection() {
                 return Err(ToolError::Params(
-                    "`round_trip` needs `from: sel` and a target surface of asciidoc, markdown, rst or cham"
-                        .to_string(),
+                    "`round_trip` needs `from: sel` and an export target surface".to_string(),
                 ));
             }
             let (document, diagnostics) =
