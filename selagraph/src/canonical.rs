@@ -34,6 +34,15 @@ pub fn canonical(document: &Document) -> String {
     out
 }
 
+/// The canonical serialization of one node of a document's graph, in the form
+/// [`canonical`] writes it for the root: the identity a provenance manifest
+/// records for a component or clause (`selagraph/selagraph-rs#151`).
+pub fn canonical_node(node: &Node, vocabulary: &Vocabulary) -> String {
+    let mut out = String::new();
+    write_node(&mut out, node, vocabulary);
+    out
+}
+
 fn write_node(out: &mut String, node: &Node, vocabulary: &Vocabulary) {
     out.push_str("{\"type\":");
     write_string(out, &node.type_value);

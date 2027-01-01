@@ -1585,6 +1585,23 @@ struct PdfLine {
     outline: Option<(usize, String)>,
 }
 
+/// The PDF structure type a laid-out block is tagged with (selagraph/selagraph-rs#150):
+/// a heading level (`H1`–`H6`) or a paragraph (`P`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfTag {
+    Heading(usize),
+    Paragraph,
+}
+
+impl PdfTag {
+    fn name(self) -> String {
+        match self {
+            PdfTag::Heading(level) => format!("H{}", level.clamp(1, 6)),
+            PdfTag::Paragraph => "P".to_string(),
+        }
+    }
+}
+
 struct PdfBlock {
     lines: Vec<PdfLine>,
     props: FlowProps,
@@ -1592,6 +1609,8 @@ struct PdfBlock {
     source: Option<FlowSource>,
     /// The cells of a table row block, for the source map.
     cells: Vec<FlowCell>,
+    /// The structure type the block is tagged with.
+    tag: PdfTag,
 }
 
 fn max_chars(width: f64, size: f64, factor: f64) -> usize {
@@ -1601,6 +1620,10 @@ fn max_chars(width: f64, size: f64, factor: f64) -> usize {
 fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
+        let tag = match &block.kind {
+            FlowKind::Heading { level, .. } => PdfTag::Heading(*level),
+            FlowKind::Paragraph(_) | FlowKind::TableRow(_) | FlowKind::Code(_) => PdfTag::Paragraph,
+        };
         let orientation = block.props.orientation.unwrap_or(FlowOrientation::Portrait);
         let (width, _) = config.dimensions(orientation);
         let content_width = (width - 2.0 * PDF_MARGIN).max(10.0);
@@ -1694,6 +1717,7 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
             props: block.props.clone(),
             source: block.source.clone(),
             cells,
+            tag,
         });
     }
     out
@@ -1954,13 +1978,35 @@ struct DrawOffsets {
 
 /// The content stream of one page: one text object per draw, with the byte
 /// offsets of every draw in the stream.
+///
+/// Every text draw is wrapped in a marked-content sequence: a block draw
+/// carries `/Tag << /MCID n >> BDC … EMC` with its structure type and the
+/// page-local marked-content identifier; a running head or footer (a draw
+/// with no block) is an `/Artifact BMC … EMC` artifact. The returned
+/// `marked` list holds `(block index, mcid)` for every block sequence, in
+/// the order the MCIDs are assigned on the page.
 fn content_stream(
     draws: &[PdfDraw],
     resources: &BTreeMap<&'static str, String>,
-) -> (String, Vec<DrawOffsets>) {
+    layout: &[PdfBlock],
+) -> (String, Vec<DrawOffsets>, Vec<(usize, usize)>) {
     let mut out = String::new();
     let mut offsets = Vec::with_capacity(draws.len());
+    let mut marked: Vec<(usize, usize)> = Vec::new();
+    let mut mcid = 0usize;
     for draw in draws {
+        match draw.block {
+            Some(block_index) => {
+                let tag = layout
+                    .get(block_index)
+                    .map(|block| block.tag.name())
+                    .unwrap_or_else(|| "P".to_string());
+                out.push_str(&format!("/{tag} << /MCID {mcid} >> BDC\n"));
+                marked.push((block_index, mcid));
+                mcid += 1;
+            }
+            None => out.push_str("/Artifact BMC\n"),
+        }
         let start = out.len();
         out.push_str("BT\n");
         let resource = resources
@@ -1978,9 +2024,10 @@ fn content_stream(
         out.push_str(&pdf_text(&draw.text));
         out.push_str(") Tj\n");
         out.push_str("ET\n");
+        out.push_str("EMC\n");
         offsets.push(DrawOffsets { start, text_start });
     }
-    (out, offsets)
+    (out, offsets, marked)
 }
 
 fn pdf_number(value: f64) -> String {
@@ -2144,12 +2191,16 @@ fn write_pdf(
     outline: &[OutlineEntry],
     layout: &[PdfBlock],
     with_map: bool,
+    locale: &str,
+    title: &str,
 ) -> (Vec<u8>, Option<MapBuilder>) {
     let page_count = pages.len();
     // Objects 1 and 2 are the catalog and the page tree, followed by one
     // font resource per face (the base faces of the three roles first, then
     // any face a script or locale rule selected); then the pages with their
-    // content streams, the info object and the outline.
+    // content streams, the info object, the outline, the XMP metadata, the
+    // structure tree (StructTreeRoot, ParentTree and the structure elements)
+    // and the tagged-PDF identification (selagraph/selagraph-rs#150).
     let mut faces: Vec<FontFace> = Vec::new();
     let mut seen_fonts: BTreeSet<&'static str> = BTreeSet::new();
     for face in [config.body, config.heading, config.code] {
@@ -2185,8 +2236,19 @@ fn write_pdf(
         Some(info_id + 1)
     };
     let item_id = |index: usize| outline_root_id.unwrap_or(0) + 1 + index;
+    let after_outline = match outline_root_id {
+        Some(_) => info_id + 1 + 1 + tree.items.len(),
+        None => info_id + 1,
+    };
+    let metadata_id = after_outline;
+    let struct_tree_root_id = metadata_id + 1;
+    let parent_tree_id = struct_tree_root_id + 1;
+    let document_elem_id = parent_tree_id + 1;
+    let block_elem_id = |index: usize| document_elem_id + 1 + index;
 
     let mut placements: Vec<Option<BlockPlacement>> = (0..layout.len()).map(|_| None).collect();
+    let mut block_mcrs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); layout.len()];
+    let mut page_marked: Vec<Vec<(usize, usize)>> = Vec::with_capacity(page_count);
     let mut objects: Vec<Vec<u8>> = Vec::new();
     // The catalog is patched once the outline root is known.
     objects.push(Vec::new());
@@ -2208,16 +2270,21 @@ fn write_pdf(
         let page_id = base_page_id + 2 * index;
         debug_assert_eq!(objects.len(), page_id - 1);
         let content_id = page_id + 1;
-        let (width, height) = config.dimensions(page.orientation);
+        let (stream, offsets, marked) = content_stream(&page.draws, &resources, layout);
+        for (block_index, mcid) in &marked {
+            if let Some(mcrs) = block_mcrs.get_mut(*block_index) {
+                mcrs.push((page_id, *mcid));
+            }
+        }
+        page_marked.push(marked);
         objects.push(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << {font_dictionary} >> >> /Contents {content_id} 0 R >>",
-                pdf_number(width),
-                pdf_number(height)
+                pdf_number(config.dimensions(page.orientation).0),
+                pdf_number(config.dimensions(page.orientation).1)
             )
             .into_bytes(),
         );
-        let (stream, offsets) = content_stream(&page.draws, &resources);
         if with_map {
             let page_number = index + 1;
             for (draw_index, (draw, offset)) in page.draws.iter().zip(&offsets).enumerate() {
@@ -2274,16 +2341,76 @@ fn write_pdf(
             );
         }
     }
-    let catalog = match outline_root_id {
-        Some(root_id) => format!(
-            "<< /Type /Catalog /Pages 2 0 R /Outlines {root_id} 0 R /PageMode /UseOutlines >>"
-        ),
-        None => "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-    };
+    debug_assert_eq!(objects.len(), metadata_id - 1);
+    let xmp = xmp_metadata(title, locale);
+    objects.push(
+        format!(
+            "<< /Type /Metadata /Subtype /XML /Length {} >>\nstream\n{}\nendstream",
+            xmp.len(),
+            xmp
+        )
+        .into_bytes(),
+    );
+    debug_assert_eq!(objects.len(), struct_tree_root_id - 1);
+    objects.push(
+        format!(
+            "<< /Type /StructTreeRoot /K [{} 0 R] /ParentTree {parent_tree_id} 0 R /ParentTreeNextKey {page_count} >>",
+            document_elem_id
+        )
+        .into_bytes(),
+    );
+    debug_assert_eq!(objects.len(), parent_tree_id - 1);
+    let parent_entries: Vec<String> = page_marked
+        .iter()
+        .enumerate()
+        .filter(|(_, marked)| !marked.is_empty())
+        .map(|(page_index, marked)| {
+            let refs: Vec<String> = marked
+                .iter()
+                .map(|(block_index, _)| format!("{} 0 R", block_elem_id(*block_index)))
+                .collect();
+            format!("{page_index} [{}]", refs.join(" "))
+        })
+        .collect();
+    objects.push(format!("<< /Nums [{}] >>", parent_entries.join(" ")).into_bytes());
+    debug_assert_eq!(objects.len(), document_elem_id - 1);
+    let block_refs: Vec<String> = (0..layout.len())
+        .map(|index| format!("{} 0 R", block_elem_id(index)))
+        .collect();
+    objects.push(
+        format!(
+            "<< /Type /StructElem /S /Document /P {struct_tree_root_id} 0 R /K [{}] >>",
+            block_refs.join(" ")
+        )
+        .into_bytes(),
+    );
+    for (index, block) in layout.iter().enumerate() {
+        debug_assert_eq!(objects.len(), block_elem_id(index) - 1);
+        let mcrs: Vec<String> = block_mcrs[index]
+            .iter()
+            .map(|(page_id, mcid)| format!("<< /Type /MCR /Pg {page_id} 0 R /MCID {mcid} >>"))
+            .collect();
+        objects.push(
+            format!(
+                "<< /Type /StructElem /S /{} /P {document_elem_id} 0 R /K [{}] >>",
+                block.tag.name(),
+                mcrs.join(" ")
+            )
+            .into_bytes(),
+        );
+    }
+    let mut catalog = format!(
+        "<< /Type /Catalog /Pages 2 0 R /Lang ({}) /MarkInfo << /Marked true >> /StructTreeRoot {struct_tree_root_id} 0 R /ViewerPreferences << /DisplayDocTitle true >> /Metadata {metadata_id} 0 R",
+        pdf_text(locale)
+    );
+    if let Some(root_id) = outline_root_id {
+        catalog.push_str(&format!(" /Outlines {root_id} 0 R /PageMode /UseOutlines"));
+    }
+    catalog.push_str(" >>");
     objects[0] = catalog.into_bytes();
 
     let mut out: Vec<u8> = Vec::new();
-    out.extend_from_slice(b"%PDF-1.4\n");
+    out.extend_from_slice(b"%PDF-2.0\n");
     let mut offsets = Vec::with_capacity(objects.len() + 1);
     offsets.push(0usize);
     for (index, body) in objects.iter().enumerate() {
@@ -2311,6 +2438,31 @@ fn write_pdf(
         None
     };
     (out, map)
+}
+
+fn xmp_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The XMP metadata packet of the PDF: the document title, language, engine
+/// and the PDF/UA-2 identification (`pdfuaid:part` 2).
+fn xmp_metadata(title: &str, locale: &str) -> String {
+    format!(
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\">\n   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>\n   <dc:language><rdf:Bag><rdf:li>{}</rdf:li></rdf:Bag></dc:language>\n   <xmp:CreatorTool>Selagraph {}</xmp:CreatorTool>\n   <pdf:Producer>Selagraph</pdf:Producer>\n   <pdfuaid:part>2</pdfuaid:part>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
+        xmp_escape(title),
+        xmp_escape(locale),
+        crate::VERSION
+    )
 }
 
 /// The source map of a laid-out PDF: every placed block maps its page and
@@ -2411,12 +2563,15 @@ fn render_pdf(document: &Document, with_map: bool) -> (Vec<u8>, Option<MapBuilde
     if presentation.toc {
         toc_flow_blocks(&numbering, &mut blocks, &locale);
     }
-    let mut context = FlowContext::new(&numbering, &config.rules, locale);
+    let mut context = FlowContext::new(&numbering, &config.rules, locale.clone());
     flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let layout = layout_blocks(&blocks, &config);
     let (mut pages, outline) = paginate(&layout, &config);
     add_running_heads(&config, &mut pages);
-    write_pdf(&config, &pages, &outline, &layout, with_map)
+    let title = document_title(&document.root);
+    write_pdf(
+        &config, &pages, &outline, &layout, with_map, &locale, &title,
+    )
 }
 
 #[cfg(test)]
@@ -2460,7 +2615,7 @@ mod tests {
         let doc = sample_document();
         let pdf = to_pdf(&doc);
         let text = String::from_utf8_lossy(&pdf);
-        assert!(pdf.starts_with(b"%PDF-1.4"));
+        assert!(pdf.starts_with(b"%PDF-2.0"));
         assert!(pdf.ends_with(b"%%EOF"));
 
         // The forced break before the clause and the landscape table each

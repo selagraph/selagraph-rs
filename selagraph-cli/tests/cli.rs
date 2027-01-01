@@ -4020,3 +4020,515 @@ fn lsp_serves_references_semantic_tokens_inlay_hints_links_and_workspace_symbols
     let status = child.wait().expect("the server exits");
     assert_eq!(status.code(), Some(0));
 }
+
+// --- accessibility, localization, provenance and hardening (#150-#152) -------
+
+fn rich_document() -> TempDocument {
+    TempDocument::new(
+        "a11y",
+        "document {\n  output {\n    svg {\n      accessible: true\n    }\n  }\n}\n\n~~ Scope\n\
+         type: iso-standard.section.scope\n\
+         id: scope\n\
+         locale: en\n\n\
+         Rice is a grain.\n\n\
+         {\ntype: figure\nid: fig-1\nalt: \"A bag of rice\"\n\n! grain.png\n}\n\n\
+         {\ntype: table\nid: tab-1\nheader-rows: 1\ntitle: \"Measured values\"\n\n\
+         | Sample | Moisture |\n| A | 14.2 % |\n}\n",
+    )
+}
+
+#[test]
+fn a11y_verb_checks_the_projections_and_prints_the_acr() {
+    let document = rich_document();
+    let path = document.path.to_str().unwrap();
+    let html = run(&["a11y", path, "--target", "html"]);
+    assert_eq!(html.status.code(), Some(0), "{}", stdout(&html));
+    assert!(
+        stdout(&html).contains("html WCAG 2.2 AA: pass"),
+        "{}",
+        stdout(&html)
+    );
+
+    let all = run(&["a11y", path, "--target", "all", "--format", "json"]);
+    assert_eq!(all.status.code(), Some(0), "{}", stdout(&all));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&all)).expect("JSON report");
+    assert_eq!(report["ok"], true, "{report}");
+    let reports = report["reports"].as_array().expect("reports");
+    assert_eq!(reports.len(), 4);
+    for entry in reports {
+        assert_eq!(entry["passed"], true, "{entry}");
+        assert!(entry["checks"]
+            .as_array()
+            .is_some_and(|checks| !checks.is_empty()));
+    }
+    let pdf = reports
+        .iter()
+        .find(|entry| entry["target"] == "pdf")
+        .expect("the pdf report");
+    assert!(
+        pdf["measured_gaps"]
+            .as_array()
+            .is_some_and(|gaps| !gaps.is_empty()),
+        "{pdf}"
+    );
+
+    let acr = run(&["a11y", path, "--format", "acr"]);
+    assert_eq!(acr.status.code(), Some(0), "{}", stdout(&acr));
+    for needle in [
+        "# Accessibility Conformance Report",
+        "WCAG 2.2 Level AA",
+        "1.1.1",
+        "PDF/UA-2",
+        "Measured gaps",
+    ] {
+        assert!(stdout(&acr).contains(needle), "the ACR misses {needle}");
+    }
+
+    let unknown = run(&["a11y", path, "--target", "nope"]);
+    assert_eq!(unknown.status.code(), Some(2));
+}
+
+#[test]
+fn l10n_verb_round_trips_xliff_and_prints_mf2_and_the_guide() {
+    let document = TempDocument::new(
+        "l10n",
+        "locale: \"en\"\n\n~~\n\
+         type: iso-standard.section.scope\n\
+         id: scope\n\
+         title: { en: \"Scope\", fr: \"Domaine d'application\" }\n\n\
+         Body.\n",
+    );
+    let path = document.path.to_str().unwrap();
+    let exported = run(&["l10n", "xliff", path]);
+    assert_eq!(exported.status.code(), Some(0), "{}", stderr(&exported));
+    let xliff = stdout(&exported);
+    assert!(xliff.contains("version=\"2.2\""), "{xliff}");
+    assert!(
+        xliff.contains("urn:oasis:names:tc:xliff:document:2.2"),
+        "{xliff}"
+    );
+    assert!(xliff.contains("<segment id=\""), "{xliff}");
+    assert!(xliff.contains("Domaine d&apos;application"), "{xliff}");
+    let xliff_path = document.directory.join("out.xliff");
+    fs::write(&xliff_path, &xliff).expect("the xliff writes");
+
+    let imported = run(&["l10n", "import", path, xliff_path.to_str().unwrap()]);
+    assert_eq!(imported.status.code(), Some(0), "{}", stdout(&imported));
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&imported)).expect("the import report is JSON");
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(report["applied"]
+        .as_u64()
+        .is_some_and(|applied| applied > 0));
+    assert_eq!(report["unresolved"], serde_json::json!([]));
+
+    // Editing a target and importing applies the translation.
+    let edited_xliff = xliff.replace(
+        "<target state=\"initial\">Domaine d&apos;application</target>",
+        "<target state=\"initial\">Champ d&apos;application</target>",
+    );
+    let edited_path = document.directory.join("edited.xliff");
+    fs::write(&edited_path, edited_xliff).expect("the edited xliff writes");
+    let graph_path = document.directory.join("graph.json");
+    let imported = run(&[
+        "l10n",
+        "import",
+        path,
+        edited_path.to_str().unwrap(),
+        "--out",
+        graph_path.to_str().unwrap(),
+    ]);
+    assert_eq!(imported.status.code(), Some(0), "{}", stdout(&imported));
+    let graph = fs::read_to_string(&graph_path).expect("the graph writes");
+    assert!(graph.contains("Champ d'application"), "{graph}");
+
+    let mf2 = run(&["l10n", "mf2", path, "--locale", "fr"]);
+    assert_eq!(mf2.status.code(), Some(0));
+    assert!(stdout(&mf2).contains("# Selagraph MF2 bundle — locale fr"));
+    assert!(stdout(&mf2).contains("Domaine d'application"));
+    let diagnostics = run(&["l10n", "mf2", path, "--locale", "fr", "--diagnostics"]);
+    assert!(
+        stdout(&diagnostics).contains("{$detail}"),
+        "{}",
+        stdout(&diagnostics)
+    );
+    let guide = run(&["l10n", "guide"]);
+    assert_eq!(guide.status.code(), Some(0));
+    assert!(stdout(&guide).contains("# Selagraph localization guide"));
+    assert!(stdout(&guide).contains("XLIFF 2.2"));
+}
+
+#[test]
+fn provenance_create_and_verify_detect_tampering() {
+    let document = rich_document();
+    let key = selagraph::security::generate_signing_key().expect("a key pair is generated");
+    let private_key_path = document.directory.join("private.pem");
+    let public_key_path = document.directory.join("public.pem");
+    fs::write(&private_key_path, &key.private_key).expect("the private key writes");
+    fs::write(&public_key_path, &key.public_key).expect("the public key writes");
+    let projection_path = document.directory.join("out.html");
+    let manifest_path = document.directory.join("manifest.json");
+    let created = run(&[
+        "provenance",
+        "create",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--out",
+        projection_path.to_str().unwrap(),
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--sign-key",
+        private_key_path.to_str().unwrap(),
+        "--timestamp",
+        "2027-01-01T12:00:00Z",
+        "--ai-used",
+        "--ai-model",
+        "example-model",
+        "--ai-purpose",
+        "drafting",
+        "--human-reviewed",
+    ]);
+    assert_eq!(created.status.code(), Some(0), "{}", stderr(&created));
+    let manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).expect("the manifest writes"))
+            .expect("the manifest is JSON");
+    assert_eq!(manifest["kind"], "selagraph.provenance.manifest");
+    assert_eq!(manifest["generated"]["timestamp"], "2027-01-01T12:00:00Z");
+    assert_eq!(manifest["ai_disclosure"]["used"], true);
+    assert_eq!(manifest["ai_disclosure"]["models"][0], "example-model");
+    assert_eq!(manifest["signature"]["algorithm"], "ml-dsa");
+
+    let verified = run(&[
+        "provenance",
+        "verify",
+        manifest_path.to_str().unwrap(),
+        "--projection",
+        projection_path.to_str().unwrap(),
+        "--document",
+        document.path.to_str().unwrap(),
+        "--public-key",
+        public_key_path.to_str().unwrap(),
+    ]);
+    assert_eq!(verified.status.code(), Some(0), "{}", stdout(&verified));
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&verified)).expect("the verify report is JSON");
+    assert_eq!(report["valid"], true, "{report}");
+    assert_eq!(report["signature_verified"], true, "{report}");
+
+    // Tamper with the projection: verification fails on the hash.
+    fs::write(
+        &projection_path,
+        format!(
+            "{}<!-- injected -->",
+            fs::read_to_string(&projection_path).unwrap()
+        ),
+    )
+    .expect("the projection is tampered");
+    let tampered = run(&[
+        "provenance",
+        "verify",
+        manifest_path.to_str().unwrap(),
+        "--projection",
+        projection_path.to_str().unwrap(),
+        "--public-key",
+        public_key_path.to_str().unwrap(),
+    ]);
+    assert_eq!(tampered.status.code(), Some(1));
+    let report: serde_json::Value =
+        serde_json::from_str(&stdout(&tampered)).expect("the report is JSON");
+    assert_eq!(report["valid"], false, "{report}");
+    assert!(report["checks"].as_array().is_some_and(|checks| checks
+        .iter()
+        .any(|check| check["name"] == "projection_hash" && check["ok"] == false)));
+
+    // Recreate the projection, then tamper with a signed field of the manifest.
+    let recreated = run(&[
+        "provenance",
+        "create",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--out",
+        projection_path.to_str().unwrap(),
+        "--manifest",
+        manifest_path.to_str().unwrap(),
+        "--sign-key",
+        private_key_path.to_str().unwrap(),
+        "--timestamp",
+        "2027-01-01T12:00:00Z",
+    ]);
+    assert_eq!(recreated.status.code(), Some(0), "{}", stderr(&recreated));
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    manifest["generated"]["timestamp"] = serde_json::json!("2030-01-01T00:00:00Z");
+    fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let tampered = run(&[
+        "provenance",
+        "verify",
+        manifest_path.to_str().unwrap(),
+        "--public-key",
+        public_key_path.to_str().unwrap(),
+    ]);
+    assert_eq!(tampered.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_str(&stdout(&tampered)).unwrap();
+    assert_eq!(report["signature_verified"], false, "{report}");
+
+    // The project verb can emit a manifest beside the projection.
+    let manifest2 = document.directory.join("manifest2.json");
+    let projected = run(&[
+        "project",
+        document.path.to_str().unwrap(),
+        "--target",
+        "html",
+        "--provenance",
+        manifest2.to_str().unwrap(),
+        "--sign-key",
+        private_key_path.to_str().unwrap(),
+    ]);
+    assert_eq!(projected.status.code(), Some(0), "{}", stderr(&projected));
+    let projection2 = document.directory.join("out2.html");
+    fs::write(&projection2, &projected.stdout).unwrap();
+    let verified = run(&[
+        "provenance",
+        "verify",
+        manifest2.to_str().unwrap(),
+        "--projection",
+        projection2.to_str().unwrap(),
+        "--public-key",
+        public_key_path.to_str().unwrap(),
+    ]);
+    assert_eq!(verified.status.code(), Some(0), "{}", stdout(&verified));
+}
+
+#[test]
+fn root_confinement_is_enforced_on_the_cli_mcp_and_lsp() {
+    use std::process::Stdio;
+    let root = TempDir::new("confine-root");
+    let inside = root.path.join("inside.sel");
+    fs::write(&inside, "~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+    let escape = root.path.join("escape.sel");
+    fs::write(&escape, "include \"../outside.sel\"\n").unwrap();
+    let outside_dir = TempDir::new("confine-outside");
+    let outside = outside_dir.path.join("outside.sel");
+    fs::write(&outside, "~~ Outside\ntype: iso-standard.section.scope\n").unwrap();
+
+    // CLI: inside passes, outside and an escaping include are refused.
+    let ok = run(&[
+        "--root",
+        root.path.to_str().unwrap(),
+        "check",
+        inside.to_str().unwrap(),
+    ]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    let denied = run(&[
+        "--root",
+        root.path.to_str().unwrap(),
+        "check",
+        outside.to_str().unwrap(),
+    ]);
+    assert_eq!(denied.status.code(), Some(1));
+    assert!(
+        stdout(&denied).contains("SG-Confine-001")
+            || stderr(&denied).contains("outside the allowed roots"),
+        "{}{}",
+        stdout(&denied),
+        stderr(&denied)
+    );
+    let escaped = run(&[
+        "--root",
+        root.path.to_str().unwrap(),
+        "check",
+        escape.to_str().unwrap(),
+    ]);
+    assert_eq!(escaped.status.code(), Some(1), "{}", stdout(&escaped));
+    assert!(
+        stdout(&escaped).contains("SG-Confine-001")
+            || stderr(&escaped).contains("outside the allowed roots"),
+        "{}{}",
+        stdout(&escaped),
+        stderr(&escaped)
+    );
+
+    // MCP: the same confinement and the JSON-lines audit log.
+    let audit = root.path.join("mcp-audit.jsonl");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args([
+            "mcp",
+            "--root",
+            root.path.to_str().unwrap(),
+            "--audit-log",
+            audit.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the MCP server starts");
+    let mut stdin = child.stdin.take().expect("the MCP stdin");
+    let stdout = child.stdout.take().expect("the MCP stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    for (id, path) in [(1, &outside), (2, &inside)] {
+        mcp_send(
+            &mut stdin,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "selagraph_parse", "arguments": {"file": path.to_str().unwrap()}}
+            }),
+        );
+        let response = mcp_read(&mut reader);
+        let result = mcp_tool_text(&response);
+        if id == 1 {
+            assert_eq!(result["ok"], false, "{result}");
+            assert!(result["error"]
+                .as_str()
+                .is_some_and(|message| message.contains("outside the allowed roots")));
+        } else {
+            assert_eq!(result["ok"], true, "{result}");
+        }
+    }
+    mcp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit"}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the MCP server exits");
+    assert_eq!(status.code(), Some(0));
+    let audit_text = fs::read_to_string(&audit).expect("the MCP audit log writes");
+    let records: Vec<serde_json::Value> = audit_text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each audit line is JSON"))
+        .collect();
+    assert!(
+        records.iter().any(|record| {
+            record["server"] == "mcp"
+                && record["event"] == "tool_call"
+                && record["tool"] == "selagraph_parse"
+                && record["policy"]["decision"] == "denied"
+                && record["ok"] == false
+        }),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().any(|record| {
+            record["server"] == "mcp"
+                && record["event"] == "tool_call"
+                && record["policy"]["decision"] == "allowed"
+                && record["ok"] == true
+        }),
+        "{records:?}"
+    );
+
+    // LSP: a denied URI gets SG-Confine-001 and an audit record.
+    let lsp_audit = root.path.join("lsp-audit.jsonl");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .args([
+            "lsp",
+            "--root",
+            root.path.to_str().unwrap(),
+            "--audit-log",
+            lsp_audit.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the LSP stdin");
+    let stdout = child.stdout.take().expect("the LSP stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+    );
+    let initialized = lsp_read(&mut reader);
+    assert_eq!(initialized["id"], 1, "{initialized}");
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": format!("file://{}", outside.display()),
+                "languageId": "selagraph",
+                "version": 1,
+                "text": "~~ Outside\ntype: iso-standard.section.scope\n"
+            }}
+        }),
+    );
+    let denied = lsp_read(&mut reader);
+    assert_eq!(
+        denied["method"], "textDocument/publishDiagnostics",
+        "{denied}"
+    );
+    assert_eq!(
+        denied["params"]["diagnostics"][0]["code"], "SG-Confine-001",
+        "{denied}"
+    );
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {
+                "uri": format!("file://{}", inside.display()),
+                "languageId": "selagraph",
+                "version": 1,
+                "text": "~~ Scope\ntype: iso-standard.section.scope\n"
+            }}
+        }),
+    );
+    let allowed = lsp_read(&mut reader);
+    assert_eq!(
+        allowed["method"], "textDocument/publishDiagnostics",
+        "{allowed}"
+    );
+    assert!(
+        allowed["params"]["diagnostics"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
+        "{allowed}"
+    );
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the language server exits");
+    assert_eq!(status.code(), Some(0));
+    let lsp_audit_text = fs::read_to_string(&lsp_audit).expect("the LSP audit log writes");
+    let records: Vec<serde_json::Value> = lsp_audit_text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("each audit line is JSON"))
+        .collect();
+    assert!(
+        records.iter().any(|record| {
+            record["server"] == "lsp"
+                && record["method"] == "textDocument/didOpen"
+                && record["policy"]["decision"] == "denied"
+        }),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().any(|record| {
+            record["server"] == "lsp"
+                && record["method"] == "textDocument/didOpen"
+                && record["policy"]["decision"] == "allowed"
+        }),
+        "{records:?}"
+    );
+    assert!(
+        records.iter().any(|record| {
+            record["server"] == "lsp"
+                && record["event"] == "policy"
+                && record["decision"] == "denied"
+        }),
+        "{records:?}"
+    );
+}

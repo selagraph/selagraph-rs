@@ -1,0 +1,1199 @@
+//! Localization interchange (selagraph/selagraph-rs#150): XLIFF 2.2 export and
+//! import with stable segment identifiers, and MessageFormat 2 (MF2)
+//! localized message output.
+//!
+//! Selagraph documents carry localized content in `Value::Localized` maps
+//! (`title: { en: "Scope", fr: "Domaine d'application" }`) and in message
+//! expressions (`message(plural(1) { one: …, other: … })`, Extension 6).
+//! This module is the translation surface of that content:
+//!
+//! * [`export_xliff`] writes an XLIFF 2.2 document
+//!   (`urn:oasis:names:tc:xliff:document:2.2`) whose translation units are the
+//!   localizable values of the document: every entry of every localized map
+//!   and every non-empty plain text value (a node's localizable slots and its
+//!   text content). A unit identifier is derived from the structural path of
+//!   the value and the locale, so it is stable across runs and across an
+//!   export → import → export round trip. Each unit carries its path, slot
+//!   and locale in XLIFF `<note>` elements and one `<segment>` whose
+//!   `<source>` and `<target>` both start as the text; the segment identifier
+//!   is the unit identifier with the `.s1` suffix.
+//! * [`import_xliff`] reads an XLIFF 2.2 document back: the `<target>` of
+//!   each segment (the `<source>` where no target is present) is written into
+//!   the document at the unit's path and locale. A translated plain text
+//!   value becomes a localized map carrying the original text in the node's
+//!   locale and the translation in the target locale; a value that is
+//!   already a localized map gains the target locale's entry. Units naming a
+//!   path the document does not have are reported in
+//!   [`ImportOutcome::unresolved`] rather than silently dropped.
+//! * [`mf2_for_locale`] writes the MessageFormat 2 messages of a locale: a
+//!   localized string is an MF2 pattern, and a `message(plural(…))` or
+//!   `message(select(…))` becomes an MF2 `.input` / `.local`, `.match` and
+//!   `when` block. [`mf2_diagnostic_bundle`] does the same for the shipped
+//!   diagnostic catalogue of a locale, with the diagnostic placeholders
+//!   (`{code}`, `{path}`, `{slot}`, `{value}`, `{detail}`) as MF2
+//!   placeholders (`{$code}`, …).
+//! * [`localization_guide`] generates the localization guide artifact: the
+//!   shipped locales, their direction, the diagnostic catalogue coverage and
+//!   the XLIFF and MF2 conventions.
+//!
+//! The command line exposes the module as `selagraph l10n
+//! <xliff|import|mf2|guide>`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use crate::core::{Document, Node, Value};
+use crate::message::{self, Message};
+
+/// The XLIFF 2.2 namespace.
+pub const XLIFF_NAMESPACE: &str = "urn:oasis:names:tc:xliff:document:2.2";
+
+/// The XLIFF version this module exports and reads.
+pub const XLIFF_VERSION: &str = "2.2";
+
+/// A localization error: malformed XLIFF input or an unusable document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalizationError {
+    /// What went wrong.
+    pub message: String,
+}
+
+impl LocalizationError {
+    fn new(message: impl Into<String>) -> Self {
+        LocalizationError {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for LocalizationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LocalizationError {}
+
+/// One translation unit of a document: a localizable value in one locale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranslationUnit {
+    /// The XLIFF unit identifier: derived from the structural path and the
+    /// locale, stable across runs.
+    pub id: String,
+    /// The structural path of the value in the document graph.
+    pub path: String,
+    /// The slot the value is held in, where it is a slot value.
+    pub slot: Option<String>,
+    /// The locale tag of the text.
+    pub locale: String,
+    /// The text to translate.
+    pub text: String,
+}
+
+impl TranslationUnit {
+    /// The XLIFF segment identifier of the unit: the unit identifier with the
+    /// `.s1` suffix.
+    pub fn segment_id(&self) -> String {
+        format!("{}.s1", self.id)
+    }
+}
+
+/// The result of importing an XLIFF document into a document.
+#[derive(Debug, Clone)]
+pub struct ImportOutcome {
+    /// The document with the imported translations applied.
+    pub document: Document,
+    /// The number of translation units applied.
+    pub applied: usize,
+    /// The identifiers of units whose path names no localizable value of the
+    /// document.
+    pub unresolved: Vec<String>,
+}
+
+/// A localizable value found in a document, before identifier assignment.
+struct RawUnit {
+    path: String,
+    slot: Option<String>,
+    locale: String,
+    text: String,
+}
+
+fn escape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // XML 1.0 forbids most C0 controls and U+FFFE/U+FFFF.
+            '\u{0}'..='\u{8}'
+            | '\u{b}'
+            | '\u{c}'
+            | '\u{e}'..='\u{1f}'
+            | '\u{fffe}'
+            | '\u{ffff}' => out.push('\u{fffd}'),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_xml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let Some(semi) = after.find(';') else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            other => {
+                if let Some(hex) = other
+                    .strip_prefix("#x")
+                    .or_else(|| other.strip_prefix("#X"))
+                {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else if let Some(dec) = other.strip_prefix('#') {
+                    dec.parse::<u32>().ok().and_then(char::from_u32)
+                } else {
+                    None
+                }
+            }
+        };
+        match decoded {
+            Some(character) => {
+                out.push(character);
+                rest = &after[semi + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// An XLIFF name token derived from a structural path and a locale tag:
+/// `[A-Za-z0-9._-]` only, never starting with a digit.
+fn nmtoken(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
+            out.push(character);
+        } else {
+            out.push('-');
+        }
+    }
+    if out.is_empty() {
+        out.push('u');
+    }
+    if out
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        out.insert(0, 'u');
+    }
+    out
+}
+
+fn collect_node(node: &Node, node_path: &str, inherited_locale: &str, out: &mut Vec<RawUnit>) {
+    let effective = node
+        .locale
+        .as_deref()
+        .filter(|locale| !locale.trim().is_empty())
+        .unwrap_or(inherited_locale)
+        .to_string();
+    for (slot, value) in &node.slots {
+        let value_path = format!("{node_path}.{slot}");
+        collect_value(value, &value_path, Some(slot), &effective, out);
+    }
+    for (index, value) in node.content.iter().enumerate() {
+        let value_path = format!("{node_path}/content[{index}]");
+        collect_value(value, &value_path, None, &effective, out);
+    }
+}
+
+fn collect_value(
+    value: &Value,
+    path: &str,
+    slot: Option<&str>,
+    locale: &str,
+    out: &mut Vec<RawUnit>,
+) {
+    match value {
+        Value::Localized(map) => {
+            for (tag, text) in map {
+                if !text.trim().is_empty() {
+                    out.push(RawUnit {
+                        path: path.to_string(),
+                        slot: slot.map(str::to_string),
+                        locale: tag.clone(),
+                        text: text.clone(),
+                    });
+                }
+            }
+        }
+        Value::Text(text) => {
+            if !text.trim().is_empty() && !message::is_message(text) {
+                out.push(RawUnit {
+                    path: path.to_string(),
+                    slot: slot.map(str::to_string),
+                    locale: locale.to_string(),
+                    text: text.clone(),
+                });
+            }
+        }
+        Value::Node(child) => {
+            collect_node(child, path, locale, out);
+        }
+        Value::List(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_value(item, &format!("{path}[{index}]"), slot, locale, out);
+            }
+        }
+        Value::Map(map) => {
+            for (key, item) in map {
+                collect_value(item, &format!("{path}.{key}"), slot, locale, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The translation units of a document, in graph order, with stable
+/// identifiers.
+pub fn translation_units(document: &Document) -> Vec<TranslationUnit> {
+    let document_locale = crate::parser::document_locale(&document.root);
+    let mut raw = Vec::new();
+    collect_node(&document.root, "document", &document_locale, &mut raw);
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut units = Vec::with_capacity(raw.len());
+    for unit in raw {
+        let base = format!("{}.{}", nmtoken(&unit.path), nmtoken(&unit.locale));
+        let mut id = base.clone();
+        let mut suffix = 2usize;
+        while !used.insert(id.clone()) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        units.push(TranslationUnit {
+            id,
+            path: unit.path,
+            slot: unit.slot,
+            locale: unit.locale,
+            text: unit.text,
+        });
+    }
+    units
+}
+
+/// Export a document's localizable values as an XLIFF 2.2 document.
+///
+/// The source language is the document's locale. Each translation unit has a
+/// stable identifier derived from its structural path and locale, notes naming
+/// the path, slot and locale, and one segment (`<unit-id>.s1`) carrying the
+/// text as `<source>` and `<target>`.
+pub fn export_xliff(document: &Document) -> String {
+    let src_lang = crate::parser::document_locale(&document.root);
+    export_xliff_with_options(document, &src_lang, "document.sel")
+}
+
+/// Export XLIFF 2.2 with an explicit source language and original filename.
+pub fn export_xliff_with_options(document: &Document, src_lang: &str, original: &str) -> String {
+    let units = translation_units(document);
+    let mut out = String::new();
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(&format!(
+        "<xliff xmlns=\"{XLIFF_NAMESPACE}\" version=\"{XLIFF_VERSION}\" srcLang=\"{}\">\n",
+        escape_xml(src_lang)
+    ));
+    out.push_str(&format!(
+        "  <file id=\"selagraph\" original=\"{}\">\n",
+        escape_xml(original)
+    ));
+    for unit in &units {
+        out.push_str(&format!("    <unit id=\"{}\">\n", escape_xml(&unit.id)));
+        out.push_str("      <notes>\n");
+        out.push_str(&format!(
+            "        <note>path={}</note>\n",
+            escape_xml(&unit.path)
+        ));
+        if let Some(slot) = &unit.slot {
+            out.push_str(&format!("        <note>slot={}</note>\n", escape_xml(slot)));
+        }
+        out.push_str(&format!(
+            "        <note>locale={}</note>\n",
+            escape_xml(&unit.locale)
+        ));
+        out.push_str("      </notes>\n");
+        out.push_str(&format!(
+            "      <segment id=\"{}\">\n",
+            escape_xml(&unit.segment_id())
+        ));
+        out.push_str(&format!(
+            "        <source>{}</source>\n",
+            escape_xml(&unit.text)
+        ));
+        out.push_str(&format!(
+            "        <target state=\"initial\">{}</target>\n",
+            escape_xml(&unit.text)
+        ));
+        out.push_str("      </segment>\n");
+        out.push_str("    </unit>\n");
+    }
+    out.push_str("  </file>\n");
+    out.push_str("</xliff>\n");
+    out
+}
+
+/// A unit read back from an XLIFF document.
+struct ImportedUnit {
+    id: String,
+    path: String,
+    locale: Option<String>,
+    text: String,
+}
+
+/// Find the attributes of an opening tag body (`id="x" name="y"`).
+fn tag_attributes(tag: &str) -> BTreeMap<String, String> {
+    let mut attributes = BTreeMap::new();
+    let bytes: Vec<char> = tag.chars().collect();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let character = bytes[index];
+        if !(character.is_ascii_alphabetic() || character == '_' || character == ':') {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        while index < bytes.len()
+            && (bytes[index].is_ascii_alphanumeric()
+                || matches!(bytes[index], '_' | ':' | '-' | '.'))
+        {
+            index += 1;
+        }
+        let name: String = bytes[start..index].iter().collect();
+        while index < bytes.len() && bytes[index].is_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() || bytes[index] != '=' {
+            continue;
+        }
+        index += 1;
+        while index < bytes.len() && bytes[index].is_whitespace() {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        let quote = bytes[index];
+        if quote != '"' && quote != '\'' {
+            continue;
+        }
+        index += 1;
+        let value_start = index;
+        while index < bytes.len() && bytes[index] != quote {
+            index += 1;
+        }
+        let value: String = bytes[value_start..index].iter().collect();
+        if index < bytes.len() {
+            index += 1;
+        }
+        attributes.insert(name, unescape_xml(&value));
+    }
+    attributes
+}
+
+/// The text content of the first element named `name` in `block`
+/// (`<name ...>text</name>`), unescaped. `None` when the element is absent.
+fn element_text(block: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}");
+    let mut search = 0usize;
+    while let Some(offset) = block[search..].find(&open) {
+        let at = search + offset;
+        let after = &block[at + open.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_some_and(|character| character == '>' || character.is_whitespace());
+        if !boundary {
+            search = at + open.len();
+            continue;
+        }
+        let tag_end = after.find('>')?;
+        let content_start = at + open.len() + tag_end + 1;
+        let close = format!("</{name}>");
+        let content_end = block[content_start..].find(&close)? + content_start;
+        return Some(unescape_xml(&block[content_start..content_end]));
+    }
+    None
+}
+
+/// The raw opening-tag text of the first element named `name` in `block`.
+fn element_tag<'a>(block: &'a str, name: &str) -> Option<&'a str> {
+    let open = format!("<{name}");
+    let mut search = 0usize;
+    while let Some(offset) = block[search..].find(&open) {
+        let at = search + offset;
+        let after = &block[at + open.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_some_and(|character| character == '>' || character.is_whitespace());
+        if !boundary {
+            search = at + open.len();
+            continue;
+        }
+        let tag_end = after.find('>')?;
+        return Some(&block[at..at + open.len() + tag_end]);
+    }
+    None
+}
+
+/// Every `<tag ...>…</tag>` block in `text`, in order.
+fn element_blocks(text: &str, name: &str) -> Vec<String> {
+    let open = format!("<{name}");
+    let close = format!("</{name}>");
+    let mut blocks = Vec::new();
+    let mut search = 0usize;
+    while let Some(offset) = text[search..].find(&open) {
+        let at = search + offset;
+        let after = &text[at + open.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_some_and(|character| character == '>' || character.is_whitespace());
+        if !boundary {
+            search = at + open.len();
+            continue;
+        }
+        let Some(open_end) = after.find('>') else {
+            break;
+        };
+        let body_start = at + open.len() + open_end + 1;
+        let tail = &text[body_start..];
+        if tail.starts_with("/>") {
+            blocks.push(text[at..body_start].to_string());
+            search = body_start;
+            continue;
+        }
+        let Some(close_at) = tail.find(&close) else {
+            break;
+        };
+        let end = body_start + close_at + close.len();
+        blocks.push(text[at..end].to_string());
+        search = end;
+    }
+    blocks
+}
+
+/// Parse an XLIFF 2.2 document into the units it declares.
+fn parse_xliff(xliff: &str) -> Result<(Vec<ImportedUnit>, String), LocalizationError> {
+    if !xliff.contains("<xliff") || !xliff.contains("</xliff>") {
+        return Err(LocalizationError::new(
+            "the XLIFF input is not an <xliff> document".to_string(),
+        ));
+    }
+    let root_tag = element_tag(xliff, "xliff").unwrap_or("");
+    let root_attributes = tag_attributes(root_tag);
+    let version = root_attributes
+        .get("version")
+        .map(String::as_str)
+        .unwrap_or("");
+    if version != XLIFF_VERSION {
+        return Err(LocalizationError::new(format!(
+            "unsupported XLIFF version `{version}` (expected {XLIFF_VERSION})"
+        )));
+    }
+    let default_locale = root_attributes
+        .get("srcLang")
+        .cloned()
+        .unwrap_or_else(|| "en".to_string());
+    let units = element_blocks(xliff, "unit");
+    if units.is_empty() {
+        return Ok((Vec::new(), default_locale));
+    }
+    let mut imported = Vec::new();
+    for block in units {
+        let unit_tag = element_tag(&block, "unit").unwrap_or("");
+        let attributes = tag_attributes(unit_tag);
+        let id = attributes.get("id").cloned().unwrap_or_default();
+        if id.is_empty() {
+            return Err(LocalizationError::new(
+                "an XLIFF <unit> has no id".to_string(),
+            ));
+        }
+        let mut path: Option<String> = None;
+        let mut note_locale: Option<String> = None;
+        for note_block in element_blocks(&block, "note") {
+            let note_tag = element_tag(&note_block, "note").unwrap_or("");
+            let note_attributes = tag_attributes(note_tag);
+            let content = element_text(&note_block, "note").unwrap_or_default();
+            if let Some(value) = content.strip_prefix("path=") {
+                path = Some(value.to_string());
+            } else if let Some(value) = content.strip_prefix("locale=") {
+                note_locale = Some(value.to_string());
+            } else if note_attributes.get("category").map(String::as_str) == Some("location") {
+                // A standard category note carrying the path.
+                path = Some(content);
+            }
+        }
+        let Some(path) = path else {
+            return Err(LocalizationError::new(format!(
+                "the XLIFF unit `{id}` carries no path note"
+            )));
+        };
+        let unit_locale = attributes
+            .get("xml:lang")
+            .cloned()
+            .or(note_locale)
+            .or_else(|| attributes.get("locale").cloned());
+        let segments = element_blocks(&block, "segment");
+        if segments.is_empty() {
+            let text = element_text(&block, "target").or_else(|| element_text(&block, "source"));
+            if let Some(text) = text {
+                imported.push(ImportedUnit {
+                    id: id.clone(),
+                    path,
+                    locale: unit_locale.clone(),
+                    text,
+                });
+            }
+            continue;
+        }
+        for segment in segments {
+            let segment_tag = element_tag(&segment, "segment").unwrap_or("");
+            let segment_attributes = tag_attributes(segment_tag);
+            let locale = segment_attributes
+                .get("xml:lang")
+                .cloned()
+                .or_else(|| unit_locale.clone());
+            let text = element_text(&segment, "target")
+                .or_else(|| element_text(&segment, "source"))
+                .unwrap_or_default();
+            imported.push(ImportedUnit {
+                id: id.clone(),
+                path: path.clone(),
+                locale,
+                text,
+            });
+        }
+    }
+    Ok((imported, default_locale))
+}
+
+/// Group the imported units by path.
+fn units_by_path(units: Vec<ImportedUnit>) -> BTreeMap<String, Vec<ImportedUnit>> {
+    let mut grouped: BTreeMap<String, Vec<ImportedUnit>> = BTreeMap::new();
+    for unit in units {
+        grouped.entry(unit.path.clone()).or_default().push(unit);
+    }
+    grouped
+}
+
+/// Apply the units of one value path to a localized map value.
+fn apply_to_value(
+    value: &mut Value,
+    path: &str,
+    locale: &str,
+    grouped: &BTreeMap<String, Vec<ImportedUnit>>,
+    applied: &mut usize,
+    seen: &mut BTreeSet<String>,
+) {
+    match value {
+        Value::Localized(map) => {
+            if let Some(units) = grouped.get(path) {
+                for unit in units {
+                    let target_locale = unit
+                        .locale
+                        .clone()
+                        .filter(|locale| !locale.trim().is_empty())
+                        .unwrap_or_else(|| locale.to_string());
+                    map.insert(target_locale, unit.text.clone());
+                    *applied += 1;
+                    seen.insert(unit.id.clone());
+                }
+            }
+        }
+        Value::Text(text) => {
+            if let Some(units) = grouped.get(path) {
+                if !units.is_empty() {
+                    let original = text.clone();
+                    let mut replaced = original.clone();
+                    let mut localized: BTreeMap<String, String> = BTreeMap::new();
+                    let mut changed = false;
+                    for unit in units {
+                        let target_locale = unit
+                            .locale
+                            .clone()
+                            .filter(|locale| !locale.trim().is_empty())
+                            .unwrap_or_else(|| locale.to_string());
+                        if target_locale == locale {
+                            replaced = unit.text.clone();
+                        } else {
+                            localized.insert(target_locale, unit.text.clone());
+                        }
+                        changed = true;
+                        *applied += 1;
+                        seen.insert(unit.id.clone());
+                    }
+                    if changed {
+                        if localized.is_empty() {
+                            *text = replaced;
+                        } else {
+                            localized.insert(locale.to_string(), replaced);
+                            *value = Value::Localized(localized);
+                        }
+                    }
+                }
+            }
+        }
+        Value::Node(child) => apply_node(child, path, locale, grouped, applied, seen),
+        Value::List(items) => {
+            for (index, item) in items.iter_mut().enumerate() {
+                apply_to_value(
+                    item,
+                    &format!("{path}[{index}]"),
+                    locale,
+                    grouped,
+                    applied,
+                    seen,
+                );
+            }
+        }
+        Value::Map(map) => {
+            for (key, item) in map.iter_mut() {
+                apply_to_value(
+                    item,
+                    &format!("{path}.{key}"),
+                    locale,
+                    grouped,
+                    applied,
+                    seen,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn apply_node(
+    node: &mut Node,
+    node_path: &str,
+    inherited_locale: &str,
+    grouped: &BTreeMap<String, Vec<ImportedUnit>>,
+    applied: &mut usize,
+    seen: &mut BTreeSet<String>,
+) {
+    let effective = node
+        .locale
+        .as_deref()
+        .filter(|locale| !locale.trim().is_empty())
+        .unwrap_or(inherited_locale)
+        .to_string();
+    for (slot, value) in node.slots.iter_mut() {
+        let value_path = format!("{node_path}.{slot}");
+        apply_to_value(value, &value_path, &effective, grouped, applied, seen);
+    }
+    for (index, value) in node.content.iter_mut().enumerate() {
+        let value_path = format!("{node_path}/content[{index}]");
+        apply_to_value(value, &value_path, &effective, grouped, applied, seen);
+    }
+}
+
+/// Import an XLIFF 2.2 document into `document`.
+///
+/// The `<target>` of every segment (the `<source>` where no target is
+/// present) is written into the document at the unit's path and locale. A
+/// plain text value translated to another locale becomes a localized map; a
+/// localized map gains the locale's entry. Units whose path names no
+/// localizable value are listed in [`ImportOutcome::unresolved`].
+pub fn import_xliff(document: &Document, xliff: &str) -> Result<ImportOutcome, LocalizationError> {
+    let (units, default_locale) = parse_xliff(xliff)?;
+    let grouped = units_by_path(units);
+    let document_locale = crate::parser::document_locale(&document.root);
+    let mut updated = document.clone();
+    let mut applied = 0usize;
+    let mut seen = BTreeSet::new();
+    apply_node(
+        &mut updated.root,
+        "document",
+        &document_locale,
+        &grouped,
+        &mut applied,
+        &mut seen,
+    );
+    let mut unresolved = Vec::new();
+    for units in grouped.values() {
+        for unit in units {
+            if !seen.contains(&unit.id) {
+                unresolved.push(unit.id.clone());
+            }
+        }
+    }
+    let _ = default_locale;
+    Ok(ImportOutcome {
+        document: updated,
+        applied,
+        unresolved,
+    })
+}
+
+/// The XLIFF import applied to one locale's targets: a convenience over
+/// [`import_xliff`] that layers a translation locale over a document with
+/// plain text titles. The XLIFF is exported from `document`, edited, and
+/// imported back; this is the same as [`import_xliff`].
+pub fn round_trip_xliff(document: &Document) -> Result<bool, LocalizationError> {
+    let exported = export_xliff(document);
+    let outcome = import_xliff(document, &exported)?;
+    if !outcome.unresolved.is_empty() {
+        return Ok(false);
+    }
+    Ok(export_xliff(&outcome.document) == exported)
+}
+
+// --- MessageFormat 2 ---------------------------------------------------------
+
+fn escape_mf2_pattern(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' | '{' | '}' => {
+                out.push('\\');
+                out.push(character);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// An MF2 pattern of a text that may carry the `{n}` count placeholder of a
+/// plural message: `{n}` becomes the `{$count}` placeholder of the selector.
+fn mf2_variant_text(text: &str, count_variable: Option<&str>) -> String {
+    let Some(variable) = count_variable else {
+        return escape_mf2_pattern(text);
+    };
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("{n}") {
+        out.push_str(&escape_mf2_pattern(&rest[..at]));
+        out.push_str(&format!("{{${variable}}}"));
+        rest = &rest[at + 3..];
+    }
+    out.push_str(&escape_mf2_pattern(rest));
+    out
+}
+
+/// The MF2 variable a selector expression binds: a literal becomes a
+/// `.local`, an identifier becomes an `.input`, and any other expression is
+/// lifted to an input named `$selector`.
+fn mf2_selector(selector: &str, kind: &str) -> (String, String) {
+    let trimmed = selector.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let escaped = inner.replace('\\', "\\\\").replace('|', "\\|");
+        return (
+            format!(".local $key = {{|{escaped}| :string}}"),
+            "key".to_string(),
+        );
+    }
+    if trimmed.parse::<f64>().is_ok() {
+        return (
+            format!(".local $count = {{{trimmed} :number}}"),
+            "count".to_string(),
+        );
+    }
+    let identifier: String = trimmed
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if identifier.is_empty()
+        || identifier
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_digit())
+    {
+        "selector".to_string()
+    } else {
+        identifier
+    };
+    (format!(".input {{${name} :{kind}}}"), name)
+}
+
+fn mf2_key(key: &str) -> String {
+    if key == "other" {
+        return "*".to_string();
+    }
+    if !key.is_empty()
+        && key.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+    {
+        return key.to_string();
+    }
+    format!("|{}|", key.replace('\\', "\\\\").replace('|', "\\|"))
+}
+
+/// Render a Selagraph message expression as a MessageFormat 2 message.
+pub fn mf2_message(message: &Message) -> String {
+    match message {
+        Message::Text(text) => escape_mf2_pattern(text),
+        Message::Plural { selector, variants } => {
+            let (preamble, variable) = mf2_selector(selector, "number");
+            let mut out = String::new();
+            out.push_str(&preamble);
+            out.push('\n');
+            out.push_str(&format!(".match ${variable}\n"));
+            let mut other: Option<&Message> = None;
+            for (key, variant) in variants {
+                if key == "other" {
+                    other = Some(variant);
+                    continue;
+                }
+                let pattern = render_variant(variant, &variable, "number");
+                out.push_str(&format!("when {} {{ {pattern} }}\n", mf2_key(key)));
+            }
+            if let Some(variant) = other {
+                let pattern = render_variant(variant, &variable, "number");
+                out.push_str(&format!("when * {{ {pattern} }}\n"));
+            }
+            out.trim_end().to_string()
+        }
+        Message::Select { selector, variants } => {
+            let (preamble, variable) = mf2_selector(selector, "string");
+            let mut out = String::new();
+            out.push_str(&preamble);
+            out.push('\n');
+            out.push_str(&format!(".match ${variable}\n"));
+            let mut other: Option<&Message> = None;
+            for (key, variant) in variants {
+                if key == "other" {
+                    other = Some(variant);
+                    continue;
+                }
+                let pattern = render_variant(variant, &variable, "string");
+                out.push_str(&format!("when {} {{ {pattern} }}\n", mf2_key(key)));
+            }
+            if let Some(variant) = other {
+                let pattern = render_variant(variant, &variable, "string");
+                out.push_str(&format!("when * {{ {pattern} }}\n"));
+            }
+            out.trim_end().to_string()
+        }
+    }
+}
+
+fn render_variant(variant: &Message, variable: &str, kind: &str) -> String {
+    match variant {
+        Message::Text(text) => {
+            if kind == "number" {
+                mf2_variant_text(text, Some(variable))
+            } else {
+                escape_mf2_pattern(text)
+            }
+        }
+        other => mf2_message(other).replace('\n', " "),
+    }
+}
+
+/// The message texts of a document's values for one locale: the messages
+/// declared in slots or content whose effective locale (the node's locale,
+/// else the document's) is `locale`, and the entries of localized maps whose
+/// tag is `locale`. The key is the structural path of the value.
+pub fn messages_for_locale(document: &Document, locale: &str) -> Vec<(String, String)> {
+    let document_locale = crate::parser::document_locale(&document.root);
+    let mut out = Vec::new();
+    collect_messages(
+        &document.root,
+        "document",
+        &document_locale,
+        locale,
+        &mut out,
+    );
+    out
+}
+
+fn collect_messages(
+    node: &Node,
+    node_path: &str,
+    inherited_locale: &str,
+    locale: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let effective = node
+        .locale
+        .as_deref()
+        .filter(|locale| !locale.trim().is_empty())
+        .unwrap_or(inherited_locale)
+        .to_string();
+    for (slot, value) in &node.slots {
+        collect_messages_value(
+            value,
+            &format!("{node_path}.{slot}"),
+            &effective,
+            locale,
+            out,
+        );
+    }
+    for (index, value) in node.content.iter().enumerate() {
+        collect_messages_value(
+            value,
+            &format!("{node_path}/content[{index}]"),
+            &effective,
+            locale,
+            out,
+        );
+    }
+}
+
+fn collect_messages_value(
+    value: &Value,
+    path: &str,
+    effective_locale: &str,
+    locale: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    match value {
+        Value::Text(text) => {
+            if effective_locale == locale && !text.trim().is_empty() {
+                out.push((path.to_string(), text.clone()));
+            }
+        }
+        Value::Localized(map) => {
+            if let Some(text) = map.get(locale) {
+                if !text.trim().is_empty() {
+                    out.push((path.to_string(), text.clone()));
+                }
+            }
+        }
+        Value::Node(child) => collect_messages(child, path, effective_locale, locale, out),
+        Value::List(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_messages_value(
+                    item,
+                    &format!("{path}[{index}]"),
+                    effective_locale,
+                    locale,
+                    out,
+                );
+            }
+        }
+        Value::Map(map) => {
+            for (key, item) in map {
+                collect_messages_value(
+                    item,
+                    &format!("{path}.{key}"),
+                    effective_locale,
+                    locale,
+                    out,
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The MessageFormat 2 bundle of one locale: a comment naming the key before
+/// each MF2 message. A message expression is rendered as its MF2 `.input` /
+/// `.local` / `.match` block; a plain localized string is an MF2 pattern.
+pub fn mf2_for_locale(document: &Document, locale: &str) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# Selagraph MF2 bundle — locale {locale}\n"));
+    for (path, text) in messages_for_locale(document, locale) {
+        out.push('\n');
+        out.push_str(&format!("# {path}\n"));
+        if message::is_message(&text) {
+            match message::parse(&text) {
+                Ok(parsed) => out.push_str(&mf2_message(&parsed)),
+                Err(_) => out.push_str(&escape_mf2_pattern(&text)),
+            }
+        } else {
+            out.push_str(&escape_mf2_pattern(&text));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The placeholders of the diagnostic message templates, in the order the
+/// engine's localization documents them.
+pub const DIAGNOSTIC_PLACEHOLDERS: &[&str] = &["code", "path", "slot", "value", "detail"];
+
+/// The MF2 bundle of the shipped diagnostic catalogue of `locale`: every
+/// diagnostic code of the catalogue as an MF2 message, with the template's
+/// `{name}` placeholders as MF2 `{$name}` placeholders.
+pub fn mf2_diagnostic_bundle(locale: &str) -> String {
+    let Some(catalog) = crate::locales::catalog(locale) else {
+        return format!("# Selagraph diagnostic MF2 bundle — locale {locale} (no catalogue)\n");
+    };
+    let mut out = String::new();
+    out.push_str(&format!(
+        "# Selagraph diagnostic MF2 bundle — locale {locale}\n"
+    ));
+    for (code, template) in catalog {
+        out.push('\n');
+        out.push_str(&format!("# {code}\n"));
+        out.push_str(&mf2_diagnostic_template(template));
+        out.push('\n');
+    }
+    out
+}
+
+fn mf2_diagnostic_template(template: &str) -> String {
+    let mut out = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('{') {
+        out.push_str(&escape_mf2_pattern(&rest[..at]));
+        let Some(end) = rest[at..].find('}') else {
+            out.push_str(&escape_mf2_pattern(&rest[at..]));
+            return out;
+        };
+        let name = &rest[at + 1..at + end];
+        if DIAGNOSTIC_PLACEHOLDERS.contains(&name) {
+            out.push_str(&format!("{{${name}}}"));
+        } else {
+            out.push_str(&escape_mf2_pattern(&rest[at..at + end + 1]));
+        }
+        rest = &rest[at + end + 1..];
+    }
+    out.push_str(&escape_mf2_pattern(rest));
+    out
+}
+
+/// The localization guide artifact: the shipped locales and their direction,
+/// the diagnostic catalogue coverage, the XLIFF 2.2 conventions (unit and
+/// segment identifiers, round trip) and the MF2 message rendering.
+pub fn localization_guide() -> String {
+    let locales = crate::locales::supported_locales();
+    let mut out = String::new();
+    out.push_str("# Selagraph localization guide\n\n");
+    out.push_str("This guide is generated by the engine (`selagraph l10n guide`).\n\n");
+    out.push_str("## Locales\n\n");
+    out.push_str("| Locale | Direction | Diagnostic catalogue |\n|---|---|---|\n");
+    for locale in &locales {
+        let direction = if crate::locales::is_rtl(locale) {
+            "right-to-left"
+        } else {
+            "left-to-right"
+        };
+        let count = crate::locales::catalog(locale)
+            .map(|catalog| catalog.len())
+            .unwrap_or(0);
+        out.push_str(&format!("| `{locale}` | {direction} | {count} codes |\n"));
+    }
+    out.push_str("\nRight-to-left locale tags (rendered with `dir=\"rtl\"`): ");
+    out.push_str("`ar`, `fa`, `he`, `ur`.\n\n");
+    out.push_str("## XLIFF 2.2\n\n");
+    out.push_str(
+        "Export with `selagraph l10n xliff <file>` and import with\n\
+         `selagraph l10n import <file> <xliff>`.\n\n\
+         * The export is an XLIFF 2.2 document\n\
+           (`urn:oasis:names:tc:xliff:document:2.2`) with one `<unit>` per\n\
+           localizable value and locale and one `<segment>`\n\
+           (`<unit-id>.s1`).\n\
+         * A unit identifier is derived from the structural path of the value\n\
+           and its locale (`document.title.en`); it is stable across runs and\n\
+           across an export → import → export round trip.\n\
+         * Each unit carries `<note>` elements naming the structural path, the\n\
+           slot (where the value is a slot value) and the locale.\n\
+         * Import writes the `<target>` of each segment (the `<source>` where no\n\
+           target is present) into the document: a localized map gains the\n\
+           locale's entry; a plain text value translated to another locale\n\
+           becomes a localized map carrying the original text in the node's\n\
+           locale and the translation in the target locale.\n\
+         * A unit naming a path the document does not have is reported as\n\
+           unresolved, never silently dropped.\n\n",
+    );
+    out.push_str("## MessageFormat 2\n\n");
+    out.push_str(
+        "Export with `selagraph l10n mf2 <file> --locale <tag>`.\n\n\
+         * A localized string is an MF2 pattern; `\\`, `{` and `}` are escaped\n\
+           with a backslash.\n\
+         * `message(plural(<selector>) { … })` is an MF2 `.input {$count :number}`\n\
+           (or `.local` for a literal selector), `.match $count` and one\n\
+           `when <category> { … }` per variant, with `other` as `when *`; the\n\
+           `{n}` count placeholder of a variant becomes `{$count}`.\n\
+         * `message(select(<selector>) { … })` is `.input {$<name> :string}`,\n\
+           `.match $<name>` and one `when <key>` per variant, with `other` as\n\
+           `when *`.\n\
+         * A selector expression that is not a literal or an identifier is\n\
+           lifted to an input (`$selector`) that the host binds.\n\
+         * The diagnostic catalogue of a locale exports as an MF2 bundle with\n\
+           the template placeholders `{code}`, `{path}`, `{slot}`, `{value}`\n\
+           and `{detail}` as `{$code}`, `{$path}`, `{$slot}`, `{$value}` and\n\
+           `{$detail}` (`selagraph l10n mf2 --locale <tag> --diagnostics`).\n\n",
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xml_escape_and_unescape_round_trip() {
+        let text = "Rice & <grain> \"quoted\" 'single' — 日本語";
+        let escaped = escape_xml(text);
+        assert!(escaped.contains("&amp;"));
+        assert_eq!(unescape_xml(&escaped), text);
+        assert_eq!(unescape_xml("&#x41;&#66;"), "AB");
+    }
+
+    #[test]
+    fn mf2_renders_plural_and_select_messages() {
+        let plural =
+            message::parse(r#"message(plural(1) { one: "1 clause", other: "{n} clauses" })"#)
+                .expect("the plural message parses");
+        let mf2 = mf2_message(&plural);
+        assert!(mf2.contains(".local $count = {1 :number}"), "{mf2}");
+        assert!(mf2.contains(".match $count"), "{mf2}");
+        assert!(mf2.contains("when one { 1 clause }"), "{mf2}");
+        assert!(mf2.contains("when * { {$count} clauses }"), "{mf2}");
+
+        let select =
+            message::parse(r#"message(select(obligation) { normative: "shall", other: "may" })"#)
+                .expect("the select message parses");
+        let mf2 = mf2_message(&select);
+        assert!(mf2.contains(".input {$obligation :string}"), "{mf2}");
+        assert!(mf2.contains(".match $obligation"), "{mf2}");
+        assert!(mf2.contains("when normative { shall }"), "{mf2}");
+        assert!(mf2.contains("when * { may }"), "{mf2}");
+    }
+
+    #[test]
+    fn mf2_diagnostic_templates_turn_placeholders_into_mf2_placeholders() {
+        let mf2 = mf2_diagnostic_template("line {line}: {detail} at {path} ({code})");
+        assert_eq!(mf2, "line \\{line\\}: {$detail} at {$path} ({$code})");
+    }
+
+    #[test]
+    fn nmtokens_are_xml_names() {
+        assert_eq!(
+            nmtoken("document/#clause-1.title"),
+            "document--clause-1.title"
+        );
+        assert_eq!(nmtoken("1a"), "u1a");
+        assert_eq!(nmtoken(""), "u");
+    }
+}

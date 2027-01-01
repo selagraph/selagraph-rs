@@ -52,3 +52,24 @@ path = "fuzz_targets/message.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "security"
+path = "fuzz_targets/security.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "projections"
+path = "fuzz_targets/projections.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "interop"
+path = "fuzz_targets/interop.rs"
+test = false
+doc = false
+bench = false

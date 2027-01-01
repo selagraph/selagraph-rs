@@ -63,13 +63,32 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use selagraph::confine::PathConfinement;
 use selagraph::core::{Diagnostic, Document, Node, Span, Value};
 use selagraph::lml::Vocabulary;
 use selagraph::parser::{ParseOptions, ParseOutput};
 
+use crate::confinement::AuditLog;
+
 /// The number of parsed documents the cache keeps before evicting the least
 /// recently used.
 const CACHE_CAPACITY: usize = 32;
+
+/// The document text an incoming `didOpen` or `didChange` notification
+/// carries, for the confinement source-reference scan.
+fn pending_text(value: &serde_json::Value, method: &str) -> Option<String> {
+    match method {
+        "textDocument/didOpen" => value
+            .pointer("/params/textDocument/text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        "textDocument/didChange" => value
+            .pointer("/params/contentChanges/0/text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
 
 /// The semantic token types of the server's legend, in index order.
 const SEMANTIC_TOKEN_TYPES: &[&str] = &[
@@ -118,8 +137,22 @@ const MAX_WORKSPACE_FILES: usize = 2000;
 const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Serve the language server over stdin and stdout until `exit` or EOF.
-pub fn run() -> ExitCode {
-    let mut workspace = Workspace::new();
+///
+/// `--root <dir>` (repeatable) confines the document paths and the declared
+/// imports and includes to the named roots; `--audit-log <file>` appends a
+/// JSON-lines audit record for every message and path-policy decision.
+pub fn run(args: &[String]) -> ExitCode {
+    let (confinement, audit) = match crate::confinement::parse_server_options(
+        args,
+        "selagraph lsp [--root <dir>]... [--audit-log <file>]",
+    ) {
+        Ok(options) => options,
+        Err(message) => {
+            eprintln!("selagraph lsp: {message}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut workspace = Workspace::with_options(confinement, audit);
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -133,6 +166,66 @@ pub fn run() -> ExitCode {
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
         let id = value.get("id").cloned();
+        // Path confinement: a document URI outside the roots, or a document
+        // whose declared imports or includes escape them, is refused before
+        // the engine parses it.
+        let uri = request_uri(&value).map(str::to_string);
+        let incoming = pending_text(&value, method);
+        let mut decision = "allowed";
+        let mut denied: Option<String> = None;
+        if let Some(uri) = &uri {
+            if let Err(message) = crate::confinement::confine_lsp_uri(&workspace.confinement, uri) {
+                decision = "denied";
+                denied = Some(message);
+            }
+        }
+        if denied.is_none() {
+            if let Some(text) = &incoming {
+                let base = uri.as_deref().and_then(document_base);
+                if let Err(message) = workspace
+                    .confinement
+                    .check_source_references(text, base.as_deref())
+                {
+                    decision = "denied";
+                    denied = Some(message);
+                }
+            }
+        }
+        workspace
+            .audit
+            .request("lsp", method, uri.as_deref(), decision);
+        if let Some(reason) = denied {
+            if let Some(uri) = &uri {
+                let path = uri.strip_prefix("file://").unwrap_or(uri);
+                workspace
+                    .audit
+                    .policy("lsp", "denied", Path::new(path), "document", &reason);
+            }
+            if matches!(method, "textDocument/didOpen" | "textDocument/didChange") {
+                if let Some(uri) = &uri {
+                    let version = text_document_version(&value);
+                    let diagnostic = Diagnostic {
+                        constraint: None,
+                        suggestion: None,
+                        code: "SG-Confine-001".to_string(),
+                        path: uri.clone(),
+                        slot: Some("document".to_string()),
+                        value: Some(uri.clone()),
+                        message: reason.clone(),
+                        span: None,
+                    };
+                    let diagnostics = vec![diagnostic_json(
+                        incoming.as_deref().unwrap_or(""),
+                        &diagnostic,
+                    )];
+                    publish(&mut writer, uri, version, &diagnostics);
+                }
+            }
+            if let Some(id) = id.clone() {
+                lsp_respond(&mut writer, Some(id), serde_json::Value::Null);
+            }
+            continue;
+        }
         match method {
             "initialize" => {
                 workspace.set_locale(request_locale(&value));
@@ -805,15 +898,25 @@ struct Workspace {
     open: BTreeMap<String, OpenDocument>,
     cache: DocumentCache,
     locale: Option<String>,
+    confinement: PathConfinement,
+    audit: AuditLog,
     roots: Vec<PathBuf>,
 }
 
 impl Workspace {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_options(PathConfinement::unrestricted(), AuditLog::default())
+    }
+
+    /// A workspace confined to the given roots with the given audit log.
+    fn with_options(confinement: PathConfinement, audit: AuditLog) -> Self {
         Self {
             open: BTreeMap::new(),
             cache: DocumentCache::new(CACHE_CAPACITY),
             locale: None,
+            confinement,
+            audit,
             roots: Vec::new(),
         }
     }
@@ -827,7 +930,10 @@ impl Workspace {
     /// Set the workspace roots of the session: the directories whose `.sel`
     /// documents workspace symbols, references and the workspace search read.
     fn set_roots(&mut self, roots: Vec<PathBuf>) {
-        self.roots = roots;
+        self.roots = roots
+            .into_iter()
+            .filter(|root| self.confinement.check_path(root, "workspace root").is_ok())
+            .collect();
     }
 
     /// Every document a workspace-wide request searches: the open documents,

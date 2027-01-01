@@ -3745,6 +3745,139 @@ mod pipeline {
 pub use pipeline::{materialize_view, merge_protected, protect, verify_chain};
 
 // ---------------------------------------------------------------------------
+// Message signing for provenance manifests (selagraph/selagraph-rs#151)
+// ---------------------------------------------------------------------------
+
+/// A signature over a message: the algorithm name (`ml-dsa`), the SHA3-256
+/// fingerprint of the public key that verifies it and the signature bytes as
+/// lowercase hexadecimal.
+///
+/// This is the signing boundary the provenance manifest of
+/// [`crate::provenance`] uses; it is the same admitted signature algorithm
+/// and the same native/WebAssembly crypto backend Extension 7 uses for chain
+/// anchors. No key is read from the environment, a file or a device here: the
+/// key material is always an explicit argument.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageSignature {
+    /// The admitted signature algorithm (`ml-dsa` or
+    /// `composite-ed25519-ml-dsa`).
+    pub algorithm: String,
+    /// The SHA3-256 hex fingerprint of the public key.
+    pub key_id: String,
+    /// The signature bytes, lowercase hexadecimal.
+    pub value: String,
+}
+
+/// A freshly generated signing key pair: the algorithm, the private key
+/// material and the matching public key material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigningKeyPair {
+    /// The signature algorithm (`ml-dsa`).
+    pub algorithm: String,
+    /// The private key material (native: a PEM private key).
+    pub private_key: String,
+    /// The public key material (native: a PEM public key).
+    pub public_key: String,
+}
+
+/// The signature algorithm a key material or a signature name selects: the
+/// named algorithm when one is given, else `ml-dsa` (the default of the
+/// provenance manifest), the algorithm Extension 7 admits for new keys.
+pub fn default_signature_algorithm() -> &'static str {
+    "ml-dsa"
+}
+
+/// Derive the public key of a key material: a private key's public key where
+/// the material is a private key, else the material itself when it is a
+/// public key; `None` when the material is neither.
+pub fn public_key_of(material: &str) -> Option<String> {
+    if let Some(public) = crypto_backend::derived_public_key(material) {
+        return Some(public);
+    }
+    crypto_backend::sig_alg(default_signature_algorithm())
+        .and_then(|alg| crypto_backend::resolve_key_material(alg, material).ok())
+        .map(|resolved| resolved.public)
+}
+
+/// Sign `message` with the private `key_material` under `algorithm` (`ml-dsa`
+/// by default): the signature and the fingerprint of the public key.
+///
+/// The private key must be a signing key; signing with a public key material
+/// is an error. The signing is delegated to the Extension 7 crypto backend:
+/// `enprot` natively and the pure-Rust backend on WebAssembly.
+pub fn sign_message(key_material: &str, message: &[u8]) -> Result<MessageSignature, String> {
+    sign_message_with(default_signature_algorithm(), key_material, message)
+}
+
+/// Sign `message` with the named signature algorithm.
+pub fn sign_message_with(
+    algorithm: &str,
+    key_material: &str,
+    message: &[u8],
+) -> Result<MessageSignature, String> {
+    let alg = crypto_backend::sig_alg(algorithm)
+        .ok_or_else(|| format!("the signature algorithm `{algorithm}` is not admitted"))?;
+    let resolved = crypto_backend::resolve_key_material(alg, key_material)?;
+    let private = resolved.private.as_deref().ok_or_else(|| {
+        "signing needs private key material, but the material is a public key".to_string()
+    })?;
+    let signature = crypto_backend::sign(alg, private, &resolved.public, message)?;
+    Ok(MessageSignature {
+        algorithm: crypto_backend::sig_alg_name(alg).to_string(),
+        key_id: sha3_hex(resolved.public.as_bytes()),
+        value: hex::encode(signature),
+    })
+}
+
+/// Verify a hexadecimal `signature` over `message` against a public key (the
+/// public key material, or a private key whose public key is derived).
+pub fn verify_message(
+    algorithm: &str,
+    public_key: &str,
+    message: &[u8],
+    signature: &str,
+) -> Result<bool, String> {
+    let alg = crypto_backend::sig_alg(algorithm)
+        .ok_or_else(|| format!("the signature algorithm `{algorithm}` is not admitted"))?;
+    let resolved = crypto_backend::resolve_key_material(alg, public_key)?;
+    let bytes = hex::decode(signature.trim())
+        .map_err(|_| "the signature is not hexadecimal".to_string())?;
+    crypto_backend::verify(alg, &resolved.public, message, &bytes)
+}
+
+/// Generate a fresh signing key pair for tests and tooling.
+///
+/// The native build uses `enprot`'s ML-DSA key generation; the WebAssembly
+/// build has no key-generation surface and returns an error (the key
+/// envelopes of its crypto backend are built from explicit seeds by the
+/// binding).
+pub fn generate_signing_key() -> Result<SigningKeyPair, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use enprot::etree::ParseOps;
+        use enprot::pki::{self, SigAlgKind};
+        let policy = enprot::crypto::CryptoPolicyDefault {};
+        let mut ops = ParseOps::new(Box::new(policy)).map_err(|error| error.to_string())?;
+        let rng = ops
+            .crypto
+            .rng
+            .as_mut()
+            .ok_or_else(|| "the cryptographic backend has no random generator".to_string())?;
+        let (private_key, public_key) =
+            pki::keygen(SigAlgKind::MlDsa, rng).map_err(|error| error.to_string())?;
+        Ok(SigningKeyPair {
+            algorithm: default_signature_algorithm().to_string(),
+            private_key,
+            public_key,
+        })
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        Err("key generation is not available in the WebAssembly build".to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Default projection safety
 // ---------------------------------------------------------------------------
 

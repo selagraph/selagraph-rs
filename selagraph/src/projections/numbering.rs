@@ -493,6 +493,26 @@ pub(crate) fn presentation(document: &crate::core::Document, target: &str) -> Pr
     Presentation { numbering, toc }
 }
 
+/// Whether the document asks for the accessible SVG output
+/// (`output { svg { accessible: true } }` or `a11y: true`).
+///
+/// The default SVG output keeps the historical bytes the conformance suite
+/// pins; setting `accessible: true` adds the `role="img"`, `aria-labelledby`,
+/// `lang` / `xml:lang` attributes and the `<title>` and `<desc>` elements the
+/// WCAG 2.2 AA checks require.
+pub(crate) fn svg_accessible(document: &crate::core::Document) -> bool {
+    if let Some(output) = output_value(&document.root) {
+        let output = directive_from_value(output);
+        if let Some(svg) = output.get("svg") {
+            return svg
+                .bool("accessible")
+                .or_else(|| svg.bool("a11y"))
+                .unwrap_or(false);
+        }
+    }
+    false
+}
+
 /// The `theme:` and `highlight:` options of the document's `output { html { … } }`
 /// directive, where it declares them.
 pub(crate) fn html_directive(document: &crate::core::Document) -> (Option<Theme>, Option<bool>) {

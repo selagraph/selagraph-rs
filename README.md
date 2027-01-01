@@ -80,10 +80,11 @@ case of that clause passes.
 - **Projections and flattening** — declared mappings to JSON, YAML, XML, CSV,
   text, TOML, LML, URN, RDF, the formula targets (MathML, LaTeX, OMML,
   OpenMath), the domain targets (CML, SKOS, RXL), the diagram sources
-  (`mermaid`, `plantuml`), GML (`gml`) and the HTML/PDF/SVG targets
-  (Extension 3, R4). The R4 visual targets `cgm`, `emf`, `wmf`, `ps`, `png`,
-  `apng`, `mng` and `jng` are recognised and diagnosed as unsupported
-  targets; the diagram model itself renders to SVG (`Diagram::to_svg`).
+  (`mermaid`, `plantuml`), GML (`gml`), the HTML/PDF/SVG targets and the
+  accessible EPUB 3 target (Extension 3, R4). The R4 visual targets `cgm`,
+  `emf`, `wmf`, `ps`, `png`, `apng`, `mng` and `jng` are recognised and
+  diagnosed as unsupported targets; the diagram model itself renders to SVG
+  (`Diagram::to_svg`).
 
 ## Usage
 
@@ -115,16 +116,24 @@ the usage page of a verb.
 | `materialize <file> --to <target>` | project a document through a model's mappings |
 | `render <file> --target <t> [--out <dir>] [--watch]` | render a document to a target |
 | `matrix <file>` | print the projection matrix of the loaded models |
+| `a11y <file> [--target html\|svg\|pdf\|epub\|all] [--format text\|json\|acr]` | automated WCAG 2.2 AA checks for HTML/SVG, structural PDF/UA-2 checks, EPUB 3 accessibility checks and the ACR artifact |
+| `l10n <xliff\|import\|mf2\|guide>` | XLIFF 2.2 export/import with stable segment ids, MessageFormat 2 bundles and the localization guide |
+| `provenance <create\|verify>` | signed content provenance manifests (source PID/hash, component ids, timestamp, engine version, AI disclosure, NISO TRACE / C2PA compatibility) |
 | `round-trip <file>` | report the differences of the canonical round trip |
 | `lock <file>` | resolve model imports and write `selagraph.lock` |
 | `test --conformance <dir> [--class <class>]` | run the conformance suite (R8); `--class` runs one conformance class (`reader`, `evaluator`, `validator`, `projector` or `engine`, the default: every case) |
-| `lsp` | the language server over stdin and stdout |
-| `mcp [--root <dir>]...` | the Model Context Protocol server over stdio (tools, resources, prompts; `--root` confines paths and imports) |
+| `lsp [--root <dir>]... [--audit-log <file>]` | the language server over stdin and stdout; `--root` confines document paths and imports; `--audit-log` writes JSON-lines audit records |
+| `mcp [--root <dir>]... [--audit-log <file>]` | the Model Context Protocol server over stdio (tools, resources, prompts; `--root` confines paths and imports; `--audit-log` writes JSON-lines audit records) |
 | `repl [file]` | evaluate expressions interactively (`.type <name>`, `.load <file>`, `.doc`, `.help`, `.quit`) |
 | `explain <file> [--expr <e> \| --slot <p>]` | print the evaluation trace: every step, rule/template application and value |
 | `new <dir> [--model]` | scaffold a project: `document.sel`, `selagraph.lock`, and with `--model` a sample LML model |
 | `completions <bash\|zsh\|fish>` | print a shell completion script |
 | `help [verb]` | print the general help or a verb's usage page |
+
+`--root <dir>` is a global CLI option (repeatable): when given, the document
+path, its base directory and every declared import, data and include path must
+resolve inside the named roots (`SG-Confine-001` otherwise). With no root the
+CLI is unrestricted, the documented default.
 
 Examples:
 
@@ -136,6 +145,34 @@ printf 'count(sections)\n.type rice.sample\n.quit\n' | selagraph repl project/do
 selagraph explain project/document.sel --expr 'count(sections)'
 selagraph completions zsh > _selagraph
 ```
+
+### Accessibility, localization and provenance
+
+* **Accessibility.** `selagraph a11y document.sel --target all --format acr`
+  prints the Accessibility Conformance Report. The SVG projection carries
+  `role="img"`, `aria-labelledby`, `lang` and `<title>`/`<desc>` when the
+  document declares `output { svg { accessible: true } }` (the default SVG
+  bytes are unchanged for compatibility). The PDF projection is tagged
+  PDF 2.0 (`struct tree`, `MarkInfo`, `Lang`, XMP `pdfuaid:part 2`) and its
+  documented measured gaps (embedded fonts, table cell structure, figure
+  alternative text) are listed in [docs/accessibility.md](docs/accessibility.md).
+  The `epub` target produces an accessible EPUB 3 package with the EPUB
+  Accessibility 1.1 schema metadata and a navigation document.
+* **Localization.** `selagraph l10n xliff` exports XLIFF 2.2 with stable
+  unit/segment ids; `selagraph l10n import` applies translations back;
+  `selagraph l10n mf2 --locale <tag>` prints a MessageFormat 2 bundle;
+  `selagraph l10n guide` prints the generated localization guide.
+* **Provenance.** `selagraph provenance create document.sel --target html
+  --out out.html --manifest manifest.json --sign-key key.pem` emits a signed
+  manifest; `selagraph provenance verify manifest.json --projection out.html
+  --document document.sel --public-key public.pem` verifies it. The NISO TRACE
+  MPP and C2PA-style compatibility mapping and trust notes are in
+  [docs/trust.md](docs/trust.md).
+* **Security.** The published threat model is
+  [THREAT-MODEL.md](THREAT-MODEL.md); the advisory process is in
+  [SECURITY.md](SECURITY.md). `--root` imposes path confinement on the CLI,
+  MCP and LSP; `--audit-log` writes JSON-lines audit records for MCP and LSP
+  calls and policy decisions.
 
 ### The MCP server
 

@@ -2,12 +2,14 @@
 //!
 //! The verbs are the toolchain of Selagraph G5, *The toolchain*: `parse`,
 //! `check`, `fmt`, `evaluate`, `materialize`, `project`, `render`, `convert`,
-//! `matrix`, `round-trip`, `lock`, `test` and `lsp`, and the authoring and integration
-//! verbs `new`, `repl`, `explain`, `mcp`, `completions` and `help`. Each reads
-//! the
-//! same sealed grammar artifact and the same model registry as every other
-//! runtime of the engine — the engine is written once in Rust and the command
-//! line is one more consumer of it. `test` runs the conformance suite of
+//! `matrix`, `round-trip`, `lock`, `test` and `lsp`, the conformance and
+//! trust verbs `a11y`, `l10n` and `provenance`, and the authoring and
+//! integration verbs `new`, `repl`, `explain`, `mcp`, `completions` and
+//! `help`. Each reads the same sealed grammar artifact and the same model
+//! registry as every other runtime of the engine — the engine is written once
+//! in Rust and the command line is one more consumer of it. A global `--root
+//! <dir>` option confines the paths the document verbs read (and the paths a
+//! document declares) to the named roots. `test` runs the conformance suite of
 //! Selagraph R8; `check`, `fmt`, `evaluate`, `materialize`, `render` and `convert` are
 //! the document verbs; `lock` resolves model imports and writes the lockfile;
 //! `lsp` is the language server over stdin and stdout; `mcp` is the Model
@@ -37,6 +39,7 @@ use std::time::{Duration, SystemTime};
 
 mod change;
 mod completions;
+mod confinement;
 mod diff;
 mod explain;
 mod lsp;
@@ -75,11 +78,33 @@ pub(crate) const VERBS: &[&str] = &[
     "export",
     "profile",
     "evaluator",
+    "a11y",
+    "l10n",
+    "provenance",
     "help",
 ];
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // The global `--root <dir>` confinement option applies to every verb
+    // except `mcp`, `lsp` and `evaluator`, which parse their own `--root`.
+    let manages_roots = raw_args
+        .first()
+        .is_some_and(|verb| matches!(verb.as_str(), "mcp" | "lsp" | "evaluator"));
+    let args: Vec<String> = if manages_roots {
+        raw_args
+    } else {
+        match confinement::extract_roots(&raw_args) {
+            Ok((roots, rest)) => {
+                confinement::install(roots);
+                rest
+            }
+            Err(error) => {
+                eprintln!("selagraph: {error}");
+                return ExitCode::from(2);
+            }
+        }
+    };
     if let Some(verb) = args.first().map(String::as_str) {
         if VERBS.contains(&verb)
             && args
@@ -116,7 +141,7 @@ fn main() -> ExitCode {
         Some("matrix") => run_matrix(&args[1..]),
         Some("round-trip") => run_round_trip(&args[1..]),
         Some("lock") => run_lock(&args[1..]),
-        Some("lsp") => lsp::run(),
+        Some("lsp") => lsp::run(&args[1..]),
         Some("mcp") => mcp::run(&args[1..]),
         Some("repl") => repl::run(&args[1..]),
         Some("explain") => explain::run(&args[1..]),
@@ -126,6 +151,9 @@ fn main() -> ExitCode {
         Some("export") => run_export(&args[1..]),
         Some("profile") => run_profile(&args[1..]),
         Some("evaluator") => run_evaluator(&args[1..]),
+        Some("a11y") => run_a11y(&args[1..]),
+        Some("l10n") => run_l10n(&args[1..]),
+        Some("provenance") => run_provenance(&args[1..]),
         _ => {
             print_help();
             ExitCode::from(0)
@@ -159,10 +187,25 @@ fn read_through_surface(path: &Path, source: &str) -> Result<String, Vec<Diagnos
 /// Read and parse a document, resolving its model imports relative to its
 /// directory.
 fn load(path: &Path) -> Result<(String, Document), Vec<Diagnostic>> {
+    if let Err(diagnostic) = confinement::check_path(path, "file") {
+        return Err(vec![diagnostic]);
+    }
+    let base = path.parent().filter(|base| !base.as_os_str().is_empty());
+    if let Some(base) = base {
+        if let Err(diagnostic) = confinement::check_path(base, "base") {
+            return Err(vec![diagnostic]);
+        }
+    }
     match fs::read_to_string(path) {
         Err(error) => Err(vec![io_diagnostic(path, &error)]),
         Ok(source) => {
+            if let Err(diagnostic) = confinement::check_references(&source, base) {
+                return Err(vec![diagnostic]);
+            }
             let source = read_through_surface(path, &source)?;
+            if let Err(diagnostic) = confinement::check_references(&source, base) {
+                return Err(vec![diagnostic]);
+            }
             match selagraph::parser::parse_with_base(&source, path.parent()) {
                 Ok(document) => Ok((source, document)),
                 Err(diagnostics) => Err(diagnostics),
@@ -540,6 +583,15 @@ fn check_once(paths: &[PathBuf], format: CheckFormat, locale: Option<&str>) -> b
 /// else its static check diagnostics, else the diagnostics of evaluating it,
 /// localized in `locale` (defaulting to the document's own locale).
 fn diagnostics_for(path: &Path, locale: Option<&str>) -> Vec<Diagnostic> {
+    if let Err(diagnostic) = confinement::check_path(path, "file") {
+        return vec![diagnostic];
+    }
+    let base = path.parent().filter(|base| !base.as_os_str().is_empty());
+    if let Some(base) = base {
+        if let Err(diagnostic) = confinement::check_path(base, "base") {
+            return vec![diagnostic];
+        }
+    }
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
@@ -547,12 +599,18 @@ fn diagnostics_for(path: &Path, locale: Option<&str>) -> Vec<Diagnostic> {
             return selagraph::locales::localize_all(locale.unwrap_or("en"), &[diagnostic]);
         }
     };
+    if let Err(diagnostic) = confinement::check_references(&source, base) {
+        return vec![diagnostic];
+    }
     let source = match read_through_surface(path, &source) {
         Ok(source) => source,
         Err(diagnostics) => {
             return selagraph::locales::localize_all(locale.unwrap_or("en"), &diagnostics);
         }
     };
+    if let Err(diagnostic) = confinement::check_references(&source, base) {
+        return vec![diagnostic];
+    }
     let options = selagraph::ParseOptions {
         base: path.parent(),
         ..selagraph::ParseOptions::default()
@@ -735,6 +793,11 @@ fn run_fmt(args: &[String]) -> ExitCode {
     };
     let mut stdout = std::io::stdout();
     for path in files {
+        if let Err(diagnostic) = confinement::check_path(&path, "file") {
+            print_errors(&path, &[diagnostic]);
+            failed = true;
+            continue;
+        }
         let source = match fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) => {
@@ -743,6 +806,19 @@ fn run_fmt(args: &[String]) -> ExitCode {
                 continue;
             }
         };
+        let base = path.parent().filter(|base| !base.as_os_str().is_empty());
+        if let Some(base) = base {
+            if let Err(diagnostic) = confinement::check_path(base, "base") {
+                print_errors(&path, &[diagnostic]);
+                failed = true;
+                continue;
+            }
+        }
+        if let Err(diagnostic) = confinement::check_references(&source, base) {
+            print_errors(&path, &[diagnostic]);
+            failed = true;
+            continue;
+        }
         match selagraph::fmt::format_with_base(&source, path.parent()) {
             Err(diagnostics) => {
                 print_errors(&path, &diagnostics);
@@ -791,6 +867,11 @@ fn run_fmt(args: &[String]) -> ExitCode {
 fn collect_documents(paths: &[PathBuf], failed: &mut bool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for path in paths {
+        if let Err(diagnostic) = confinement::check_path(path, "file") {
+            print_errors(path, &[diagnostic]);
+            *failed = true;
+            continue;
+        }
         if path.is_dir() {
             collect_documents_in(path, &mut files, failed);
         } else {
@@ -816,6 +897,11 @@ fn collect_documents_in(directory: &Path, out: &mut Vec<PathBuf>, failed: &mut b
         .collect();
     paths.sort();
     for path in paths {
+        if let Err(diagnostic) = confinement::check_path(&path, "file") {
+            print_errors(&path, &[diagnostic]);
+            *failed = true;
+            continue;
+        }
         if path.is_dir() {
             collect_documents_in(&path, out, failed);
         } else if path.extension().is_some_and(|extension| extension == "sel") {
@@ -1023,10 +1109,12 @@ fn run_materialize(args: &[String]) -> ExitCode {
 /// The target names a projection of the engine (Extension 3), the same
 /// targets `render` serves; the projected bytes go to standard output.
 fn run_project(args: &[String]) -> ExitCode {
-    const USAGE: &str = "selagraph project [--locale <tag>] <file> --target <target>";
+    const USAGE: &str = "selagraph project [--locale <tag>] [--root <dir>]... <file> --target <target> [--provenance <file>] [--sign-key <file>]";
     let mut file: Option<String> = None;
     let mut target: Option<String> = None;
     let mut locale: Option<String> = None;
+    let mut provenance_out: Option<String> = None;
+    let mut sign_key: Option<String> = None;
     let mut security = SecurityCli::default();
     let mut index = 0usize;
     while index < args.len() {
@@ -1061,6 +1149,27 @@ fn run_project(args: &[String]) -> ExitCode {
             index += 2;
         } else if let Some(value) = argument.strip_prefix("--target=") {
             target = Some(value.to_string());
+            index += 1;
+        } else if argument == "--provenance" || argument == "--manifest" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            provenance_out = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument
+            .strip_prefix("--provenance=")
+            .or_else(|| argument.strip_prefix("--manifest="))
+        {
+            provenance_out = Some(value.to_string());
+            index += 1;
+        } else if argument == "--sign-key" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            sign_key = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--sign-key=") {
+            sign_key = Some(value.to_string());
             index += 1;
         } else if argument.starts_with("--") {
             return usage(USAGE);
@@ -1102,6 +1211,48 @@ fn run_project(args: &[String]) -> ExitCode {
     };
     match selagraph::projections::project(&evaluated, &target) {
         Ok(bytes) => {
+            if let Some(provenance_out) = provenance_out {
+                let mut options = selagraph::provenance::ProvenanceOptions::default()
+                    .with_source_path(file.clone());
+                if let Some(key_file) = &sign_key {
+                    let key_path = Path::new(key_file);
+                    if let Err(diagnostic) = confinement::check_path(key_path, "sign key") {
+                        print_errors_in(path, &[diagnostic], &effective);
+                        return ExitCode::from(1);
+                    }
+                    match fs::read_to_string(key_path) {
+                        Ok(material) => options.signing_key = Some(material),
+                        Err(error) => {
+                            eprintln!("selagraph project: {key_file}: {error}");
+                            return ExitCode::from(1);
+                        }
+                    }
+                }
+                let manifest = match selagraph::provenance::create_manifest(
+                    &evaluated, &target, &bytes, &options,
+                ) {
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        eprintln!("selagraph project: {error}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let manifest_path = Path::new(&provenance_out);
+                if let Err(diagnostic) = confinement::check_path(manifest_path, "manifest") {
+                    print_errors_in(manifest_path, &[diagnostic], &effective);
+                    return ExitCode::from(1);
+                }
+                if let Err(error) = fs::write(
+                    manifest_path,
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&manifest).unwrap_or_default()
+                    ),
+                ) {
+                    eprintln!("selagraph project: {provenance_out}: {error}");
+                    return ExitCode::from(1);
+                }
+            }
             let mut stdout = std::io::stdout();
             if let Err(error) = stdout.write_all(&bytes) {
                 eprintln!("selagraph project: {error}");
@@ -1542,6 +1693,10 @@ fn run_convert(args: &[String]) -> ExitCode {
         return usage(USAGE);
     };
     let path = Path::new(&file);
+    if let Err(diagnostic) = confinement::check_path(path, "file") {
+        print_errors(path, &[diagnostic]);
+        return ExitCode::from(1);
+    }
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
@@ -1584,6 +1739,10 @@ fn run_convert(args: &[String]) -> ExitCode {
         None => selagraph::interop::Surface::Sel,
     };
     let base = path.parent();
+    if let Err(diagnostic) = confinement::check_references(&source, base) {
+        print_errors(path, &[diagnostic]);
+        return ExitCode::from(1);
+    }
     if check_round_trip {
         if from_surface != selagraph::interop::Surface::Sel || !to_surface.has_projection() {
             return usage(USAGE);
@@ -2200,6 +2359,10 @@ fn run_import(args: &[String]) -> ExitCode {
         return usage(USAGE);
     };
     let path = Path::new(&file);
+    if let Err(diagnostic) = confinement::check_path(path, "file") {
+        print_errors(path, &[diagnostic]);
+        return ExitCode::from(1);
+    }
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
@@ -2251,6 +2414,10 @@ fn run_export(args: &[String]) -> ExitCode {
         return usage(USAGE);
     };
     let path = Path::new(&file);
+    if let Err(diagnostic) = confinement::check_path(path, "file") {
+        print_errors(path, &[diagnostic]);
+        return ExitCode::from(1);
+    }
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
@@ -2507,6 +2674,775 @@ fn run_evaluator(args: &[String]) -> ExitCode {
 }
 
 /// Print the help of a verb: `selagraph help <verb>`.
+/// The document title for the Accessibility Conformance Report: the root
+/// `title` slot, in text or the first localized entry.
+fn document_title_text(document: &Document) -> Option<String> {
+    match document.root.slots.get("title") {
+        Some(selagraph::core::Value::Text(title)) if !title.trim().is_empty() => {
+            Some(title.trim().to_string())
+        }
+        Some(selagraph::core::Value::Localized(map)) => map
+            .values()
+            .find(|value| !value.trim().is_empty())
+            .map(|value| value.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// Accessibility conformance: `selagraph a11y <file> [--target <t>]
+/// [--format text|json|acr]`.
+fn run_a11y(args: &[String]) -> ExitCode {
+    const USAGE: &str =
+        "selagraph a11y [--locale <tag>] <file> [--target <html|svg|pdf|epub|all>] [--format text|json|acr]";
+    let mut file: Option<String> = None;
+    let mut target: Option<String> = None;
+    let mut format = "text".to_string();
+    let mut locale: Option<String> = None;
+    let mut index = 0usize;
+    while index < args.len() {
+        match locale_option(args, index) {
+            Ok(Some((tag, consumed))) => {
+                locale = Some(tag);
+                index += consumed;
+                continue;
+            }
+            Err(()) => return usage(USAGE),
+            Ok(None) => {}
+        }
+        let argument = args[index].as_str();
+        if argument == "--target" || argument == "-t" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            target = Some(value.clone());
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--target=") {
+            target = Some(value.to_string());
+            index += 1;
+        } else if argument == "--format" || argument == "-f" {
+            let Some(value) = args.get(index + 1) else {
+                return usage(USAGE);
+            };
+            format = value.clone();
+            index += 2;
+        } else if let Some(value) = argument.strip_prefix("--format=") {
+            format = value.to_string();
+            index += 1;
+        } else if argument.starts_with("--") {
+            return usage(USAGE);
+        } else if file.is_none() {
+            file = Some(argument.to_string());
+            index += 1;
+        } else {
+            return usage(USAGE);
+        }
+    }
+    let Some(file) = file else {
+        return usage(USAGE);
+    };
+    let target = target.unwrap_or_else(|| "all".to_string());
+    let targets: Vec<&str> = match target.as_str() {
+        "all" => vec!["html", "svg", "pdf", "epub"],
+        "html" | "svg" | "pdf" | "epub" => vec![target.as_str()],
+        other => {
+            eprintln!("selagraph a11y: unknown target `{other}`");
+            return usage(USAGE);
+        }
+    };
+    let path = Path::new(&file);
+    let (_, document) = match load(path) {
+        Ok(loaded) => loaded,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
+            return ExitCode::from(1);
+        }
+    };
+    let effective = diagnostic_locale(locale.as_deref(), Some(&document));
+    let evaluated = match selagraph::eval::evaluate(&document) {
+        Ok(evaluated) => evaluated,
+        Err(diagnostics) => {
+            print_errors_in(path, &diagnostics, &effective);
+            return ExitCode::from(1);
+        }
+    };
+    let mut reports = Vec::new();
+    for target in targets {
+        match selagraph::a11y::check_document(&evaluated, target) {
+            Ok(report) => reports.push(report),
+            Err(diagnostics) => {
+                print_errors_in(path, &diagnostics, &effective);
+                return ExitCode::from(1);
+            }
+        }
+    }
+    let passed = reports.iter().all(|report| report.passed());
+    match format.as_str() {
+        "json" => {
+            let value = serde_json::json!({
+                "ok": passed,
+                "reports": reports.iter().map(|report| report.to_json()).collect::<Vec<_>>(),
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).unwrap_or_default()
+            );
+        }
+        "acr" => {
+            print!(
+                "{}",
+                selagraph::a11y::acr(&reports, document_title_text(&document).as_deref())
+            );
+        }
+        "text" => {
+            for report in &reports {
+                println!(
+                    "{} {}: {}",
+                    report.target,
+                    report.standard,
+                    if report.passed() { "pass" } else { "fail" }
+                );
+                for check in &report.checks {
+                    println!(
+                        "  {} {} {}: {}",
+                        if check.passed { "ok" } else { "fail" },
+                        check.criterion,
+                        check.name,
+                        check.detail
+                    );
+                }
+                for gap in &report.measured_gaps {
+                    println!("  gap: {gap}");
+                }
+            }
+        }
+        other => {
+            eprintln!("selagraph a11y: unknown format `{other}`");
+            return usage(USAGE);
+        }
+    }
+    if passed {
+        ExitCode::from(0)
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Localization interchange: `selagraph l10n <xliff|import|mf2|guide>`.
+fn run_l10n(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph l10n <xliff <file> | import <file> <xliff> [--out <file>] | mf2 <file> --locale <tag> [--diagnostics] | guide>";
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return usage(USAGE);
+    };
+    let rest = &args[1..];
+    match subcommand {
+        "xliff" => {
+            let mut file: Option<String> = None;
+            let mut src: Option<String> = None;
+            let mut original = "document.sel".to_string();
+            let mut index = 0usize;
+            while index < rest.len() {
+                let argument = rest[index].as_str();
+                if argument == "--src" || argument == "--src-lang" {
+                    let Some(value) = rest.get(index + 1) else {
+                        return usage(USAGE);
+                    };
+                    src = Some(value.clone());
+                    index += 2;
+                } else if let Some(value) = argument.strip_prefix("--src=") {
+                    src = Some(value.to_string());
+                    index += 1;
+                } else if argument == "--original" {
+                    let Some(value) = rest.get(index + 1) else {
+                        return usage(USAGE);
+                    };
+                    original = value.clone();
+                    index += 2;
+                } else if let Some(value) = argument.strip_prefix("--original=") {
+                    original = value.to_string();
+                    index += 1;
+                } else if argument.starts_with("--") {
+                    return usage(USAGE);
+                } else if file.is_none() {
+                    file = Some(argument.to_string());
+                    index += 1;
+                } else {
+                    return usage(USAGE);
+                }
+            }
+            let Some(file) = file else {
+                return usage(USAGE);
+            };
+            let path = Path::new(&file);
+            let (_, document) = match load(path) {
+                Ok(loaded) => loaded,
+                Err(diagnostics) => {
+                    print_errors(path, &diagnostics);
+                    return ExitCode::from(1);
+                }
+            };
+            let src = src.unwrap_or_else(|| selagraph::parser::document_locale(&document.root));
+            print!(
+                "{}",
+                selagraph::localization::export_xliff_with_options(&document, &src, &original)
+            );
+            ExitCode::from(0)
+        }
+        "import" => {
+            let mut positional: Vec<String> = Vec::new();
+            let mut out: Option<String> = None;
+            let mut index = 0usize;
+            while index < rest.len() {
+                let argument = rest[index].as_str();
+                if argument == "--out" || argument == "-o" {
+                    let Some(value) = rest.get(index + 1) else {
+                        return usage(USAGE);
+                    };
+                    out = Some(value.clone());
+                    index += 2;
+                } else if let Some(value) = argument.strip_prefix("--out=") {
+                    out = Some(value.to_string());
+                    index += 1;
+                } else if argument.starts_with("--") {
+                    return usage(USAGE);
+                } else {
+                    positional.push(argument.to_string());
+                    index += 1;
+                }
+            }
+            if positional.len() != 2 {
+                return usage(USAGE);
+            }
+            let path = Path::new(&positional[0]);
+            let (_, document) = match load(path) {
+                Ok(loaded) => loaded,
+                Err(diagnostics) => {
+                    print_errors(path, &diagnostics);
+                    return ExitCode::from(1);
+                }
+            };
+            let xliff_path = Path::new(&positional[1]);
+            if let Err(diagnostic) = confinement::check_path(xliff_path, "xliff") {
+                print_errors(path, &[diagnostic]);
+                return ExitCode::from(1);
+            }
+            let xliff = match fs::read_to_string(xliff_path) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("selagraph l10n: {}: {error}", xliff_path.display());
+                    return ExitCode::from(1);
+                }
+            };
+            match selagraph::localization::import_xliff(&document, &xliff) {
+                Ok(outcome) => {
+                    if let Some(out) = out {
+                        let out_path = Path::new(&out);
+                        if let Err(diagnostic) = confinement::check_path(out_path, "output") {
+                            print_errors(out_path, &[diagnostic]);
+                            return ExitCode::from(1);
+                        }
+                        match selagraph::projections::project(&outcome.document, "json") {
+                            Ok(bytes) => {
+                                if let Err(error) = fs::write(out_path, &bytes) {
+                                    eprintln!("selagraph l10n: {out}: {error}");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                            Err(diagnostics) => {
+                                print_errors(path, &diagnostics);
+                                return ExitCode::from(1);
+                            }
+                        }
+                    }
+                    let report = serde_json::json!({
+                        "ok": outcome.unresolved.is_empty(),
+                        "applied": outcome.applied,
+                        "unresolved": outcome.unresolved,
+                    });
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    if outcome.unresolved.is_empty() {
+                        ExitCode::from(0)
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
+                Err(error) => {
+                    eprintln!("selagraph l10n: {error}");
+                    ExitCode::from(1)
+                }
+            }
+        }
+        "mf2" => {
+            let mut file: Option<String> = None;
+            let mut locale: Option<String> = None;
+            let mut diagnostics = false;
+            let mut out: Option<String> = None;
+            let mut index = 0usize;
+            while index < rest.len() {
+                match locale_option(rest, index) {
+                    Ok(Some((tag, consumed))) => {
+                        locale = Some(tag);
+                        index += consumed;
+                        continue;
+                    }
+                    Err(()) => return usage(USAGE),
+                    Ok(None) => {}
+                }
+                let argument = rest[index].as_str();
+                if argument == "--locale" {
+                    let Some(value) = rest.get(index + 1) else {
+                        return usage(USAGE);
+                    };
+                    locale = Some(value.clone());
+                    index += 2;
+                } else if let Some(value) = argument.strip_prefix("--locale=") {
+                    locale = Some(value.to_string());
+                    index += 1;
+                } else if argument == "--diagnostics" {
+                    diagnostics = true;
+                    index += 1;
+                } else if argument == "--out" || argument == "-o" {
+                    let Some(value) = rest.get(index + 1) else {
+                        return usage(USAGE);
+                    };
+                    out = Some(value.clone());
+                    index += 2;
+                } else if let Some(value) = argument.strip_prefix("--out=") {
+                    out = Some(value.to_string());
+                    index += 1;
+                } else if argument.starts_with("--") {
+                    return usage(USAGE);
+                } else if file.is_none() {
+                    file = Some(argument.to_string());
+                    index += 1;
+                } else {
+                    return usage(USAGE);
+                }
+            }
+            let locale = locale.unwrap_or_else(|| "en".to_string());
+            let bundle = if diagnostics {
+                selagraph::localization::mf2_diagnostic_bundle(&locale)
+            } else {
+                let Some(file) = file else {
+                    return usage(USAGE);
+                };
+                let path = Path::new(&file);
+                let (_, document) = match load(path) {
+                    Ok(loaded) => loaded,
+                    Err(errors) => {
+                        print_errors(path, &errors);
+                        return ExitCode::from(1);
+                    }
+                };
+                selagraph::localization::mf2_for_locale(&document, &locale)
+            };
+            if let Some(out) = out {
+                let out_path = Path::new(&out);
+                if let Err(diagnostic) = confinement::check_path(out_path, "output") {
+                    print_errors(out_path, &[diagnostic]);
+                    return ExitCode::from(1);
+                }
+                if let Err(error) = fs::write(out_path, bundle.as_bytes()) {
+                    eprintln!("selagraph l10n: {out}: {error}");
+                    return ExitCode::from(1);
+                }
+            } else {
+                print!("{bundle}");
+            }
+            ExitCode::from(0)
+        }
+        "guide" => {
+            print!("{}", selagraph::localization::localization_guide());
+            ExitCode::from(0)
+        }
+        _ => usage(USAGE),
+    }
+}
+
+/// Content provenance: `selagraph provenance <create|verify>`.
+fn run_provenance(args: &[String]) -> ExitCode {
+    const USAGE: &str = "selagraph provenance <create <file> --target <t> [--out <file>] [--manifest <file>] [--sign-key <file>] [--ai-used] [--ai-model <name>]... [--ai-purpose <text>] [--human-reviewed] | verify <manifest.json> [--projection <file>] [--document <file>] [--public-key <file>]>";
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        return usage(USAGE);
+    };
+    let rest = &args[1..];
+    match subcommand {
+        "create" => {
+            let mut file: Option<String> = None;
+            let mut target: Option<String> = None;
+            let mut out: Option<String> = None;
+            let mut manifest_out: Option<String> = None;
+            let mut sign_key: Option<String> = None;
+            let mut key_algorithm: Option<String> = None;
+            let mut timestamp: Option<String> = None;
+            let mut ai_used = false;
+            let mut ai_models: Vec<String> = Vec::new();
+            let mut ai_purpose: Option<String> = None;
+            let mut human_reviewed: Option<bool> = None;
+            let mut locale: Option<String> = None;
+            let mut index = 0usize;
+            while index < rest.len() {
+                match locale_option(rest, index) {
+                    Ok(Some((tag, consumed))) => {
+                        locale = Some(tag);
+                        index += consumed;
+                        continue;
+                    }
+                    Err(()) => return usage(USAGE),
+                    Ok(None) => {}
+                }
+                let argument = rest[index].as_str();
+                let take_value = |index: &mut usize| -> Option<String> {
+                    let value = rest.get(*index + 1).cloned();
+                    if value.is_some() {
+                        *index += 2;
+                    }
+                    value
+                };
+                match argument {
+                    "--target" | "-t" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        target = Some(value);
+                    }
+                    "--out" | "-o" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        out = Some(value);
+                    }
+                    "--manifest" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        manifest_out = Some(value);
+                    }
+                    "--sign-key" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        sign_key = Some(value);
+                    }
+                    "--key-algorithm" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        key_algorithm = Some(value);
+                    }
+                    "--timestamp" | "--now" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        timestamp = Some(value);
+                    }
+                    "--ai-used" => {
+                        ai_used = true;
+                        index += 1;
+                    }
+                    "--ai-model" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        ai_models.push(value);
+                    }
+                    "--ai-purpose" => {
+                        let Some(value) = take_value(&mut index) else {
+                            return usage(USAGE);
+                        };
+                        ai_purpose = Some(value);
+                    }
+                    "--human-reviewed" => {
+                        human_reviewed = Some(true);
+                        index += 1;
+                    }
+                    "--no-human-reviewed" => {
+                        human_reviewed = Some(false);
+                        index += 1;
+                    }
+                    other if other.starts_with("--target=") => {
+                        target = Some(other["--target=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--out=") => {
+                        out = Some(other["--out=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--manifest=") => {
+                        manifest_out = Some(other["--manifest=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--sign-key=") => {
+                        sign_key = Some(other["--sign-key=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--ai-model=") => {
+                        ai_models.push(other["--ai-model=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--ai-purpose=") => {
+                        ai_purpose = Some(other["--ai-purpose=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--timestamp=") => {
+                        timestamp = Some(other["--timestamp=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--") => return usage(USAGE),
+                    other if file.is_none() => {
+                        file = Some(other.to_string());
+                        index += 1;
+                    }
+                    _ => return usage(USAGE),
+                }
+            }
+            let (Some(file), Some(target)) = (file, target) else {
+                return usage(USAGE);
+            };
+            let path = Path::new(&file);
+            let (_, document) = match load(path) {
+                Ok(loaded) => loaded,
+                Err(diagnostics) => {
+                    print_errors_in(path, &diagnostics, locale.as_deref().unwrap_or("en"));
+                    return ExitCode::from(1);
+                }
+            };
+            let effective = diagnostic_locale(locale.as_deref(), Some(&document));
+            let evaluated = match selagraph::eval::evaluate(&document) {
+                Ok(evaluated) => evaluated,
+                Err(diagnostics) => {
+                    print_errors_in(path, &diagnostics, &effective);
+                    return ExitCode::from(1);
+                }
+            };
+            let bytes = match selagraph::projections::project(&evaluated, &target) {
+                Ok(bytes) => bytes,
+                Err(diagnostics) => {
+                    print_errors_in(path, &diagnostics, &effective);
+                    return ExitCode::from(1);
+                }
+            };
+            let mut options =
+                selagraph::provenance::ProvenanceOptions::default().with_source_path(file.clone());
+            if let Some(timestamp) = timestamp {
+                options.timestamp = Some(timestamp);
+            }
+            if let Some(algorithm) = key_algorithm {
+                options.signature_algorithm = Some(algorithm);
+            }
+            if let Some(key_file) = &sign_key {
+                let key_path = Path::new(key_file);
+                if let Err(diagnostic) = confinement::check_path(key_path, "sign key") {
+                    print_errors(path, &[diagnostic]);
+                    return ExitCode::from(1);
+                }
+                match fs::read_to_string(key_path) {
+                    Ok(material) => options.signing_key = Some(material),
+                    Err(error) => {
+                        eprintln!("selagraph provenance: {key_file}: {error}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if ai_used || !ai_models.is_empty() || ai_purpose.is_some() || human_reviewed.is_some()
+            {
+                let models: Vec<&str> = ai_models.iter().map(String::as_str).collect();
+                let mut disclosure = selagraph::provenance::AiDisclosure::used(&models);
+                disclosure.used = ai_used || !ai_models.is_empty();
+                disclosure.purpose = ai_purpose;
+                disclosure.human_reviewed = human_reviewed;
+                options.ai_disclosure = Some(disclosure);
+            }
+            let manifest =
+                match selagraph::provenance::create_manifest(&evaluated, &target, &bytes, &options)
+                {
+                    Ok(manifest) => manifest,
+                    Err(error) => {
+                        eprintln!("selagraph provenance: {error}");
+                        return ExitCode::from(1);
+                    }
+                };
+            if let Some(out) = out {
+                let out_path = Path::new(&out);
+                if let Err(diagnostic) = confinement::check_path(out_path, "output") {
+                    print_errors(out_path, &[diagnostic]);
+                    return ExitCode::from(1);
+                }
+                if let Err(error) = fs::write(out_path, &bytes) {
+                    eprintln!("selagraph provenance: {out}: {error}");
+                    return ExitCode::from(1);
+                }
+            }
+            let text = serde_json::to_string_pretty(&manifest).unwrap_or_default();
+            if let Some(manifest_out) = manifest_out {
+                let manifest_path = Path::new(&manifest_out);
+                if let Err(diagnostic) = confinement::check_path(manifest_path, "manifest") {
+                    print_errors(manifest_path, &[diagnostic]);
+                    return ExitCode::from(1);
+                }
+                if let Err(error) = fs::write(manifest_path, format!("{text}\n")) {
+                    eprintln!("selagraph provenance: {manifest_out}: {error}");
+                    return ExitCode::from(1);
+                }
+            } else {
+                println!("{text}");
+            }
+            ExitCode::from(0)
+        }
+        "verify" => {
+            let mut manifest_file: Option<String> = None;
+            let mut projection: Option<String> = None;
+            let mut document: Option<String> = None;
+            let mut public_key: Option<String> = None;
+            let mut locale: Option<String> = None;
+            let mut index = 0usize;
+            while index < rest.len() {
+                match locale_option(rest, index) {
+                    Ok(Some((tag, consumed))) => {
+                        locale = Some(tag);
+                        index += consumed;
+                        continue;
+                    }
+                    Err(()) => return usage(USAGE),
+                    Ok(None) => {}
+                }
+                let argument = rest[index].as_str();
+                match argument {
+                    "--projection" => {
+                        let Some(value) = rest.get(index + 1) else {
+                            return usage(USAGE);
+                        };
+                        projection = Some(value.clone());
+                        index += 2;
+                    }
+                    "--document" => {
+                        let Some(value) = rest.get(index + 1) else {
+                            return usage(USAGE);
+                        };
+                        document = Some(value.clone());
+                        index += 2;
+                    }
+                    "--public-key" => {
+                        let Some(value) = rest.get(index + 1) else {
+                            return usage(USAGE);
+                        };
+                        public_key = Some(value.clone());
+                        index += 2;
+                    }
+                    other if other.starts_with("--projection=") => {
+                        projection = Some(other["--projection=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--document=") => {
+                        document = Some(other["--document=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--public-key=") => {
+                        public_key = Some(other["--public-key=".len()..].to_string());
+                        index += 1;
+                    }
+                    other if other.starts_with("--") => return usage(USAGE),
+                    other if manifest_file.is_none() => {
+                        manifest_file = Some(other.to_string());
+                        index += 1;
+                    }
+                    _ => return usage(USAGE),
+                }
+            }
+            let Some(manifest_file) = manifest_file else {
+                return usage(USAGE);
+            };
+            let manifest_path = Path::new(&manifest_file);
+            if let Err(diagnostic) = confinement::check_path(manifest_path, "manifest") {
+                print_errors(manifest_path, &[diagnostic]);
+                return ExitCode::from(1);
+            }
+            let text = match fs::read_to_string(manifest_path) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("selagraph provenance: {manifest_file}: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let manifest: serde_json::Value = match serde_json::from_str(&text) {
+                Ok(value) => value,
+                Err(error) => {
+                    eprintln!("selagraph provenance: the manifest is not JSON: {error}");
+                    return ExitCode::from(1);
+                }
+            };
+            let mut options = selagraph::provenance::VerifyOptions::default();
+            if let Some(projection) = projection {
+                let projection_path = Path::new(&projection);
+                if let Err(diagnostic) = confinement::check_path(projection_path, "projection") {
+                    print_errors(projection_path, &[diagnostic]);
+                    return ExitCode::from(1);
+                }
+                match fs::read(projection_path) {
+                    Ok(bytes) => options.projection = Some(bytes),
+                    Err(error) => {
+                        eprintln!("selagraph provenance: {projection}: {error}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            if let Some(document) = document {
+                let document_path = Path::new(&document);
+                let (_, document) = match load(document_path) {
+                    Ok(loaded) => loaded,
+                    Err(diagnostics) => {
+                        print_errors_in(
+                            document_path,
+                            &diagnostics,
+                            locale.as_deref().unwrap_or("en"),
+                        );
+                        return ExitCode::from(1);
+                    }
+                };
+                let evaluated = match selagraph::eval::evaluate(&document) {
+                    Ok(evaluated) => evaluated,
+                    Err(diagnostics) => {
+                        print_errors_in(
+                            document_path,
+                            &diagnostics,
+                            locale.as_deref().unwrap_or("en"),
+                        );
+                        return ExitCode::from(1);
+                    }
+                };
+                options.source_canonical = Some(selagraph::canonical::canonical(&evaluated));
+            }
+            if let Some(public_key) = public_key {
+                let key_path = Path::new(&public_key);
+                if let Err(diagnostic) = confinement::check_path(key_path, "public key") {
+                    print_errors(key_path, &[diagnostic]);
+                    return ExitCode::from(1);
+                }
+                match fs::read_to_string(key_path) {
+                    Ok(material) => options.public_key = Some(material),
+                    Err(error) => {
+                        eprintln!("selagraph provenance: {public_key}: {error}");
+                        return ExitCode::from(1);
+                    }
+                }
+            }
+            let report = selagraph::provenance::verify_manifest(&manifest, &options);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report.to_json()).unwrap_or_default()
+            );
+            if report.valid {
+                ExitCode::from(0)
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        _ => usage(USAGE),
+    }
+}
+
 fn run_help(args: &[String]) -> ExitCode {
     match args {
         [] => {
@@ -2708,10 +3644,12 @@ selagraph project [--locale <tag>] <file> --target <target>
 
 Evaluate a document and print its projection to the target on standard output.
 The target names a projection of the engine (json, yaml, xml, csv, text,
-jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath,
-cml, skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
-shacl, owl, xliff, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf,
-ps, png, apng, mng and jng are recognised and diagnosed as unsupported.
+jsonld, html, pdf, svg, epub, toml, lml, urn, rdf, mathml, latex, omml,
+openmath, cml, skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
+shacl, owl, xliff, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps,
+png, apng, mng and jng are recognised and diagnosed as unsupported.
+--provenance <file> writes a provenance manifest of the projection beside it
+(signed with --sign-key <file> where given).
 "
         }
         "render" => {
@@ -2723,10 +3661,10 @@ stdout, or to <dir>/<stem>.<extension> where --out names a directory. Losses
 of a lossy target are reported on standard error.
 
   --target, -t <target>  the projection target (json, yaml, xml, csv, text,
-                         jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml,
-                         latex, omml, openmath, cml, skos, rxl, niso-sts, jats,
-                         dita, s1000d, iirds, aas-json, linkml, shacl, owl,
-                         xliff, mermaid, plantuml, gml)
+                         jsonld, html, pdf, svg, epub, toml, lml, urn, rdf,
+                         mathml, latex, omml, openmath, cml, skos, rxl,
+                         niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
+                         shacl, owl, xliff, mermaid, plantuml, gml)
   --out, -o <dir>        write the output into a directory
   --watch                render again when the document changes
   --stream               write the projected nodes in graph order as they are produced
@@ -2873,6 +3811,44 @@ selagraph completions <bash|zsh|fish>
 Print a shell completion script for the verbs and their flags.
 "
         }
+        "a11y" => {
+            "\
+selagraph a11y [--locale <tag>] <file> [--target <html|svg|pdf|epub|all>] [--format text|json|acr]
+
+Run the automated accessibility conformance checks of a document's projections:
+WCAG 2.2 Level AA checks for the HTML and SVG outputs, the structural PDF/UA-2
+checks (with measured gaps) for the PDF output, and the EPUB 3 accessibility
+checks for the EPUB output. With --format json the reports are a JSON object
+{ok, reports}; with --format acr the Accessibility Conformance Report Markdown
+artifact is printed. Exit status 1 when any check fails.
+"
+        }
+        "l10n" => {
+            "\
+selagraph l10n <xliff <file> | import <file> <xliff> [--out <file>] | mf2 <file> --locale <tag> [--diagnostics] [--out <file>] | guide>
+
+Localization interchange. xliff exports the localizable values of a document
+as an XLIFF 2.2 document with stable unit and segment identifiers; import
+applies the segments' <target> texts back into the document and reports the
+applied and unresolved units; mf2 prints the MessageFormat 2 bundle of a
+locale (or, with --diagnostics, the diagnostic catalogue bundle); guide prints
+the generated localization guide artifact.
+"
+        }
+        "provenance" => {
+            "\
+selagraph provenance create <file> --target <t> [--out <projection>] [--manifest <file>] [--sign-key <file>] [--ai-used] [--ai-model <name>]... [--ai-purpose <text>] [--human-reviewed]
+selagraph provenance verify <manifest.json> [--projection <file>] [--document <file>] [--public-key <file>]
+
+Create and verify signed content provenance manifests: source PID and SHA3-256
+hash, component and clause identifiers, generation timestamp, engine version,
+projection hash, optional AI-use disclosure, the signature (ML-DSA through the
+Extension 7 crypto boundary) and the NISO TRACE / C2PA compatibility mapping.
+verify re-checks the manifest shape, the projection and source hashes and the
+signature; it prints {valid, signature_verified, checks} and exits 1 when a
+check fails.
+"
+        }
         "help" => {
             "\
 selagraph help [verb]
@@ -2927,6 +3903,12 @@ fn print_help() {
     );
     println!("  profile <list|info|validate|model|manifest> [name|file]  inspect and validate canonical LML profiles");
     println!("  evaluator <check|coverage|verdict|evaluate> [--root <dir>]... <file>  delegate to an external evaluator");
+    println!("  a11y [--target <html|svg|pdf|epub|all>] [--format text|json|acr] <file>  accessibility conformance checks and ACR report");
+    println!("  l10n <xliff|import|mf2|guide> ...  XLIFF 2.2 export/import, MF2 bundles and the localization guide");
+    println!("  provenance <create|verify> ...  signed content provenance manifests (NISO TRACE / C2PA compatibility)");
+    println!();
+    println!("Global option:");
+    println!("  --root <dir>                 confine file, base, import and include paths to <dir> (repeatable; default unrestricted)");
     println!();
     println!("Authoring:");
     println!("  new <dir> [--model]          scaffold a new Selagraph project");
@@ -2936,8 +3918,8 @@ fn print_help() {
     println!();
     println!("Suite and interop:");
     println!("  test --conformance <dir> [--class <c>]  run the conformance suite");
-    println!("  lsp                          run the language server over stdin and stdout");
-    println!("  mcp [--root <dir>]...        run the Model Context Protocol server over stdio");
+    println!("  lsp [--root <dir>]... [--audit-log <file>]  run the language server over stdin and stdout");
+    println!("  mcp [--root <dir>]... [--audit-log <file>]  run the Model Context Protocol server over stdio");
     println!("  completions <bash|zsh|fish>  print a shell completion script");
     println!("  help [verb]                  print the help of a verb");
     println!();

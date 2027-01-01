@@ -285,6 +285,7 @@ mod tests {
         "SG-Type-014",
         "SG-Type-015",
         "SG-Type-016",
+        "SG-Confine-001",
         "SG-Ref-001",
         "SG-Ref-003",
         "SG-Ref-004",

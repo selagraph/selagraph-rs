@@ -96,5 +96,6 @@
   "SG-Profile-004": "the Primmel construct is preserved and delegated to the external evaluator: {detail}",
   "SG-Evaluator-001": "the semantics evaluator is unavailable; execution is degraded: {detail}",
   "SG-Evaluator-002": "the external evaluator failed: {detail}",
-  "SG-Evaluator-003": "the evaluator path is outside the configured roots: {detail}"
+  "SG-Evaluator-003": "the evaluator path is outside the configured roots: {detail}",
+  "SG-Confine-001": "path access refused by path confinement: {detail}"
 }

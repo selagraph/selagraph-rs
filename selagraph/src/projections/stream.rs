@@ -33,7 +33,7 @@ use crate::core::{Diagnostic, Document, Span};
 
 use super::{
     apply_views, html_frame, numbering, serialize_target, unknown_target, HtmlOptions, HtmlRender,
-    ProjectOptions, TextRender, TARGETS,
+    ProjectOptions, TextRender, BINARY_TARGETS, TARGETS,
 };
 
 /// The targets that stream a whole projection node by node: `text` and
@@ -227,6 +227,20 @@ where
 {
     if !TARGETS.contains(&target) {
         return Err(unknown_target(document, target));
+    }
+    if BINARY_TARGETS.contains(&target) {
+        return Err(vec![Diagnostic {
+            constraint: Some("streaming target: text-only".to_string()),
+            suggestion: None,
+            code: "SG-Unresolved-006".to_string(),
+            path: "document".to_string(),
+            slot: None,
+            value: Some(target.to_string()),
+            message: format!(
+                "the `{target}` target produces a binary archive and cannot be streamed as text"
+            ),
+            span: document.root.span.or(document.root.type_span),
+        }]);
     }
     let projected = apply_views(document, target)?;
     match target {
@@ -586,7 +600,7 @@ mod tests {
         for target in TARGETS
             .iter()
             .copied()
-            .filter(|target| !STREAM_TARGETS.contains(target))
+            .filter(|target| !STREAM_TARGETS.contains(target) && !BINARY_TARGETS.contains(target))
         {
             let batch = crate::projections::project(&document, target).expect("the batch");
             let stream = project_stream(&document, target).expect("the stream");
@@ -599,6 +613,14 @@ mod tests {
                 .collect();
             assert_eq!(bytes, batch, "{target}");
         }
+    }
+
+    #[test]
+    fn a_binary_target_is_refused_by_the_text_stream() {
+        let document = document_from(SAMPLE);
+        let error = project_stream(&document, "epub").expect_err("the binary target is refused");
+        assert_eq!(error[0].code, "SG-Unresolved-006");
+        assert!(error[0].message.contains("binary"), "{:?}", error[0]);
     }
 
     #[test]
