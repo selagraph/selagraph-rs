@@ -391,7 +391,7 @@ fn block_from_element(element: &Element, flavor: XmlFlavor, depth: usize) -> Vec
                 return blocks_from_children(element, flavor, depth);
             }
             let title = element_child(element, "title")
-                .map(|title| element_text_content(title))
+                .map(element_text_content)
                 .unwrap_or_default();
             let (type_value, region) = Block::heading_type(&title, depth);
             let mut slots = Vec::new();
@@ -502,7 +502,7 @@ fn block_from_element(element: &Element, flavor: XmlFlavor, depth: usize) -> Vec
                 .and_then(|caption| {
                     element_child(caption, "title")
                         .or_else(|| element_child(caption, "p"))
-                        .or_else(|| Some(caption))
+                        .or(Some(caption))
                 })
                 .map(|title| inline::escape_sel_inline(&element_text_content(title)))
                 .or_else(|| {

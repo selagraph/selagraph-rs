@@ -72,8 +72,10 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
             }
         }
     }
-    let mut doc = SurfaceDoc::default();
-    doc.root_type = Some("aas.environment".to_string());
+    let mut doc = SurfaceDoc {
+        root_type: Some("aas.environment".to_string()),
+        ..SurfaceDoc::default()
+    };
     doc.prefixes.push((
         "xs".to_string(),
         "http://www.w3.org/2001/XMLSchema#".to_string(),
@@ -686,8 +688,7 @@ fn import_concept_description(
                     ("unit", "unit"),
                     ("valueFormat", "value-format"),
                 ] {
-                    if let Some(text) = content.get(field).and_then(|value| value_text_json(value))
-                    {
+                    if let Some(text) = content.get(field).and_then(value_text_json) {
                         spec_slots.push((slot.to_string(), inline::quote_sel_string(&text)));
                     }
                 }

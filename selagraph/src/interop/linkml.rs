@@ -55,8 +55,10 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
                 .to_string(),
         );
     }
-    let mut doc = SurfaceDoc::default();
-    doc.root_type = Some("linkml.schema".to_string());
+    let mut doc = SurfaceDoc {
+        root_type: Some("linkml.schema".to_string()),
+        ..SurfaceDoc::default()
+    };
     doc.prefixes
         .push(("linkml".to_string(), "https://w3id.org/linkml/".to_string()));
     doc.prefixes.push((

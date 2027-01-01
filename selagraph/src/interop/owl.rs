@@ -45,8 +45,10 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
     if graph.is_empty() {
         return Err("the OWL ontology graph is empty".to_string());
     }
-    let mut doc = SurfaceDoc::default();
-    doc.root_type = Some("owl.ontology".to_string());
+    let mut doc = SurfaceDoc {
+        root_type: Some("owl.ontology".to_string()),
+        ..SurfaceDoc::default()
+    };
     let ontology_type = format!("{OWL}Ontology");
     let ontology_subject = graph.subjects_with_type(&ontology_type).into_iter().next();
     let ontology = ontology_subject
@@ -469,14 +471,11 @@ fn write_label_comment_domain(
 fn scalar(value: &Value) -> Option<String> {
     match value {
         Value::Text(text) => Some(text.trim().to_string()).filter(|text| !text.is_empty()),
-        Value::Number(number) => Some(format!(
-            "{}",
-            if number.fract() == 0.0 {
-                format!("{}", *number as i64)
-            } else {
-                format!("{number}")
-            }
-        )),
+        Value::Number(number) => Some(if number.fract() == 0.0 {
+            format!("{}", *number as i64)
+        } else {
+            format!("{number}")
+        }),
         Value::Boolean(flag) => Some(flag.to_string()),
         _ => None,
     }

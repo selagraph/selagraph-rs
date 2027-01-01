@@ -219,10 +219,11 @@ impl Graph {
         let predicate = format!("{RDF}type");
         let mut subjects = Vec::new();
         for triple in &self.triples {
-            if triple.predicate == predicate && triple.object.iri() == Some(type_iri) {
-                if !subjects.contains(&triple.subject) {
-                    subjects.push(triple.subject.clone());
-                }
+            if triple.predicate == predicate
+                && triple.object.iri() == Some(type_iri)
+                && !subjects.contains(&triple.subject)
+            {
+                subjects.push(triple.subject.clone());
             }
         }
         subjects
@@ -512,10 +513,8 @@ impl<'a> Parser<'a> {
         let iri = self.parse_iri_ref()?;
         self.prefixes.insert(prefix, iri);
         self.skip_ws_comments();
-        if require_dot {
-            if self.bump() != Some('.') {
-                return Err(self.error("expected `.` after the @prefix directive"));
-            }
+        if require_dot && self.bump() != Some('.') {
+            return Err(self.error("expected `.` after the @prefix directive"));
         }
         Ok(())
     }
@@ -925,7 +924,7 @@ mod tests {
         .expect("the Turtle reads");
         let a = NodeId::Iri("https://example.org/a".to_string());
         assert_eq!(
-            graph.first_literal(&a, &format!("{RDFS}label")),
+            graph.first_literal(&a, "https://example.org/label"),
             Some("Hello")
         );
         assert_eq!(

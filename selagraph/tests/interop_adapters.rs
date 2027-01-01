@@ -129,7 +129,7 @@ fn content_text(node: &Node) -> String {
         .join("\n")
 }
 
-fn sections<'a>(document: &'a Document) -> Vec<&'a Node> {
+fn sections(document: &Document) -> Vec<&Node> {
     let mut nodes = Vec::new();
     collect_nodes(&document.root, &mut nodes);
     nodes
@@ -1245,19 +1245,19 @@ fn shacl_imports_and_exports_shapes() {
     // The `sh:in` list survives as an RDF list of A and B.
     let mut in_values = Vec::new();
     for subject in graph.subjects() {
-        if let Some(head) = graph.first(&subject, "http://www.w3.org/ns/shacl#in") {
-            if let selagraph::interop::turtle::RdfValue::Node(node) = head {
-                let mut current = node.clone();
-                while let Some(value) = graph
-                    .first_literal(&current, "http://www.w3.org/1999/02/22-rdf-syntax-ns#first")
-                {
-                    in_values.push(value.to_string());
-                    match graph.first(&current, "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest") {
-                        Some(selagraph::interop::turtle::RdfValue::Node(next)) => {
-                            current = next.clone()
-                        }
-                        _ => break,
+        if let Some(selagraph::interop::turtle::RdfValue::Node(node)) =
+            graph.first(&subject, "http://www.w3.org/ns/shacl#in")
+        {
+            let mut current = node.clone();
+            while let Some(value) =
+                graph.first_literal(&current, "http://www.w3.org/1999/02/22-rdf-syntax-ns#first")
+            {
+                in_values.push(value.to_string());
+                match graph.first(&current, "http://www.w3.org/1999/02/22-rdf-syntax-ns#rest") {
+                    Some(selagraph::interop::turtle::RdfValue::Node(next)) => {
+                        current = next.clone()
                     }
+                    _ => break,
                 }
             }
         }
@@ -1319,31 +1319,31 @@ fn owl_imports_and_exports_an_ontology() {
     let data_properties = nodes_of_type(&document, "owl.datatype-property");
     assert_eq!(data_properties.len(), 1);
     assert_eq!(
-        slot_text(&data_properties[0], "range").as_deref(),
+        slot_text(data_properties[0], "range").as_deref(),
         Some("http://www.w3.org/2001/XMLSchema#decimal")
     );
     assert_eq!(
-        slot_text(&data_properties[0], "domain").as_deref(),
+        slot_text(data_properties[0], "domain").as_deref(),
         Some("https://example.org/rice#Sample")
     );
     let object_properties = nodes_of_type(&document, "owl.object-property");
     assert_eq!(object_properties.len(), 1);
     assert_eq!(
-        slot_text(&object_properties[0], "range").as_deref(),
+        slot_text(object_properties[0], "range").as_deref(),
         Some("https://example.org/rice#Grade")
     );
     let individuals = nodes_of_type(&document, "owl.named-individual");
     assert_eq!(individuals.len(), 1);
     assert_eq!(
-        slot_text(&individuals[0], "iri").as_deref(),
+        slot_text(individuals[0], "iri").as_deref(),
         Some("https://example.org/rice#sample1")
     );
     assert_eq!(
-        slot_text(&individuals[0], "label").as_deref(),
+        slot_text(individuals[0], "label").as_deref(),
         Some("Sample 1")
     );
     assert_eq!(
-        slot_text(&individuals[0], "rdf-type").as_deref(),
+        slot_text(individuals[0], "rdf-type").as_deref(),
         Some("https://example.org/rice#Sample")
     );
 
@@ -1443,7 +1443,7 @@ fn xliff_imports_exports_and_round_trips() {
     );
     assert_eq!(slot_text(units[0], "target").as_deref(), Some("米 — 仕様"));
     assert_eq!(
-        slot_text(&units[1], "source").as_deref(),
+        slot_text(units[1], "source").as_deref(),
         Some("This document specifies rice.")
     );
 

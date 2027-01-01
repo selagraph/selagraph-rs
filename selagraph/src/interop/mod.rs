@@ -276,11 +276,6 @@ impl Surface {
                     Some(Surface::Iirds)
                 } else if source.contains("NodeShape") || source.contains("sh:targetClass") {
                     Some(Surface::Shacl)
-                } else if source.contains("owl:Ontology")
-                    || source.contains("owl:Class")
-                    || source.contains("OWL#")
-                {
-                    Some(Surface::Owl)
                 } else {
                     Some(Surface::Owl)
                 }

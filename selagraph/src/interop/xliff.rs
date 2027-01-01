@@ -49,8 +49,10 @@ fn surface_from_root(root: &Element) -> Result<SurfaceDoc, String> {
             "XLIFF version `{version}` is not a 2.x version (expected 2.2)"
         ));
     }
-    let mut doc = SurfaceDoc::default();
-    doc.root_type = Some("xliff.document".to_string());
+    let mut doc = SurfaceDoc {
+        root_type: Some("xliff.document".to_string()),
+        ..SurfaceDoc::default()
+    };
     doc.root_slots
         .push(("version".to_string(), inline::quote_sel_string(&version)));
     if let Some(src) = root.attribute("srcLang") {
@@ -61,9 +63,8 @@ fn surface_from_root(root: &Element) -> Result<SurfaceDoc, String> {
         doc.root_slots
             .push(("trg-lang".to_string(), inline::quote_sel_string(trg)));
     }
-    let mut file_counter = 0usize;
-    for file in element_children(root, "file") {
-        file_counter += 1;
+    for (index, file) in element_children(root, "file").into_iter().enumerate() {
+        let file_counter = index + 1;
         let file_id = file
             .attribute("id")
             .map(str::to_string)
@@ -145,15 +146,7 @@ fn surface_from_root(root: &Element) -> Result<SurfaceDoc, String> {
             });
         }
         for child in &file.children {
-            if !matches!(child.local_name(), "unit" | "skeleton" | "notes") {
-                doc.losses.push(Loss {
-                    path: file_id.clone(),
-                    reason: format!(
-                        "the XLIFF file element `<{}>` is not carried",
-                        child.local_name()
-                    ),
-                });
-            } else if matches!(child.local_name(), "skeleton" | "notes") {
+            if child.local_name() != "unit" {
                 doc.losses.push(Loss {
                     path: file_id.clone(),
                     reason: format!(

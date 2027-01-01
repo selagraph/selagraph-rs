@@ -27,6 +27,9 @@ parsanol = "parsanol"
 Parsanol = "Parsanol"
 
 # Interoperability standard names and identifiers
+aas = "aas"
+Aas = "Aas"
+AAS = "AAS"
 iirds = "iirds"
 Iirds = "Iirds"
 LinkML = "LinkML"

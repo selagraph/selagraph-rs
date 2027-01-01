@@ -50,8 +50,10 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
     if graph.is_empty() {
         return Err("the iiRDS RDF graph is empty".to_string());
     }
-    let mut doc = SurfaceDoc::default();
-    doc.root_type = Some("iirds.package".to_string());
+    let mut doc = SurfaceDoc {
+        root_type: Some("iirds.package".to_string()),
+        ..SurfaceDoc::default()
+    };
     let mut losses = Vec::new();
     let package_type = iirds("Package");
     let packages = graph.subjects_with_type(&package_type);
@@ -176,22 +178,23 @@ fn first_literal<'a>(graph: &'a Graph, subject: &NodeId, predicate: &str) -> Opt
 }
 
 fn first_identifier(graph: &Graph, metadata: &NodeId, handled: &mut Vec<NodeId>) -> Option<String> {
-    for value in graph.objects(metadata, &iirds("has-identifier")) {
-        match value {
-            RdfValue::Literal(literal) => return Some(literal.value.clone()),
-            RdfValue::Node(node) => {
-                handled.push(node.clone());
-                if let Some(value) = graph.first_literal(node, &iirds("identifierValue")) {
-                    return Some(value.to_string());
-                }
-                if let Some(value) = graph.first_literal(node, &iirds("has-identifier")) {
-                    return Some(value.to_string());
-                }
-                return Some(node.text());
+    let value = graph
+        .objects(metadata, &iirds("has-identifier"))
+        .into_iter()
+        .next()?;
+    match value {
+        RdfValue::Literal(literal) => Some(literal.value.clone()),
+        RdfValue::Node(node) => {
+            handled.push(node.clone());
+            if let Some(value) = graph.first_literal(node, &iirds("identifierValue")) {
+                return Some(value.to_string());
             }
+            if let Some(value) = graph.first_literal(node, &iirds("has-identifier")) {
+                return Some(value.to_string());
+            }
+            Some(node.text())
         }
     }
-    None
 }
 
 fn iirds_block(
