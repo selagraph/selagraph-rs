@@ -28,7 +28,7 @@ fuzz_target!(|data: &[u8]| {
     let _ = security::validate(document, &security_options);
     let _ = security::default_view(document);
     let _ = security::verify_chain(document, &security_options);
-    let _ = security::project_view(document, "json", View::Public, &security_options);
+    let _ = security::project_view(document, "json", View::Sanitized, &security_options);
     let _ = security::protect(document, &security_options);
     // Path confinement is lexical and must not panic on arbitrary declarations.
     let paths = selagraph::confine::declared_paths(&source);
