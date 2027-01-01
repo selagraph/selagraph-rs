@@ -151,11 +151,6 @@ fn positional(args: &[String], known: &[&str]) -> Vec<String> {
         let argument = args[index].as_str();
         if known.contains(&argument) {
             index += 2;
-        } else if known
-            .iter()
-            .any(|name| argument.starts_with(&format!("{name}=")))
-        {
-            index += 1;
         } else if argument.starts_with("--") {
             index += 1;
         } else {
