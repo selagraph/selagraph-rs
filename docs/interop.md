@@ -239,8 +239,12 @@ selagraph render doc.sel --target jats
 names the same surfaces; `selagraph_render(source, target, options)` and
 `selagraph_project(source, target)` accept the new targets. The browser
 bundle (`selagraph-wasm/browser.mjs`) exposes `engine.convert`,
-`engine.project`, `engine.render` and the extended `TARGETS` list over the
-same C ABI.
+`engine.project`, `engine.render` and the extended `TARGETS` list (34 targets,
+including the binary `epub`) over the same C ABI. `project` and `render`
+return one output shape: text projections carry `output`; a binary target
+(`epub`) carries `output: null` with `output_hex` (the lowercase hex of the
+bytes), so the TypeScript and browser runtimes reach binary projections
+through both verbs without a `render` workaround.
 
 ## Fixtures and tests
 

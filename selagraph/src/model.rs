@@ -248,6 +248,11 @@ pub struct ProfileClassDecl {
     /// The layers the class declares with `layer: enum(a, b, c)`, where
     /// declared.
     pub layer: Option<Vec<String>>,
+    /// The reference slots the class declares acyclic with
+    /// `acyclic: [slot, …]` (Extension 1, *Constraints*): a reference chain
+    /// that follows one of the slots and revisits a node is `SG-Ref-002`.
+    /// `None` when the class declares no acyclic constraint.
+    pub acyclic: Option<Vec<String>>,
     /// The attribute declarations of an annotation profile class
     /// (`cases: [string]`), by attribute name.
     pub attributes: BTreeMap<String, String>,
@@ -3035,6 +3040,7 @@ impl<'a> Parser<'a> {
         let mut kind = None;
         let mut nature = None;
         let mut layer = None;
+        let mut acyclic = None;
         let mut attributes = BTreeMap::new();
         let mut inner = brace_index + 1;
         while inner < close_index {
@@ -3093,6 +3099,13 @@ impl<'a> Parser<'a> {
                     }
                     inner = next_inner;
                 }
+                "acyclic" => {
+                    let (slots, next_inner) = self.parse_acyclic(inner, close_index, &name);
+                    if let Some(slots) = slots {
+                        acyclic = Some(slots);
+                    }
+                    inner = next_inner;
+                }
                 other => {
                     let profile_context = profile_name.to_ascii_lowercase().contains("annotation")
                         || profile_name.to_ascii_lowercase().contains("cham");
@@ -3133,11 +3146,132 @@ impl<'a> Parser<'a> {
                 kind,
                 nature,
                 layer,
+                acyclic,
                 attributes,
                 documentation: docs,
             }),
             next,
         )
+    }
+
+    /// Parse the `acyclic: [<slot>, …]` member of a profile class (Extension
+    /// 1, *Constraints*): the reference slots of the class whose chains the
+    /// model forbids to cycle. The slot names are checked against the slots
+    /// of the class when the model loads (`SG-Model-004` for a name the class
+    /// does not declare).
+    fn parse_acyclic(
+        &mut self,
+        start: usize,
+        end: usize,
+        class_name: &str,
+    ) -> (Option<Vec<String>>, usize) {
+        let keyword_span = self.tokens[start].span;
+        let mut index = start + 1;
+        if !matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::Colon)
+        ) {
+            let span = self.span_at(index).unwrap_or(keyword_span);
+            self.malformed(
+                span,
+                format!(
+                    "invalid member line in profile class `{class_name}`: expected `acyclic: [<slot>, …]`"
+                ),
+            );
+            return (None, self.skip_member(start, end));
+        }
+        index += 1;
+        index = self.skip_newlines(index, end);
+        if matches!(
+            self.tokens.get(index).map(|token| &token.kind),
+            Some(TokenKind::LBracket)
+        ) {
+            let open_span = self.tokens[index].span;
+            index += 1;
+            let mut slots = Vec::new();
+            let mut closed = false;
+            while index < end {
+                match self.tokens[index].kind.clone() {
+                    TokenKind::RBracket => {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                    TokenKind::Newline | TokenKind::Comma | TokenKind::Semicolon => index += 1,
+                    TokenKind::DocComment(text) => {
+                        let span = self.tokens[index].span;
+                        self.record_doc_comment(&text, span);
+                        index += 1;
+                    }
+                    TokenKind::Annotation(raw) => {
+                        let span = self.tokens[index].span;
+                        self.record_annotation_token(&raw, span, None);
+                        index += 1;
+                    }
+                    TokenKind::Word(name) => {
+                        slots.push(name);
+                        index += 1;
+                    }
+                    TokenKind::Str { value, terminated } => {
+                        let span = self.tokens[index].span;
+                        if terminated {
+                            slots.push(value);
+                        } else {
+                            self.malformed(
+                                span,
+                                format!(
+                                    "unbalanced quote in the `acyclic` list of profile class `{class_name}`"
+                                ),
+                            );
+                        }
+                        index += 1;
+                    }
+                    _ => {
+                        let span = self.tokens[index].span;
+                        self.malformed(
+                            span,
+                            format!(
+                                "invalid entry in the `acyclic` list of profile class `{class_name}`"
+                            ),
+                        );
+                        index += 1;
+                    }
+                }
+            }
+            if !closed {
+                self.malformed(
+                    open_span,
+                    format!("unterminated `acyclic` list in profile class `{class_name}`"),
+                );
+            }
+            return (Some(slots), index);
+        }
+        // A single un-bracketed slot name is accepted as a one-entry list.
+        match self.tokens.get(index).map(|token| token.kind.clone()) {
+            Some(TokenKind::Word(name)) => (Some(vec![name]), index + 1),
+            Some(TokenKind::Str {
+                value,
+                terminated: true,
+            }) => (Some(vec![value]), index + 1),
+            Some(TokenKind::Str {
+                terminated: false, ..
+            }) => {
+                let span = self.span_at(index).unwrap_or(keyword_span);
+                self.malformed(
+                    span,
+                    format!("unbalanced quote in the `acyclic` of profile class `{class_name}`"),
+                );
+                (None, index + 1)
+            }
+            _ => {
+                let span = self.span_at(index).unwrap_or(keyword_span);
+                self.malformed(
+                    span,
+                    format!("`acyclic` in profile class `{class_name}` declares no slot"),
+                );
+                (None, index)
+            }
+        }
     }
 
     /// Parse an attribute declaration of an annotation profile class:
@@ -5716,5 +5850,57 @@ transform rice-to-relaton {
             "{:?}",
             parsed.diagnostics
         );
+    }
+
+    #[test]
+    fn a_profile_class_acyclic_declaration_parses() {
+        let source = "lml \"1.0\"\n\nmodels M {\n  class Concept {\n    attribute broader, Concept\n    attribute narrower, Concept\n  }\n}\n\nprofile m {\n  class Concept {\n    acyclic: [broader, narrower]\n  }\n}\n";
+        let parsed = ModelFile::parse(source, ModelFileKind::Selm);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let class = &parsed.extension.profiles[0].classes[0];
+        assert_eq!(
+            class.acyclic,
+            Some(vec!["broader".to_string(), "narrower".to_string()])
+        );
+        // A single slot name without brackets is a one-entry acyclic list.
+        let single = source.replace("acyclic: [broader, narrower]", "acyclic: broader");
+        let parsed = ModelFile::parse(&single, ModelFileKind::Selm);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(
+            parsed.extension.profiles[0].classes[0].acyclic,
+            Some(vec!["broader".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_malformed_acyclic_declaration_is_sg_model_004() {
+        for declaration in [
+            "acyclic broader",
+            "acyclic: [broader",
+            "acyclic:",
+            "acyclic: [broader, ]",
+        ] {
+            let source = format!(
+                "lml \"1.0\"\n\nmodels M {{\n  class Concept {{\n    attribute broader, Concept\n  }}\n}}\n\nprofile m {{\n  class Concept {{\n    {declaration}\n  }}\n}}\n"
+            );
+            let parsed = ModelFile::parse(&source, ModelFileKind::Selm);
+            if declaration == "acyclic: [broader, ]" {
+                // A trailing comma is admitted in the list.
+                assert!(
+                    parsed.diagnostics.is_empty(),
+                    "{declaration}: {:?}",
+                    parsed.diagnostics
+                );
+                continue;
+            }
+            assert!(
+                parsed
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "SG-Model-004"),
+                "{declaration}: expected SG-Model-004, got {:?}",
+                parsed.diagnostics
+            );
+        }
     }
 }

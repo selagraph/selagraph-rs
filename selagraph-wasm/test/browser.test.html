@@ -7,7 +7,7 @@
   <body>
     <pre id="result">pending</pre>
     <script type="module">
-      import { loadEngine } from "./browser.mjs";
+      import { ABI_VERSION, TARGETS, loadEngine } from "./browser.mjs";
 
       function sendResult(outcome) {
         document.getElementById("result").textContent = JSON.stringify(outcome);
@@ -55,6 +55,14 @@
           "html",
           { theme: "dark" }
         );
+        const epub = engine.project(
+          "~~ Scope\ntype: iso-standard.section.scope\n",
+          "epub"
+        );
+        const renderedEpub = engine.render(
+          "~~ Scope\ntype: iso-standard.section.scope\n",
+          "epub"
+        );
         const locked = engine.lock("~~ Scope\ntype: iso-standard.section.scope\n");
         const protectedDoc = engine.protect("~~ Scope\ntype: iso-standard.section.scope\n");
         const verified = engine.verifyChain("~~ Scope\ntype: iso-standard.section.scope\n");
@@ -81,6 +89,13 @@
           converted.ok === true &&
           rendered.ok === true &&
           rendered.output.includes("<style") &&
+          engine.abiVersion() === ABI_VERSION &&
+          TARGETS.includes("epub") &&
+          epub.ok === true &&
+          epub.output === null &&
+          /^504b0304/.test(epub.output_hex) &&
+          renderedEpub.ok === true &&
+          renderedEpub.output_hex === epub.output_hex &&
           locked.ok === true &&
           Object.keys(locked.entries).length === 0 &&
           protectedDoc.ok === true &&

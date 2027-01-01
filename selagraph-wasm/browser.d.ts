@@ -2,7 +2,14 @@
 // (`selagraph/browser`). Every verb returns the engine's JSON result parsed
 // into an object.
 
-/** The projection targets the engine serves. */
+/** The C ABI major version this bundle binds (`SELAGRAPH_ABI_VERSION` of
+ * selagraph-ffi/include/selagraph.h); a wasm of a different ABI major is
+ * refused at load. */
+export const ABI_VERSION: number;
+
+/** The projection targets the engine serves (34 targets).
+ * `epub` is a binary target: `project` and `render` return its bytes as
+ * `output_hex`. */
 export const TARGETS: readonly string[];
 
 /** A diagnostic: a stable code, a path, an optional slot and value, a message (R3). */
@@ -35,9 +42,11 @@ export type DiagnosticsResult = CheckResult;
 /** The result of `evaluate`: the evaluated model graph, or diagnostics. */
 export type EvaluateResult = ParseJsonResult;
 
-/** The result of `project`: the projected output text, or diagnostics. */
+/** The result of `project`: the projected text when the bytes are valid
+ * UTF-8, or `output: null` with `output_hex` (the lowercase hex of the
+ * bytes) for a binary target such as `epub`; or diagnostics. */
 export type ProjectResult =
-  | { ok: true; output: string }
+  | { ok: true; output: string | null; output_hex?: string }
   | { ok: false; diagnostics: Diagnostic[] };
 
 /** The result of `fmt`: the canonical text, or diagnostics. */
@@ -309,6 +318,10 @@ export type TestResult =
 export interface SelagraphEngine {
   /** The version of the engine. */
   version(): string;
+  /** The C ABI major version the wasm implements (equals `ABI_VERSION`). */
+  abiVersion(): number;
+  /** The snake_case alias of `abiVersion`. */
+  abi_version(): number;
   /** Parse a document: `{ ok: true }` or `{ ok: false, diagnostics }`. */
   parse(source: string): ParseResult;
   /** Parse a document and return its model graph: `{ ok: true, graph }`. */

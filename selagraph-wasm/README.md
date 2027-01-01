@@ -17,7 +17,7 @@ published on its own and no npm publication runs here.
 
 | File | What it is |
 |---|---|
-| `browser.mjs` | The ESM module (pure web APIs; no Node imports). Exports `loadEngine`, `createEngine`, `TARGETS`, `readCString`, `writeCString`. |
+| `browser.mjs` | The ESM module (pure web APIs; no Node imports). Exports `loadEngine`, `createEngine`, `TARGETS`, `ABI_VERSION`, `readCString`, `writeCString`. |
 | `browser.d.ts` | TypeScript declarations for the module and every result shape. |
 | `test/browser.test.mjs` | Node tests of every verb and the full conformance suite in memory. |
 | `test/browser.test.html` | The browser smoke page: loads the module and wasm in a browser and runs the suite and the rich verbs. |
@@ -56,6 +56,7 @@ import { loadEngine, TARGETS } from "selagraph/browser";
 const engine = await loadEngine("/wasm/selagraph.wasm");
 
 engine.version();                       // "0.0.19"
+engine.abiVersion();                    // 1 (SELAGRAPH_ABI_VERSION)
 const parsed = engine.parseJson(source); // { ok: true, graph } | { ok: false, diagnostics }
 const checked = engine.check(source);    // { ok: true, diagnostics: [] } | { ok: false, diagnostics }
 const imported = engine.importLml(lmlText);   // canonical LML interchange report
@@ -65,6 +66,7 @@ const outcomes = engine.evaluatorCheck(lmlText, { query: "check" });
 const live = engine.diagnostics(source); // parse recovery + static check + evaluation
 const evaluated = engine.evaluate(source, { limits: { steps: 1000 } });
 const projected = engine.project(source, "html"); // { ok: true, output } | { ok: false, diagnostics }
+const epub = engine.project(source, "epub"); // { ok: true, output: null, output_hex } — binary target
 const diff = engine.diff(base, source);  // { ok: true, equal, diff } | { ok: false, diagnostics }
 const merged = engine.merge(base, ours, theirs, "ours"); // { ok: true, conflicts, text, document }
 const reviewed = engine.review(null, source); // { ok: true, reviews } — or review(base, source)
@@ -119,6 +121,11 @@ lower-case hex of the bytes) or `{ ok: false, diagnostics }`; unknown options
 return
 `{ ok: false, error }`.
 
+`project(source, target)` uses the same output shape as `render`: the
+projected text in `output` when the bytes are valid UTF-8, and `output: null`
+with `output_hex` for a binary target such as `epub`. A binary projection is
+never returned as a null result — `project` and `render` agree byte for byte.
+
 ### Security and lock (Extensions 1 and 7)
 
 `protect(source, options?)` runs the protection pipeline and returns
@@ -149,11 +156,24 @@ cannot resolve or verify).
 
 `loadEngine(source)` accepts the URL of `selagraph.wasm` (the default is
 `selagraph.wasm` beside the module), a `Response`, a `WebAssembly.Module`, or
-the wasm bytes as an `ArrayBuffer` or typed array. `TARGETS` lists the
-projection targets the engine serves (`json`, `yaml`, `xml`, `csv`, `text`,
-`jsonld`, `html`, `pdf`, `svg`, `toml`, `lml`, `urn`, `rdf`, `mathml`, `latex`,
-`omml`, `openmath`, `cml`, `skos`, `rxl`, `niso-sts`, `jats`, `dita`, `s1000d`,
-`iirds`, `aas-json`, `linkml`, `shacl`, `owl`, `xliff`).
+the wasm bytes as an `ArrayBuffer` or typed array. `TARGETS` lists the 34
+projection targets the engine serves — the engine's
+`selagraph::projections::TARGETS`: `json`, `yaml`, `xml`, `csv`, `text`,
+`jsonld`, `html`, `pdf`, `svg`, `epub`, `toml`, `lml`, `urn`, `rdf`, `mathml`,
+`latex`, `omml`, `openmath`, `cml`, `skos`, `rxl`, `niso-sts`, `jats`, `dita`,
+`s1000d`, `iirds`, `aas-json`, `linkml`, `shacl`, `owl`, `xliff`, `mermaid`,
+`plantuml`, `gml`. `epub` is a binary target: `project` and `render` return
+its bytes as `output_hex`. The Node test compares `TARGETS` with
+`selagraph/src/projections.rs`.
+
+### ABI version
+
+`ABI_VERSION` (`1`, the C ABI major of Edition 1.0) is the
+`SELAGRAPH_ABI_VERSION` macro of `selagraph-ffi/include/selagraph.h`;
+`engine.abiVersion()` reports the major the instantiated wasm implements and
+`loadEngine` refuses a wasm whose ABI major differs. The ABI major is
+independent of `engine.version()` (the engine release). The compatibility
+policy is in the repository `README.md` and `docs/RELEASE-RUNBOOK.md`.
 
 ### Node
 
@@ -207,12 +227,14 @@ text of one) are passed to `evaluate`, `render`, `protect` and `verifyChain`.
 The module calls the `selagraph-ffi` C ABI (`selagraph-ffi/include/selagraph.h`).
 `selagraph.wasm` keeps every existing export unchanged (the site playground's
 sha256-pinned consumption path still reads `selagraph_version`,
-`selagraph_parse`, `selagraph_parse_json`, `selagraph_check`,
-`selagraph_evaluate`, `selagraph_project`, `selagraph_fmt`, `selagraph_test`,
-`selagraph_test_files`, the allocator and the free functions); the bundle adds:
+`selagraph_abi_version`, `selagraph_parse`, `selagraph_parse_json`,
+`selagraph_check`, `selagraph_evaluate`, `selagraph_project`, `selagraph_fmt`,
+`selagraph_test`, `selagraph_test_files`, the allocator and the free
+functions); the bundle adds:
 
 | Export | Result |
 |---|---|
+| `selagraph_abi_version()` | the C ABI major (`1`), compared with `SELAGRAPH_ABI_VERSION` by the bundle |
 | `selagraph_diagnostics(source)` | live diagnostics: parse recovery, then static check and evaluation when parsing is clean |
 | `selagraph_matrix(source)` | `{"ok":true,"matrix":[…]}`, R4 projection matrix |
 | `selagraph_round_trip(source)` | `{"ok":true,"lossless":bool,"differences":[…]}` |
@@ -225,6 +247,7 @@ sha256-pinned consumption path still reads `selagraph_version`,
 | `selagraph_review(base, source)` | `{"ok":true,"reviews":[…]}`, with `equal`/`diff` when a baseline is given |
 | `selagraph_convert(source, from_surface, to_surface)` | `{"ok":true,"text":"…","losses":[…],"diagnostics":[…]}` |
 | `selagraph_render(source, target, options_json)` | `{"ok":true,"output":"…","losses":[…]}`, with `source_map` or `chunks`; bytes that are not UTF-8 use `output_hex` |
+| `selagraph_project(source, target)` | `{"ok":true,"output":"…"}` or, for a binary target (`epub`), `{"ok":true,"output":null,"output_hex":"…"}` |
 | `selagraph_protect(source, options_json)` | `{"ok":true,"target","output","classifications","anchors","muted","protected"}` |
 | `selagraph_verify_chain(source, options_json)` | `{"ok":true,"anchors":[{"id","path","ok","reason"}]}` |
 | `selagraph_lock(source)` | `{"ok":true,"lock":"<yaml>","entries":{…}}` — lockfile content computed in memory |
