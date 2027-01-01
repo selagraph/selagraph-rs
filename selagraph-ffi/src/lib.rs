@@ -878,12 +878,13 @@ pub unsafe extern "C" fn selagraph_review(
 /// the engine's `selagraph convert` verb.
 ///
 /// `from_surface` and `to_surface` name a surface: `sel`, `asciidoc` (`adoc`),
-/// `markdown` (`md`), `rst`, `cham` or `pandoc-json` (`pandoc`). Importing
-/// (`--from asciidoc|markdown|rst|cham|pandoc-json`, `--to sel`) produces a
-/// Selagraph document; projecting (`--from sel --to asciidoc|markdown|rst|cham`)
-/// projects the model graph back to the surface. `to_surface` may be null or empty, defaulting to
-/// `sel` as the CLI does. An unknown surface returns `{"ok":false,
-/// "error":"…"}`.
+/// `markdown` (`md`), `rst`, `cham`, `pandoc-json` (`pandoc`), `niso-sts`,
+/// `jats`, `dita`, `s1000d`, `iirds`, `aas-json` (`aas`), `linkml`, `shacl`,
+/// `owl` (`turtle`) or `xliff`. Importing (any surface, `--to sel`)
+/// produces a Selagraph document; projecting (`--from sel` to any export
+/// surface) projects the model graph back to the surface. `to_surface` may
+/// be null or empty, defaulting to `sel` as the CLI does. An unknown surface
+/// returns `{"ok":false, "error":"…"}`.
 ///
 /// Returns a JSON object the caller frees with [`selagraph_string_free`]:
 /// `{"ok":true,"text":"…","losses":[{"path","reason"}, …],"diagnostics":[…]}` —
@@ -910,7 +911,8 @@ pub unsafe extern "C" fn selagraph_convert(
     };
     let Some(from) = selagraph::interop::Surface::parse_name(from_name) else {
         return result_string(error_result(&format!(
-            "unknown surface `{from_name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
+            "unknown surface `{from_name}` (expected {})",
+            selagraph::interop::Surface::names()
         )));
     };
     let to = if to_surface.is_null() {
@@ -926,8 +928,9 @@ pub unsafe extern "C" fn selagraph_convert(
                 Some(surface) => surface,
                 None => {
                     return result_string(error_result(&format!(
-                    "unknown surface `{to_name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
-                )))
+                        "unknown surface `{to_name}` (expected {})",
+                        selagraph::interop::Surface::names()
+                    )))
                 }
             }
         }
@@ -964,7 +967,8 @@ pub unsafe extern "C" fn selagraph_convert(
 ///
 /// `target` names a projection target (`json`, `yaml`, `xml`, `csv`, `text`,
 /// `jsonld`, `html`, `pdf`, `svg`, `toml`, `lml`, `urn`, `rdf`, `mathml`,
-/// `latex`, `omml`, `openmath`, `cml`, `skos`, `rxl`). `options_json` is
+/// `latex`, `omml`, `openmath`, `cml`, `skos`, `rxl`, `niso-sts`, `jats`,
+/// `dita`, `s1000d`, `iirds`, `aas-json`, `linkml`, `shacl`, `owl`, `xliff`). `options_json` is
 /// optional: null renders with the defaults. Otherwise it is a JSON object
 /// with any of:
 ///
@@ -2978,6 +2982,48 @@ mod tests {
         assert!(
             unsafe { selagraph_convert(std::ptr::null(), sel.as_ptr(), to.as_ptr()) }.is_null()
         );
+    }
+
+    #[test]
+    fn a_convert_and_render_support_the_interoperability_surfaces() {
+        let xliff = CString::new(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xliff xmlns=\"urn:oasis:names:tc:xliff:document:2.0\" version=\"2.2\" srcLang=\"en\"><file id=\"f1\"><unit id=\"u1\" name=\"title\"><segment><source>Rice</source><target>米</target></segment></unit></file></xliff>\n",
+        )
+        .unwrap();
+        let from = CString::new("xliff").unwrap();
+        // SAFETY: all are valid/null strings; the result is freed.
+        let imported =
+            parsed(unsafe { selagraph_convert(xliff.as_ptr(), from.as_ptr(), std::ptr::null()) });
+        assert_eq!(imported["ok"], true, "{imported}");
+        let text = imported["text"].as_str().unwrap();
+        assert!(text.contains("type: xliff.document"), "{text}");
+        assert!(text.contains("type: xliff.unit"), "{text}");
+        assert!(imported["losses"].as_array().unwrap().is_empty());
+
+        let sel = CString::new(text).unwrap();
+        let sel_surface = CString::new("sel").unwrap();
+        let to = CString::new("xliff").unwrap();
+        // SAFETY: all are valid/null strings; the result is freed.
+        let exported =
+            parsed(unsafe { selagraph_convert(sel.as_ptr(), sel_surface.as_ptr(), to.as_ptr()) });
+        assert_eq!(exported["ok"], true, "{exported}");
+        assert!(exported["text"].as_str().unwrap().contains("<xliff "));
+        assert!(exported["text"]
+            .as_str()
+            .unwrap()
+            .contains("<target>米</target>"));
+        assert!(exported["losses"].as_array().unwrap().is_empty());
+
+        let jats_target = CString::new("jats").unwrap();
+        let scope = CString::new("~~ Scope\ntype: iso-standard.section.scope\n\nBody.\n").unwrap();
+        // SAFETY: all are valid/null strings; the result is freed.
+        let rendered = parsed(unsafe {
+            selagraph_render(scope.as_ptr(), jats_target.as_ptr(), std::ptr::null())
+        });
+        assert_eq!(rendered["ok"], true, "{rendered}");
+        let output = rendered["output"].as_str().unwrap();
+        assert!(output.contains("<article "), "{output}");
+        assert!(rendered["losses"].is_array());
     }
 
     #[test]

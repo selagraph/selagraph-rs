@@ -27,7 +27,7 @@ test("version is the workspace version", () => {
 });
 
 test("TARGETS names the projection targets the engine serves", () => {
-  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "mermaid", "plantuml", "gml"]) {
+  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff", "mermaid", "plantuml", "gml"]) {
     assert.ok(TARGETS.includes(target), `${target} is a target`);
   }
 });
@@ -267,6 +267,20 @@ test("convert imports and projects surfaces", () => {
   const unsupported = engine.convert(source, "sel", "pandoc-json");
   assert.equal(unsupported.ok, false);
   assert.equal(unsupported.diagnostics[0].code, "SG-Unresolved-006");
+
+  const aas = engine.convert(
+    '{"assetAdministrationShells":[],"submodels":[],"conceptDescriptions":[]}',
+    "aas-json"
+  );
+  assert.equal(aas.ok, true);
+  assert.ok(aas.text.includes("type: aas.environment"));
+  const exportedAas = engine.convert(aas.text, "sel", "aas-json");
+  assert.equal(exportedAas.ok, true);
+  assert.ok(exportedAas.text.includes("assetAdministrationShells"));
+
+  const jats = engine.convert(source, "sel", "jats");
+  assert.equal(jats.ok, true);
+  assert.ok(jats.text.includes("<article "));
 });
 
 test("render serves theme, highlight, stream, source map and binary output", () => {

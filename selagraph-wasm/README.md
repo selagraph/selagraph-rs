@@ -152,7 +152,8 @@ cannot resolve or verify).
 the wasm bytes as an `ArrayBuffer` or typed array. `TARGETS` lists the
 projection targets the engine serves (`json`, `yaml`, `xml`, `csv`, `text`,
 `jsonld`, `html`, `pdf`, `svg`, `toml`, `lml`, `urn`, `rdf`, `mathml`, `latex`,
-`omml`, `openmath`, `cml`, `skos`, `rxl`).
+`omml`, `openmath`, `cml`, `skos`, `rxl`, `niso-sts`, `jats`, `dita`, `s1000d`,
+`iirds`, `aas-json`, `linkml`, `shacl`, `owl`, `xliff`).
 
 ### Node
 

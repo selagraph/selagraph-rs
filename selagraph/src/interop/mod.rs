@@ -14,17 +14,32 @@
 use std::path::Path;
 
 use crate::core::{graph_differences, Diagnostic, Document};
+use crate::interop::ast::SurfaceDoc;
 use crate::projections::Loss;
 
+pub mod aas;
 pub mod asciidoc;
 pub mod ast;
 pub mod cham;
+pub mod dita;
+pub mod iirds;
 pub mod inline;
+pub mod jats;
+pub mod linkml;
 pub mod markdown;
 pub mod markdown_write;
+pub mod niso_sts;
+pub mod owl;
 pub mod pandoc;
 pub mod rst;
 pub mod rst_write;
+pub mod s1000d;
+pub mod shacl;
+pub mod standards_xml;
+pub mod support;
+pub mod turtle;
+pub mod vocab;
+pub mod xliff;
 
 /// A document surface the converter reads or writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,11 +56,34 @@ pub enum Surface {
     Cham,
     /// The Pandoc JSON AST.
     PandocJson,
+    /// NISO STS (Standards Tag Suite 1.2).
+    NisoSts,
+    /// JATS 1.4 (Journal Article Tag Suite).
+    Jats,
+    /// DITA 1.3/2.0 preview (topic or map).
+    Dita,
+    /// S1000D Issue 6/7 (data module or BREX).
+    S1000d,
+    /// iiRDS 1.3/H RDF package metadata graph.
+    Iirds,
+    /// AAS JSON (IDTA 02004 / 02099-1).
+    AasJson,
+    /// LinkML schema YAML.
+    LinkMl,
+    /// SHACL 1.2 shapes graph in Turtle.
+    Shacl,
+    /// OWL 2 ontology in Turtle.
+    Owl,
+    /// XLIFF 2.2.
+    Xliff,
 }
 
 impl Surface {
     /// Read a surface name: `sel`, `asciidoc` (`adoc`), `markdown` (`md`),
-    /// `rst` (`restructuredtext`) or `cham`, or `pandoc-json` (`pandoc`).
+    /// `rst` (`restructuredtext`), `cham` or `pandoc-json` (`pandoc`), and
+    /// the interoperability surfaces: `niso-sts`, `jats`, `dita`, `s1000d`,
+    /// `iirds`, `aas-json` (`aas`), `linkml`, `shacl`, `owl` (`turtle`) and
+    /// `xliff`.
     pub fn parse_name(name: &str) -> Option<Surface> {
         match name.trim().to_ascii_lowercase().as_str() {
             "sel" | "selagraph" => Some(Surface::Sel),
@@ -54,6 +92,22 @@ impl Surface {
             "rst" | "restructuredtext" | "restructured-text" => Some(Surface::Rst),
             "cham" => Some(Surface::Cham),
             "pandoc-json" | "pandoc" | "json-pandoc" => Some(Surface::PandocJson),
+            "niso-sts" | "nisosts" | "sts" | "iso-sts" => Some(Surface::NisoSts),
+            "jats" | "jats-1.4" | "jats14" => Some(Surface::Jats),
+            "dita" | "dita-1.3" | "dita-2.0" | "dita-2" => Some(Surface::Dita),
+            "s1000d" | "s1000d-6" | "s1000d-7" | "s1000d-issue-6" | "s1000d-issue-7" => {
+                Some(Surface::S1000d)
+            }
+            "iirds" | "iirds-1.3" | "iirds-h" | "iirds-rdf" | "iirds-package" => {
+                Some(Surface::Iirds)
+            }
+            "aas-json" | "aas" | "aas-environment" | "idta-02004" | "idta-02099-1" => {
+                Some(Surface::AasJson)
+            }
+            "linkml" | "linkml-yaml" | "linkml-schema" => Some(Surface::LinkMl),
+            "shacl" | "shacl-1.2" | "shacl-turtle" | "shacl-ttl" => Some(Surface::Shacl),
+            "owl" | "owl-turtle" | "owl-ttl" | "turtle" | "ttl" => Some(Surface::Owl),
+            "xliff" | "xliff-2.2" | "xliff22" | "xlf" => Some(Surface::Xliff),
             _ => None,
         }
     }
@@ -67,7 +121,22 @@ impl Surface {
             Surface::Rst => "rst",
             Surface::Cham => "cham",
             Surface::PandocJson => "pandoc-json",
+            Surface::NisoSts => "niso-sts",
+            Surface::Jats => "jats",
+            Surface::Dita => "dita",
+            Surface::S1000d => "s1000d",
+            Surface::Iirds => "iirds",
+            Surface::AasJson => "aas-json",
+            Surface::LinkMl => "linkml",
+            Surface::Shacl => "shacl",
+            Surface::Owl => "owl",
+            Surface::Xliff => "xliff",
         }
+    }
+
+    /// The canonical surface names: the values a `--from` or `--to` accepts.
+    pub fn names() -> &'static str {
+        "sel, asciidoc, markdown, rst, cham, pandoc-json, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl, owl, xliff"
     }
 
     /// The file extension of the surface (`adoc` for AsciiDoc).
@@ -79,7 +148,28 @@ impl Surface {
             Surface::Rst => "rst",
             Surface::Cham => "cham",
             Surface::PandocJson => "json",
+            Surface::NisoSts => "sts.xml",
+            Surface::Jats => "jats.xml",
+            Surface::Dita => "dita.xml",
+            Surface::S1000d => "s1000d.xml",
+            Surface::Iirds => "iirds.ttl",
+            Surface::AasJson => "aas.json",
+            Surface::LinkMl => "linkml.yaml",
+            Surface::Shacl => "shacl.ttl",
+            Surface::Owl => "owl.ttl",
+            Surface::Xliff => "xliff",
         }
+    }
+
+    /// Whether the surface has a projection (export); `PandocJson` and `Sel`
+    /// are import-only in the converter.
+    pub fn has_projection(self) -> bool {
+        !matches!(self, Surface::Sel | Surface::PandocJson)
+    }
+
+    /// Whether the converter reads the surface (every surface but `Sel`).
+    pub fn is_importable(self) -> bool {
+        self != Surface::Sel
     }
 
     /// The surface a file extension names (Extension 2, *AsciiDoc, Markdown
@@ -99,16 +189,208 @@ impl Surface {
             "rst" | "restructuredtext" | "restructured-text" => Some(Surface::Rst),
             "cham" => Some(Surface::Cham),
             "json" => Some(Surface::PandocJson),
+            "jats" => Some(Surface::Jats),
+            "niso-sts" | "sts" => Some(Surface::NisoSts),
+            "dita" | "ditamap" => Some(Surface::Dita),
+            "s1000d" => Some(Surface::S1000d),
+            "iirds" => Some(Surface::Iirds),
+            "aas" | "aas-json" => Some(Surface::AasJson),
+            "linkml" => Some(Surface::LinkMl),
+            "shacl" => Some(Surface::Shacl),
+            "owl" | "turtle" | "ttl" => Some(Surface::Owl),
+            "xlf" | "xliff" => Some(Surface::Xliff),
             _ => None,
         }
     }
 
-    /// The surface a document path names, by its extension.
+    /// The surface a document path names, by its compound extension
+    /// (`.jats.xml`, `.iirds.ttl`, `.aas.json`, `.linkml.yaml`, …) or its
+    /// plain extension.
     pub fn from_path(path: &Path) -> Option<Surface> {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        for (suffix, surface) in [
+            (".jats.xml", Surface::Jats),
+            (".niso-sts.xml", Surface::NisoSts),
+            (".sts.xml", Surface::NisoSts),
+            (".dita.xml", Surface::Dita),
+            (".ditamap", Surface::Dita),
+            (".s1000d.xml", Surface::S1000d),
+            (".dmodule.xml", Surface::S1000d),
+            (".brex.xml", Surface::S1000d),
+            (".iirds.ttl", Surface::Iirds),
+            (".aas.json", Surface::AasJson),
+            (".linkml.yaml", Surface::LinkMl),
+            (".linkml.yml", Surface::LinkMl),
+            (".shacl.ttl", Surface::Shacl),
+            (".owl.ttl", Surface::Owl),
+            (".xlf", Surface::Xliff),
+            (".xliff", Surface::Xliff),
+        ] {
+            if name.ends_with(suffix) {
+                return Some(surface);
+            }
+        }
         path.extension()
             .and_then(|extension| extension.to_str())
             .and_then(Surface::from_extension)
     }
+
+    /// Detect the surface of a document too ambiguous for its extension alone
+    /// (`.xml`, `.ttl`, `.yaml`, `.json`), by its content: the XML root element
+    /// and namespace, the Turtle vocabulary, or the JSON shape. Falls back to
+    /// [`Surface::from_path`].
+    pub fn detect(path: &Path, source: &str) -> Option<Surface> {
+        if let Some(surface) = Surface::from_path(path) {
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(extension.as_str(), "xml" | "ttl" | "yaml" | "yml" | "json") {
+                return Some(surface);
+            }
+        }
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match extension.as_str() {
+            "xml" => {
+                let root = crate::data::xml::parse(source).ok()?;
+                match root.local_name() {
+                    "article" => Some(Surface::Jats),
+                    "standard" => Some(Surface::NisoSts),
+                    "topic" | "map" => Some(Surface::Dita),
+                    "dmodule" | "brex" => Some(Surface::S1000d),
+                    "xliff" => Some(Surface::Xliff),
+                    _ => None,
+                }
+            }
+            "ttl" | "turtle" => {
+                if source.contains("iirds:") || source.contains(IIRDS_NS_FRAGMENT) {
+                    Some(Surface::Iirds)
+                } else if source.contains("NodeShape") || source.contains("sh:targetClass") {
+                    Some(Surface::Shacl)
+                } else {
+                    Some(Surface::Owl)
+                }
+            }
+            "yaml" | "yml" => {
+                if source.contains("default_range")
+                    || source.contains("default_prefix")
+                    || (source.contains("classes:") && source.contains("id:"))
+                {
+                    Some(Surface::LinkMl)
+                } else {
+                    None
+                }
+            }
+            "json" => {
+                if let Ok(serde_json::Value::Object(object)) =
+                    serde_json::from_str::<serde_json::Value>(source)
+                {
+                    if object.contains_key("assetAdministrationShells")
+                        || object.contains_key("submodels")
+                        || object.contains_key("conceptDescriptions")
+                        || matches!(
+                            object.get("modelType").and_then(serde_json::Value::as_str),
+                            Some("AssetAdministrationShell" | "Submodel" | "ConceptDescription")
+                        )
+                    {
+                        return Some(Surface::AasJson);
+                    }
+                }
+                Surface::from_path(path)
+            }
+            _ => Surface::from_path(path),
+        }
+    }
+}
+
+/// The iiRDS namespace fragment used by content detection.
+const IIRDS_NS_FRAGMENT: &str = "iirds.tekom.de/iirds#";
+
+/// The direction of a declared fidelity entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FidelityDirection {
+    /// Reading an external surface into the model graph.
+    Import,
+    /// Writing a model graph to the external surface.
+    Export,
+    /// Projecting and reading back the surface.
+    RoundTrip,
+}
+
+impl FidelityDirection {
+    /// The name of the direction.
+    pub fn name(self) -> &'static str {
+        match self {
+            FidelityDirection::Import => "import",
+            FidelityDirection::Export => "export",
+            FidelityDirection::RoundTrip => "round-trip",
+        }
+    }
+}
+
+/// One declared fidelity note of an interoperability adapter: what survives,
+/// in which direction, and what loss is reported otherwise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterFidelity {
+    /// The surface the note covers.
+    pub surface: Surface,
+    /// The direction of the note.
+    pub direction: FidelityDirection,
+    /// The construct or class of constructs the note covers.
+    pub construct: &'static str,
+    /// The round-trip class of the construct.
+    pub class: RoundTripClass,
+    /// What the loss report names for a lossy or normalized construct.
+    pub loss: Option<&'static str>,
+}
+
+/// The declared fidelity of every interoperability adapter, by surface and
+/// direction (Extension 2, *Round-trip classes and loss reports*).
+pub fn adapter_fidelity() -> &'static [AdapterFidelity] {
+    use FidelityDirection::{Export, Import, RoundTrip};
+    use RoundTripClass::{Lossless, Lossy, Normalized};
+    &[
+        AdapterFidelity { surface: Surface::NisoSts, direction: Import, construct: "std-meta title, designation, docnumber, edition and language; body sections, paragraphs, lists, tables, figures, code, boxed notes and quotes; back reference list", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::NisoSts, direction: Export, construct: "the ISO document model: sections, paragraphs and common inline markup, lists, tables, figures, code, boxed notes and quotes, references and the metadata fields", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::NisoSts, direction: Export, construct: "node types, slots and inline constructs with no NISO STS element; code language and code-block titles; an unknown XML element on import", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
+        AdapterFidelity { surface: Surface::Jats, direction: Import, construct: "article front matter (article-title, journal-title, article-id, volume, issue, pages, year, abstract), body sections and blocks, back references", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Jats, direction: Export, construct: "the ISO document model: sections, paragraphs and common inline markup, lists, tables, figures, code, boxed notes, quotes, references and the metadata fields", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Jats, direction: Export, construct: "node types, slots and inline constructs with no JATS element; code language and code-block titles; an unknown XML element on import", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
+        AdapterFidelity { surface: Surface::Dita, direction: RoundTrip, construct: "topic title, section nesting and identifiers, paragraphs with DITA inline markup, lists, tables with header rows, figures, code blocks (language in outputclass), notes and quotes; map topicrefs", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Dita, direction: RoundTrip, construct: "slots and node types with no DITA element (a note title, a quote attribution, a bibliographic item, an unknown node), DITA 2.0 preview differences", class: Lossy, loss: Some("the path of the construct and the fallback paragraph it was written as") },
+        AdapterFidelity { surface: Surface::Dita, direction: Export, construct: "the topic title, section nesting and identifiers, paragraphs with DITA inline markup, lists, tables with header rows, figures, code blocks (language in outputclass), notes and quotes; a map with topicrefs", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Dita, direction: Export, construct: "slots and node types with no DITA element, a note title, quote attribution/source/locality, a bibliographic item and DITA 2.0 preview syntax differences", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
+        AdapterFidelity { surface: Surface::S1000d, direction: Import, construct: "dmodule identAndStatusSection (dmCode attributes, language, issue, date, title) and content description/levelledPara/para/lists/tables/figures/verbatim/notes; brex structureObjectRule and objectUseRule rules", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::S1000d, direction: Export, construct: "data module metadata and levelledPara section nesting, paragraphs, lists, tables, figures, verbatim, notes/warnings; BREX rules", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::S1000d, direction: Export, construct: "section identifiers and locales, code language and title, figure alt text, quote attributions, bibliographic items and any node type or slot with no S1000D element; BREX identAndStatusSection metadata on import", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
+        AdapterFidelity { surface: Surface::Iirds, direction: RoundTrip, construct: "the package RDF metadata graph: package IRI, coreMetadata title and identifier, documents and topics with IRIs, titles and language tags, identifiers, topic/document type, lifecycle status and relates-to-information-unit relations", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Iirds, direction: Import, construct: "the iiRDS package container (zip archive, mimetype entry, binary content renditions) and RDF predicates or subjects with no mapping", class: Lossy, loss: Some("the path of the subject or predicate; the surface is the package's Turtle metadata graph") },
+        AdapterFidelity { surface: Surface::Iirds, direction: Export, construct: "a generic document mapped to a package: document title and identifier, section titles as topics, section hierarchy as has-topic relations", class: Normalized, loss: Some("body paragraphs and non-section blocks are reported per node as content the RDF metadata does not carry") },
+        AdapterFidelity { surface: Surface::AasJson, direction: RoundTrip, construct: "the AAS environment arrays: shells (id, idShort, asset information, submodel references), submodels and their submodel elements (Property, MultiLanguageProperty, SubmodelElementCollection/List, Range, ReferenceElement, File, Blob, Operation, Entity, relationships, events, Capability), concept descriptions and embedded data specifications; unmapped JSON fields are preserved opaquely in extra-* slots", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::AasJson, direction: Export, construct: "a generic document mapped to a shell and submodel: sections to SubmodelElementCollection, paragraphs to string Property, tables/code/quotes/admonitions flattened as documented, inline constructs flattened to text", class: Lossy, loss: Some("the path of the table, block type, code language/title, figure slot, sanitized idShort and inline construct") },
+        AdapterFidelity { surface: Surface::LinkMl, direction: RoundTrip, construct: "schema id, name, title, description, default_prefix, default_range, imports, prefixes, classes (description, is_a, abstract, slots, slot_usage, attributes), slots, enums and permissible values, types", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::LinkMl, direction: Import, construct: "LinkML schema keys with no linkml.* slot (rules, subsets, synthetic keys, annotations)", class: Lossy, loss: Some("the path of the schema key and its LinkML name") },
+        AdapterFidelity { surface: Surface::LinkMl, direction: Export, construct: "a generic document mapped to a schema: model classes with slots as attributes (range, required, multivalued, description, pattern, bounds), enums and prefixes", class: Normalized, loss: Some("instance content at document; derived slots, enumerated slot values, constants, field mappings and named instances at their path") },
+        AdapterFidelity { surface: Surface::Shacl, direction: RoundTrip, construct: "prefixes, node shapes (IRI, target class/objects/subjects, name, description, severity) and property shapes (path, name, description, datatype, class, node kind, minCount, maxCount, pattern, sh:in)", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Shacl, direction: Import, construct: "SHACL predicates outside the mapped node-shape and property-shape constraints", class: Lossy, loss: Some("the shape path and predicate IRI") },
+        AdapterFidelity { surface: Surface::Shacl, direction: Export, construct: "a generic document's model classes, slots, datatypes, required/cardinality, pattern and enumerated values as node/property shapes", class: Normalized, loss: Some("instance content at document; derived slots, constants, named instances and non-scalar slot types at their path") },
+        AdapterFidelity { surface: Surface::Shacl, direction: Export, construct: "SHACL 1.2 constraint components beyond the property-shape constraints listed (sh:or, sh:and, sh:node, sh:sparql, ...)", class: Lossy, loss: Some("the shape path and predicate IRI") },
+        AdapterFidelity { surface: Surface::Owl, direction: RoundTrip, construct: "prefixes, ontology IRI, classes (IRI, label, comment, subclass, equivalent class), object/datatype/annotation properties (IRI, label, comment, domain, range, superproperty, inverse), named individuals (IRI, type, label)", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Owl, direction: Import, construct: "OWL triples whose subject or predicate has no owl.* slot", class: Lossy, loss: Some("the subject path and predicate IRI") },
+        AdapterFidelity { surface: Surface::Owl, direction: Export, construct: "a generic document's model classes and slots as OWL classes with object/datatype properties, domain, range and labels", class: Normalized, loss: Some("instance content at document; derived slots, enumerated values, required/collection cardinalities, patterns and named instances at their path") },
+        AdapterFidelity { surface: Surface::Xliff, direction: RoundTrip, construct: "an xliff.document: version, srcLang, trgLang, files, units (id, name, file, source, target) in order", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Xliff, direction: RoundTrip, construct: "XLIFF unit inline markup (ph/pc/mr/etc.), multiple segments per unit, notes/originalData/skeleton", class: Lossy, loss: Some("the unit path and the flattened markup or joined segments") },
+        AdapterFidelity { surface: Surface::Xliff, direction: Export, construct: "a generic document flattened to units: titles, paragraphs, list items, table rows and code text; unit name carries the source path", class: Lossy, loss: Some("document structure at document; inline constructs, block metadata and unsupported nodes at their path") },
+    ]
 }
 
 /// The round-trip class of a construct (Extension 2, *Round-trip classes*).
@@ -192,6 +474,126 @@ pub fn round_trip_classes() -> &'static [ConstructClass] {
             class: RoundTripClass::Lossy,
             loss: Some("the role and the text it interpreted"),
         },
+        ConstructClass {
+            surface: Surface::NisoSts,
+            construct: "std-meta metadata, sections, paragraphs, lists, tables, figures, code, boxed notes, quotes and references",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::NisoSts,
+            construct: "node types, slots and inline constructs with no NISO STS element",
+            class: RoundTripClass::Lossy,
+            loss: Some("the path of the construct and the fallback it was written as"),
+        },
+        ConstructClass {
+            surface: Surface::Jats,
+            construct: "front matter, sections, paragraphs, lists, tables, figures, code, boxed notes, quotes and references",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Jats,
+            construct: "node types, slots and inline constructs with no JATS element",
+            class: RoundTripClass::Lossy,
+            loss: Some("the path of the construct and the fallback it was written as"),
+        },
+        ConstructClass {
+            surface: Surface::Dita,
+            construct: "topic title, sections, blocks, DITA inline markup and map topicrefs",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Dita,
+            construct: "slots and node types with no DITA element and DITA 2.0 preview differences",
+            class: RoundTripClass::Lossy,
+            loss: Some("the path of the construct and the fallback it was written as"),
+        },
+        ConstructClass {
+            surface: Surface::S1000d,
+            construct: "data module metadata, levelledPara sections, blocks and BREX rules",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::S1000d,
+            construct: "section identifiers and locales, code language and title, figure alt text, quote attributions and bibliographic items",
+            class: RoundTripClass::Lossy,
+            loss: Some("the path of the construct and the fallback it was written as"),
+        },
+        ConstructClass {
+            surface: Surface::Iirds,
+            construct: "the iiRDS package RDF metadata graph (package, core metadata, documents, topics, titles, identifiers and relations)",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Iirds,
+            construct: "the package zip container, unmapped RDF predicates and generic document body content",
+            class: RoundTripClass::Lossy,
+            loss: Some("the package container is not read or written; each unmapped predicate or body content is named by path"),
+        },
+        ConstructClass {
+            surface: Surface::AasJson,
+            construct: "the AAS environment (shells, submodels, submodel elements, concept descriptions, opaque extra fields)",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::AasJson,
+            construct: "a generic Selagraph document flattened to submodel elements",
+            class: RoundTripClass::Lossy,
+            loss: Some("the path of the table, block, code, figure slot, sanitized idShort or inline construct"),
+        },
+        ConstructClass {
+            surface: Surface::LinkMl,
+            construct: "LinkML schema metadata, prefixes, classes, slots, attributes, enums and types",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::LinkMl,
+            construct: "unmapped LinkML schema keys and generic document instance content",
+            class: RoundTripClass::Lossy,
+            loss: Some("the path of the schema key or document instance content"),
+        },
+        ConstructClass {
+            surface: Surface::Shacl,
+            construct: "SHACL 1.2 node shapes and property shapes with the mapped constraints",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Shacl,
+            construct: "instance content and SHACL constraints outside the mapped property shapes",
+            class: RoundTripClass::Lossy,
+            loss: Some("document instance content or the shape path and predicate IRI"),
+        },
+        ConstructClass {
+            surface: Surface::Owl,
+            construct: "OWL 2 ontology prefixes, classes, properties, individuals and their triples",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Owl,
+            construct: "instance content and constraints OWL 2 does not express in the generated ontology",
+            class: RoundTripClass::Lossy,
+            loss: Some("document instance content or the class/slot path of the constraint"),
+        },
+        ConstructClass {
+            surface: Surface::Xliff,
+            construct: "XLIFF 2.2 units with identifier, name, file, source and target",
+            class: RoundTripClass::Lossless,
+            loss: None,
+        },
+        ConstructClass {
+            surface: Surface::Xliff,
+            construct: "generic document structure, inline markup and block metadata flattened into units",
+            class: RoundTripClass::Lossy,
+            loss: Some("document structure, inline constructs, block metadata and unsupported nodes by path"),
+        },
     ]
 }
 
@@ -267,22 +669,17 @@ pub fn convert_with_base(
         });
     }
     match (from, to) {
-        (
-            Surface::AsciiDoc
-            | Surface::Markdown
-            | Surface::Rst
-            | Surface::Cham
-            | Surface::PandocJson,
-            Surface::Sel,
-        ) => import_to_sel(source, from),
-        (
-            Surface::AsciiDoc
-            | Surface::Markdown
-            | Surface::Rst
-            | Surface::Cham
-            | Surface::PandocJson,
-            Surface::AsciiDoc | Surface::Markdown | Surface::Rst | Surface::Cham,
-        ) => {
+        (from, Surface::Sel) => import_to_sel(source, from),
+        (Surface::Sel, to) if to.has_projection() => {
+            let (document, diagnostics) = read_sel(source, base)?;
+            let projected = project_surface(&document, to)?;
+            Ok(ConvertOutput {
+                text: projected.text,
+                losses: projected.losses,
+                diagnostics,
+            })
+        }
+        (from, to) if to.has_projection() => {
             let imported = import_to_sel(source, from)?;
             let document = crate::parser::parse(&imported.text)?;
             let projected = project_surface(&document, to)?;
@@ -296,18 +693,8 @@ pub fn convert_with_base(
                 diagnostics: imported.diagnostics,
             })
         }
-        (Surface::Sel, Surface::AsciiDoc | Surface::Markdown | Surface::Rst | Surface::Cham) => {
-            let (document, diagnostics) = read_sel(source, base)?;
-            let projected = project_surface(&document, to)?;
-            Ok(ConvertOutput {
-                text: projected.text,
-                losses: projected.losses,
-                diagnostics,
-            })
-        }
-        (Surface::Sel, Surface::PandocJson) => Err(unsupported_target("pandoc-json")),
-        (Surface::Sel, Surface::Sel) => unreachable!("from == to returned above"),
-        (_, Surface::PandocJson) => Err(unsupported_target_for(from, to)),
+        (Surface::Sel, to) => Err(unsupported_target(to.name())),
+        (_, to) => Err(unsupported_target_for(from, to)),
     }
 }
 
@@ -332,38 +719,38 @@ fn unsupported_target_for(from: Surface, to: Surface) -> Vec<Diagnostic> {
 /// Import a surface text into a Selagraph document, returning the native text
 /// and the loss report of the surface.
 pub fn import_to_sel(source: &str, surface: Surface) -> Result<ConvertOutput, Vec<Diagnostic>> {
-    match surface {
-        Surface::Sel => Ok(ConvertOutput {
-            text: source.to_string(),
-            losses: Vec::new(),
-            diagnostics: Vec::new(),
-        }),
-        Surface::AsciiDoc => {
-            let doc = asciidoc::parse(source);
-            Ok(render_import(&doc))
+    let parsed: Result<SurfaceDoc, String> = match surface {
+        Surface::Sel => {
+            return Ok(ConvertOutput {
+                text: source.to_string(),
+                losses: Vec::new(),
+                diagnostics: Vec::new(),
+            })
         }
-        Surface::Markdown => {
-            let doc = markdown::parse(source);
-            Ok(render_import(&doc))
+        Surface::AsciiDoc => Ok(asciidoc::parse(source)),
+        Surface::Markdown => Ok(markdown::parse(source)),
+        Surface::Rst => {
+            return match rst::parse(source) {
+                Ok(doc) => Ok(render_import(&doc)),
+                Err(errors) => Err(errors),
+            }
         }
-        Surface::Rst => match rst::parse(source) {
-            Ok(doc) => Ok(render_import(&doc)),
-            Err(errors) => Err(errors),
-        },
-        Surface::Cham => cham::import(source),
-        Surface::PandocJson => match pandoc::parse(source) {
-            Ok(doc) => Ok(render_import(&doc)),
-            Err(message) => Err(vec![Diagnostic {
-                constraint: None,
-                suggestion: None,
-                code: "SG-Surface-001".to_string(),
-                path: "document".to_string(),
-                slot: None,
-                value: None,
-                message: format!("pandoc-json: {message}"),
-                span: None,
-            }]),
-        },
+        Surface::Cham => return cham::import(source),
+        Surface::PandocJson => pandoc::parse(source),
+        Surface::NisoSts => niso_sts::parse(source),
+        Surface::Jats => jats::parse(source),
+        Surface::Dita => dita::parse(source),
+        Surface::S1000d => s1000d::parse(source),
+        Surface::Iirds => iirds::parse(source),
+        Surface::AasJson => aas::parse(source),
+        Surface::LinkMl => linkml::parse(source),
+        Surface::Shacl => shacl::parse(source),
+        Surface::Owl => owl::parse(source),
+        Surface::Xliff => xliff::parse(source),
+    };
+    match parsed {
+        Ok(doc) => Ok(render_import(&doc)),
+        Err(message) => Err(vec![support::surface_diagnostic(surface.name(), message)]),
     }
 }
 
@@ -395,42 +782,47 @@ pub fn project_surface(
     document: &Document,
     target: Surface,
 ) -> Result<ConvertOutput, Vec<Diagnostic>> {
+    if let Some((text, losses)) = export_surface(document, target) {
+        return Ok(ConvertOutput {
+            text,
+            losses,
+            diagnostics: Vec::new(),
+        });
+    }
     match target {
-        Surface::AsciiDoc => {
-            let (text, losses) = asciidoc::write(document);
-            Ok(ConvertOutput {
-                text,
-                losses,
-                diagnostics: Vec::new(),
-            })
-        }
-        Surface::Markdown => {
-            let (text, losses) = markdown_write::write(document);
-            Ok(ConvertOutput {
-                text,
-                losses,
-                diagnostics: Vec::new(),
-            })
-        }
-        Surface::Rst => {
-            let (text, losses) = rst_write::write(document);
-            Ok(ConvertOutput {
-                text,
-                losses,
-                diagnostics: Vec::new(),
-            })
-        }
-        Surface::Cham => {
-            let (text, losses) = cham::write(document);
-            Ok(ConvertOutput {
-                text,
-                losses,
-                diagnostics: Vec::new(),
-            })
-        }
         Surface::Sel => Err(unsupported_target("sel")),
         Surface::PandocJson => Err(unsupported_target("pandoc-json")),
+        _ => Err(unsupported_target(target.name())),
     }
+}
+
+/// The text and loss report of projecting `document` to an export surface, or
+/// `None` where the surface has no projection.
+pub fn export_surface(document: &Document, surface: Surface) -> Option<(String, Vec<Loss>)> {
+    match surface {
+        Surface::Sel | Surface::PandocJson => None,
+        Surface::AsciiDoc => Some(asciidoc::write(document)),
+        Surface::Markdown => Some(markdown_write::write(document)),
+        Surface::Rst => Some(rst_write::write(document)),
+        Surface::Cham => Some(cham::write(document)),
+        Surface::NisoSts => Some(niso_sts::write(document)),
+        Surface::Jats => Some(jats::write(document)),
+        Surface::Dita => Some(dita::write(document)),
+        Surface::S1000d => Some(s1000d::write(document)),
+        Surface::Iirds => Some(iirds::write(document)),
+        Surface::AasJson => Some(aas::write(document)),
+        Surface::LinkMl => Some(linkml::write(document)),
+        Surface::Shacl => Some(shacl::write(document)),
+        Surface::Owl => Some(owl::write(document)),
+        Surface::Xliff => Some(xliff::write(document)),
+    }
+}
+
+/// The loss report of projecting `document` to an export surface (the same
+/// entries as [`export_surface`] produces), or `None` where the surface has no
+/// projection.
+pub fn export_losses(document: &Document, surface: Surface) -> Option<Vec<Loss>> {
+    export_surface(document, surface).map(|(_, losses)| losses)
 }
 
 /// Read a Selagraph document with the parser's recovery: the graph and the

@@ -421,7 +421,7 @@ pub fn tool_definitions() -> Vec<Json> {
         tool(
             "selagraph_project",
             "Project a Selagraph document",
-            "Evaluate a Selagraph document and project it to a target (json, yaml, xml, csv, text, jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml, skos, rxl, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps, png, apng, mng and jng are recognised and diagnosed as unsupported.",
+            "Evaluate a Selagraph document and project it to a target (json, yaml, xml, csv, text, jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml, skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl, owl, xliff, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps, png, apng, mng and jng are recognised and diagnosed as unsupported.",
             source_input_schema(json!({
                 "target": target_property("The projection target; `json` by default.")
             })),
@@ -490,11 +490,11 @@ pub fn tool_definitions() -> Vec<Json> {
         tool(
             "selagraph_convert",
             "Convert between document surfaces",
-            "Convert a document between Selagraph and AsciiDoc, Markdown, reStructuredText, CHAM or Pandoc JSON, with the loss report; `round_trip: true` projects and reads back one surface and reports the graph differences.",
+            "Convert a document between Selagraph and AsciiDoc, Markdown, reStructuredText, CHAM, Pandoc JSON, NISO STS, JATS 1.4, DITA, S1000D, iiRDS, AAS JSON, LinkML, SHACL, OWL/Turtle or XLIFF 2.2, with the loss report; `round_trip: true` projects and reads back one surface and reports the graph differences.",
             source_input_schema(json!({
                 "from": {
                     "type": "string",
-                    "description": "The source surface: sel, asciidoc (adoc), markdown (md), rst, cham or pandoc-json; the file extension's surface when omitted."
+                    "description": "The source surface: sel, asciidoc (adoc), markdown (md), rst, cham, pandoc-json, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl, owl or xliff; the file extension's or content's surface when omitted."
                 },
                 "to": {
                     "type": "string",
@@ -819,7 +819,7 @@ const SPEC_DOCS: &[(&str, &str, &str)] = &[
     (
         "ext-surfaces",
         "Extension 2 — Document surfaces",
-        "Import and project AsciiDoc, Markdown, reStructuredText, CHAM and Pandoc JSON, with loss reports and round-trip classes.",
+        "Import and project AsciiDoc, Markdown, reStructuredText, CHAM, Pandoc JSON, NISO STS, JATS 1.4, DITA, S1000D, iiRDS, AAS JSON, LinkML, SHACL, OWL/Turtle and XLIFF 2.2, with loss reports and round-trip classes.",
     ),
     (
         "ext-projections",
@@ -1335,7 +1335,7 @@ const PROMPTS: &[PromptSpec] = &[
             ("file", "Path of the document to convert.", true),
             (
                 "from",
-                "The source surface (sel, asciidoc, markdown, rst, cham, pandoc-json).",
+                "The source surface (sel, asciidoc, markdown, rst, cham, pandoc-json, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl, owl, xliff).",
                 false,
             ),
             ("to", "The target surface (sel by default).", false),

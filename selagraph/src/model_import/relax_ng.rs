@@ -1469,6 +1469,7 @@ impl RncPattern {
                 _ => String::new(),
             },
             children,
+            nodes: Vec::new(),
         }
     }
 }
@@ -2104,6 +2105,7 @@ impl RncLoader {
                     attributes: BTreeMap::from([("name".to_string(), first)]),
                     text: String::new(),
                     children: Vec::new(),
+                    nodes: Vec::new(),
                 }]);
             }
         }

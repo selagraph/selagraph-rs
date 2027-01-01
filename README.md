@@ -206,7 +206,7 @@ content block:
 | `selagraph_materialize` | model instances written through the model's own wire mapping (`json`, `yaml`, `xml`, `toml`, `key_value`) |
 | `selagraph_project` | the projected output of a target (`json` by default) |
 | `selagraph_render` | a rendered target with theme/highlight, source map, streaming chunks and a security view |
-| `selagraph_convert` | a conversion between Selagraph and AsciiDoc/Markdown/reStructuredText/CHAM/Pandoc JSON, with the loss report and round trip |
+| `selagraph_convert` | a conversion between Selagraph, AsciiDoc/Markdown/reStructuredText/CHAM/Pandoc JSON, NISO STS, JATS 1.4, DITA, S1000D, iiRDS, AAS JSON, LinkML, SHACL, OWL/Turtle and XLIFF 2.2, with the loss report and round trip |
 | `selagraph_matrix` | the projection matrix rows |
 | `selagraph_round_trip` | the loss report of the canonical round trip |
 | `selagraph_lock` | the resolved lockfile text and entries (read-only) |
