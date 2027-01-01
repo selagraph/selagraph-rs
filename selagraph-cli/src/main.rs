@@ -45,6 +45,7 @@ mod explain;
 mod lsp;
 mod mcp;
 mod output;
+mod registry_cli;
 mod repl;
 
 use selagraph::core::{Diagnostic, Document, Span};
@@ -81,11 +82,25 @@ pub(crate) const VERBS: &[&str] = &[
     "a11y",
     "l10n",
     "provenance",
+    "registry",
     "help",
 ];
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    // The global registry options (`--registry`, `--registry-url`,
+    // `--registry-cache`, `--offline`) apply to every verb and override the
+    // environment for the whole process.
+    let raw_args = match registry_cli::extract(&raw_args) {
+        Ok((options, rest)) => {
+            registry_cli::install(&options);
+            rest
+        }
+        Err(error) => {
+            eprintln!("selagraph: {error}");
+            return ExitCode::from(2);
+        }
+    };
     // The global `--root <dir>` confinement option applies to every verb
     // except `mcp`, `lsp` and `evaluator`, which parse their own `--root`.
     let manages_roots = raw_args
@@ -158,6 +173,7 @@ fn main() -> ExitCode {
         Some("a11y") => run_a11y(&args[1..]),
         Some("l10n") => run_l10n(&args[1..]),
         Some("provenance") => run_provenance(&args[1..]),
+        Some("registry") => registry_cli::run(&args[1..]),
         _ => {
             print_help();
             ExitCode::from(0)
@@ -3723,6 +3739,38 @@ selagraph lock <file>
 
 Resolve the model imports of the document, verify them against an existing
 lockfile and write selagraph.lock beside the document.
+
+Global registry options: --registry <dir>, --registry-url <url>,
+--registry-cache <dir>, --offline (override SELAGRAPH_REGISTRY,
+SELAGRAPH_REGISTRY_URL, SELAGRAPH_REGISTRY_CACHE and SELAGRAPH_OFFLINE).
+"
+        }
+        "registry" => {
+            "\
+selagraph registry <resolve|verify|cache|info> [args]
+
+Resolve models through the lockfile, the local registry and the remote
+registry, and inspect the content-addressed cache and transparency record.
+
+  resolve <module[@constraint]> [--base <dir>]
+        Resolve one model through the configured registry (lockfile pin first,
+        then SELAGRAPH_REGISTRY / --registry, the project-local registry/
+        directory beside the document, and SELAGRAPH_REGISTRY_URL /
+        --registry-url); print the JSON resolution report.
+  verify [module[@constraint]] [--base <dir>]
+        Verify the registry index, its transparency record and (where a module
+        is named) the model checksum; print the JSON verification report.
+  cache
+        List the content-addressed cache entries and report corrupt entries.
+  info
+        Print the effective registry configuration.
+
+Global registry options:
+  --registry <dir>       the local registry directory (SELAGRAPH_REGISTRY)
+  --registry-url <url>   the remote registry base URL (SELAGRAPH_REGISTRY_URL)
+  --registry-cache <dir> the content-addressed cache directory
+                         (SELAGRAPH_REGISTRY_CACHE)
+  --offline              disable network access (SELAGRAPH_OFFLINE=1)
 "
         }
         "test" => {
@@ -3897,6 +3945,7 @@ fn print_help() {
         "  round-trip <file>            format, reparse and report every difference of the graphs"
     );
     println!("  lock <file>                  resolve model imports and write selagraph.lock");
+    println!("  registry <resolve|verify|cache|info> [args]  resolve models, verify the registry and inspect the cache");
     println!("  import <file> [--json]        parse canonical LML (or a .selm profile) and print its canonical form");
     println!(
         "  export <file> [--json]        export a document, model or profile to canonical LML"
@@ -3913,6 +3962,12 @@ fn print_help() {
         "  --abi-version                print the C ABI major version (SELAGRAPH_ABI_VERSION)"
     );
     println!("  --root <dir>                 confine file, base, import and include paths to <dir> (repeatable; default unrestricted)");
+    println!("  --registry <dir>             local model registry directory (SELAGRAPH_REGISTRY)");
+    println!(
+        "  --registry-url <url>         remote model registry base URL (SELAGRAPH_REGISTRY_URL)"
+    );
+    println!("  --registry-cache <dir>       content-addressed registry cache directory (SELAGRAPH_REGISTRY_CACHE)");
+    println!("  --offline                    disable network access (SELAGRAPH_OFFLINE=1)");
     println!();
     println!("Authoring:");
     println!("  new <dir> [--model]          scaffold a new Selagraph project");

@@ -30,7 +30,7 @@
 //! `selagraph_diff`, `selagraph_merge`, `selagraph_review`,
 //! `selagraph_evaluate`, `selagraph_materialize`, `selagraph_project`,
 //! `selagraph_render`, `selagraph_convert`, `selagraph_matrix`,
-//! `selagraph_round_trip`, `selagraph_lock`, `selagraph_test`,
+//! `selagraph_round_trip`, `selagraph_lock`, `selagraph_registry`, `selagraph_test`,
 //! `selagraph_protect`, `selagraph_verify_chain`, `selagraph_describe` and
 //! `selagraph_types`.
 //!
@@ -311,6 +311,7 @@ impl Server {
             "selagraph_matrix" => self.tool_matrix(arguments),
             "selagraph_round_trip" => self.tool_round_trip(arguments),
             "selagraph_lock" => self.tool_lock(arguments),
+            "selagraph_registry" => self.tool_registry(arguments),
             "selagraph_test" => self.tool_test(arguments),
             "selagraph_protect" => self.tool_protect(arguments),
             "selagraph_verify_chain" => self.tool_verify_chain(arguments),
@@ -971,7 +972,37 @@ impl Server {
         )
     }
 
+    fn registry_config(
+        &self,
+        arguments: &Map<String, Json>,
+    ) -> Result<selagraph::registry::RegistryConfig, ToolError> {
+        let local = string_argument(arguments, "registry")?
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let url = string_argument(arguments, "registry_url")?.filter(|value| !value.is_empty());
+        let cache_dir = string_argument(arguments, "cache_dir")?
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let offline = bool_argument(arguments, "offline")?;
+        if let Some(path) = &local {
+            self.confinement
+                .check_path(path, "registry")
+                .map_err(ToolError::Denied)?;
+        }
+        if let Some(path) = &cache_dir {
+            self.confinement
+                .check_path(path, "registry cache")
+                .map_err(ToolError::Denied)?;
+        }
+        Ok(selagraph::registry::effective_config().with_overrides(local, url, cache_dir, offline))
+    }
+
     fn tool_lock(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
+        let config = self.registry_config(arguments)?;
+        selagraph::registry::with_config(config, || self.tool_lock_run(arguments))
+    }
+
+    fn tool_lock_run(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
         let source = self.load_source(arguments)?;
         let document =
             match selagraph::parser::parse_with_base(&source.text, source.base.as_deref()) {
@@ -1024,6 +1055,101 @@ impl Server {
             }),
             is_error: false,
         })
+    }
+
+    fn tool_registry(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
+        let action = string_argument(arguments, "action")?
+            .ok_or_else(|| ToolError::Params("`action` is required".to_string()))?;
+        let config = self.registry_config(arguments)?;
+        let base_argument = string_argument(arguments, "base")?.filter(|value| !value.is_empty());
+        let base = match base_argument {
+            Some(base) => {
+                let path = PathBuf::from(base);
+                self.confinement
+                    .check_path(&path, "base")
+                    .map_err(ToolError::Denied)?;
+                Some(path)
+            }
+            None => Some(PathBuf::from(".")),
+        };
+        match action.as_str() {
+            "resolve" => {
+                let module = string_argument(arguments, "module")?.ok_or_else(|| {
+                    ToolError::Params("`module` is required for `resolve`".to_string())
+                })?;
+                let constraint = string_argument(arguments, "constraint")?;
+                let mut diagnostics = Vec::new();
+                let lock =
+                    selagraph::registry::read_lockfile_for(base.as_deref(), &mut diagnostics);
+                if !diagnostics.is_empty() {
+                    return Ok(failed(&module, &diagnostics, false));
+                }
+                match selagraph::registry::resolve_module_with_config(
+                    &module,
+                    constraint.as_deref(),
+                    base.as_deref(),
+                    &lock,
+                    &config,
+                ) {
+                    Ok(resolution) => {
+                        let mut result = selagraph::registry::resolution_json(&resolution);
+                        if let Some(object) = result.as_object_mut() {
+                            object.insert("ok".to_string(), json!(true));
+                            object.insert("diagnostics".to_string(), json!([]));
+                        }
+                        Ok(ToolOutcome {
+                            result,
+                            is_error: false,
+                        })
+                    }
+                    Err(diagnostic) => Ok(failed(&module, &[diagnostic], false)),
+                }
+            }
+            "verify" => {
+                let module = string_argument(arguments, "module")?;
+                let constraint = string_argument(arguments, "constraint")?;
+                let file = module.clone().unwrap_or_else(|| "registry".to_string());
+                match selagraph::registry::verify_registry(
+                    module.as_deref(),
+                    constraint.as_deref(),
+                    base.as_deref(),
+                    &config,
+                ) {
+                    Ok(report) => Ok(ToolOutcome {
+                        result: json!({
+                            "ok": true,
+                            "verification": selagraph::registry::verification_json(&report),
+                            "diagnostics": []
+                        }),
+                        is_error: false,
+                    }),
+                    Err(diagnostic) => Ok(failed(&file, &[diagnostic], false)),
+                }
+            }
+            "cache" => {
+                let report = selagraph::registry::cache_report(&config);
+                let ok = report.corrupt.is_empty();
+                Ok(ToolOutcome {
+                    result: json!({
+                        "ok": ok,
+                        "cache": selagraph::registry::cache_report_json(&report),
+                        "diagnostics": []
+                    }),
+                    is_error: !ok,
+                })
+            }
+            "info" => Ok(ToolOutcome {
+                result: json!({
+                    "ok": true,
+                    "config": config.to_json(),
+                    "diagnostics": []
+                }),
+                is_error: false,
+            }),
+            other => Err(ToolError::Params(format!(
+                "unknown registry action `{other}` (expected resolve, verify, cache or info)"
+            ))),
+        }
     }
 
     fn tool_test(&self, arguments: &Map<String, Json>) -> Result<ToolOutcome, ToolError> {
@@ -2079,6 +2205,7 @@ mod tests {
             "selagraph_matrix",
             "selagraph_round_trip",
             "selagraph_lock",
+            "selagraph_registry",
             "selagraph_test",
             "selagraph_protect",
             "selagraph_verify_chain",
@@ -2575,5 +2702,158 @@ mod tests {
     #[test]
     fn hex_encoding_is_lowercase_pairs() {
         assert_eq!(hex_encode(&[0, 15, 255]), "000fff");
+    }
+    #[test]
+    fn registry_tool_resolves_verifies_and_inspects_the_cache() {
+        let root = temp_dir("registry-tool");
+        let local = root.join("local");
+        std::fs::create_dir_all(local.join("m/1.0.0")).unwrap();
+        let model = "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n  }\n}\n// local\n";
+        std::fs::write(local.join("m/1.0.0/model.selm"), model).unwrap();
+        let checksum = selagraph::registry::checksum_of(model.as_bytes());
+        let index = format!(
+            "registry: test\nmodels:\n- module: m\n  version: \"1.0.0\"\n  checksum: {checksum}\n  path: registry/m/1.0.0/model.selm\n"
+        );
+        std::fs::write(local.join("index.yaml"), index).unwrap();
+        let server = server_with_root(&root);
+        let local_text = local.display().to_string();
+        let root_text = root.display().to_string();
+
+        let resolved = tool_structured(
+            &server,
+            "selagraph_registry",
+            json!({
+                "action": "resolve",
+                "module": "m",
+                "constraint": "1",
+                "base": root_text.as_str(),
+                "registry": local_text.as_str()
+            }),
+        );
+        assert_eq!(resolved["ok"], true, "{resolved}");
+        assert_eq!(resolved["source"], "local-registry", "{resolved}");
+        assert_eq!(resolved["version"], "1.0.0", "{resolved}");
+        assert_eq!(resolved["checksum"], checksum.as_str(), "{resolved}");
+
+        let verified = tool_structured(
+            &server,
+            "selagraph_registry",
+            json!({
+                "action": "verify",
+                "module": "m",
+                "base": root_text.as_str(),
+                "registry": local_text.as_str()
+            }),
+        );
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["verification"]["entries"], 1, "{verified}");
+        assert_eq!(
+            verified["verification"]["transparency"], "absent",
+            "{verified}"
+        );
+        assert_eq!(
+            verified["verification"]["checksum"],
+            checksum.as_str(),
+            "{verified}"
+        );
+
+        let cache_dir = root.join("cache");
+        let cache = tool_structured(
+            &server,
+            "selagraph_registry",
+            json!({
+                "action": "cache",
+                "cache_dir": cache_dir.display().to_string()
+            }),
+        );
+        assert_eq!(cache["ok"], true, "{cache}");
+        assert!(
+            cache["cache"]["entries"].as_array().unwrap().is_empty(),
+            "{cache}"
+        );
+
+        let info = tool_structured(
+            &server,
+            "selagraph_registry",
+            json!({
+                "action": "info",
+                "registry": local_text.as_str(),
+                "registry_url": "http://127.0.0.1:1",
+                "offline": true,
+                "cache_dir": cache_dir.display().to_string()
+            }),
+        );
+        assert_eq!(info["ok"], true, "{info}");
+        assert_eq!(info["config"]["local"], local_text.as_str(), "{info}");
+        assert_eq!(info["config"]["url"], "http://127.0.0.1:1", "{info}");
+        assert_eq!(info["config"]["offline"], true, "{info}");
+
+        // The remote registry is reachable through the MCP tool and fails
+        // closed with a clear diagnostic when offline and not cached.
+        let offline = tool_structured(
+            &server,
+            "selagraph_registry",
+            json!({
+                "action": "resolve",
+                "module": "m",
+                "base": root_text.as_str(),
+                "registry_url": "http://127.0.0.1:1",
+                "cache_dir": cache_dir.display().to_string(),
+                "offline": true
+            }),
+        );
+        assert_eq!(offline["ok"], false, "{offline}");
+        assert_eq!(offline["diagnostics"][0]["code"], "SG-IO-002", "{offline}");
+        assert!(
+            offline["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("offline"),
+            "{offline}"
+        );
+
+        // `selagraph_lock` accepts the registry options for the call.
+        let locked = tool_structured(
+            &server,
+            "selagraph_lock",
+            json!({
+                "text": "use m@1\n\n~~ Scope\ntype: m.sample\nmass: 2.5 µg\n",
+                "base": root_text.as_str(),
+                "registry": local_text.as_str()
+            }),
+        );
+        assert_eq!(locked["ok"], true, "{locked}");
+        assert_eq!(locked["entries"]["m"]["version"], "1.0.0", "{locked}");
+        assert_eq!(
+            locked["entries"]["m"]["checksum"],
+            checksum.as_str(),
+            "{locked}"
+        );
+        assert!(
+            locked["entries"]["m"]["location"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("m/1.0.0/model.selm"),
+            "{locked}"
+        );
+
+        let locked_offline = tool_structured(
+            &server,
+            "selagraph_lock",
+            json!({
+                "text": "use m@1\n\n~~ Scope\ntype: m.sample\nmass: 2.5 µg\n",
+                "base": root_text.as_str(),
+                "registry_url": "http://127.0.0.1:1",
+                "cache_dir": cache_dir.display().to_string(),
+                "offline": true
+            }),
+        );
+        assert_eq!(locked_offline["ok"], false, "{locked_offline}");
+        assert_eq!(
+            locked_offline["diagnostics"][0]["code"], "SG-IO-002",
+            "{locked_offline}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

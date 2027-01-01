@@ -1402,44 +1402,333 @@ pub unsafe extern "C" fn selagraph_lock(source: *const c_char) -> *mut c_char {
     let Some(source_text) = text_arg(source) else {
         return std::ptr::null_mut();
     };
-    let document = match parse_document(source_text) {
-        Ok(document) => document,
-        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    result_string(lock_with_options(source_text, None))
+}
+
+/// Resolve the model imports of a document into lockfile content with the
+/// registry options of `options_json`, without writing any file.
+///
+/// `options_json` is optional (NULL for the environment configuration).
+/// Otherwise it is a JSON object with any of `"registry"` (local registry
+/// directory), `"registry_url"` (remote registry base URL), `"cache_dir"`
+/// (content-addressed cache directory) and `"offline"` (boolean). The result
+/// has the same shape as [`selagraph_lock`]. NULL when `source` or a non-NULL
+/// `options_json` is NULL or not valid UTF-8; unknown or ill-typed options
+/// return `{"ok":false,"error":"…"}`.
+///
+/// # Safety
+///
+/// `source` must be a valid, null-terminated UTF-8 string or null;
+/// `options_json` must be null or a valid, null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_lock_options(
+    source: *const c_char,
+    options_json: *const c_char,
+) -> *mut c_char {
+    let Some(source_text) = text_arg(source) else {
+        return std::ptr::null_mut();
     };
-    let base = Path::new(WORKING_BASE);
-    let mut diagnostics = Vec::new();
-    let existing = selagraph::registry::read_lockfile_for(Some(base), &mut diagnostics);
-    if !diagnostics.is_empty() {
-        return result_string(diagnostics_result(&diagnostics));
-    }
-    let entries = match selagraph::registry::resolve_lock_entries(Some(base), &document, &existing)
-    {
-        Ok(entries) => entries,
-        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
+    let config = if options_json.is_null() {
+        None
+    } else {
+        let Some(text) = text_arg(options_json) else {
+            return std::ptr::null_mut();
+        };
+        match registry_config_from_json(text, &[]) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                return result_string(json!({"ok": false, "error": error}).to_string());
+            }
+        }
     };
-    let lock_path = selagraph::registry::lockfile_path(base);
-    let lock = match selagraph::registry::lockfile_text(&lock_path, &entries) {
-        Ok(text) => text,
-        Err(diagnostics) => return result_string(diagnostics_result(&diagnostics)),
-    };
-    let entry_json: JsonMap<String, Json> = entries
-        .iter()
-        .map(|(module, entry)| {
-            (
-                module.clone(),
-                json!({
-                    "version": entry.version,
-                    "location": entry.location,
-                    "checksum": entry.checksum,
-                }),
-            )
-        })
-        .collect();
-    result_string(
+    result_string(lock_with_options(source_text, config))
+}
+
+fn lock_with_options(
+    source_text: &str,
+    config: Option<selagraph::registry::RegistryConfig>,
+) -> String {
+    let run = || {
+        let document = match parse_document(source_text) {
+            Ok(document) => document,
+            Err(diagnostics) => return diagnostics_result(&diagnostics),
+        };
+        let base = Path::new(WORKING_BASE);
+        let mut diagnostics = Vec::new();
+        let existing = selagraph::registry::read_lockfile_for(Some(base), &mut diagnostics);
+        if !diagnostics.is_empty() {
+            return diagnostics_result(&diagnostics);
+        }
+        let entries =
+            match selagraph::registry::resolve_lock_entries(Some(base), &document, &existing) {
+                Ok(entries) => entries,
+                Err(diagnostics) => return diagnostics_result(&diagnostics),
+            };
+        let lock_path = selagraph::registry::lockfile_path(base);
+        let lock = match selagraph::registry::lockfile_text(&lock_path, &entries) {
+            Ok(text) => text,
+            Err(diagnostics) => return diagnostics_result(&diagnostics),
+        };
+        let entry_json: JsonMap<String, Json> = entries
+            .iter()
+            .map(|(module, entry)| {
+                (
+                    module.clone(),
+                    json!({
+                        "version": entry.version,
+                        "location": entry.location,
+                        "checksum": entry.checksum,
+                    }),
+                )
+            })
+            .collect();
         json!({
             "ok": true,
             "lock": lock,
             "entries": Json::Object(entry_json),
+        })
+        .to_string()
+    };
+    match config {
+        Some(config) => selagraph::registry::with_config(config, run),
+        None => run(),
+    }
+}
+
+fn registry_config_from_json(
+    text: &str,
+    extra_keys: &[&str],
+) -> Result<selagraph::registry::RegistryConfig, String> {
+    let value: Json = serde_json::from_str(text)
+        .map_err(|error| format!("the registry options are not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "the registry options must be a JSON object".to_string())?;
+    let allowed = |key: &str| {
+        matches!(key, "registry" | "registry_url" | "cache_dir" | "offline")
+            || extra_keys.contains(&key)
+    };
+    for key in object.keys() {
+        if !allowed(key.as_str()) {
+            return Err(format!("unknown registry option `{key}`"));
+        }
+    }
+    let string_field = |key: &str| -> Result<Option<String>, String> {
+        match object.get(key) {
+            None | Some(Json::Null) => Ok(None),
+            Some(Json::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("`{key}` must be a string")),
+        }
+    };
+    let local = string_field("registry")?.map(PathBuf::from);
+    let url = string_field("registry_url")?;
+    let cache_dir = string_field("cache_dir")?.map(PathBuf::from);
+    let offline = match object.get("offline") {
+        None | Some(Json::Null) => None,
+        Some(Json::Bool(value)) => Some(*value),
+        Some(_) => return Err("`offline` must be a boolean".to_string()),
+    };
+    Ok(selagraph::registry::RegistryConfig::from_env()
+        .with_overrides(local, url, cache_dir, offline))
+}
+
+/// Resolve one model through the configured registry (remote lookup, local
+/// registry, lockfile pin or cache) and return the resolution report.
+///
+/// `request_json` is a JSON object with the required `"module"` string, the
+/// optional `"constraint"` string, the optional `"base"` directory, and the
+/// registry options `"registry"`, `"registry_url"`, `"cache_dir"` and
+/// `"offline"` as [`selagraph_lock_options`] documents. Returns
+/// `{"ok":true,"module":"…","version":"…","location":"…","checksum":"…",
+/// "path":"…","source":"…","transparency":"…","cached":false,…}` or
+/// `{"ok":false,"diagnostics":[…]}`; `{"ok":false,"error":"…"}` for an
+/// unknown or ill-typed request field; NULL when `request_json` is NULL or
+/// not valid UTF-8.
+///
+/// # Safety
+///
+/// `request_json` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_registry_resolve(request_json: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(request_json) else {
+        return std::ptr::null_mut();
+    };
+    let value: Json = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => {
+            return result_string(
+                json!({"ok": false, "error": format!("the request is not valid JSON: {error}")})
+                    .to_string(),
+            );
+        }
+    };
+    let Some(object) = value.as_object() else {
+        return result_string(
+            json!({"ok": false, "error": "the request must be a JSON object"}).to_string(),
+        );
+    };
+    let config = match registry_config_from_json(text, &["module", "constraint", "base"]) {
+        Ok(config) => config,
+        Err(error) => return result_string(json!({"ok": false, "error": error}).to_string()),
+    };
+    let Some(module) = object.get("module").and_then(Json::as_str) else {
+        return result_string(
+            json!({"ok": false, "error": "`module` is a required string"}).to_string(),
+        );
+    };
+    let constraint = match object.get("constraint") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return result_string(
+                json!({"ok": false, "error": "`constraint` must be a string"}).to_string(),
+            );
+        }
+    };
+    let base = match object.get("base") {
+        None | Some(Json::Null) => PathBuf::from(WORKING_BASE),
+        Some(Json::String(value)) => PathBuf::from(value),
+        Some(_) => {
+            return result_string(
+                json!({"ok": false, "error": "`base` must be a string"}).to_string(),
+            );
+        }
+    };
+    let mut diagnostics = Vec::new();
+    let lock = selagraph::registry::read_lockfile_for(Some(&base), &mut diagnostics);
+    if !diagnostics.is_empty() {
+        return result_string(diagnostics_result(&diagnostics));
+    }
+    match selagraph::registry::resolve_module_with_config(
+        module,
+        constraint.as_deref(),
+        Some(&base),
+        &lock,
+        &config,
+    ) {
+        Ok(resolution) => {
+            let mut payload = selagraph::registry::resolution_json(&resolution);
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("ok".to_string(), Json::Bool(true));
+            }
+            result_string(payload.to_string())
+        }
+        Err(diagnostic) => result_string(diagnostics_result(&[diagnostic])),
+    }
+}
+
+/// Verify the configured registry index, transparency record and optional
+/// model, returning the verification report.
+///
+/// `request_json` is a JSON object with the optional `"module"` and
+/// `"constraint"` strings, the optional `"base"` directory and the registry
+/// options. Returns `{"ok":true,"verification":{…}}` or
+/// `{"ok":false,"diagnostics":[…]}`; `{"ok":false,"error":"…"}` for an
+/// unknown or ill-typed request field; NULL when `request_json` is NULL or
+/// not valid UTF-8.
+///
+/// # Safety
+///
+/// `request_json` must be a valid, null-terminated UTF-8 string or null.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_registry_verify(request_json: *const c_char) -> *mut c_char {
+    let Some(text) = text_arg(request_json) else {
+        return std::ptr::null_mut();
+    };
+    let value: Json = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => {
+            return result_string(
+                json!({"ok": false, "error": format!("the request is not valid JSON: {error}")})
+                    .to_string(),
+            );
+        }
+    };
+    let Some(object) = value.as_object() else {
+        return result_string(
+            json!({"ok": false, "error": "the request must be a JSON object"}).to_string(),
+        );
+    };
+    let config = match registry_config_from_json(text, &["module", "constraint", "base"]) {
+        Ok(config) => config,
+        Err(error) => return result_string(json!({"ok": false, "error": error}).to_string()),
+    };
+    let module = match object.get("module") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return result_string(
+                json!({"ok": false, "error": "`module` must be a string"}).to_string(),
+            );
+        }
+    };
+    let constraint = match object.get("constraint") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(value)) => Some(value.clone()),
+        Some(_) => {
+            return result_string(
+                json!({"ok": false, "error": "`constraint` must be a string"}).to_string(),
+            );
+        }
+    };
+    let base = match object.get("base") {
+        None | Some(Json::Null) => PathBuf::from(WORKING_BASE),
+        Some(Json::String(value)) => PathBuf::from(value),
+        Some(_) => {
+            return result_string(
+                json!({"ok": false, "error": "`base` must be a string"}).to_string(),
+            );
+        }
+    };
+    match selagraph::registry::verify_registry(
+        module.as_deref(),
+        constraint.as_deref(),
+        Some(&base),
+        &config,
+    ) {
+        Ok(report) => result_string(
+            json!({
+                "ok": true,
+                "verification": selagraph::registry::verification_json(&report),
+            })
+            .to_string(),
+        ),
+        Err(diagnostic) => result_string(diagnostics_result(&[diagnostic])),
+    }
+}
+
+/// Inspect the content-addressed registry cache: list cached models and
+/// registry indexes and report corrupt entries.
+///
+/// `request_json` is optional (NULL for the environment configuration) or a
+/// JSON object with the registry options. Returns `{"ok":true,"cache":{…}}`
+/// (or `{"ok":false,"cache":{…}}` when a cached file does not match its
+/// content address); `{"ok":false,"error":"…"}` for an unknown or ill-typed
+/// option; NULL when a non-NULL `request_json` is not valid UTF-8.
+///
+/// # Safety
+///
+/// `request_json` must be null or a valid, null-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn selagraph_registry_cache(request_json: *const c_char) -> *mut c_char {
+    let config = if request_json.is_null() {
+        selagraph::registry::RegistryConfig::from_env()
+    } else {
+        let Some(text) = text_arg(request_json) else {
+            return std::ptr::null_mut();
+        };
+        match registry_config_from_json(text, &[]) {
+            Ok(config) => config,
+            Err(error) => {
+                return result_string(json!({"ok": false, "error": error}).to_string());
+            }
+        }
+    };
+    let report = selagraph::registry::cache_report(&config);
+    result_string(
+        json!({
+            "ok": report.corrupt.is_empty(),
+            "cache": selagraph::registry::cache_report_json(&report),
         })
         .to_string(),
     )
@@ -3560,5 +3849,220 @@ mod tests {
         let defaults =
             parsed(unsafe { selagraph_evaluator_check(source.as_ptr(), std::ptr::null()) });
         assert!(defaults["provider"].as_str().is_some(), "{defaults}");
+    }
+    struct RegistryTestServer {
+        base: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RegistryTestServer {
+        fn start(routes: std::collections::BTreeMap<String, Vec<u8>>) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, Ordering};
+            use std::sync::{Arc, Mutex};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let routes = Arc::new(Mutex::new(routes));
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread_routes = Arc::clone(&routes);
+            let thread_stop = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || loop {
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut buffer = [0u8; 4096];
+                        let read = stream.read(&mut buffer).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buffer[..read]);
+                        let path = request
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        let body = thread_routes.lock().unwrap().get(&path).cloned();
+                        let response = match body {
+                            Some(body) => {
+                                let mut out = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                )
+                                .into_bytes();
+                                out.extend_from_slice(&body);
+                                out
+                            }
+                            None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                        };
+                        let _ = stream.write_all(&response);
+                        let _ = stream.flush();
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(_) => return,
+                }
+            });
+            Self {
+                base: format!("http://{address}"),
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop(&mut self) {
+            use std::sync::atomic::Ordering;
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for RegistryTestServer {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    #[test]
+    fn the_registry_verbs_resolve_verify_and_cache_models() {
+        let root = std::env::temp_dir().join(format!(
+            "selagraph-ffi-registry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache = root.join("cache");
+        let local = root.join("local");
+        std::fs::create_dir_all(local.join("m/1.0.0")).unwrap();
+        let model = "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n  }\n}\n// 1.0.0\n";
+        std::fs::write(local.join("m/1.0.0/model.selm"), model).unwrap();
+        let checksum = selagraph::registry::checksum_of(model.as_bytes());
+        let index = format!(
+            "registry: test\nmodels:\n- module: m\n  version: \"1.0.0\"\n  checksum: {checksum}\n  path: registry/m/1.0.0/model.selm\n"
+        );
+        std::fs::write(local.join("index.yaml"), &index).unwrap();
+
+        let local_request = serde_json::json!({
+            "module": "m",
+            "constraint": "1",
+            "base": root.display().to_string(),
+            "registry": local.display().to_string()
+        });
+        let local_request = CString::new(local_request.to_string()).unwrap();
+        // SAFETY: the request is valid UTF-8 and the result is freed.
+        let resolved = parsed(unsafe { selagraph_registry_resolve(local_request.as_ptr()) });
+        assert_eq!(resolved["ok"], true, "{resolved}");
+        assert_eq!(resolved["source"], "local-registry", "{resolved}");
+        assert_eq!(resolved["version"], "1.0.0", "{resolved}");
+        assert_eq!(resolved["checksum"], checksum.as_str(), "{resolved}");
+        assert_eq!(resolved["transparency"], "absent", "{resolved}");
+
+        let verify_request = serde_json::json!({
+            "module": "m",
+            "base": root.display().to_string(),
+            "registry": local.display().to_string()
+        });
+        let verify_request = CString::new(verify_request.to_string()).unwrap();
+        // SAFETY: the request is valid UTF-8 and the result is freed.
+        let verified = parsed(unsafe { selagraph_registry_verify(verify_request.as_ptr()) });
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["verification"]["entries"], 1, "{verified}");
+        assert_eq!(
+            verified["verification"]["checksum"],
+            checksum.as_str(),
+            "{verified}"
+        );
+
+        // Remote lookup through the C ABI: fetch index and model, cache by
+        // content address, then resolve offline from the cache.
+        let mut routes = std::collections::BTreeMap::new();
+        routes.insert("/index.yaml".to_string(), index.into_bytes());
+        routes.insert("/m/1.0.0/model.selm".to_string(), model.as_bytes().to_vec());
+        let mut server = RegistryTestServer::start(routes);
+        let remote_request = serde_json::json!({
+            "module": "m",
+            "constraint": "1",
+            "base": root.display().to_string(),
+            "registry_url": server.base.clone(),
+            "cache_dir": cache.display().to_string()
+        });
+        let remote_request = CString::new(remote_request.to_string()).unwrap();
+        // SAFETY: the request is valid UTF-8 and the result is freed.
+        let remote = parsed(unsafe { selagraph_registry_resolve(remote_request.as_ptr()) });
+        assert_eq!(remote["ok"], true, "{remote}");
+        assert_eq!(remote["source"], "remote", "{remote}");
+        assert_eq!(remote["cached"], false, "{remote}");
+        assert_eq!(remote["checksum"], checksum.as_str(), "{remote}");
+        let cached_path = cache
+            .join("sha3-256")
+            .join(checksum.trim_start_matches("sha3-256:"));
+        assert!(cached_path.is_file(), "the verified model is cached");
+
+        server.stop();
+        let offline_request = serde_json::json!({
+            "module": "m",
+            "constraint": "1",
+            "base": root.display().to_string(),
+            "registry_url": server.base.clone(),
+            "cache_dir": cache.display().to_string(),
+            "offline": true
+        });
+        let offline_request = CString::new(offline_request.to_string()).unwrap();
+        // SAFETY: the request is valid UTF-8 and the result is freed.
+        let offline = parsed(unsafe { selagraph_registry_resolve(offline_request.as_ptr()) });
+        assert_eq!(offline["ok"], true, "{offline}");
+        assert_eq!(offline["source"], "cache", "{offline}");
+        assert_eq!(offline["cached"], true, "{offline}");
+        assert_eq!(offline["checksum"], checksum.as_str(), "{offline}");
+
+        let cache_request =
+            CString::new(serde_json::json!({"cache_dir": cache.display().to_string()}).to_string())
+                .unwrap();
+        // SAFETY: the request is valid UTF-8 and the result is freed.
+        let cache_report = parsed(unsafe { selagraph_registry_cache(cache_request.as_ptr()) });
+        assert_eq!(cache_report["ok"], true, "{cache_report}");
+        assert_eq!(
+            cache_report["cache"]["entries"].as_array().unwrap().len(),
+            1,
+            "{cache_report}"
+        );
+        // SAFETY: null is admitted for the cache report (environment defaults).
+        let default_cache = parsed(unsafe { selagraph_registry_cache(std::ptr::null()) });
+        assert!(default_cache["cache"].is_object(), "{default_cache}");
+
+        // `selagraph_lock_options` carries the registry options for the lock.
+        let source = CString::new("use m@1\n\n~~ Scope\ntype: m.sample\nmass: 2.5 µg\n").unwrap();
+        let options =
+            CString::new(serde_json::json!({"registry": local.display().to_string()}).to_string())
+                .unwrap();
+        // SAFETY: both strings are valid and the result is freed.
+        let locked = parsed(unsafe { selagraph_lock_options(source.as_ptr(), options.as_ptr()) });
+        assert_eq!(locked["ok"], true, "{locked}");
+        assert_eq!(locked["entries"]["m"]["version"], "1.0.0", "{locked}");
+        assert_eq!(
+            locked["entries"]["m"]["checksum"],
+            checksum.as_str(),
+            "{locked}"
+        );
+
+        let unknown = CString::new("{\"nope\": true}").unwrap();
+        // SAFETY: the request is valid UTF-8 and the result is freed.
+        let error = parsed(unsafe { selagraph_registry_resolve(unknown.as_ptr()) });
+        assert_eq!(error["ok"], false, "{error}");
+        assert!(
+            error["error"].as_str().unwrap().contains("unknown"),
+            "{error}"
+        );
+        // SAFETY: null is admitted and returns null.
+        assert!(unsafe { selagraph_registry_resolve(std::ptr::null()) }.is_null());
+        assert!(unsafe { selagraph_registry_verify(std::ptr::null()) }.is_null());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

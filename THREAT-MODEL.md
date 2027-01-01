@@ -98,8 +98,24 @@ set of allowed root directories shared by the CLI, the MCP server and the LSP.
 ### 3. Model registry and lockfile pinning
 
 * `use <module>` and `use <module> from "<path>"` resolve through the model
-  registry (local directories and the document's base directory) — no network
-  fetch happens at parse or evaluation time.
+  registry: a lockfile pin first, then a local directory (`SELAGRAPH_REGISTRY`
+  / `--registry`, and a project-local `registry/` beside the document), and
+  last the remote registry (`SELAGRAPH_REGISTRY_URL` / `--registry-url`). No
+  network fetch happens unless a remote registry URL is configured (the
+  compiled default URL is unset until the owner pins it) and the lookup is not
+  offline (`SELAGRAPH_OFFLINE=1` / `--offline`).
+* A remote lookup fetches `<base>/index.yaml`, verifies the optional
+  `<base>/transparency.yaml` hash chain against the index, fetches the model,
+  verifies its SHA3-256 against the index (and lockfile) checksum before load
+  or caching, and caches the verified bytes by content address
+  (`sha3-256:<hex>`). A checksum or transparency mismatch is `SG-Model-002`
+  and fails closed; a fetch failure falls back to the cached index and model,
+  and a corrupt cache file is refused. HTTPS/HTTP is the transport; a
+  non-HTTP(S) registry URL is refused.
+* A remote registry base URL is trusted input from the operator (environment,
+  option or the MCP tool arguments, where `registry` and `cache_dir` are
+  confined to `--root`). A hostile document cannot choose the URL; it can only
+  name a module, whose bytes remain checksum-verified.
 * `selagraph lock <file>` resolves the imports and writes `selagraph.lock`,
   pinning every resolved model by version, location and checksum
   (Extension 1). A subsequent parse verifies the resolved model against the

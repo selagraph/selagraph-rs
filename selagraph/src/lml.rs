@@ -1977,24 +1977,21 @@ pub(crate) fn load_imports_uncached(
     let mut model_loads = 0u64;
     let mut cacheable = true;
     let lock = crate::registry::read_lockfile_for(base, &mut diagnostics);
-    let registry = crate::registry::registry_dir();
+    let config = crate::registry::effective_config();
     let builtin = crate::modules::ModuleLibrary::builtin();
+    let local_registries = crate::registry::local_registry_dirs(base, &config);
     for statement in statements {
         watch_import(
             statement,
             base,
             &lock,
-            registry.as_deref(),
+            &config,
+            &local_registries,
             &builtin,
             &mut files,
             &mut cacheable,
         );
-        match crate::registry::resolve_import_with_registry(
-            statement,
-            base,
-            &lock,
-            registry.as_deref(),
-        ) {
+        match crate::registry::resolve_import_with_config(statement, base, &lock, &config) {
             Ok(crate::registry::ImportResolution::Resolved(resolved)) => {
                 model_loads += 1;
                 if !files.contains(&resolved.path) {
@@ -2034,7 +2031,8 @@ fn watch_import(
     statement: &UseStatement,
     base: Option<&Path>,
     lock: &BTreeMap<String, crate::registry::LockEntry>,
-    registry: Option<&Path>,
+    config: &crate::registry::RegistryConfig,
+    local_registries: &[(PathBuf, crate::registry::RegistrySource)],
     builtin: &crate::modules::ModuleLibrary,
     files: &mut Vec<PathBuf>,
     cacheable: &mut bool,
@@ -2050,18 +2048,22 @@ fn watch_import(
         return;
     }
     if builtin.has_module(&statement.module) {
-        let registry_has_module = registry
-            .map(|directory| directory.join(&statement.module).is_dir())
-            .unwrap_or(false);
+        let registry_has_module = local_registries
+            .iter()
+            .any(|(directory, _)| directory.join(&statement.module).is_dir());
         if !registry_has_module && !lock.contains_key(&statement.module) {
             return;
         }
     }
-    if registry.is_some() {
+    if !local_registries.is_empty() || config.url.is_some() {
         *cacheable = false;
         return;
     }
     if let Some(entry) = lock.get(&statement.module) {
+        if crate::registry::registry_is_http_url(&entry.location) {
+            *cacheable = false;
+            return;
+        }
         let path = crate::registry::model_path(&entry.location, base);
         if !files.contains(&path) {
             files.push(path);

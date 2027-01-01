@@ -29,6 +29,13 @@ enprot = { version = "0.5.84", default-features = false, features = ["vendored-r
 [target.'cfg(windows)'.dependencies]
 enprot = { version = "0.5.84", default-features = false }
 
+# The remote model registry lookup (selagraph/selagraph-rs#186) uses ureq's
+# pure-Rust TLS stack. The WebAssembly builds have no network transport: the
+# remote lookup reports a clear diagnostic and the content-addressed cache and
+# lockfile remain the offline path.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
 # The WebAssembly build has no native crypto stack: the pure-Rust backend
 # implements Extension 7's ciphers, key derivation and signatures.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

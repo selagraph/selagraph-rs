@@ -64,7 +64,12 @@ A runtime conforms to a clause when every case of that clause passes.
   `selagraph.artifact.json` its sealed artifact.
 - **Model import** — `use <module> from "<path>"` loads a model file: a
   plain LutaML LML schema (`.lml`) or a Selagraph model file (`.selm`: LutaML
-  LML plus the Selagraph model extension). The LML layer is parsed by
+  LML plus the Selagraph model extension). A named `use <module>` resolves
+  through the lockfile pin, the local registry (`SELAGRAPH_REGISTRY` /
+  `--registry`, then a project-local `registry/` directory) and the remote
+  registry (`SELAGRAPH_REGISTRY_URL` / `--registry-url`) with a
+  content-addressed cache, index checksum and transparency verification and
+  offline fallback (see [docs/registry.md](docs/registry.md)). The LML layer is parsed by
   [lutaml-rs](https://github.com/lutaml/lutaml-rs) — no hand-rolled LML parser
   lives here. The Selagraph model extension (document-profile `profile`
   blocks, `region` blocks, `///` documentation comments and `@since` /
@@ -122,6 +127,7 @@ version and `selagraph --abi-version` the C ABI major (`SELAGRAPH_ABI_VERSION`).
 | `provenance <create\|verify>` | signed content provenance manifests (source PID/hash, component ids, timestamp, engine version, AI disclosure, NISO TRACE / C2PA compatibility) |
 | `round-trip <file>` | report the differences of the canonical round trip |
 | `lock <file>` | resolve model imports and write `selagraph.lock` |
+| `registry <resolve\|verify\|cache\|info> [args]` | resolve a model through the lockfile/local/remote registry, verify the index and transparency record, inspect the content-addressed cache |
 | `test --conformance <dir> [--class <class>]` | run the conformance suite (R8); `--class` runs one conformance class (`reader`, `evaluator`, `validator`, `projector` or `engine`, the default: every case) |
 | `lsp [--root <dir>]... [--audit-log <file>]` | the language server over stdin and stdout; `--root` confines document paths and imports; `--audit-log` writes JSON-lines audit records |
 | `mcp [--root <dir>]... [--audit-log <file>]` | the Model Context Protocol server over stdio (tools, resources, prompts; `--root` confines paths and imports; `--audit-log` writes JSON-lines audit records) |
@@ -135,6 +141,13 @@ version and `selagraph --abi-version` the C ABI major (`SELAGRAPH_ABI_VERSION`).
 path, its base directory and every declared import, data and include path must
 resolve inside the named roots (`SG-Confine-001` otherwise). With no root the
 CLI is unrestricted, the documented default.
+
+The global registry options `--registry <dir>`, `--registry-url <url>`,
+`--registry-cache <dir>` and `--offline` override `SELAGRAPH_REGISTRY`,
+`SELAGRAPH_REGISTRY_URL`, `SELAGRAPH_REGISTRY_CACHE` and `SELAGRAPH_OFFLINE`
+for the process; the lookup order, content-addressed cache, checksum and
+transparency verification, offline fallback and the C ABI/MCP surfaces are in
+[docs/registry.md](docs/registry.md).
 
 Examples:
 
@@ -210,7 +223,8 @@ content block:
 | `selagraph_convert` | a conversion between Selagraph, AsciiDoc/Markdown/reStructuredText/CHAM/Pandoc JSON, NISO STS, JATS 1.4, DITA, S1000D, iiRDS, AAS JSON, LinkML, SHACL, OWL/Turtle and XLIFF 2.2, with the loss report and round trip |
 | `selagraph_matrix` | the projection matrix rows |
 | `selagraph_round_trip` | the loss report of the canonical round trip |
-| `selagraph_lock` | the resolved lockfile text and entries (read-only) |
+| `selagraph_lock` | the resolved lockfile text and entries (read-only), with optional `registry`, `registry_url`, `cache_dir` and `offline` |
+| `selagraph_registry` | model registry lookup, transparency/model verification, cache inspection and effective configuration (`action`: resolve, verify, cache, info) |
 | `selagraph_test` | the conformance suite report (`dir` or in-memory `files`, optional `class`) |
 | `selagraph_protect` | the Extension 7 protection pipeline result (classifications, anchors, muted, protected) |
 | `selagraph_verify_chain` | the chain-anchor verification statuses |

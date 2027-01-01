@@ -113,7 +113,7 @@ struct CacheKey {
     base: Option<PathBuf>,
     uses: Vec<UseStatement>,
     lockfile: LockfileState,
-    registry: Option<PathBuf>,
+    registry: crate::registry::RegistryConfig,
     vfs: u64,
 }
 
@@ -122,7 +122,7 @@ fn cache_key(statements: &[UseStatement], base: Option<&Path>) -> CacheKey {
         base: base.map(Path::to_path_buf),
         uses: statements.to_vec(),
         lockfile: lockfile_state(base),
-        registry: crate::registry::registry_dir(),
+        registry: crate::registry::effective_config(),
         vfs: crate::vfs::generation(),
     }
 }
