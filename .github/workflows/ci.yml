@@ -17,6 +17,7 @@
 #   the enprot native stack (the release binary's toolchain)
 # - the benchmark compile and one-pass smoke (criterion)
 # - the deterministic fuzz smoke (fixed iteration count)
+# - the cargo-fuzz targets, each run for a bounded time (`fuzz-targets`)
 # - coverage (cargo-llvm-cov)
 #
 # The jobs that compile the workspace natively set up the enprot native C
@@ -371,6 +372,30 @@ jobs:
         uses: ./.github/actions/setup-enprot-stack
       - name: Run the deterministic fuzz smoke
         run: SELAGRAPH_FUZZ_ROUNDS=16 cargo test -p selagraph --test fuzz_smoke -- --nocapture
+
+  fuzz-targets:
+    name: Fuzz Targets (bounded)
+    runs-on: ubuntu-latest
+    needs: [preflight]
+    if: needs.preflight.outputs.should_run == 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      - name: Setup enprot native stack
+        uses: ./.github/actions/setup-enprot-stack
+      - name: Run each fuzz target for a bounded time
+        working-directory: fuzz
+        run: |
+          for target in parser expr eval schema message security projections interop; do
+            echo "::group::fuzz $target"
+            cargo +nightly fuzz run "$target" -- -runs=2000 -max_total_time=60 -timeout=10
+            echo "::endgroup::"
+          done
 
   coverage:
     name: Code Coverage

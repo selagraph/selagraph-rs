@@ -299,6 +299,23 @@ fn exercise_document(source: &str, target: &str) {
     let _ = selagraph::check::check(document);
     let _ = selagraph::inline::inlines(document);
     let _ = selagraph::projections::matrix(document);
+    // The security boundary, path confinement declarations, accessibility
+    // reports and localization interchange (selagraph/selagraph-rs#152,
+    // #150) over every mutant.
+    let _ = selagraph::security::classify(document);
+    let _ =
+        selagraph::security::validate(document, &selagraph::security::SecurityOptions::default());
+    let _ = selagraph::security::default_view(document);
+    let _ = selagraph::confine::declared_paths(source);
+    if matches!(target, "html" | "svg" | "pdf" | "epub") {
+        if let Ok(report) = selagraph::a11y::check_document(document, target) {
+            let _ = report.to_json();
+        }
+    }
+    if target == "html" {
+        let _ = selagraph::localization::export_xliff(document);
+        let _ = selagraph::localization::mf2_for_locale(document, "en");
+    }
     if common::declares_limits(document) {
         return;
     }
@@ -309,6 +326,26 @@ fn exercise_document(source: &str, target: &str) {
     if let Ok(evaluated) = &evaluated {
         let _ = project(evaluated, target);
         let _ = loss_report(evaluated, target);
+        if matches!(target, "html" | "svg" | "pdf" | "epub") {
+            let _ = selagraph::a11y::check_document(evaluated, target);
+        }
+        if target == "html" || target == "epub" {
+            let bytes = project(evaluated, target).unwrap_or_default();
+            let options = selagraph::provenance::ProvenanceOptions::default()
+                .with_timestamp("1970-01-01T00:00:00Z");
+            if let Ok(manifest) =
+                selagraph::provenance::create_manifest(evaluated, target, &bytes, &options)
+            {
+                let _ = selagraph::provenance::verify_manifest(
+                    &manifest,
+                    &selagraph::provenance::VerifyOptions {
+                        projection: Some(bytes),
+                        source_canonical: Some(selagraph::canonical::canonical(evaluated)),
+                        public_key: None,
+                    },
+                );
+            }
+        }
     }
 }
 
@@ -426,6 +463,56 @@ fn the_data_schema_validators_never_panic() {
         if let Ok(element) = xml::parse(&schema) {
             let _ = validate_xsd(&schema, &element);
             let _ = validate_xsd(XSD_SCHEMA, &element);
+        }
+    }
+}
+
+#[test]
+fn the_interop_surfaces_never_panic() {
+    use selagraph::interop::{convert, pandoc, read_sel, Surface};
+    let corpus = sample_corpus();
+    let donors: Vec<Vec<u8>> = corpus.iter().map(|(_, bytes)| bytes.clone()).collect();
+    let mut rng = Rng::new(SEED ^ 0xE5);
+    let surfaces = [
+        Surface::AsciiDoc,
+        Surface::Markdown,
+        Surface::Rst,
+        Surface::Cham,
+        Surface::PandocJson,
+    ];
+    for (name, sample) in corpus.iter().take(8) {
+        for round in 0..rounds() {
+            let mutant = mutate(&mut rng, sample, &donors);
+            let source = String::from_utf8_lossy(&mutant).into_owned();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for surface in surfaces {
+                    let _ = convert(&source, surface, Surface::Sel);
+                    let _ = convert(&source, surface, Surface::AsciiDoc);
+                }
+                let _ = pandoc::parse(&source);
+                if let Ok((document, _)) = read_sel(&source, None) {
+                    for surface in [
+                        Surface::AsciiDoc,
+                        Surface::Markdown,
+                        Surface::Rst,
+                        Surface::Cham,
+                    ] {
+                        let _ = convert(&source, Surface::Sel, surface);
+                        if let Ok(exported) = convert(&source, Surface::Sel, surface) {
+                            let _ = selagraph::interop::round_trip(&document, surface);
+                            let _ = convert(&exported.text, surface, Surface::Sel);
+                        }
+                    }
+                }
+            }));
+            if let Err(payload) = outcome {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
+                    .unwrap_or_default();
+                panic!("{name} round {round}: {message}\ninput: {source:?}");
+            }
         }
     }
 }

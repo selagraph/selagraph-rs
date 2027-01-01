@@ -96,5 +96,6 @@
   "SG-Profile-004": "Primmel 構文は保持され外部評価器に委譲されます: {detail}",
   "SG-Evaluator-001": "セマンティクス評価器を利用できません。実行は縮退しています: {detail}",
   "SG-Evaluator-002": "外部評価器が失敗しました: {detail}",
-  "SG-Evaluator-003": "評価器のパスが設定されたルート外です: {detail}"
+  "SG-Evaluator-003": "評価器のパスが設定されたルート外です: {detail}",
+  "SG-Confine-001": "パス制限によりアクセスが拒否されました: {detail}"
 }

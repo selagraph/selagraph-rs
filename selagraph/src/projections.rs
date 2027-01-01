@@ -10,7 +10,8 @@
 //! targets a pure library produces — `json`, `yaml`, `xml`, `csv`, `text`,
 //! `jsonld`, `toml`, `lml`, `urn` and `rdf` — the domain projections `mathml`,
 //! `latex`, `omml`, `openmath`, `cml`, `skos` and `rxl`, and the presentation
-//! targets `html`, `pdf` and `svg`: the target table (`TARGETS`) dispatches
+//! targets `html`, `pdf`, `svg` and `epub` (the accessible EPUB 3 package): the
+//! target table (`TARGETS`) dispatches
 //! them, and [`project`] resolves them all. An unknown target is the
 //! diagnostic `SG-Unresolved-006` naming the target (R3, *Unresolved names*).
 //! An `output { … }` directive for a target no projection serves is the same
@@ -202,6 +203,7 @@ pub use theme::Theme;
 use sourcemap::{char_to_byte, classify_node, content_kind, MapBuilder};
 
 mod cml;
+mod epub;
 mod highlight;
 mod math;
 mod numbering;
@@ -249,8 +251,8 @@ pub struct ProjectOptions {
 
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
-    "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn",
-    "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl",
+    "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "epub", "toml", "lml",
+    "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl",
 ];
 
 /// One entry of the target table: the name of a target and the functions
@@ -335,6 +337,12 @@ static TARGET_SPECS: &[TargetSpec] = &[
             let (text, map) = to_svg_with_map(document);
             (text.into_bytes(), map)
         }),
+        project_text: None,
+    },
+    TargetSpec {
+        name: "epub",
+        project: |document, options| epub::to_epub(document, options.html),
+        project_with_map: None,
         project_text: None,
     },
     TargetSpec {
@@ -5263,12 +5271,45 @@ fn output_target_diagnostic(document: &Document, target: &str, span: Option<Span
 /// is fixed at `D:19700101000000Z` — so the same graph produces
 /// byte-identical bytes.
 ///
-/// The file is `%PDF-1.4`: the catalog, the page tree, the three font
-/// resources, one page and one content stream per page, the info object, the
-/// outline objects, a cross-reference table with the exact byte offset of
-/// every object, the trailer and `%%EOF`.
+/// The file is `%PDF-2.0` and is tagged for PDF/UA-2 structural conformance
+/// (selagraph/selagraph-rs#150): the catalog carries `/MarkInfo << /Marked
+/// true >>`, the `/StructTreeRoot` structure tree (a Document element with an
+/// `H1`–`H6` or `P` element per laid-out block, marked-content references and
+/// a `/ParentTree`), `/Lang`, `/ViewerPreferences << /DisplayDocTitle true >>`
+/// and an XMP metadata stream declaring `pdfuaid:part` 2. Every block draw is
+/// a marked-content sequence and running heads are `/Artifact` sequences. The
+/// rest of the file is the page tree, the font resources, one page and one
+/// content stream per page, the info object, the outline objects, a
+/// cross-reference table with the exact byte offset of every object, the
+/// trailer and `%%EOF`. Full PDF/UA-2 conformance still needs embedded fonts,
+/// table cell structure and figure alternative-text tagging; see
+/// [`crate::a11y::PDF_UA_GAPS`].
 pub fn to_pdf(document: &Document) -> Vec<u8> {
     pdf::to_pdf(document)
+}
+
+// --- EPUB -------------------------------------------------------------------
+
+/// Project a document's graph to an accessible EPUB 3 package
+/// (selagraph/selagraph-rs#150).
+///
+/// The package is a deterministic ZIP archive: the `mimetype` entry
+/// (`application/epub+zip`), `META-INF/container.xml`, `EPUB/content.opf`
+/// with the Dublin Core metadata and the EPUB Accessibility 1.1
+/// `schema:accessMode`, `schema:accessModeSufficient`,
+/// `schema:accessibilityFeature`, `schema:accessibilityHazard` and
+/// `schema:accessibilitySummary` properties, `EPUB/nav.xhtml` (a navigation
+/// document with `epub:type="toc"`) and `EPUB/content.xhtml` (the semantic
+/// HTML projection made XML-well-formed). The HTML projection options (theme,
+/// syntax highlighting) apply to the content document.
+pub fn to_epub(document: &Document) -> Vec<u8> {
+    epub::to_epub(document, HtmlOptions::default())
+}
+
+/// Project a document to an accessible EPUB 3 package with explicit HTML
+/// options (see [`to_epub`]).
+pub fn to_epub_with_options(document: &Document, options: impl Into<HtmlOptions>) -> Vec<u8> {
+    epub::to_epub(document, options.into())
 }
 
 // --- SVG --------------------------------------------------------------------
@@ -5389,14 +5430,33 @@ fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder
         toc_flow_blocks(&numbering, &mut blocks, &locale);
     }
     let rules = pdf::FlowRules::default();
-    let mut context = FlowContext::new(&numbering, &rules, locale);
+    let mut context = FlowContext::new(&numbering, &rules, locale.clone());
     flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let lines = svg_lines(&blocks);
     let mut map = with_map.then(MapBuilder::default);
     let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
-    let mut out = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\">\n"
+    let title = document_title(&document.root, &locale);
+    let heading_count = lines
+        .iter()
+        .filter(|line| matches!(line.kind, SvgKind::Heading(_)))
+        .count();
+    let description = format!(
+        "{title} — {heading_count} heading(s), {} line(s).",
+        lines.len()
     );
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" role=\"img\" aria-labelledby=\"svg-title svg-desc\" lang=\"{}\" xml:lang=\"{}\">\n",
+        html_escape(&locale),
+        html_escape(&locale)
+    );
+    out.push_str(&format!(
+        "<title id=\"svg-title\">{}</title>\n",
+        html_escape(&title)
+    ));
+    out.push_str(&format!(
+        "<desc id=\"svg-desc\">{}</desc>\n",
+        html_escape(&description)
+    ));
     out.push_str(&format!(
         "<rect width=\"{WIDTH}\" height=\"{height}\" fill=\"#ffffff\"/>\n"
     ));

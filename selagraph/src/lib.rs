@@ -47,9 +47,22 @@
 //!   templates by diagnostic code, selected by the document locale, the
 //!   command line's `--locale` or the language server's `locale` setting
 //!   (Extension 3, *Localization*).
-//! - [`projections`] — projects and flattens the graph (including the `pdf`
-//!   and `svg` presentation targets); streams the `text` and `html` targets
-//!   node by node in graph order ([`projections::project_stream`]).
+//! - [`projections`] — projects and flattens the graph (including the `pdf`,
+//!   `svg` and `epub` presentation targets); streams the `text` and `html`
+//!   targets node by node in graph order ([`projections::project_stream`]).
+//! - [`a11y`] — automated accessibility conformance: WCAG 2.2 AA checks for
+//!   the HTML and SVG projections, structural PDF/UA-2 checks and measured
+//!   gaps, EPUB 3 accessibility checks and the Accessibility Conformance
+//!   Report artifact (selagraph/selagraph-rs#150).
+//! - [`localization`] — XLIFF 2.2 export/import with stable segment
+//!   identifiers, MessageFormat 2 message output and the localization guide
+//!   artifact (selagraph/selagraph-rs#150).
+//! - [`provenance`] — signed content provenance manifests with source PID and
+//!   hash, component identifiers, timestamp, engine version, optional AI-use
+//!   disclosure and the NISO TRACE / C2PA compatibility mapping
+//!   (selagraph/selagraph-rs#151).
+//! - [`confine`] — path confinement for untrusted documents, imports and
+//!   includes shared by the CLI, MCP and LSP (selagraph/selagraph-rs#152).
 //! - [`mod@canonical`] — the deterministic canonical serialization of the graph
 //!   (Core II, *Canonical serialization of the graph*).
 //! - [`schema`] — machine-readable model descriptions and their JSON Schema
@@ -70,6 +83,7 @@
 /// The version of the engine: the release the crate publishes under.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+pub mod a11y;
 pub mod algebra;
 pub mod annotation;
 pub mod cache;
@@ -78,6 +92,7 @@ pub mod canonical_lml;
 pub mod change;
 pub mod check;
 pub mod collection;
+pub mod confine;
 pub mod conformance;
 pub mod core;
 pub mod data;
@@ -89,6 +104,7 @@ pub mod inline;
 pub mod interop;
 pub mod lml;
 pub mod locales;
+pub mod localization;
 pub mod materialize;
 pub mod message;
 pub mod model;
@@ -98,6 +114,7 @@ pub mod parser;
 pub mod primmel;
 pub mod profile;
 pub mod projections;
+pub mod provenance;
 pub mod registers;
 pub mod registry;
 pub mod schema;

@@ -401,6 +401,112 @@ const VERBS: &[Verb] = &[
         description: "print the help of a verb",
         flags: &[],
     },
+    Verb {
+        name: "a11y",
+        description: "automated accessibility conformance checks and the ACR report",
+        flags: &[
+            Flag {
+                name: "--target",
+                description: "accessibility target: html, svg, pdf, epub or all",
+            },
+            Flag {
+                name: "--format",
+                description: "report format: text, json or acr",
+            },
+            Flag {
+                name: "--locale",
+                description: "diagnostic locale tag",
+            },
+            Flag {
+                name: "--root",
+                description: "confine paths to a root directory",
+            },
+        ],
+    },
+    Verb {
+        name: "l10n",
+        description: "XLIFF 2.2 export/import, MF2 output and the localization guide",
+        flags: &[
+            Flag {
+                name: "--src",
+                description: "source locale tag of an XLIFF export",
+            },
+            Flag {
+                name: "--locale",
+                description: "locale tag of an MF2 bundle",
+            },
+            Flag {
+                name: "--diagnostics",
+                description: "export the diagnostic catalogue as MF2",
+            },
+            Flag {
+                name: "--out",
+                description: "write the output to a file",
+            },
+            Flag {
+                name: "--root",
+                description: "confine paths to a root directory",
+            },
+        ],
+    },
+    Verb {
+        name: "provenance",
+        description: "create and verify signed content provenance manifests",
+        flags: &[
+            Flag {
+                name: "--target",
+                description: "projection target of the manifest",
+            },
+            Flag {
+                name: "--out",
+                description: "write the projection to a file",
+            },
+            Flag {
+                name: "--manifest",
+                description: "write the manifest to a file",
+            },
+            Flag {
+                name: "--sign-key",
+                description: "sign the manifest with a private key file",
+            },
+            Flag {
+                name: "--ai-used",
+                description: "disclose AI use in the manifest",
+            },
+            Flag {
+                name: "--ai-model",
+                description: "disclose an AI model name",
+            },
+            Flag {
+                name: "--ai-purpose",
+                description: "disclose the purpose of AI use",
+            },
+            Flag {
+                name: "--human-reviewed",
+                description: "disclose that a human reviewed the output",
+            },
+            Flag {
+                name: "--timestamp",
+                description: "generation timestamp (RFC 3339 UTC)",
+            },
+            Flag {
+                name: "--projection",
+                description: "projection file to verify",
+            },
+            Flag {
+                name: "--document",
+                description: "source document to verify",
+            },
+            Flag {
+                name: "--public-key",
+                description: "public key file to verify the signature",
+            },
+            Flag {
+                name: "--root",
+                description: "confine paths to a root directory",
+            },
+        ],
+    },
 ];
 
 /// The completion script of a shell, or `None` for a shell this tool does not

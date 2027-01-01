@@ -96,5 +96,6 @@
   "SG-Profile-004": "la construction Primmel est préservée et déléguée à l’évaluateur externe : {detail}",
   "SG-Evaluator-001": "l’évaluateur de sémantique est indisponible ; l’exécution est dégradée : {detail}",
   "SG-Evaluator-002": "l’évaluateur externe a échoué : {detail}",
-  "SG-Evaluator-003": "le chemin de l’évaluateur est hors des racines configurées : {detail}"
+  "SG-Evaluator-003": "le chemin de l’évaluateur est hors des racines configurées : {detail}",
+  "SG-Confine-001": "accès refusé par la limitation des chemins : {detail}"
 }

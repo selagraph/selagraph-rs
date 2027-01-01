@@ -38,16 +38,23 @@
 //! an optional `base` directory for model imports. `selagraph mcp --root <dir>`
 //! (repeatable) confines `file`, `base`, `dir`, and every declared model
 //! import and include path (scanned recursively) to the named directories; a
-//! path outside them is refused before the engine reads it. The server is
-//! stateless and never writes files.
+//! path outside them is refused before the engine reads it. `selagraph mcp
+//! --audit-log <file>` appends a JSON-lines audit record for every call and
+//! path-policy decision (timestamp, server, event, tool, policy decision).
+//! The server is stateless and never writes files except the audit log when
+//! one is named.
 
 #[path = "mcp/catalog.rs"]
 mod catalog;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+use selagraph::confine::PathConfinement as Confinement;
+
+use crate::confinement::AuditLog;
 
 use serde_json::{json, Map, Value as Json};
 
@@ -64,14 +71,17 @@ const RESOURCE_NOT_FOUND: i64 = -32002;
 
 /// Serve MCP over standard input and output until `exit` or end of input.
 pub fn run(args: &[String]) -> ExitCode {
-    let confinement = match parse_args(args) {
-        Ok(confinement) => confinement,
+    let (confinement, audit) = match crate::confinement::parse_server_options(
+        args,
+        "selagraph mcp [--root <dir>]... [--audit-log <file>]",
+    ) {
+        Ok(options) => options,
         Err(message) => {
             eprintln!("selagraph mcp: {message}");
             return ExitCode::from(2);
         }
     };
-    let server = Server { confinement };
+    let server = Server { confinement, audit };
     let stdin = std::io::stdin();
     let mut reader = std::io::BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
@@ -92,219 +102,6 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 }
 
-/// Parse the arguments of `selagraph mcp`: any number of `--root <dir>` (or
-/// `--root=<dir>`) confine file and import access to the named directories.
-fn parse_args(args: &[String]) -> Result<Confinement, String> {
-    let mut roots = Vec::new();
-    let mut index = 0usize;
-    while index < args.len() {
-        let argument = args[index].as_str();
-        if argument == "--root" {
-            let Some(value) = args.get(index + 1) else {
-                return Err("usage: selagraph mcp [--root <dir>]...".to_string());
-            };
-            roots.push(PathBuf::from(value));
-            index += 2;
-        } else if let Some(value) = argument.strip_prefix("--root=") {
-            roots.push(PathBuf::from(value));
-            index += 1;
-        } else {
-            return Err(format!(
-                "unknown argument `{argument}` (usage: selagraph mcp [--root <dir>]...)"
-            ));
-        }
-    }
-    Confinement::from_roots(&roots)
-}
-
-// --- path and import confinement -----------------------------------------------
-
-/// The allowed roots of the server: empty means unrestricted (the default).
-#[derive(Clone, Debug, Default)]
-struct Confinement {
-    roots: Vec<PathBuf>,
-}
-
-impl Confinement {
-    fn from_roots(roots: &[PathBuf]) -> Result<Self, String> {
-        let mut canonical = Vec::new();
-        for root in roots {
-            let resolved = std::fs::canonicalize(root)
-                .map_err(|error| format!("cannot resolve root `{}`: {error}", root.display()))?;
-            if !resolved.is_dir() {
-                return Err(format!("root `{}` is not a directory", root.display()));
-            }
-            if !canonical.contains(&resolved) {
-                canonical.push(resolved);
-            }
-        }
-        Ok(Confinement { roots: canonical })
-    }
-
-    /// Refuse a path outside every allowed root. Paths are resolved (symlinks
-    /// canonicalized where the path exists) before the containment check.
-    fn check_path(&self, path: &Path, role: &str) -> Result<(), String> {
-        if self.roots.is_empty() {
-            return Ok(());
-        }
-        let resolved = resolve_for_check(path);
-        if self.roots.iter().any(|root| resolved.starts_with(root)) {
-            return Ok(());
-        }
-        let roots: Vec<String> = self
-            .roots
-            .iter()
-            .map(|root| root.display().to_string())
-            .collect();
-        Err(format!(
-            "{role} `{}` is outside the allowed roots ({})",
-            path.display(),
-            roots.join(", ")
-        ))
-    }
-
-    /// Refuse a document whose declared model imports or includes name a path
-    /// outside the allowed roots. The files named by the document are read and
-    /// scanned recursively, so an included file cannot escape the roots either.
-    fn check_source_references(&self, text: &str, base: Option<&Path>) -> Result<(), String> {
-        if self.roots.is_empty() {
-            return Ok(());
-        }
-        let mut seen = BTreeSet::new();
-        self.scan_references(text, base, 0, &mut seen)
-    }
-
-    fn scan_references(
-        &self,
-        text: &str,
-        base: Option<&Path>,
-        depth: usize,
-        seen: &mut BTreeSet<PathBuf>,
-    ) -> Result<(), String> {
-        if depth > 16 {
-            return Ok(());
-        }
-        for reference in statement_paths(text) {
-            let path = Path::new(&reference);
-            let resolved = match base {
-                Some(base) if !path.is_absolute() => base.join(path),
-                _ => path.to_path_buf(),
-            };
-            self.check_path(&resolved, "import path")?;
-            let key = resolve_for_check(&resolved);
-            if !seen.insert(key.clone()) {
-                continue;
-            }
-            if let Ok(contents) = std::fs::read_to_string(&key) {
-                let parent = key.parent().map(Path::to_path_buf);
-                self.scan_references(&contents, parent.as_deref(), depth + 1, seen)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The absolute form of a path for the containment check: the canonical path
-/// where the path exists, else a lexically normalized absolute path.
-fn resolve_for_check(path: &Path) -> PathBuf {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    if let Ok(canonical) = std::fs::canonicalize(&absolute) {
-        return canonical;
-    }
-    normalize_lexically(&absolute)
-}
-
-fn normalize_lexically(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// The file paths named by `use … from "…"`, `data … from "…"` and
-/// `include "…"` statement lines of a document (outside fenced code blocks).
-fn statement_paths(text: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    let mut in_fence = false;
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
-        if let Some(path) = trimmed.strip_prefix("use ").and_then(path_after_from) {
-            paths.push(path);
-        } else if let Some(path) = trimmed.strip_prefix("data ").and_then(path_after_from) {
-            paths.push(path);
-        } else if let Some(path) = trimmed.strip_prefix("include ").and_then(first_path_token) {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
-fn path_after_from(rest: &str) -> Option<String> {
-    let mut search = 0usize;
-    while let Some(offset) = rest[search..].find("from") {
-        let at = search + offset;
-        let before_ok = rest[..at].chars().last().is_some_and(char::is_whitespace);
-        let after = &rest[at + 4..];
-        let after_ok = after.chars().next().is_some_and(char::is_whitespace);
-        if before_ok && after_ok {
-            return first_path_token(after.trim_start());
-        }
-        search = at + 4;
-    }
-    None
-}
-
-fn first_path_token(text: &str) -> Option<String> {
-    let text = text.trim_start();
-    let mut characters = text.chars();
-    let first = characters.next()?;
-    if first == '"' || first == '\'' {
-        let mut path = String::new();
-        let mut escaped = false;
-        for character in characters {
-            if escaped {
-                path.push(character);
-                escaped = false;
-                continue;
-            }
-            if character == '\\' {
-                escaped = true;
-                continue;
-            }
-            if character == first {
-                break;
-            }
-            path.push(character);
-        }
-        return (!path.is_empty()).then_some(path);
-    }
-    let token: String = text
-        .chars()
-        .take_while(|character| !character.is_whitespace())
-        .collect();
-    (!token.is_empty()).then_some(token)
-}
-
 // --- the JSON-RPC server ---------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,6 +113,7 @@ enum Flow {
 #[derive(Default)]
 struct Server {
     confinement: Confinement,
+    audit: AuditLog,
 }
 
 struct RpcFailure {
@@ -391,6 +189,9 @@ impl Server {
         let Some(id) = id else {
             return Flow::Continue;
         };
+        if method != "tools/call" {
+            self.audit.request("mcp", method, None, "allowed");
+        }
         match method {
             "initialize" => match initialize(request) {
                 Ok(result) => respond(writer, id, result),
@@ -444,17 +245,23 @@ impl Server {
                 return Err(RpcFailure::params("the tool `arguments` are a JSON object"));
             }
         };
+        let mut policy_decision = "allowed";
+        let mut policy_reason: Option<String> = None;
         let outcome = match self.dispatch(name, arguments) {
             Ok(outcome) => outcome,
             Err(ToolError::Params(message)) => return Err(RpcFailure::params(message)),
-            Err(ToolError::Denied(message)) => ToolOutcome {
-                result: json!({
-                    "ok": false,
-                    "error": message,
-                    "diagnostics": []
-                }),
-                is_error: true,
-            },
+            Err(ToolError::Denied(message)) => {
+                policy_decision = "denied";
+                policy_reason = Some(message.clone());
+                ToolOutcome {
+                    result: json!({
+                        "ok": false,
+                        "error": message,
+                        "diagnostics": []
+                    }),
+                    is_error: true,
+                }
+            }
             Err(ToolError::Io { file, diagnostic }) => ToolOutcome {
                 result: json!({
                     "ok": false,
@@ -463,6 +270,15 @@ impl Server {
                 is_error: true,
             },
         };
+        self.audit.record(
+            "mcp",
+            "tool_call",
+            json!({
+                "tool": name,
+                "ok": !outcome.is_error,
+                "policy": {"decision": policy_decision, "reason": policy_reason},
+            }),
+        );
         let text = serde_json::to_string_pretty(&outcome.result)
             .unwrap_or_else(|_| outcome.result.to_string());
         let mut result = json!({
@@ -2153,6 +1969,7 @@ mod tests {
     fn server_with_root(root: &Path) -> Server {
         Server {
             confinement: Confinement::from_roots(&[root.to_path_buf()]).expect("the root resolves"),
+            audit: AuditLog::default(),
         }
     }
 

@@ -80,7 +80,7 @@ fn palette(vars: &str, scheme: &str) -> String {
     format!(":root {{ color-scheme: {scheme}; {vars} }}")
 }
 
-const LIGHT_VARS: &str = "--bg: #ffffff; --fg: #1f2328; --muted: #59636e; --border: #d1d9e0; --code-bg: #f6f8fa; --accent: #0969da; --note-bg: #ddf4ff; --warn-bg: #fff8c5; --warn-border: #d4a72c; --tok-keyword: #cf222e; --tok-string: #0a3069; --tok-number: #0550ae; --tok-comment: #6e7781; --tok-literal: #0550ae; --tok-operator: #8250df; --tok-punctuation: #57606a; --tok-key: #953800; --tok-name: #1f2328;";
+const LIGHT_VARS: &str = "--bg: #ffffff; --fg: #1f2328; --muted: #59636e; --border: #d1d9e0; --code-bg: #f6f8fa; --accent: #0969da; --note-bg: #ddf4ff; --warn-bg: #fff8c5; --warn-border: #d4a72c; --tok-keyword: #cf222e; --tok-string: #0a3069; --tok-number: #0550ae; --tok-comment: #5c6670; --tok-literal: #0550ae; --tok-operator: #8250df; --tok-punctuation: #57606a; --tok-key: #953800; --tok-name: #1f2328;";
 
 const DARK_VARS: &str = "--bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --border: #3d444d; --code-bg: #161b22; --accent: #8ab4f8; --note-bg: #12283d; --warn-bg: #3a2f0b; --warn-border: #d4a72c; --tok-keyword: #ff7b72; --tok-string: #a5d6ff; --tok-number: #79c0ff; --tok-comment: #8b949e; --tok-literal: #79c0ff; --tok-operator: #d2a8ff; --tok-punctuation: #c9d1d9; --tok-key: #ffa657; --tok-name: #e6edf3;";
 
