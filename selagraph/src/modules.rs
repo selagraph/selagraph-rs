@@ -12,9 +12,11 @@
 
 use std::collections::BTreeMap;
 
+use crate::core::Span;
 use crate::lml::{
     ClassSchema, EnumSchema, EnumValueSchema, ModuleSchema, NamespaceSchema, SlotSchema, Vocabulary,
 };
+use crate::model::{Documentation, ProfileDecl, ProjectionDecl, SurfaceDecl, SurfaceMember};
 
 /// A region of a module: a localized title a class or heading delegates to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -81,6 +83,12 @@ impl ModuleLibrary {
         library.insert(cham_module());
         library.insert(crate::primmel::builtin_module());
         library.insert(crate::selm_profile::builtin_module());
+        library.insert(diagram_module());
+        library.insert(vector_module());
+        library.insert(raster_module());
+        library.insert(matrix_module());
+        library.insert(visual_entry_module());
+        library.insert(gml_module());
         library
     }
 
@@ -209,6 +217,7 @@ fn class(name: &str, type_value: &str, slots: &[SlotSchema]) -> ClassSchema {
         deprecation: None,
         instances: BTreeMap::new(),
         annotations: Vec::new(),
+        closed: false,
     }
 }
 
@@ -618,6 +627,265 @@ fn cham_module() -> BuiltinModule {
     }
 }
 
+/// A projection declaration of a built-in visual model.
+fn projection(name: &str, target: &str) -> ProjectionDecl {
+    ProjectionDecl {
+        name: name.to_string(),
+        target: target.to_string(),
+        ..Default::default()
+    }
+}
+
+/// A surface declaration of a built-in visual model: the diagram surfaces
+/// declare a parse and a render.
+fn surface(name: &str) -> SurfaceDecl {
+    let span = Span::new(0, 0, 1, 1);
+    SurfaceDecl {
+        name: name.to_string(),
+        members: vec![
+            SurfaceMember {
+                name: "parse".to_string(),
+                value: "diagram".to_string(),
+                span,
+            },
+            SurfaceMember {
+                name: "render".to_string(),
+                value: "diagram".to_string(),
+                span,
+            },
+        ],
+        span,
+        documentation: Documentation::default(),
+    }
+}
+
+/// A document profile of a built-in visual model with its projection
+/// declarations and surfaces (R4, *Diagrams and visual*).
+fn visual_profile(name: &str, projections: &[(&str, &str)], surfaces: &[&str]) -> ProfileDecl {
+    ProfileDecl {
+        name: name.to_string(),
+        projections: projections
+            .iter()
+            .map(|(projection_name, target)| projection(projection_name, target))
+            .collect(),
+        surfaces: surfaces
+            .iter()
+            .map(|surface_name| surface(surface_name))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+fn collection_slot(name: &str, type_name: &str, required: bool) -> SlotSchema {
+    let mut field = slot(name, type_name, required);
+    field.collection = true;
+    field
+}
+
+fn visual_module(
+    name: &str,
+    uri: &str,
+    classes: &[ClassSchema],
+    profile: ProfileDecl,
+) -> BuiltinModule {
+    let mut namespaces = BTreeMap::new();
+    namespaces.insert(name.to_string(), namespace(name, name, uri));
+    BuiltinModule {
+        name: name.to_string(),
+        schema: Some(ModuleSchema {
+            name: name.to_string(),
+            namespaces,
+            classes: class_map(classes),
+            enums: BTreeMap::new(),
+            source: None,
+            original_source: None,
+            profiles: vec![profile],
+            regions: BTreeMap::new(),
+            class_title_regions: BTreeMap::new(),
+            transforms: BTreeMap::new(),
+            version: None,
+        }),
+        regions: BTreeMap::new(),
+    }
+}
+
+/// The `diagram` module: the etassia diagram model (Extension 9, *Diagrams*)
+/// with the Mermaid and PlantUML surfaces and the `svg`, `mermaid` and
+/// `plantuml` projections (R4, *Diagrams and visual*).
+fn diagram_module() -> BuiltinModule {
+    let diagram = class(
+        "Diagram",
+        "diagram.diagram",
+        &[
+            slot("kind", "String", false),
+            slot("surface", "String", false),
+            slot("title", "String", false),
+        ],
+    );
+    let node = class(
+        "Node",
+        "diagram.node",
+        &[
+            slot("id", "String", false),
+            slot("label", "String", false),
+            slot("kind", "String", false),
+            collection_slot("members", "String", false),
+        ],
+    );
+    let edge = class(
+        "Edge",
+        "diagram.edge",
+        &[
+            slot("from", "String", false),
+            slot("to", "String", false),
+            slot("label", "String", false),
+            slot("relation", "String", false),
+            slot("dashed", "Boolean", false),
+        ],
+    );
+    visual_module(
+        "diagram",
+        "https://www.selagraph.org/ns/diagram#",
+        &[diagram, node, edge],
+        visual_profile(
+            "diagram",
+            &[
+                ("svg", "svg"),
+                ("mermaid-source", "mermaid"),
+                ("plantuml-source", "plantuml"),
+            ],
+            &["mermaid", "plantuml"],
+        ),
+    )
+}
+
+/// The `vector` module: the eikogram vector graphic model (R5, *Visual
+/// models*) and its R4 projection rows; `svg` and `pdf` are served, while the
+/// CGM, EMF, WMF and PostScript targets are documented unsupported targets.
+fn vector_module() -> BuiltinModule {
+    let graphic = class(
+        "Graphic",
+        "vector.graphic",
+        &[
+            slot("title", "String", false),
+            slot("width", "Number", false),
+            slot("height", "Number", false),
+        ],
+    );
+    let shape = class("Shape", "vector.shape", &[slot("kind", "String", false)]);
+    let path = class("Path", "vector.path", &[slot("data", "String", false)]);
+    visual_module(
+        "vector",
+        "https://www.selagraph.org/ns/vector#",
+        &[graphic, shape, path],
+        visual_profile(
+            "vector",
+            &[
+                ("svg", "svg"),
+                ("pdf", "pdf"),
+                ("cgm", "cgm"),
+                ("emf", "emf"),
+                ("wmf", "wmf"),
+                ("postscript", "ps"),
+            ],
+            &[],
+        ),
+    )
+}
+
+/// The `raster` module: the eikopixel raster image model (R5, *Visual
+/// models*). The PNG, APNG, MNG and JNG targets are documented unsupported
+/// targets.
+fn raster_module() -> BuiltinModule {
+    let image = class(
+        "Image",
+        "raster.image",
+        &[
+            slot("width", "Integer", false),
+            slot("height", "Integer", false),
+            slot("format", "String", false),
+        ],
+    );
+    visual_module(
+        "raster",
+        "https://www.selagraph.org/ns/raster#",
+        &[image],
+        visual_profile(
+            "raster",
+            &[
+                ("png", "png"),
+                ("apng", "apng"),
+                ("mng", "mng"),
+                ("jng", "jng"),
+            ],
+            &[],
+        ),
+    )
+}
+
+/// The `matrix` module: the eikomatrix matrix symbol model (R5, *Visual
+/// models*) with the `svg` projection.
+fn matrix_module() -> BuiltinModule {
+    let symbol = class(
+        "Symbol",
+        "matrix.symbol",
+        &[
+            slot("kind", "String", false),
+            slot("value", "String", false),
+        ],
+    );
+    visual_module(
+        "matrix",
+        "https://www.selagraph.org/ns/matrix#",
+        &[symbol],
+        visual_profile("matrix", &[("svg", "svg")], &[]),
+    )
+}
+
+/// The `visual` module: the claricle visual hub (R5, *Visual models*). Its
+/// projection target is the target of the lens of the instance.
+fn visual_entry_module() -> BuiltinModule {
+    let value = class(
+        "Value",
+        "visual.value",
+        &[slot("kind", "String", false), slot("lens", "String", false)],
+    );
+    visual_module(
+        "visual",
+        "https://www.selagraph.org/ns/visual#",
+        &[value],
+        visual_profile("visual", &[("lens", "lens")], &[]),
+    )
+}
+
+/// The `gml` module: the ogc-gml geospatial model (R5, *Visual models*) with
+/// the `gml` projection.
+fn gml_module() -> BuiltinModule {
+    let feature = class(
+        "Feature",
+        "gml.feature",
+        &[
+            slot("name", "String", false),
+            slot("description", "String", false),
+            slot("geometry", "Geometry", false),
+        ],
+    );
+    let geometry = class(
+        "Geometry",
+        "gml.geometry",
+        &[
+            slot("kind", "String", false),
+            slot("coordinates", "String", false),
+        ],
+    );
+    visual_module(
+        "gml",
+        "https://www.selagraph.org/ns/gml#",
+        &[feature, geometry],
+        visual_profile("gml", &[("gml", "gml")], &[]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,6 +967,12 @@ mod tests {
                 "cham.registry",
                 "cham.subordinate",
                 "cham.text-block",
+                "diagram.diagram",
+                "diagram.edge",
+                "diagram.node",
+                "gml.feature",
+                "gml.geometry",
+                "matrix.symbol",
                 "primmel.conformance-test",
                 "primmel.evidence",
                 "primmel.form",
@@ -710,6 +984,7 @@ mod tests {
                 "primmel.state-machine",
                 "primmel.subject",
                 "primmel.verdict",
+                "raster.image",
                 "rice.definition",
                 "rice.note",
                 "rice.sample",
@@ -738,6 +1013,10 @@ mod tests {
                 "selm.surface-member",
                 "selm.template",
                 "selm.view",
+                "vector.graphic",
+                "vector.path",
+                "vector.shape",
+                "visual.value",
             ]
         );
     }

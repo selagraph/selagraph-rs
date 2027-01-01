@@ -421,7 +421,7 @@ pub fn tool_definitions() -> Vec<Json> {
         tool(
             "selagraph_project",
             "Project a Selagraph document",
-            "Evaluate a Selagraph document and project it to a target (json, yaml, xml, csv, text, jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml, skos, rxl).",
+            "Evaluate a Selagraph document and project it to a target (json, yaml, xml, csv, text, jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml, skos, rxl, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps, png, apng, mng and jng are recognised and diagnosed as unsupported.",
             source_input_schema(json!({
                 "target": target_property("The projection target; `json` by default.")
             })),

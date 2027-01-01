@@ -69,16 +69,21 @@ case of that clause passes.
   lives here. The Selagraph model extension (document-profile `profile`
   blocks, `region` blocks, `///` documentation comments and `@since` /
   `@deprecated` annotations) is parsed by `selagraph::model`, with a typed
-  AST, source spans and diagnostics (`SG-Model-004`, `SG-Model-005`). The
-  schema imports (JSON Schema, XSD, RELAX NG) delegate to lutaml-rs too.
+  AST, source spans and diagnostics (`SG-Model-004`, `SG-Model-005`). Schema
+  imports derive an LML model from XML Schema (XSD), RELAX NG (`.rng` and
+  `.rnc`), JSON Schema, EXPRESS (`.expr`, `.exp`) and UML/XMI (`.xmi`,
+  `.uml`), then compile it through lutaml-rs.
 - **Evaluator** — expressions, paths and predicates, contexts, introspection,
   rules, assertions, limits; pure (Core II).
 - **Templates and views** — the typed model constructors of Extension 4 and the
   view as default projection.
 - **Projections and flattening** — declared mappings to JSON, YAML, XML, CSV,
   text, TOML, LML, URN, RDF, the formula targets (MathML, LaTeX, OMML,
-  OpenMath), the domain targets (CML, SKOS, RXL) and the HTML/PDF/SVG targets
-  (Extension 3).
+  OpenMath), the domain targets (CML, SKOS, RXL), the diagram sources
+  (`mermaid`, `plantuml`), GML (`gml`) and the HTML/PDF/SVG targets
+  (Extension 3, R4). The R4 visual targets `cgm`, `emf`, `wmf`, `ps`, `png`,
+  `apng`, `mng` and `jng` are recognised and diagnosed as unsupported
+  targets; the diagram model itself renders to SVG (`Diagram::to_svg`).
 
 ## Usage
 

@@ -3433,11 +3433,70 @@ fn evaluate_project(arguments: &[Argument], context: &Context<'_>) -> Result<Val
         "mathml" | "svg" | "latex" | "latexmath" | "asciimath" | "umath" | "omml" | "openmath" => {
             project_formula(&value, &target)
         }
+        "mermaid" | "plantuml" => project_diagram(&value, &target),
+        "gml" => project_gml(&value),
         other => Err(crate::projections::unknown_target_diagnostic(
             context.document,
             other,
         )),
     }
+}
+
+/// Evaluate `project(<diagram node>, target: mermaid|plantuml)`: read the
+/// diagram node through its surface into the diagram model and render it back
+/// to the target surface (Extension 2, *Mermaid and PlantUML*; R4, *Diagrams
+/// and visual*).
+fn project_diagram(value: &Value, target: &str) -> Result<Value, Diagnostic> {
+    let Value::Node(node) = value else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "project with target `{target}` takes a diagram node, got {}",
+                describe(value)
+            ),
+        ));
+    };
+    let Some(surface) = crate::algebra::diagram::diagram_surface(node) else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "the diagram node `{}` declares no `surface`",
+                node.type_value
+            ),
+        ));
+    };
+    let source = crate::algebra::diagram::diagram_source(node);
+    let diagram = crate::algebra::diagram::Diagram::parse(&surface, &source).map_err(|error| {
+        diagnostic(
+            "SG-Surface-001",
+            format!("the diagram surface cannot parse its text: {error}"),
+        )
+    })?;
+    let rendered = diagram.render(target).map_err(|error| {
+        diagnostic(
+            "SG-Surface-001",
+            format!("the diagram surface cannot render `{target}`: {error}"),
+        )
+    })?;
+    Ok(Value::Text(rendered))
+}
+
+/// Evaluate `project(<gml feature node>, target: gml)`.
+fn project_gml(value: &Value) -> Result<Value, Diagnostic> {
+    let Value::Node(node) = value else {
+        return Err(diagnostic(
+            "SG-Eval-005",
+            format!(
+                "project with target `gml` takes a GML feature node, got {}",
+                describe(value)
+            ),
+        ));
+    };
+    let document = Document {
+        root: node.as_ref().clone(),
+        vocabulary: Default::default(),
+    };
+    Ok(Value::Text(crate::projections::to_gml(&document)))
 }
 
 fn project_json_schema(value: &Value, context: &Context<'_>) -> Result<Value, Diagnostic> {
