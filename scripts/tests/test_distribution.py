@@ -270,6 +270,158 @@ while True:
             self.assertGreaterEqual(requests["hover"]["mean_us"], 0.0)
 
 
+class CheckBenchReportTests(unittest.TestCase):
+    def make_fixture(self, root):
+        benchmarks = root / "benchmarks"
+        benchmarks.mkdir()
+        report = {
+            "schema": "selagraph-benchmark-report/1",
+            "generated_at": "2027-01-01T00:00:00+00:00",
+            "commit": {"commit": "abcdef1234567890", "branch": "main"},
+            "hardware": {"cpu_model": "Pinned CPU", "machine": "x86_64", "system": "Linux", "logical_cores": 4},
+            "toolchain": {"rustc": "rustc 1.89.0", "cargo": "cargo 1.89.0", "selagraph": "selagraph 0.0.21"},
+            "methodology": {
+                "runner": "selagraph/examples/bench_report.rs (release)",
+                "max_iterations": 50,
+                "min_ms": 25,
+                "lsp_iterations": 5,
+                "sample_corpus": "21 syntax-v2 samples + rice.sel",
+            },
+            "measurements": {
+                "parse/rice": {"mean_ns": 1.0},
+                "evaluate/rice": {"mean_ns": 2.0},
+                "project/rice/html": {"mean_ns": 3.0},
+            },
+            "lsp_rpc": {"available": True, "requests": {"hover": {"mean_us": 1.0}}},
+            "incumbent": None,
+        }
+        (benchmarks / "report.json").write_text(json.dumps(report), encoding="utf-8")
+        (benchmarks / "report.md").write_text(
+            "# Selagraph performance report\n\n## Hardware and toolchain\n\n"
+            "## Methodology\n\nrice.sel\nabcdef123456\n"
+            "## Incumbent toolchain comparison\n\nMetanorma\n",
+            encoding="utf-8",
+        )
+        (benchmarks / "history.json").write_text(
+            json.dumps([{"commit": "abcdef1234567890", "generated_at": "2027-01-01T00:00:00+00:00"}]),
+            encoding="utf-8",
+        )
+        incumbent = {
+            "schema": "selagraph-incumbent-comparison/1",
+            "asciidoc_generated_by_selagraph": True,
+            "toolchains": [
+                {"name": "selagraph"},
+                {"name": "asciidoctor", "available": True},
+                {"name": "metanorma", "available": True},
+            ],
+        }
+        (benchmarks / "incumbent.json").write_text(json.dumps(incumbent), encoding="utf-8")
+
+    def test_a_complete_report_passes_the_up_to_date_check(self):
+        module = load_script("check-bench-report.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(root)
+            errors, _warnings, summary = module.check(root, release="0.0.21")
+            self.assertEqual(errors, [])
+            self.assertEqual(summary["selagraph_version"], "0.0.21")
+
+    def test_a_stale_or_incomplete_report_fails(self):
+        module = load_script("check-bench-report.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(root)
+            errors, _warnings, _summary = module.check(root, release="0.0.22")
+            self.assertTrue(any("latest release" in error for error in errors), errors)
+            report_path = root / "benchmarks" / "report.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            del report["measurements"]["parse/rice"]
+            report_path.write_text(json.dumps(report), encoding="utf-8")
+            errors, _warnings, _summary = module.check(root, release="0.0.21")
+            self.assertTrue(any("parse/rice" in error for error in errors), errors)
+
+    def test_an_unexplained_metanorma_skip_fails(self):
+        module = load_script("check-bench-report.py")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.make_fixture(root)
+            incumbent_path = root / "benchmarks" / "incumbent.json"
+            incumbent = json.loads(incumbent_path.read_text(encoding="utf-8"))
+            for tool in incumbent["toolchains"]:
+                if tool["name"] == "metanorma":
+                    tool["available"] = False
+                    tool["reason"] = "skipped"
+            incumbent_path.write_text(json.dumps(incumbent), encoding="utf-8")
+            errors, _warnings, _summary = module.check(root, release="0.0.21")
+            self.assertTrue(any("Metanorma" in error for error in errors), errors)
+
+
+class ReleaseVerificationTests(unittest.TestCase):
+    def test_expected_assets_cover_the_supply_chain(self):
+        module = load_script("verify-release.py")
+        cli = module.cli_expected_assets("0.0.21")
+        for needle in [
+            "SHA256SUMS",
+            "SHA256SUMS.bundle",
+            "selagraph-cli.cdx.json",
+            "selagraph-cli.cdx.json.bundle",
+            "selagraph-aarch64-apple-darwin.tar.gz",
+            "selagraph-x86_64-pc-windows-msvc.zip",
+            "selagraph-x86_64-unknown-linux-musl.tar.gz",
+        ]:
+            self.assertIn(needle, cli)
+        engine = module.engine_expected_assets("0.0.21")
+        for needle in [
+            "selagraph.wasm",
+            "selagraph-cli.wasm",
+            "selagraph-wasm.cdx.json",
+            "selagraph-rs.cdx.json",
+            "selagraph-0.0.21.crate",
+            "selagraph-0.0.21.crate.bundle",
+            "selagraph-cli-0.0.21.crate",
+            "SHA256SUMS.bundle",
+        ]:
+            self.assertIn(needle, engine)
+
+    def test_checksums_and_sidecars_verify_and_report_mismatches(self):
+        module = load_script("verify-release.py")
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            archive = work / "selagraph-aarch64-apple-darwin.tar.gz"
+            archive.write_bytes(b"release archive")
+            digest = module.sha256_file(archive)
+            (work / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n", encoding="utf-8")
+            (work / "selagraph-aarch64-apple-darwin.sha256").write_text(
+                f"{digest}  {archive.name}\n", encoding="utf-8"
+            )
+            sums = module.check_checksums(work, "SHA256SUMS", [archive.name])
+            self.assertTrue(sums["ok"], sums)
+            self.assertEqual(sums["verified"], 1)
+            sidecars = module.check_sidecars(work)
+            self.assertTrue(sidecars["ok"], sidecars)
+            archive.write_bytes(b"tampered")
+            sums = module.check_checksums(work, "SHA256SUMS")
+            self.assertFalse(sums["ok"])
+            self.assertTrue(any("sha256" in failure for failure in sums["failures"]))
+            sidecars = module.check_sidecars(work)
+            self.assertFalse(sidecars["ok"])
+
+    def test_sbom_content_is_cyclonedx_with_components(self):
+        module = load_script("verify-release.py")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "selagraph-cli.cdx.json"
+            path.write_text(
+                json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.5", "components": [{"name": "a"}]}),
+                encoding="utf-8",
+            )
+            result = module.check_sbom(path)
+            self.assertTrue(result["ok"], result)
+            path.write_text(json.dumps({"bomFormat": "SPDX", "components": []}), encoding="utf-8")
+            result = module.check_sbom(path)
+            self.assertFalse(result["ok"])
+            self.assertEqual(len(result["failures"]), 3)
+
+
 class WorkflowValidationTests(unittest.TestCase):
     def test_workflows_validate(self):
         completed = subprocess.run(

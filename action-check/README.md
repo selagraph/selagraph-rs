@@ -27,7 +27,7 @@ jobs:
       - uses: selagraph/action-check@v1
         with:
           files: docs
-          version: "0.0.19"
+          version: "0.0.21"
 ```
 
 Diagnostics appear in the repository's Security > Code scanning alerts, and

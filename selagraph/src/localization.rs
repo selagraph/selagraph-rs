@@ -91,10 +91,31 @@ pub struct TranslationUnit {
 }
 
 impl TranslationUnit {
-    /// The XLIFF segment identifier of the unit: the unit identifier with the
-    /// `.s1` suffix.
+    /// The XLIFF segment identifier of the first segment of the unit: the
+    /// unit identifier with the `.s1` suffix.
     pub fn segment_id(&self) -> String {
         format!("{}.s1", self.id)
+    }
+
+    /// The XLIFF segment identifiers of the unit: the unit identifier with
+    /// `.s1`, `.s2`, … for every segment the text splits into.
+    pub fn segment_ids(&self) -> Vec<String> {
+        let count = split_segments(&self.text).len().max(1);
+        (1..=count)
+            .map(|index| format!("{}.s{}", self.id, index))
+            .collect()
+    }
+
+    /// The segments of the unit's text: sentence and line boundaries are
+    /// split outside inline constructs and interpolations, so joining the
+    /// segments reproduces the text exactly.
+    pub fn segments(&self) -> Vec<String> {
+        let segments = split_segments(&self.text);
+        if segments.is_empty() {
+            vec![self.text.clone()]
+        } else {
+            segments
+        }
     }
 }
 
@@ -339,25 +360,424 @@ pub fn export_xliff_with_options(document: &Document, src_lang: &str, original: 
             "        <note>locale={}</note>\n",
             escape_xml(&unit.locale)
         ));
+        let segments = unit.segments();
+        if segments.len() > 1 {
+            out.push_str(&format!(
+                "        <note>segments={}</note>\n",
+                segments.len()
+            ));
+        }
+        let inline = inline_count(&unit.text);
+        if inline > 0 {
+            out.push_str(&format!("        <note>inline={inline}</note>\n"));
+        }
         out.push_str("      </notes>\n");
-        out.push_str(&format!(
-            "      <segment id=\"{}\">\n",
-            escape_xml(&unit.segment_id())
-        ));
-        out.push_str(&format!(
-            "        <source>{}</source>\n",
-            escape_xml(&unit.text)
-        ));
-        out.push_str(&format!(
-            "        <target state=\"initial\">{}</target>\n",
-            escape_xml(&unit.text)
-        ));
-        out.push_str("      </segment>\n");
+        let mut placeholder = 0usize;
+        for (index, segment) in segments.iter().enumerate() {
+            let segment_id = format!("{}.s{}", unit.id, index + 1);
+            let markup = segment_markup(segment, &mut placeholder);
+            out.push_str(&format!(
+                "      <segment id=\"{}\">\n",
+                escape_xml(&segment_id)
+            ));
+            out.push_str(&format!("        <source>{markup}</source>\n"));
+            out.push_str(&format!(
+                "        <target state=\"initial\">{markup}</target>\n"
+            ));
+            out.push_str("      </segment>\n");
+        }
         out.push_str("    </unit>\n");
     }
     out.push_str("  </file>\n");
     out.push_str("</xliff>\n");
     out
+}
+
+/// Whether a character ends a sentence for segment splitting.
+fn sentence_end(character: char) -> bool {
+    matches!(character, '.' | '!' | '?' | '…' | '。' | '！' | '？')
+}
+
+/// Split a localizable text into XLIFF segments at line breaks and sentence
+/// boundaries outside inline constructs (`{ type: … }`) and interpolations
+/// (`{ expr }`). Joining the segments reproduces the text byte for byte.
+pub fn split_segments(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut depth = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '\\' && index + 1 < chars.len() {
+            index += 2;
+            continue;
+        }
+        if character == '{' {
+            depth += 1;
+            index += 1;
+            continue;
+        }
+        if character == '}' {
+            depth = depth.saturating_sub(1);
+            index += 1;
+            continue;
+        }
+        if depth > 0 {
+            index += 1;
+            continue;
+        }
+        if character == '\n' {
+            index += 1;
+            segments.push(chars[start..index].iter().collect());
+            start = index;
+            continue;
+        }
+        if sentence_end(character) {
+            let next = chars.get(index + 1).copied();
+            if next.is_none() || next.is_some_and(char::is_whitespace) {
+                let mut end = index + 1;
+                while end < chars.len() && chars[end].is_whitespace() {
+                    end += 1;
+                }
+                if end > index + 1 {
+                    segments.push(chars[start..end].iter().collect());
+                    start = end;
+                    index = end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    if start < chars.len() {
+        segments.push(chars[start..].iter().collect());
+    }
+    if segments.is_empty() {
+        segments.push(text.to_string());
+    }
+    segments
+}
+
+fn is_inline_construct(inner: &str) -> bool {
+    inner.trim_start().starts_with("type:")
+}
+
+/// Find the matching `}` of a brace span starting at `start` (a `{` index),
+/// respecting nested braces and backslash escapes.
+fn matching_brace_chars(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = start;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' if index + 1 < chars.len() => {
+                index += 2;
+                continue;
+            }
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The pieces of a text under inline markup tokenization: translatable text,
+/// and inline markup emitted as XLIFF `<ph>` placeholders carrying the exact
+/// original source in `dataRef`. An inline construct with a translatable body
+/// (`{ type: footnote | A note. }`) becomes an opening placeholder, the
+/// translatable body and the closing placeholder, so the body is translated
+/// while the construct syntax round-trips unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlinePiece {
+    /// Literal (translatable) text.
+    Text(String),
+    /// An opaque inline placeholder carrying its exact source text.
+    Placeholder(String),
+}
+
+/// Tokenize `text` into translatable text and inline markup placeholders
+/// (`{ expr }` interpolations and `{ type: … }` inline constructs).
+pub fn inline_pieces(text: &str) -> Vec<InlinePiece> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut pieces: Vec<InlinePiece> = Vec::new();
+    let mut literal = String::new();
+    let flush = |literal: &mut String, pieces: &mut Vec<InlinePiece>| {
+        if !literal.is_empty() {
+            pieces.push(InlinePiece::Text(std::mem::take(literal)));
+        }
+    };
+    let mut index = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        if character == '\\' && index + 1 < chars.len() {
+            literal.push(character);
+            literal.push(chars[index + 1]);
+            index += 2;
+            continue;
+        }
+        if character != '{' {
+            literal.push(character);
+            index += 1;
+            continue;
+        }
+        let Some(end) = matching_brace_chars(&chars, index) else {
+            literal.extend(&chars[index..]);
+            break;
+        };
+        let inner: String = chars[index + 1..end].iter().collect();
+        if inner.trim().is_empty() || crate::annotation::is_marker_token(inner.trim()) {
+            literal.extend(&chars[index..=end]);
+            index = end + 1;
+            continue;
+        }
+        if is_inline_construct(&inner) {
+            // Split at the first top-level `|` so the construct body is
+            // translatable while the head and closing brace stay placeholders.
+            if let Some(pipe) = top_level_pipe(&chars[index..=end]) {
+                let open: String = chars[index..index + pipe + 1].iter().collect();
+                let body: String = chars[index + pipe + 1..end].iter().collect();
+                flush(&mut literal, &mut pieces);
+                pieces.push(InlinePiece::Placeholder(open));
+                if !body.is_empty() {
+                    pieces.push(InlinePiece::Text(body));
+                }
+                pieces.push(InlinePiece::Placeholder("}".to_string()));
+                index = end + 1;
+                continue;
+            }
+        }
+        flush(&mut literal, &mut pieces);
+        let span: String = chars[index..=end].iter().collect();
+        pieces.push(InlinePiece::Placeholder(span));
+        index = end + 1;
+    }
+    flush(&mut literal, &mut pieces);
+    pieces
+}
+
+/// The index of the first top-level `|` in a `{ … }` span (relative to the
+/// span start), respecting nested braces and escapes.
+fn top_level_pipe(span: &[char]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < span.len() {
+        match span[index] {
+            '\\' if index + 1 < span.len() => {
+                index += 2;
+                continue;
+            }
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            '|' if depth == 1 => return Some(index),
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// The number of inline placeholders of a text, for the unit's inline note.
+fn inline_count(text: &str) -> usize {
+    inline_pieces(text)
+        .iter()
+        .filter(|piece| matches!(piece, InlinePiece::Placeholder(_)))
+        .count()
+}
+
+/// Render one segment as XLIFF inline markup: translatable text is escaped
+/// and every inline placeholder becomes `<ph id="phN" dataRef="…"/>`. `next`
+/// is the unit-wide placeholder counter.
+fn segment_markup(segment: &str, next: &mut usize) -> String {
+    let mut out = String::new();
+    for piece in inline_pieces(segment) {
+        match piece {
+            InlinePiece::Text(text) => out.push_str(&escape_xml(&text)),
+            InlinePiece::Placeholder(source) => {
+                *next += 1;
+                out.push_str(&format!(
+                    "<ph id=\"ph{}\" dataRef=\"{}\"/>",
+                    *next,
+                    escape_xml(&source)
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The attribute value of `name` in a tag body (`id="x" dataRef="…"`).
+fn xml_attribute(tag: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let needle_bytes = needle.as_bytes();
+    let bytes = tag.as_bytes();
+    let mut index = 0usize;
+    while index + needle.len() < bytes.len() {
+        if bytes[index..].starts_with(needle_bytes) {
+            // The match is at a char boundary because the needle is ASCII.
+        } else {
+            index += 1;
+            continue;
+        }
+        // Require a word boundary before the name.
+        if index > 0 && (bytes[index - 1].is_ascii_alphanumeric() || bytes[index - 1] == b'-') {
+            index += 1;
+            continue;
+        }
+        let mut at = index + needle.len();
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let quote = *bytes.get(at)?;
+        if quote != b'"' && quote != b'\'' {
+            index += 1;
+            continue;
+        }
+        at += 1;
+        let end = tag[at..].find(quote as char)? + at;
+        return Some(unescape_xml(&tag[at..end]));
+    }
+    None
+}
+
+/// Reconstruct the plain source text of an XLIFF inline fragment: `<ph>`
+/// elements become their `dataRef` source, any other inline element is
+/// unwrapped, and text is unescaped. This is the inverse of
+/// [`segment_markup`].
+fn inline_fragment_text(fragment: &str) -> String {
+    let mut out = String::new();
+    let mut rest = fragment;
+    while let Some(open) = rest.find('<') {
+        out.push_str(&unescape_xml(&rest[..open]));
+        let after = &rest[open..];
+        if after.starts_with("<!--") {
+            if let Some(end) = after.find("-->") {
+                rest = &after[end + 3..];
+            } else {
+                rest = "";
+            }
+            continue;
+        }
+        if after.starts_with("<![CDATA[") {
+            if let Some(end) = after.find("]]>") {
+                out.push_str(&after[9..end]);
+                rest = &after[end + 3..];
+            } else {
+                rest = "";
+            }
+            continue;
+        }
+        let Some(tag_end) = find_tag_end(after) else {
+            out.push_str(&unescape_xml(after));
+            return out;
+        };
+        let tag = &after[..=tag_end];
+        let body = &after[tag_end + 1..];
+        if tag.starts_with("</") {
+            rest = body;
+            continue;
+        }
+        let self_closing = tag.trim_end().ends_with("/>");
+        let name: String = tag[1..]
+            .chars()
+            .take_while(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, ':' | '_' | '-' | '.')
+            })
+            .collect();
+        if name.eq_ignore_ascii_case("ph") {
+            if let Some(data_ref) = xml_attribute(tag, "dataRef") {
+                out.push_str(&data_ref);
+            }
+            if self_closing {
+                rest = body;
+            } else {
+                let close = find_close_tag(body, "ph");
+                if let Some((inner, after_close)) = close {
+                    if xml_attribute(tag, "dataRef").is_none() {
+                        out.push_str(&inline_fragment_text(inner));
+                    }
+                    rest = after_close;
+                } else {
+                    rest = body;
+                }
+            }
+            continue;
+        }
+        if self_closing {
+            rest = body;
+            continue;
+        }
+        // Any other inline element (`mrk`, `pc`, …): keep its content.
+        if let Some((inner, after_close)) = find_close_tag(body, &name) {
+            // A `pc` dataRef is the surrounding markup; ignore it and keep
+            // the translated content.
+            out.push_str(&inline_fragment_text(inner));
+            rest = after_close;
+        } else {
+            rest = body;
+        }
+    }
+    out.push_str(&unescape_xml(rest));
+    out
+}
+
+/// The byte index of the `>` closing an opening tag (respecting quoted
+/// attribute values).
+fn find_tag_end(text: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (index, character) in text.char_indices() {
+        match quote {
+            Some(active) if character == active => quote = None,
+            Some(_) => {}
+            None if character == '"' || character == '\'' => quote = Some(character),
+            None if character == '>' => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Find the matching closing `</name>` of a tag body, returning its inner
+/// text and the remainder after the closing tag.
+fn find_close_tag<'a>(body: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let close = format!("</{name}>");
+    let lower = body.to_ascii_lowercase();
+    let close_lower = close.to_ascii_lowercase();
+    let at = lower.find(&close_lower)?;
+    Some((&body[..at], &body[at + close.len()..]))
+}
+
+/// The inline-reconstructed text of the first `<name …>…</name>` element in
+/// `block`, or `None` when the element is absent.
+fn element_inline_text(block: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}");
+    let mut search = 0usize;
+    while let Some(offset) = block[search..].find(&open) {
+        let at = search + offset;
+        let after = &block[at + open.len()..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_some_and(|character| character == '>' || character.is_whitespace());
+        if !boundary {
+            search = at + open.len();
+            continue;
+        }
+        let tag_end = find_tag_end(&block[at..])? + at;
+        let content_start = tag_end + 1;
+        let (inner, _) = find_close_tag(&block[content_start..], name)?;
+        return Some(inline_fragment_text(inner));
+    }
+    None
 }
 
 /// A unit read back from an XLIFF document.
@@ -564,7 +984,8 @@ fn parse_xliff(xliff: &str) -> Result<(Vec<ImportedUnit>, String), LocalizationE
             .or_else(|| attributes.get("locale").cloned());
         let segments = element_blocks(&block, "segment");
         if segments.is_empty() {
-            let text = element_text(&block, "target").or_else(|| element_text(&block, "source"));
+            let text = element_inline_text(&block, "target")
+                .or_else(|| element_inline_text(&block, "source"));
             if let Some(text) = text {
                 imported.push(ImportedUnit {
                     id: id.clone(),
@@ -575,23 +996,30 @@ fn parse_xliff(xliff: &str) -> Result<(Vec<ImportedUnit>, String), LocalizationE
             }
             continue;
         }
-        for segment in segments {
-            let segment_tag = element_tag(&segment, "segment").unwrap_or("");
+        // The segments of one unit are concatenated back into its text;
+        // joining them reproduces the exported text byte for byte (the
+        // sentence and line boundaries stay inside the segments).
+        let mut combined = String::new();
+        let mut segment_locale = unit_locale.clone();
+        for (index, segment) in segments.iter().enumerate() {
+            let segment_tag = element_tag(segment, "segment").unwrap_or("");
             let segment_attributes = tag_attributes(segment_tag);
-            let locale = segment_attributes
-                .get("xml:lang")
-                .cloned()
-                .or_else(|| unit_locale.clone());
-            let text = element_text(&segment, "target")
-                .or_else(|| element_text(&segment, "source"))
+            if index == 0 {
+                if let Some(locale) = segment_attributes.get("xml:lang").cloned() {
+                    segment_locale = Some(locale);
+                }
+            }
+            let text = element_inline_text(segment, "target")
+                .or_else(|| element_inline_text(segment, "source"))
                 .unwrap_or_default();
-            imported.push(ImportedUnit {
-                id: id.clone(),
-                path: path.clone(),
-                locale,
-                text,
-            });
+            combined.push_str(&text);
         }
+        imported.push(ImportedUnit {
+            id: id.clone(),
+            path,
+            locale: segment_locale,
+            text: combined,
+        });
     }
     Ok((imported, default_locale))
 }
@@ -1110,18 +1538,29 @@ pub fn localization_guide() -> String {
          `selagraph l10n import <file> <xliff>`.\n\n\
          * The export is an XLIFF 2.2 document\n\
            (`urn:oasis:names:tc:xliff:document:2.2`) with one `<unit>` per\n\
-           localizable value and locale and one `<segment>`\n\
-           (`<unit-id>.s1`).\n\
+           localizable value and locale and one `<segment>` per sentence or\n\
+           line (ids `<unit-id>.s1`, `<unit-id>.s2`, …). Joining the segments\n\
+           reproduces the original text byte for byte; a single-segment unit\n\
+           keeps the `<unit-id>.s1` id.\n\
          * A unit identifier is derived from the structural path of the value\n\
            and its locale (`document.title.en`); it is stable across runs and\n\
            across an export → import → export round trip.\n\
          * Each unit carries `<note>` elements naming the structural path, the\n\
-           slot (where the value is a slot value) and the locale.\n\
+           slot (where the value is a slot value), the locale, and — where a\n\
+           text splits into several segments or carries inline markup —\n\
+           `segments=<n>` and `inline=<n>`.\n\
+         * Inline markup is preserved as XLIFF inline code: a `{ expr }`\n\
+           interpolation is an opaque `<ph id=\"phN\" dataRef=\"{ expr }\"/>`,\n\
+           and an inline construct `{ type: footnote | A note. }` exports its\n\
+           head and closing brace as `<ph>` placeholders around the\n\
+           translatable body so the construct syntax round-trips unchanged.\n\
          * Import writes the `<target>` of each segment (the `<source>` where no\n\
-           target is present) into the document: a localized map gains the\n\
-           locale's entry; a plain text value translated to another locale\n\
-           becomes a localized map carrying the original text in the node's\n\
-           locale and the translation in the target locale.\n\
+           target is present) into the document, concatenating the segments\n\
+           and reconstructing inline placeholders from their `dataRef`: a\n\
+           localized map gains the locale's entry; a plain text value\n\
+           translated to another locale becomes a localized map carrying the\n\
+           original text in the node's locale and the translation in the\n\
+           target locale.\n\
          * A unit naming a path the document does not have is reported as\n\
            unresolved, never silently dropped.\n\n",
     );
@@ -1129,7 +1568,8 @@ pub fn localization_guide() -> String {
     out.push_str(
         "Export with `selagraph l10n mf2 <file> --locale <tag>`.\n\n\
          * A localized string is an MF2 pattern; `\\`, `{` and `}` are escaped\n\
-           with a backslash.\n\
+           with a backslash, so inline markup such as `{ type: footnote | … }`\n\
+           or `{ xref(#tab-1) }` stays as literal text in the pattern.\n\
          * `message(plural(<selector>) { … })` is an MF2 `.input {$count :number}`\n\
            (or `.local` for a literal selector), `.match $count` and one\n\
            `when <category> { … }` per variant, with `other` as `when *`; the\n\

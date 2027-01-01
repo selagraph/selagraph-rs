@@ -3,28 +3,28 @@
 class Selagraph < Formula
   desc "The Selagraph reference implementation: the model graph authoring language"
   homepage "https://www.selagraph.org"
-  version "0.0.19"
+  version "0.0.21"
   license "MIT"
 
   on_macos do
     on_arm do
-      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.19/selagraph-aarch64-apple-darwin.tar.gz"
-      sha256 "4b6dfdd68d4ce18e47ead344729e8969a069afe31b8a13801c8c8b205d0bb25e"
+      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.21/selagraph-aarch64-apple-darwin.tar.gz"
+      sha256 "77358f7288b9c4560a96e830a8ad0702a35a1793af02b0d4f7581b460bfe1d9b"
     end
     on_intel do
-      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.19/selagraph-x86_64-apple-darwin.tar.gz"
-      sha256 "1f5fba1cf0dafffb69e4209594852f55d39434b111c864171fa9a931f871e731"
+      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.21/selagraph-x86_64-apple-darwin.tar.gz"
+      sha256 "b216612988ad9a025ff2acad367fb6e7a9824ecdcb557cb4a934685fc7c4d102"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.19/selagraph-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "ca57ea764f307b21ed461b745ffd8827f1de97072bb328e6b5635ff371bfa7f3"
+      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.21/selagraph-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "f8d6ab88c3f530e0867c4e0ed61936d6aa1ab63376dc951bd9f32b77ba50eb57"
     end
     on_intel do
-      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.19/selagraph-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "0b6f7214810cd058961177b1332ca30ce19da1c4e4d7eb58c090305e39c221ff"
+      url "https://github.com/selagraph/selagraph-rs/releases/download/selagraph-cli-v0.0.21/selagraph-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "5c733eae115290ba01dc9f77612188337c76cbd26005d62b2454003b05d4b5be"
     end
   end
 

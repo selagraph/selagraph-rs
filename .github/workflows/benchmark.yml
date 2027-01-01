@@ -8,9 +8,12 @@
 # JSON-RPC for the request latencies, compares every measurement against the
 # previous main-branch run with a regression threshold, and merges the
 # incumbent-toolchain comparison (`scripts/bench-incumbent.py`, Asciidoctor
-# rendering the equivalent AsciiDoc). It writes the site-ready Markdown
-# report, the machine-readable report and the history, posts the report to
-# the step summary and uploads them as the `benchmark-report` artifact.
+# and Metanorma rendering the equivalent AsciiDoc — Metanorma is installed in
+# this workflow from the pinned Ruby setup). It writes the site-ready
+# Markdown report, the machine-readable report and the history, checks the
+# report is complete and up to date with the release
+# (`scripts/check-bench-report.py`), posts the report to the step summary and
+# uploads them as the `benchmark-report` artifact.
 #
 # The job fails when a measurement regresses past the threshold and its
 # baseline mean is at least the minimum time floor. The same workflow runs on
@@ -36,6 +39,8 @@ on:
       - "selagraph-cli/src/**/*.rs"
       - "scripts/bench-*.py"
       - "scripts/benchutil.py"
+      - "scripts/check-bench-report.py"
+      - "benchmarks/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/benchmark.yml"
@@ -97,14 +102,26 @@ jobs:
             echo "no previous benchmark report found; this run establishes the baseline"
           fi
           ls -la .bench-baseline
+      - name: Install Ruby (Asciidoctor and Metanorma)
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.2"
       - name: Install Asciidoctor
         run: |
-          sudo gem install asciidoctor --no-document
+          gem install asciidoctor --no-document
           asciidoctor --version
+      - name: Install Metanorma
+        timeout-minutes: 20
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends imagemagick librsvg2-bin
+          gem install metanorma-cli --no-document
+          metanorma --version || true
       - name: Compare against the incumbent toolchain
         continue-on-error: true
         run: |
-          python3 scripts/bench-incumbent.py --iterations 5 --skip-metanorma \
+          python3 scripts/bench-incumbent.py --iterations 5 \
             --out benchmarks/incumbent.json \
             || echo "::warning::the incumbent comparison was not produced; see the log above"
       - name: Run the benchmark report
@@ -130,6 +147,8 @@ jobs:
             echo "[]" > benchmarks/history.json
           fi
           python3 scripts/bench-report.py "${args[@]}" --update-history
+      - name: Check the published benchmark report
+        run: python3 scripts/check-bench-report.py --root .
       - name: Publish the report to the job summary
         if: always()
         run: |

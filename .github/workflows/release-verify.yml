@@ -1,0 +1,94 @@
+# Verify the release supply chain of a published release
+# (selagraph/selagraph-rs#185).
+#
+# Runs scripts/verify-release.py against both release tags of a version:
+# asset inventory and GitHub asset digests, SHA256SUMS and sidecars, keyless
+# cosign signatures, build-provenance and SBOM attestations, and the
+# CycloneDX SBOM content. Published by the release-plz release; also
+# dispatched by hand with a version input.
+name: Release Verification
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version to verify (e.g. 0.0.21)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  attestations: read
+  id-token: write
+
+jobs:
+  verify:
+    name: Verify release supply chain
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve the version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then
+            version="$INPUT_VERSION"
+          else
+            version="${TAG#selagraph-cli-v}"
+            version="${version#selagraph-v}"
+            version="${version#refs/tags/}"
+          fi
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "release-verify: unexpected release version: ${version}" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+      - name: Verify the release supply chain
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/verify-release.py \
+            --version "${{ steps.version.outputs.version }}" \
+            --workdir "$RUNNER_TEMP/release-${{ steps.version.outputs.version }}" \
+            --out "$RUNNER_TEMP/release-verification.json"
+      - name: Publish the verification report to the job summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/release-verification.json" ]; then
+            python3 - "$RUNNER_TEMP/release-verification.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          print(f"# Release supply-chain verification — {report['version']}\n")
+          print(f"- passed: **{report['passed']}**")
+          for release in report["releases"]:
+              print(f"\n## {release['tag']}\n")
+              print(f"- passed: **{release['ok']}**")
+              print(f"- assets present: {len(release.get('assets_present', []))}")
+              print(f"- missing assets: {', '.join(release.get('missing_assets', [])) or 'none'}")
+              print(f"- GitHub digests verified: {release.get('github_digests_verified', 0)}")
+              checksums = release.get("checksums", {})
+              print(f"- checksums verified: {checksums.get('verified', 0)} (ok={checksums.get('ok')})")
+              for sbom in release.get("sboms", []):
+                  print(f"- SBOM {sbom.get('file')}: {sbom.get('components')} components (ok={sbom.get('ok')})")
+              cosign = release.get("cosign", {})
+              print(f"- cosign bundles verified: {len(cosign.get('bundles', []))} (ok={cosign.get('ok')})")
+              attestations = release.get("attestations", {})
+              print(f"- attestations verified: {len(attestations.get('subjects', []))} (ok={attestations.get('ok')})")
+              for failure in release.get("failures", []):
+                  print(f"  - FAIL: {failure}")
+          PY
+          fi
+      - name: Upload the verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verification
+          path: ${{ runner.temp }}/release-verification.json
+          if-no-files-found: warn

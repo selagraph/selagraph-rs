@@ -4815,6 +4815,29 @@ pub(crate) struct FlowSource {
     pub(crate) span: Option<Span>,
 }
 
+/// The accessibility structure role of a flow block
+/// (selagraph/selagraph-rs#181): a table row with its table, row number and
+/// header flag; a figure or a formula with its alternative text; or a
+/// caption. The PDF projection emits PDF structure elements (`Table`, `TR`,
+/// `TH`/`TD`, `Figure` `/Alt`, `Formula` `/Alt`, `Caption`) from the role;
+/// the text and SVG projections ignore it.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum FlowRole {
+    #[default]
+    None,
+    TableRow {
+        table: usize,
+        header: bool,
+    },
+    Figure {
+        alt: Option<String>,
+    },
+    Formula {
+        alt: Option<String>,
+    },
+    Caption,
+}
+
 /// The kind of a flow block.
 pub(crate) enum FlowKind {
     /// A section heading with its level (`depth - 1`); `outline` is false for
@@ -4841,6 +4864,8 @@ pub(crate) struct FlowBlock {
     /// The locale in scope for the block's text, for font selectors and
     /// localized running text.
     pub(crate) locale: String,
+    /// The accessibility structure role of the block (selagraph/selagraph-rs#181).
+    pub(crate) role: FlowRole,
 }
 
 /// Extract the blocks of a node's graph in document order: headings,
@@ -4883,6 +4908,7 @@ pub(crate) struct FlowContext<'a> {
     /// The locale the document selects, for localized titles and alt text.
     pub(crate) locale: String,
     next_group: usize,
+    next_table: usize,
 }
 
 impl<'a> FlowContext<'a> {
@@ -4896,6 +4922,7 @@ impl<'a> FlowContext<'a> {
             rules,
             locale,
             next_group: 0,
+            next_table: 0,
         }
     }
 
@@ -4903,6 +4930,14 @@ impl<'a> FlowContext<'a> {
         let group = self.next_group;
         self.next_group += 1;
         group
+    }
+
+    /// The identifier of the next table, for the table structure elements of
+    /// the PDF projection.
+    fn table(&mut self) -> usize {
+        let table = self.next_table;
+        self.next_table += 1;
+        table
     }
 }
 
@@ -4921,7 +4956,25 @@ fn push_flow(
         },
         source,
         locale: locale.to_string(),
+        role: FlowRole::None,
     });
+}
+
+/// Set the accessibility role of the block just pushed.
+fn set_last_role(blocks: &mut [FlowBlock], role: FlowRole) {
+    if let Some(block) = blocks.last_mut() {
+        block.role = role;
+    }
+}
+
+/// Set the accessibility role of the blocks from `start` whose role is still
+/// unset (the figure or formula content blocks emitted after a caption).
+fn set_role_from(blocks: &mut [FlowBlock], start: usize, role: FlowRole) {
+    for block in blocks[start..].iter_mut() {
+        if matches!(block.role, FlowRole::None) {
+            block.role = role.clone();
+        }
+    }
 }
 
 /// The source of a flow block emitted for a node: the kind of the rendered
@@ -5110,6 +5163,11 @@ fn flow_node_body(
         || matches!(node.slots.get("format"), Some(Value::Text(format)) if format == "table")
     {
         let title = localized_text(node.slots.get("title"), &context.locale);
+        let header_rows = match node.slots.get("header-rows") {
+            Some(Value::Number(number)) => number.max(0.0) as usize,
+            _ => 1,
+        };
+        let table = context.table();
         match numbering.entry(node) {
             Some(entry) if entry.number.is_some() => {
                 push_flow(
@@ -5119,6 +5177,7 @@ fn flow_node_body(
                     source,
                     &context.locale,
                 );
+                set_last_role(blocks, FlowRole::Caption);
             }
             _ => {
                 if let Some(title) = title {
@@ -5129,9 +5188,11 @@ fn flow_node_body(
                         source,
                         &context.locale,
                     );
+                    set_last_role(blocks, FlowRole::Caption);
                 }
             }
         }
+        let mut row = 0usize;
         for (index, value) in node.content.iter().enumerate() {
             let span = node.content_spans.get(index).copied().flatten();
             match value {
@@ -5152,6 +5213,14 @@ fn flow_node_body(
                             content_source("table-row", path, span.or(node.span)),
                             &context.locale,
                         );
+                        set_last_role(
+                            blocks,
+                            FlowRole::TableRow {
+                                table,
+                                header: row < header_rows,
+                            },
+                        );
+                        row += 1;
                     }
                 }
                 Value::Node(child) => {
@@ -5175,10 +5244,11 @@ fn flow_node_body(
         return;
     }
     if kind == "figure" {
+        let alt = localized_text(node.slots.get("alt"), &context.locale);
+        let mut caption_block: Option<usize> = None;
         if let Some(entry) = numbering.entry(node) {
             if entry.number.is_some() {
                 let title = localized_text(node.slots.get("title"), &context.locale);
-                let alt = localized_text(node.slots.get("alt"), &context.locale);
                 let caption = match (title.as_deref(), alt.as_deref()) {
                     (Some(title), Some(alt)) if !title.eq_ignore_ascii_case(alt) => {
                         format!("{title} ({alt})")
@@ -5199,23 +5269,36 @@ fn flow_node_body(
                     source,
                     &context.locale,
                 );
-                flow_value_blocks(node, blocks, context, orientation, path);
-                return;
+                set_last_role(blocks, FlowRole::Caption);
+                caption_block = Some(blocks.len() - 1);
             }
         }
+        let start = blocks.len();
+        flow_value_blocks(node, blocks, context, orientation, path);
+        let role = FlowRole::Figure { alt };
+        if blocks.len() == start {
+            // A figure with only a caption: the caption carries the figure
+            // role so the structure tree still has a Figure with its alt.
+            if let Some(index) = caption_block {
+                blocks[index].role = role;
+            }
+        } else {
+            set_role_from(blocks, start, role);
+        }
+        return;
     }
     if kind == "formula" {
+        let text = node
+            .content
+            .iter()
+            .filter_map(|value| match value {
+                Value::Text(text) => Some(text.trim()),
+                _ => None,
+            })
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         if let Some(number) = numbering.number(node) {
-            let text = node
-                .content
-                .iter()
-                .filter_map(|value| match value {
-                    Value::Text(text) => Some(text.trim()),
-                    _ => None,
-                })
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
             let label = if text.is_empty() {
                 format!("Formula {number}")
             } else {
@@ -5228,8 +5311,19 @@ fn flow_node_body(
                 source,
                 &context.locale,
             );
+            let alt = if text.is_empty() {
+                None
+            } else {
+                Some(text.clone())
+            };
+            set_last_role(blocks, FlowRole::Formula { alt });
             return;
         }
+        let start = blocks.len();
+        flow_value_blocks(node, blocks, context, orientation, path);
+        let alt = if text.is_empty() { None } else { Some(text) };
+        set_role_from(blocks, start, FlowRole::Formula { alt });
+        return;
     }
     if is_code_kind(kind) {
         let text = node
@@ -5599,10 +5693,11 @@ fn output_target_diagnostic(document: &Document, target: &str, span: Option<Span
 ///
 /// The graph is laid out on A4 pages (595 x 842 pt, or Letter 612 x 792 pt
 /// when the document's `output { pdf { page-size: letter } }` directive asks
-/// for it) with the standard 14 PDF fonts: Helvetica for body text,
+/// for it) with the font model's standard 14 faces: Helvetica for body text,
 /// Helvetica-Bold for headings (sized by the heading level, the section depth
-/// less one) and Courier for code. Paragraphs wrap to the page width, table
-/// rows are their cells joined by ` | `, and raw blocks are skipped.
+/// less one) and Courier for code, embedded as Type 3 font subsets with
+/// `/ToUnicode` maps (selagraph/selagraph-rs#181). Paragraphs wrap to the page
+/// width, table rows are their cells, and raw blocks are skipped.
 ///
 /// The `output { pdf { … } }` directive and the page-flow slots of the nodes
 /// drive the laid-out pages (Extension 3, *Page flow*, *Fonts*): `break` /
@@ -5627,18 +5722,20 @@ fn output_target_diagnostic(document: &Document, target: &str, span: Option<Span
 /// byte-identical bytes.
 ///
 /// The file is `%PDF-2.0` and is tagged for PDF/UA-2 structural conformance
-/// (selagraph/selagraph-rs#150): the catalog carries `/MarkInfo << /Marked
-/// true >>`, the `/StructTreeRoot` structure tree (a Document element with an
-/// `H1`–`H6` or `P` element per laid-out block, marked-content references and
-/// a `/ParentTree`), `/Lang`, `/ViewerPreferences << /DisplayDocTitle true >>`
-/// and an XMP metadata stream declaring `pdfuaid:part` 2. Every block draw is
-/// a marked-content sequence and running heads are `/Artifact` sequences. The
-/// rest of the file is the page tree, the font resources, one page and one
-/// content stream per page, the info object, the outline objects, a
-/// cross-reference table with the exact byte offset of every object, the
-/// trailer and `%%EOF`. Full PDF/UA-2 conformance still needs embedded fonts,
-/// table cell structure and figure alternative-text tagging; see
-/// [`crate::a11y::PDF_UA_GAPS`].
+/// (selagraph/selagraph-rs#150, #181): the catalog carries `/MarkInfo <<
+/// /Marked true >>`, the `/StructTreeRoot` structure tree (a Document element
+/// with `H1`–`H6`, `P`, `Caption`, `Figure`/`Formula` with `/Alt`, and
+/// `Table`/`TR`/`TH`/`TD` table structure elements, marked-content
+/// references and a `/ParentTree`), `/Lang`, `/ViewerPreferences <<
+/// /DisplayDocTitle true >>` and an XMP metadata stream declaring
+/// `pdfuaid:part` 2. Every block and table cell draw is a marked-content
+/// sequence, fonts are embedded Type 3 subsets with `/ToUnicode` maps, and
+/// running heads and page numbers are typed `/Artifact` pagination sequences.
+/// The rest of the file is the page tree, one page and one content stream per
+/// page, the info object, the outline objects, a cross-reference table with
+/// the exact byte offset of every object, the trailer and `%%EOF`. Full
+/// PDF/UA-2 validation runs in the external gate (`scripts/a11y-gate.py`);
+/// see [`crate::a11y::PDF_UA_GAPS`].
 pub fn to_pdf(document: &Document) -> Vec<u8> {
     pdf::to_pdf(document)
 }

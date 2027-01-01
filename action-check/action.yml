@@ -16,7 +16,7 @@ inputs:
     default: "."
   version:
     description: >-
-      selagraph-cli release version to install (for example `0.0.19`). Empty
+      selagraph-cli release version to install (for example `0.0.21`). Empty
       uses a preinstalled `selagraph` on PATH, or the latest release when
       none is found.
     required: false

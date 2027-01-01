@@ -83,6 +83,55 @@ the pins are updated.
 5. **Release the runtimes** through their own release workflows once the
    engine-pin pull requests are merged.
 
+## Release supply-chain verification
+
+Every published release triggers `.github/workflows/release-verify.yml`,
+which runs `scripts/verify-release.py --version <version>` over both release
+tags (`selagraph-cli-v<version>` and `selagraph-v<version>`) and publishes
+the report to the job summary as `release-verification.json`. The script
+verifies the complete asset inventory, GitHub's asset digests, `SHA256SUMS`
+and `.sha256` sidecars, keyless Sigstore signatures (`cosign verify-blob`),
+build-provenance and SBOM attestations (`gh attestation verify`) and the
+CycloneDX SBOM content.
+
+The `0.0.21` release was verified on 2027-01-01: both releases passed (16
+CLI assets / 16 GitHub digests / 6 archives checksummed / 6 sidecars / 1
+SBOM of 561 components / 2 cosign bundles / 7 attestations; 14 engine assets
+/ 14 digests / 2 wasm checksummed / 2 sidecars / 2 SBOMs of 561 components
+each / 5 cosign bundles / 5 attestations). `install.sh --version 0.0.21`
+downloaded and verified the `aarch64-apple-darwin` archive with its SHA-256
+and Sigstore `SHA256SUMS` signature (`Verified OK`). The `0.0.21` Homebrew
+formula was regenerated after fixing the `Homebrew Formula` race: the
+workflow starts when the release is published, before `Release Binaries`
+finishes uploading the archives, so `scripts/update-homebrew-formula.py
+--release --wait 1800` now polls for the asset digests.
+
+Report the verification locally with:
+
+```sh
+python3 scripts/verify-release.py --version <version> \
+  --workdir /tmp/selagraph-release-<version> --out release-verification.json
+```
+
+After a release, check that: `Release Verification` is green; the Homebrew
+formula artifact was generated (and the tap PR opened when
+`SELAGRAPH_CI_PAT_TOKEN` is set); the Docker image tags exist; and the
+benchmark report's up-to-date check (`scripts/check-bench-report.py`) passes
+after the release version is in the workspace.
+
+### Owner steps / blockers (0.0.21)
+
+- Create `selagraph/homebrew-tap` and run `Homebrew Formula` for
+  `selagraph-cli-v0.0.21` (or the next release) with `SELAGRAPH_CI_PAT_TOKEN`.
+- Create `selagraph/action-check` from `action-check/` and tag `v1`.
+- Make the GHCR package `ghcr.io/selagraph/selagraph` public (the release
+  workflow pushed `0.0.21` and `latest`; anonymous `docker manifest inspect`
+  is denied).
+- The `Engine Parity` workflow failed for `selagraph-v0.0.21` because the
+  runtime pins (`selagraph-py`, `selagraph-ruby`, `selagraph-ts`) still point
+  at the previous engine; the engine-pin pull requests need to be merged in
+  the runtime repositories (not a supply-chain failure).
+
 ## Manual fallback
 
 ```sh
@@ -90,14 +139,14 @@ the pins are updated.
 python3 scripts/engine-parity.py latest-tag
 
 # Check one runtime or all of them against a checkout on disk.
-python3 scripts/engine-parity.py check --engine-tag selagraph-v0.0.19 \
+python3 scripts/engine-parity.py check --engine-tag selagraph-v0.0.21 \
   --repos-dir .. --format table
 
 # Apply a version to one runtime checkout (dry run first to inspect).
 python3 scripts/engine-parity.py bump --runtime ruby \
-  --repo-dir ../selagraph-ruby --engine-version 0.0.19 --dry-run
+  --repo-dir ../selagraph-ruby --engine-version 0.0.21 --dry-run
 python3 scripts/engine-parity.py bump --runtime ruby \
-  --repo-dir ../selagraph-ruby --engine-version 0.0.19 --update-lock
+  --repo-dir ../selagraph-ruby --engine-version 0.0.21 --update-lock
 ```
 
 `--runtime` accepts the configured name (`python`, `ruby`, `typescript`) or

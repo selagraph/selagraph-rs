@@ -427,6 +427,10 @@ jobs:
         run: python3 scripts/tests/test_distribution.py
       - name: Test the engine parity tooling
         run: python3 scripts/tests/test_engine_parity.py
+      - name: Test the accessibility gate tooling
+        run: python3 scripts/tests/test_a11y_gate.py
+      - name: Check the published benchmark report is up to date
+        run: python3 scripts/check-bench-report.py
       - name: Validate the Homebrew formula
         run: |
           if command -v ruby >/dev/null 2>&1; then

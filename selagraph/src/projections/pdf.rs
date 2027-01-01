@@ -40,9 +40,11 @@
 //!   header and footer templates.
 //! * **Fonts.** A `font` rule chooses the `family` (resolved through the
 //!   font model: the standard 14 PDF base families `Helvetica`, `Times` and
-//!   `Courier` with their bold/italic/oblique variants and embedded nowhere,
-//!   and a family whose name names a sans-serif, serif or monospace class
-//!   resolves to the base family of that class), `style`, `weight`, `size`
+//!   `Courier` with their bold/italic/oblique variants — emitted as embedded
+//!   Type 3 subsets with `/ToUnicode` maps, one per face, selected through
+//!   the face's family name — and a family whose name names a sans-serif,
+//!   serif or monospace class resolves to the base family of that class),
+//!   `style`, `weight`, `size`
 //!   and `role` (`body`, `headings`, `code`). A rule may carry a script or
 //!   locale selector (`script.<ISO 15924>: true`, `locale.<ISO 639>: true`
 //!   or `lang.<ISO 639>: true`); the most specific matching rule selects the
@@ -65,9 +67,9 @@ use crate::core::{Diagnostic, Document, Node, Span, Value};
 use super::numbering;
 use super::sourcemap::MapBuilder;
 use super::{
-    char_to_byte, find_char_offset, flow_blocks, is_admonition_kind, is_code_kind, localized_text,
-    number_text, toc_flow_blocks, type_segment, wrap_flow_text, FlowBlock, FlowCell, FlowContext,
-    FlowKind, FlowOrientation, FlowProps, FlowSource, SourceMap,
+    flow_blocks, is_admonition_kind, is_code_kind, localized_text, number_text, toc_flow_blocks,
+    type_segment, wrap_flow_text, FlowBlock, FlowCell, FlowContext, FlowKind, FlowOrientation,
+    FlowProps, FlowRole, FlowSource, SourceMap,
 };
 
 // --- page geometry -----------------------------------------------------------
@@ -492,6 +494,561 @@ impl FontFace {
             Family::Helvetica | Family::Times => 0.5,
         }
     }
+
+    /// The advance width of every glyph of the face in PDF glyph space
+    /// (1/1000 of a text unit).
+    fn glyph_width(self) -> u32 {
+        (self.char_width() * 1000.0) as u32
+    }
+}
+
+// --- embedded Type 3 standard fonts ------------------------------------------
+
+/// The mapping of a character to the byte code `pdf_text` writes: printable
+/// ASCII as itself, Latin-1 as its byte, a control as a space and anything
+/// else as `?`.
+fn pdf_char_code(character: char) -> u8 {
+    match character {
+        '\t' | '\n' | '\r' => b' ',
+        ' '..='~' => character as u8,
+        '\u{80}'..='\u{FF}' => character as u32 as u8,
+        _ => b'?',
+    }
+}
+
+/// The 5x7 pixel rows of an ASCII glyph (`#` is a filled pixel).
+fn ascii_glyph(character: char) -> [&'static str; 7] {
+    match character {
+        ' ' => [
+            ".....", ".....", ".....", ".....", ".....", ".....", ".....",
+        ],
+        '!' => [
+            "..#..", "..#..", "..#..", "..#..", "..#..", ".....", "..#..",
+        ],
+        '"' => [
+            ".#.#.", ".#.#.", ".....", ".....", ".....", ".....", ".....",
+        ],
+        '#' => [
+            ".#.#.", ".#.#.", "#####", ".#.#.", "#####", ".#.#.", ".#.#.",
+        ],
+        '$' => [
+            "..#..", ".####", "#.#..", ".###.", "..#.#", "####.", "..#..",
+        ],
+        '%' => [
+            "##..#", "##..#", "...#.", "..#..", ".#...", "#..##", "#..##",
+        ],
+        '&' => [
+            ".##..", "#..#.", "#.#..", ".#...", "#.#.#", "#..#.", ".##.#",
+        ],
+        '\'' => [
+            "..#..", "..#..", ".....", ".....", ".....", ".....", ".....",
+        ],
+        '(' => [
+            "...#.", "..#..", ".#...", ".#...", ".#...", "..#..", "...#.",
+        ],
+        ')' => [
+            ".#...", "..#..", "...#.", "...#.", "...#.", "..#..", ".#...",
+        ],
+        '*' => [
+            ".....", "#.#.#", ".###.", "#####", ".###.", "#.#.#", ".....",
+        ],
+        '+' => [
+            ".....", "..#..", "..#..", "#####", "..#..", "..#..", ".....",
+        ],
+        ',' => [
+            ".....", ".....", ".....", ".....", "..#..", "..#..", ".#...",
+        ],
+        '-' => [
+            ".....", ".....", ".....", "#####", ".....", ".....", ".....",
+        ],
+        '.' => [
+            ".....", ".....", ".....", ".....", ".....", "..#..", "..#..",
+        ],
+        '/' => [
+            "....#", "...#.", "...#.", "..#..", ".#...", ".#...", "#....",
+        ],
+        '0' => [
+            ".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###.",
+        ],
+        '1' => [
+            "..#..", ".##..", "..#..", "..#..", "..#..", "..#..", ".###.",
+        ],
+        '2' => [
+            ".###.", "#...#", "....#", "...#.", "..#..", ".#...", "#####",
+        ],
+        '3' => [
+            "#####", "...#.", "..#..", "...#.", "....#", "#...#", ".###.",
+        ],
+        '4' => [
+            "...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#.",
+        ],
+        '5' => [
+            "#####", "#....", "####.", "....#", "....#", "#...#", ".###.",
+        ],
+        '6' => [
+            "..##.", ".#...", "#....", "####.", "#...#", "#...#", ".###.",
+        ],
+        '7' => [
+            "#####", "....#", "...#.", "..#..", ".#...", ".#...", ".#...",
+        ],
+        '8' => [
+            ".###.", "#...#", "#...#", ".###.", "#...#", "#...#", ".###.",
+        ],
+        '9' => [
+            ".###.", "#...#", "#...#", ".####", "....#", "...#.", ".##..",
+        ],
+        ':' => [
+            ".....", "..#..", "..#..", ".....", "..#..", "..#..", ".....",
+        ],
+        ';' => [
+            ".....", "..#..", "..#..", ".....", "..#..", "..#..", ".#...",
+        ],
+        '<' => [
+            "...#.", "..#..", ".#...", "#....", ".#...", "..#..", "...#.",
+        ],
+        '=' => [
+            ".....", ".....", "#####", ".....", "#####", ".....", ".....",
+        ],
+        '>' => [
+            ".#...", "..#..", "...#.", "....#", "...#.", "..#..", ".#...",
+        ],
+        '?' => [
+            ".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#..",
+        ],
+        '@' => [
+            ".###.", "#...#", "#.###", "#.#.#", "#.###", "#....", ".###.",
+        ],
+        'A' => [
+            ".###.", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+        ],
+        'B' => [
+            "####.", "#...#", "#...#", "####.", "#...#", "#...#", "####.",
+        ],
+        'C' => [
+            ".###.", "#...#", "#....", "#....", "#....", "#...#", ".###.",
+        ],
+        'D' => [
+            "####.", "#...#", "#...#", "#...#", "#...#", "#...#", "####.",
+        ],
+        'E' => [
+            "#####", "#....", "#....", "####.", "#....", "#....", "#####",
+        ],
+        'F' => [
+            "#####", "#....", "#....", "####.", "#....", "#....", "#....",
+        ],
+        'G' => [
+            ".###.", "#...#", "#....", "#.###", "#...#", "#...#", ".###.",
+        ],
+        'H' => [
+            "#...#", "#...#", "#...#", "#####", "#...#", "#...#", "#...#",
+        ],
+        'I' => [
+            ".###.", "..#..", "..#..", "..#..", "..#..", "..#..", ".###.",
+        ],
+        'J' => [
+            "..###", "...#.", "...#.", "...#.", "...#.", "#..#.", ".##..",
+        ],
+        'K' => [
+            "#...#", "#..#.", "#.#..", "##...", "#.#..", "#..#.", "#...#",
+        ],
+        'L' => [
+            "#....", "#....", "#....", "#....", "#....", "#....", "#####",
+        ],
+        'M' => [
+            "#...#", "##.##", "#.#.#", "#.#.#", "#...#", "#...#", "#...#",
+        ],
+        'N' => [
+            "#...#", "##..#", "#.#.#", "#..##", "#...#", "#...#", "#...#",
+        ],
+        'O' => [
+            ".###.", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.",
+        ],
+        'P' => [
+            "####.", "#...#", "#...#", "####.", "#....", "#....", "#....",
+        ],
+        'Q' => [
+            ".###.", "#...#", "#...#", "#...#", "#.#.#", "#..#.", ".##.#",
+        ],
+        'R' => [
+            "####.", "#...#", "#...#", "####.", "#.#..", "#..#.", "#...#",
+        ],
+        'S' => [
+            ".####", "#....", "#....", ".###.", "....#", "....#", "####.",
+        ],
+        'T' => [
+            "#####", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..",
+        ],
+        'U' => [
+            "#...#", "#...#", "#...#", "#...#", "#...#", "#...#", ".###.",
+        ],
+        'V' => [
+            "#...#", "#...#", "#...#", "#...#", "#...#", ".#.#.", "..#..",
+        ],
+        'W' => [
+            "#...#", "#...#", "#...#", "#.#.#", "#.#.#", "##.##", "#...#",
+        ],
+        'X' => [
+            "#...#", "#...#", ".#.#.", "..#..", ".#.#.", "#...#", "#...#",
+        ],
+        'Y' => [
+            "#...#", "#...#", ".#.#.", "..#..", "..#..", "..#..", "..#..",
+        ],
+        'Z' => [
+            "#####", "....#", "...#.", "..#..", ".#...", "#....", "#####",
+        ],
+        '[' => [
+            ".###.", ".#...", ".#...", ".#...", ".#...", ".#...", ".###.",
+        ],
+        '\\' => [
+            "#....", ".#...", ".#...", "..#..", "...#.", "...#.", "....#",
+        ],
+        ']' => [
+            ".###.", "...#.", "...#.", "...#.", "...#.", "...#.", ".###.",
+        ],
+        '^' => [
+            "..#..", ".#.#.", "#...#", ".....", ".....", ".....", ".....",
+        ],
+        '_' => [
+            ".....", ".....", ".....", ".....", ".....", ".....", "#####",
+        ],
+        '`' => [
+            ".#...", "..#..", ".....", ".....", ".....", ".....", ".....",
+        ],
+        'a' => [
+            ".....", ".....", ".###.", "....#", ".####", "#...#", ".####",
+        ],
+        'b' => [
+            "#....", "#....", "####.", "#...#", "#...#", "#...#", "####.",
+        ],
+        'c' => [
+            ".....", ".....", ".###.", "#....", "#....", "#...#", ".###.",
+        ],
+        'd' => [
+            "....#", "....#", ".####", "#...#", "#...#", "#...#", ".####",
+        ],
+        'e' => [
+            ".....", ".....", ".###.", "#...#", "#####", "#....", ".###.",
+        ],
+        'f' => [
+            "..##.", ".#..#", ".#...", "####.", ".#...", ".#...", ".#...",
+        ],
+        'g' => [
+            ".....", ".....", ".####", "#...#", "#...#", ".####", "....#",
+        ],
+        'h' => [
+            "#....", "#....", "####.", "#...#", "#...#", "#...#", "#...#",
+        ],
+        'i' => [
+            "..#..", ".....", ".##..", "..#..", "..#..", "..#..", ".###.",
+        ],
+        'j' => [
+            "...#.", ".....", "..##.", "...#.", "...#.", "...#.", ".#.#.",
+        ],
+        'k' => [
+            "#....", "#....", "#..#.", "#.#..", "##...", "#.#..", "#..#.",
+        ],
+        'l' => [
+            ".##..", "..#..", "..#..", "..#..", "..#..", "..#..", ".###.",
+        ],
+        'm' => [
+            ".....", ".....", "##.#.", "#.#.#", "#.#.#", "#.#.#", "#.#.#",
+        ],
+        'n' => [
+            ".....", ".....", "####.", "#...#", "#...#", "#...#", "#...#",
+        ],
+        'o' => [
+            ".....", ".....", ".###.", "#...#", "#...#", "#...#", ".###.",
+        ],
+        'p' => [
+            ".....", ".....", "####.", "#...#", "#...#", "####.", "#....",
+        ],
+        'q' => [
+            ".....", ".....", ".####", "#...#", "#...#", ".####", "....#",
+        ],
+        'r' => [
+            ".....", ".....", "#.##.", "##..#", "#....", "#....", "#....",
+        ],
+        's' => [
+            ".....", ".....", ".####", "#....", ".###.", "....#", "####.",
+        ],
+        't' => [
+            ".#...", ".#...", "####.", ".#...", ".#...", ".#..#", "..##.",
+        ],
+        'u' => [
+            ".....", ".....", "#...#", "#...#", "#...#", "#...#", ".####",
+        ],
+        'v' => [
+            ".....", ".....", "#...#", "#...#", "#...#", ".#.#.", "..#..",
+        ],
+        'w' => [
+            ".....", ".....", "#...#", "#...#", "#.#.#", "#.#.#", ".#.#.",
+        ],
+        'x' => [
+            ".....", ".....", "#...#", ".#.#.", "..#..", ".#.#.", "#...#",
+        ],
+        'y' => [
+            ".....", ".....", "#...#", "#...#", "#...#", ".####", "....#",
+        ],
+        'z' => [
+            ".....", ".....", "#####", "...#.", "..#..", ".#...", "#####",
+        ],
+        '{' => [
+            "...#.", "..#..", "..#..", ".#...", "..#..", "..#..", "...#.",
+        ],
+        '|' => [
+            "..#..", "..#..", "..#..", "..#..", "..#..", "..#..", "..#..",
+        ],
+        '}' => [
+            ".#...", "..#..", "..#..", "...#.", "..#..", "..#..", ".#...",
+        ],
+        '~' => [
+            ".....", ".....", ".#...", "#.#.#", "...#.", ".....", ".....",
+        ],
+        _ => [
+            ".###.", "#...#", "....#", "...#.", "..#..", ".....", "..#..",
+        ],
+    }
+}
+
+/// The accent row and base letter of a Latin-1 letter.
+fn latin1_letter(code: u8) -> (char, Option<&'static str>) {
+    match code {
+        0xC0 => ('A', Some(".##..")),
+        0xC1 => ('A', Some("..##.")),
+        0xC2 => ('A', Some("..#..")),
+        0xC3 => ('A', Some(".###.")),
+        0xC4 => ('A', Some(".#.#.")),
+        0xC5 => ('A', Some("..#..")),
+        0xC7 => ('C', None),
+        0xC8 => ('E', Some(".##..")),
+        0xC9 => ('E', Some("..##.")),
+        0xCA => ('E', Some("..#..")),
+        0xCB => ('E', Some(".#.#.")),
+        0xCC => ('I', Some(".##..")),
+        0xCD => ('I', Some("..##.")),
+        0xCE => ('I', Some("..#..")),
+        0xCF => ('I', Some(".#.#.")),
+        0xD1 => ('N', Some(".###.")),
+        0xD2 => ('O', Some(".##..")),
+        0xD3 => ('O', Some("..##.")),
+        0xD4 => ('O', Some("..#..")),
+        0xD5 => ('O', Some(".###.")),
+        0xD6 => ('O', Some(".#.#.")),
+        0xD8 => ('O', None),
+        0xD9 => ('U', Some(".##..")),
+        0xDA => ('U', Some("..##.")),
+        0xDB => ('U', Some("..#..")),
+        0xDC => ('U', Some(".#.#.")),
+        0xDD => ('Y', Some("..##.")),
+        0xDF => ('s', None),
+        0xE0 => ('a', Some(".##..")),
+        0xE1 => ('a', Some("..##.")),
+        0xE2 => ('a', Some("..#..")),
+        0xE3 => ('a', Some(".###.")),
+        0xE4 => ('a', Some(".#.#.")),
+        0xE5 => ('a', Some("..#..")),
+        0xE7 => ('c', None),
+        0xE8 => ('e', Some(".##..")),
+        0xE9 => ('e', Some("..##.")),
+        0xEA => ('e', Some("..#..")),
+        0xEB => ('e', Some(".#.#.")),
+        0xEC => ('i', Some(".##..")),
+        0xED => ('i', Some("..##.")),
+        0xEE => ('i', Some("..#..")),
+        0xEF => ('i', Some(".#.#.")),
+        0xF1 => ('n', Some(".###.")),
+        0xF2 => ('o', Some(".##..")),
+        0xF3 => ('o', Some("..##.")),
+        0xF4 => ('o', Some("..#..")),
+        0xF5 => ('o', Some(".###.")),
+        0xF6 => ('o', Some(".#.#.")),
+        0xF8 => ('o', None),
+        0xF9 => ('u', Some(".##..")),
+        0xFA => ('u', Some("..##.")),
+        0xFB => ('u', Some("..#..")),
+        0xFC => ('u', Some(".#.#.")),
+        0xFD => ('y', Some("..##.")),
+        0xFF => ('y', Some(".#.#.")),
+        _ => ('?', None),
+    }
+}
+
+/// The eight pixel rows of a glyph: the accent row (for an accented Latin-1
+/// letter) followed by the seven rows of its ASCII base or symbol.
+fn glyph_rows(code: u8) -> [&'static str; 8] {
+    let (base, accent) = match code {
+        0x20..=0x7E => (code as char, None),
+        0xA1 => ('!', None),
+        0xA2 => ('c', None),
+        0xA3 => ('L', None),
+        0xA4 => ('o', None),
+        0xA5 => ('Y', None),
+        0xA6 => ('|', None),
+        0xA7 => ('S', None),
+        0xA9 => ('c', None),
+        0xAA => ('a', None),
+        0xAB => ('<', None),
+        0xAC | 0xAD => ('-', None),
+        0xAE => ('R', None),
+        0xB0 => ('o', None),
+        0xB1 => ('+', None),
+        0xB2 => ('2', None),
+        0xB3 => ('3', None),
+        0xB5 => ('u', None),
+        0xB6 => ('P', None),
+        0xB7 => ('.', None),
+        0xB9 => ('1', None),
+        0xBA => ('o', None),
+        0xBB => ('>', None),
+        0xBC => ('1', None),
+        0xBD => ('1', None),
+        0xBE => ('3', None),
+        0xBF => ('?', None),
+        0xC0..=0xFF => latin1_letter(code),
+        _ => (' ', None),
+    };
+    let rows = ascii_glyph(base);
+    let mut out = [
+        ".....", rows[0], rows[1], rows[2], rows[3], rows[4], rows[5], rows[6],
+    ];
+    if let Some(accent) = accent {
+        out[0] = accent;
+    }
+    out
+}
+
+/// The filled rectangles of a glyph in PDF glyph space: one 100-unit square
+/// per pixel (wider and taller for a bold face, scaled to the face's advance
+/// width).
+fn glyph_rects(face: FontFace, code: u8) -> Vec<(i64, i64, i64, i64)> {
+    let width = face.glyph_width() as f64;
+    let cell = width / 5.0;
+    let mut rects = Vec::new();
+    for (row_index, row) in glyph_rows(code).iter().enumerate() {
+        for (column, pixel) in row.chars().enumerate() {
+            if pixel != '#' {
+                continue;
+            }
+            let x = (column as f64 * cell) as i64;
+            let y = (7 - row_index) as i64 * 100;
+            let (w, h) = if face.bold {
+                (cell as i64 + 20, 120)
+            } else {
+                (cell as i64, 100)
+            };
+            rects.push((x, y, w, h));
+        }
+    }
+    rects
+}
+
+/// The content stream of one Type 3 glyph: the advance width, the bounding
+/// box (`d1`) and a filled rectangle per lit pixel.
+fn glyph_stream(face: FontFace, code: u8) -> String {
+    let width = face.glyph_width();
+    let mut stream = format!("{width} 0 0 0 {width} 800 d1\n0 0 1 rg\n");
+    for (x, y, w, h) in glyph_rects(face, code) {
+        stream.push_str(&format!("{x} {y} {w} {h} re f\n"));
+    }
+    stream.push_str("endchar\n");
+    stream
+}
+
+/// The `/ToUnicode` CMap of a font subset mapping every emitted byte code to
+/// its Unicode code point (Latin-1 for the byte, `?` for a substituted
+/// character).
+fn to_unicode_cmap(codes: &[u8]) -> String {
+    let mut out = String::new();
+    out.push_str("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n");
+    out.push_str("/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n");
+    out.push_str("/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n");
+    out.push_str("1 begincodespacerange\n<00> <FF>\nendcodespacerange\n");
+    for chunk in codes.chunks(100) {
+        out.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for &code in chunk {
+            let unicode = if code == b'?' { 0x3F } else { u32::from(code) };
+            out.push_str(&format!("<{code:02X}> <{unicode:04X}>\n"));
+        }
+        out.push_str("endbfchar\n");
+    }
+    out.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    out
+}
+
+/// The embedded font objects of the projection: one Type 3 font per face,
+/// with a subset of the glyph procedures the laid-out text uses, an encoding
+/// dictionary naming them and a `/ToUnicode` CMap. Every font is embedded (its
+/// glyph procedures live in the PDF) instead of relying on a non-embedded
+/// standard 14 Type 1 font, which PDF/UA forbids.
+///
+/// The objects are returned in object-id order starting at id 3, together
+/// with the object id of each face's font dictionary.
+fn build_font_objects(
+    faces: &[FontFace],
+    used: &BTreeMap<&'static str, BTreeSet<u8>>,
+) -> (Vec<Vec<u8>>, Vec<usize>) {
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    let mut font_ids: Vec<usize> = Vec::with_capacity(faces.len());
+    let mut next_id = 3usize;
+    for face in faces {
+        let codes: Vec<u8> = used
+            .get(face.base_font())
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        let codes = if codes.is_empty() { vec![b' '] } else { codes };
+        let font_id = next_id;
+        font_ids.push(font_id);
+        next_id += 1; // the font dictionary
+        let glyph_first = next_id;
+        next_id += codes.len();
+        let tounicode_id = next_id;
+        next_id += 1;
+        let mut charprocs = String::new();
+        for (index, code) in codes.iter().enumerate() {
+            charprocs.push_str(&format!("/g{code} {} 0 R ", glyph_first + index));
+        }
+        let mut differences = String::new();
+        let mut previous: Option<u8> = None;
+        for &code in &codes {
+            if previous.is_none_or(|last| code != last + 1) {
+                differences.push_str(&format!(" {code}"));
+            }
+            differences.push_str(&format!(" /g{code}"));
+            previous = Some(code);
+        }
+        let first = *codes.first().unwrap_or(&32);
+        let last = *codes.last().unwrap_or(&32);
+        let width = face.glyph_width();
+        let widths = std::iter::repeat_n(width.to_string(), usize::from(last - first) + 1)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shear = if face.italic { "0.00025" } else { "0" };
+        let dictionary = format!(
+            "<< /Type /Font /Subtype /Type3 /Name /{} /FontBBox [0 0 {} 800] /FontMatrix [0.001 0 {shear} 0.001 0 0] /CharProcs << {charprocs}>> /Encoding << /Type /Encoding /Differences [{differences}] >> /FirstChar {first} /LastChar {last} /Widths [{widths}] /ToUnicode {tounicode_id} 0 R /Resources << /ProcSet [/PDF /Text] >> >>",
+            face.base_font(),
+            face.glyph_width(),
+        );
+        objects.push(dictionary.into_bytes());
+        for code in &codes {
+            let stream = glyph_stream(*face, *code);
+            objects.push(
+                format!(
+                    "<< /Length {} >>\nstream\n{}\nendstream",
+                    stream.len(),
+                    stream
+                )
+                .into_bytes(),
+            );
+        }
+        let cmap = to_unicode_cmap(&codes);
+        objects.push(
+            format!("<< /Length {} >>\nstream\n{}\nendstream", cmap.len(), cmap).into_bytes(),
+        );
+    }
+    debug_assert_eq!(next_id, 3 + objects.len());
+    (objects, font_ids)
 }
 
 /// Resolve a font family name against the font model: the standard 14 PDF
@@ -1585,19 +2142,36 @@ struct PdfLine {
     outline: Option<(usize, String)>,
 }
 
-/// The PDF structure type a laid-out block is tagged with (selagraph/selagraph-rs#150):
-/// a heading level (`H1`–`H6`) or a paragraph (`P`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The PDF structure type a laid-out block is tagged with
+/// (selagraph/selagraph-rs#150, #181): a heading level (`H1`–`H6`), a
+/// paragraph (`P`), a caption (`Caption`), a figure or a formula carrying its
+/// alternative text (`/Alt`). Table cells are tagged `TH`/`TD` by the
+/// marked-content writer, and their structure elements are grouped under
+/// `Table`/`TR` nodes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PdfTag {
     Heading(usize),
     Paragraph,
+    Caption,
+    Figure { alt: Option<String> },
+    Formula { alt: Option<String> },
 }
 
 impl PdfTag {
-    fn name(self) -> String {
+    fn name(&self) -> String {
         match self {
             PdfTag::Heading(level) => format!("H{}", level.clamp(1, 6)),
             PdfTag::Paragraph => "P".to_string(),
+            PdfTag::Caption => "Caption".to_string(),
+            PdfTag::Figure { .. } => "Figure".to_string(),
+            PdfTag::Formula { .. } => "Formula".to_string(),
+        }
+    }
+
+    fn alt(&self) -> Option<&str> {
+        match self {
+            PdfTag::Figure { alt } | PdfTag::Formula { alt } => alt.as_deref(),
+            _ => None,
         }
     }
 }
@@ -1611,6 +2185,9 @@ struct PdfBlock {
     cells: Vec<FlowCell>,
     /// The structure type the block is tagged with.
     tag: PdfTag,
+    /// The accessibility structure role the block carries, for the PDF
+    /// structure tree (`Table`/`TR`/`TH`/`TD`, `Figure`/`Formula` alt).
+    role: FlowRole,
 }
 
 fn max_chars(width: f64, size: f64, factor: f64) -> usize {
@@ -1620,9 +2197,16 @@ fn max_chars(width: f64, size: f64, factor: f64) -> usize {
 fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
     let mut out = Vec::with_capacity(blocks.len());
     for block in blocks {
-        let tag = match &block.kind {
-            FlowKind::Heading { level, .. } => PdfTag::Heading(*level),
-            FlowKind::Paragraph(_) | FlowKind::TableRow(_) | FlowKind::Code(_) => PdfTag::Paragraph,
+        let tag = match &block.role {
+            FlowRole::Figure { alt } => PdfTag::Figure { alt: alt.clone() },
+            FlowRole::Formula { alt } => PdfTag::Formula { alt: alt.clone() },
+            FlowRole::Caption => PdfTag::Caption,
+            FlowRole::TableRow { .. } | FlowRole::None => match &block.kind {
+                FlowKind::Heading { level, .. } => PdfTag::Heading(*level),
+                FlowKind::Paragraph(_) | FlowKind::TableRow(_) | FlowKind::Code(_) => {
+                    PdfTag::Paragraph
+                }
+            },
         };
         let orientation = block.props.orientation.unwrap_or(FlowOrientation::Portrait);
         let (width, _) = config.dimensions(orientation);
@@ -1718,6 +2302,7 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
             source: block.source.clone(),
             cells,
             tag,
+            role: block.role.clone(),
         });
     }
     out
@@ -1731,6 +2316,11 @@ struct PdfDraw {
     text: String,
     /// The layout block the draw renders, where it renders one.
     block: Option<usize>,
+    /// The index of the table cell this draw renders (a table row with one
+    /// line per cell emits one draw per cell so each gets its own MCID).
+    cell: Option<usize>,
+    /// The pagination artifact subtype of a running head or footer.
+    artifact: Option<&'static str>,
 }
 
 struct PdfPage {
@@ -1913,15 +2503,41 @@ fn paginate(blocks: &[PdfBlock], config: &PdfConfig) -> (Vec<PdfPage>, Vec<Outli
                     y: baseline,
                 });
             }
+            let per_cell = matches!(block.role, FlowRole::TableRow { .. })
+                && block.lines.len() == 1
+                && !block.cells.is_empty();
             let page = paginator.pages.last_mut().expect("a page is open");
-            page.draws.push(PdfDraw {
-                face: line.face,
-                size: line.size,
-                x: PDF_MARGIN,
-                y: baseline,
-                text: line.text.clone(),
-                block: Some(index),
-            });
+            if per_cell {
+                // One text object per cell, at the same character positions
+                // the joined ` | ` row occupied, so each cell can be wrapped
+                // in its own `/TH` or `/TD` marked-content sequence.
+                let advance = line.size * line.face.char_width();
+                let mut x = PDF_MARGIN;
+                for (cell_index, cell) in block.cells.iter().enumerate() {
+                    page.draws.push(PdfDraw {
+                        face: line.face,
+                        size: line.size,
+                        x,
+                        y: baseline,
+                        text: cell.text.clone(),
+                        block: Some(index),
+                        cell: Some(cell_index),
+                        artifact: None,
+                    });
+                    x += (cell.text.chars().count() + 3) as f64 * advance;
+                }
+            } else {
+                page.draws.push(PdfDraw {
+                    face: line.face,
+                    size: line.size,
+                    x: PDF_MARGIN,
+                    y: baseline,
+                    text: line.text.clone(),
+                    block: Some(index),
+                    cell: None,
+                    artifact: None,
+                });
+            }
             paginator.cursor = baseline - (height - line.size);
             paginator.fresh = false;
         }
@@ -1949,6 +2565,8 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
                 y: height - PDF_HEADER_BASELINE_FROM_TOP,
                 text: header,
                 block: None,
+                cell: None,
+                artifact: Some("Header"),
             });
         }
         let footer = config.footer_text(number, total);
@@ -1962,6 +2580,8 @@ fn add_running_heads(config: &PdfConfig, pages: &mut [PdfPage]) {
                 y: PDF_FOOTER_BASELINE,
                 text: footer,
                 block: None,
+                cell: None,
+                artifact: Some("Footer"),
             });
         }
     }
@@ -1976,36 +2596,61 @@ struct DrawOffsets {
     text_start: usize,
 }
 
+/// One marked-content sequence of a page that belongs to the structure tree:
+/// the block, the table cell index where the draw is a table cell, the MCID
+/// and the structure type written as the BDC tag.
+#[derive(Debug, Clone)]
+struct ContentMark {
+    block: usize,
+    cell: Option<usize>,
+    mcid: usize,
+}
+
 /// The content stream of one page: one text object per draw, with the byte
 /// offsets of every draw in the stream.
 ///
 /// Every text draw is wrapped in a marked-content sequence: a block draw
-/// carries `/Tag << /MCID n >> BDC … EMC` with its structure type and the
-/// page-local marked-content identifier; a running head or footer (a draw
-/// with no block) is an `/Artifact BMC … EMC` artifact. The returned
-/// `marked` list holds `(block index, mcid)` for every block sequence, in
-/// the order the MCIDs are assigned on the page.
+/// carries `/<tag> << /MCID n >> BDC … EMC` with its structure type and the
+/// page-local marked-content identifier (table cells as `TH`/`TD`, figures as
+/// `Figure`, formulas as `Formula`, captions as `Caption`); a running head or
+/// footer (a draw with no block) is a pagination artifact
+/// `/Artifact << /Type /Pagination /Subtype /Header|Footer >> BDC … EMC`.
+/// The returned `marked` list holds every structure sequence, in MCID order.
 fn content_stream(
     draws: &[PdfDraw],
     resources: &BTreeMap<&'static str, String>,
     layout: &[PdfBlock],
-) -> (String, Vec<DrawOffsets>, Vec<(usize, usize)>) {
+) -> (String, Vec<DrawOffsets>, Vec<ContentMark>) {
     let mut out = String::new();
     let mut offsets = Vec::with_capacity(draws.len());
-    let mut marked: Vec<(usize, usize)> = Vec::new();
+    let mut marked: Vec<ContentMark> = Vec::new();
     let mut mcid = 0usize;
     for draw in draws {
         match draw.block {
             Some(block_index) => {
-                let tag = layout
-                    .get(block_index)
-                    .map(|block| block.tag.name())
-                    .unwrap_or_else(|| "P".to_string());
+                let block = layout.get(block_index);
+                let tag = match (draw.cell, block.map(|block| &block.role)) {
+                    (Some(_), Some(FlowRole::TableRow { header: true, .. })) => "TH".to_string(),
+                    (Some(_), Some(FlowRole::TableRow { .. })) => "TD".to_string(),
+                    (None, Some(FlowRole::TableRow { .. })) => "TD".to_string(),
+                    _ => block
+                        .map(|block| block.tag.name())
+                        .unwrap_or_else(|| "P".to_string()),
+                };
                 out.push_str(&format!("/{tag} << /MCID {mcid} >> BDC\n"));
-                marked.push((block_index, mcid));
+                marked.push(ContentMark {
+                    block: block_index,
+                    cell: draw.cell,
+                    mcid,
+                });
                 mcid += 1;
             }
-            None => out.push_str("/Artifact BMC\n"),
+            None => match draw.artifact {
+                Some(kind) => out.push_str(&format!(
+                    "/Artifact << /Type /Pagination /Subtype /{kind} >> BDC\n"
+                )),
+                None => out.push_str("/Artifact BMC\n"),
+            },
         }
         let start = out.len();
         out.push_str("BT\n");
@@ -2171,8 +2816,7 @@ fn outline_item_dict(
 }
 
 /// Where a layout block was drawn in the PDF: its first draw's position, its
-/// last draw's end, the characters drawn and the first draw's text (for
-/// mapping a table row's cells).
+/// last draw's end, the characters drawn and the first draw's text start.
 struct BlockPlacement {
     page: usize,
     line: usize,
@@ -2180,9 +2824,102 @@ struct BlockPlacement {
     end_page: usize,
     end_offset: usize,
     length: usize,
-    draws: usize,
     first_text_start: usize,
-    first_text: String,
+}
+
+/// One node of the PDF structure tree: its standard structure type, the
+/// alternative text of a `Figure` or `Formula`, its parent and children, and
+/// the marked-content references `(page index, mcid)` it owns.
+struct StructNode {
+    tag: String,
+    alt: Option<String>,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    mcr: Vec<(usize, usize)>,
+}
+
+/// Build the PDF structure tree from the laid-out blocks and the marked
+/// content of their pages: the `Document` root holds the headings,
+/// paragraphs, captions, `Figure`/`Formula` elements, and one `Table`
+/// structure element per table whose rows are `TR` elements of `TH`/`TD`
+/// cells (selagraph/selagraph-rs#181). The returned owner map resolves a
+/// `(page index, mcid)` to the structure node that owns it, for the
+/// `/ParentTree`.
+fn build_structure_tree(
+    layout: &[PdfBlock],
+    page_marks: &[Vec<ContentMark>],
+) -> (Vec<StructNode>, BTreeMap<(usize, usize), usize>) {
+    let mut nodes: Vec<StructNode> = vec![StructNode {
+        tag: "Document".to_string(),
+        alt: None,
+        parent: None,
+        children: Vec::new(),
+        mcr: Vec::new(),
+    }];
+    let mut owner: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut current_table: Option<(usize, usize)> = None;
+    let add_node = |nodes: &mut Vec<StructNode>, tag: &str, alt: Option<String>, parent: usize| {
+        let index = nodes.len();
+        nodes.push(StructNode {
+            tag: tag.to_string(),
+            alt,
+            parent: Some(parent),
+            children: Vec::new(),
+            mcr: Vec::new(),
+        });
+        nodes[parent].children.push(index);
+        index
+    };
+    for (block_index, block) in layout.iter().enumerate() {
+        let marks: Vec<(usize, &ContentMark)> = page_marks
+            .iter()
+            .enumerate()
+            .flat_map(|(page, marks)| {
+                marks
+                    .iter()
+                    .filter(move |mark| mark.block == block_index)
+                    .map(move |mark| (page, mark))
+            })
+            .collect();
+        if let FlowRole::TableRow { table, header, .. } = &block.role {
+            let table_node = match current_table {
+                Some((current, node)) if current == *table => node,
+                _ => {
+                    let node = add_node(&mut nodes, "Table", None, 0);
+                    current_table = Some((*table, node));
+                    node
+                }
+            };
+            let row_node = add_node(&mut nodes, "TR", None, table_node);
+            let per_cell = block.lines.len() == 1 && !block.cells.is_empty() && !marks.is_empty();
+            let cell_tag = if *header { "TH" } else { "TD" };
+            if per_cell {
+                for cell_index in 0..block.cells.len() {
+                    let cell_node = add_node(&mut nodes, cell_tag, None, row_node);
+                    for (page, mark) in &marks {
+                        if mark.cell == Some(cell_index) {
+                            nodes[cell_node].mcr.push((*page, mark.mcid));
+                            owner.insert((*page, mark.mcid), cell_node);
+                        }
+                    }
+                }
+            } else {
+                let cell_node = add_node(&mut nodes, "TD", None, row_node);
+                for (page, mark) in &marks {
+                    nodes[cell_node].mcr.push((*page, mark.mcid));
+                    owner.insert((*page, mark.mcid), cell_node);
+                }
+            }
+            continue;
+        }
+        let tag = block.tag.name();
+        let node = add_node(&mut nodes, &tag, block.tag.alt().map(str::to_string), 0);
+        for (page, mark) in &marks {
+            nodes[node].mcr.push((*page, mark.mcid));
+            owner.insert((*page, mark.mcid), node);
+        }
+    }
+    (nodes, owner)
 }
 
 fn write_pdf(
@@ -2195,12 +2932,12 @@ fn write_pdf(
     title: &str,
 ) -> (Vec<u8>, Option<MapBuilder>) {
     let page_count = pages.len();
-    // Objects 1 and 2 are the catalog and the page tree, followed by one
-    // font resource per face (the base faces of the three roles first, then
-    // any face a script or locale rule selected); then the pages with their
-    // content streams, the info object, the outline, the XMP metadata, the
-    // structure tree (StructTreeRoot, ParentTree and the structure elements)
-    // and the tagged-PDF identification (selagraph/selagraph-rs#150).
+    // Objects 1 and 2 are the catalog and the page tree, followed by the
+    // embedded fonts (the base faces of the three roles first, then any face
+    // a script or locale rule selected); then the pages with their content
+    // streams, the info object, the outline, the XMP metadata, the structure
+    // tree (StructTreeRoot, ParentTree and the structure elements) and the
+    // tagged-PDF identification (selagraph/selagraph-rs#150, #181).
     let mut faces: Vec<FontFace> = Vec::new();
     let mut seen_fonts: BTreeSet<&'static str> = BTreeSet::new();
     for face in [config.body, config.heading, config.code] {
@@ -2215,9 +2952,20 @@ fn write_pdf(
             }
         }
     }
-    let face_count = faces.len();
-    let base_page_id = 3 + face_count;
-    let info_id = base_page_id + 2 * page_count;
+    // The glyph codes each face uses, for the embedded font subsets.
+    let mut used_codes: BTreeMap<&'static str, BTreeSet<u8>> = BTreeMap::new();
+    for face in &faces {
+        used_codes.entry(face.base_font()).or_default().insert(b' ');
+    }
+    for page in pages {
+        for draw in &page.draws {
+            let codes = used_codes.entry(draw.face.base_font()).or_default();
+            for character in draw.text.chars() {
+                codes.insert(pdf_char_code(character));
+            }
+        }
+    }
+    let (font_objects, font_ids) = build_font_objects(&faces, &used_codes);
     let resources: BTreeMap<&'static str, String> = faces
         .iter()
         .enumerate()
@@ -2226,9 +2974,20 @@ fn write_pdf(
     let font_dictionary = faces
         .iter()
         .enumerate()
-        .map(|(index, _)| format!("/F{} {} 0 R", index + 1, 3 + index))
+        .map(|(index, _)| format!("/F{} {} 0 R", index + 1, font_ids[index]))
         .collect::<Vec<_>>()
         .join(" ");
+    let page_streams: Vec<(String, Vec<DrawOffsets>, Vec<ContentMark>)> = pages
+        .iter()
+        .map(|page| content_stream(&page.draws, &resources, layout))
+        .collect();
+    let page_marks: Vec<Vec<ContentMark>> = page_streams
+        .iter()
+        .map(|(_, _, marked)| marked.clone())
+        .collect();
+    let (struct_nodes, owner) = build_structure_tree(layout, &page_marks);
+    let base_page_id = 3 + font_objects.len();
+    let info_id = base_page_id + 2 * page_count;
     let tree = build_outline_tree(outline);
     let outline_root_id = if tree.items.is_empty() {
         None
@@ -2243,12 +3002,12 @@ fn write_pdf(
     let metadata_id = after_outline;
     let struct_tree_root_id = metadata_id + 1;
     let parent_tree_id = struct_tree_root_id + 1;
-    let document_elem_id = parent_tree_id + 1;
-    let block_elem_id = |index: usize| document_elem_id + 1 + index;
+    let struct_base_id = parent_tree_id + 1;
+    let node_id = |index: usize| struct_base_id + index;
 
     let mut placements: Vec<Option<BlockPlacement>> = (0..layout.len()).map(|_| None).collect();
-    let mut block_mcrs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); layout.len()];
-    let mut page_marked: Vec<Vec<(usize, usize)>> = Vec::with_capacity(page_count);
+    let mut cell_placements: Vec<BTreeMap<usize, BlockPlacement>> =
+        vec![BTreeMap::new(); layout.len()];
     let mut objects: Vec<Vec<u8>> = Vec::new();
     // The catalog is patched once the outline root is known.
     objects.push(Vec::new());
@@ -2257,26 +3016,12 @@ fn write_pdf(
         .collect::<Vec<_>>()
         .join(" ");
     objects.push(format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>").into_bytes());
-    for face in &faces {
-        objects.push(
-            format!(
-                "<< /Type /Font /Subtype /Type1 /BaseFont /{} /Encoding /WinAnsiEncoding >>",
-                face.base_font()
-            )
-            .into_bytes(),
-        );
-    }
+    objects.extend(font_objects);
     for (index, page) in pages.iter().enumerate() {
         let page_id = base_page_id + 2 * index;
         debug_assert_eq!(objects.len(), page_id - 1);
         let content_id = page_id + 1;
-        let (stream, offsets, marked) = content_stream(&page.draws, &resources, layout);
-        for (block_index, mcid) in &marked {
-            if let Some(mcrs) = block_mcrs.get_mut(*block_index) {
-                mcrs.push((page_id, *mcid));
-            }
-        }
-        page_marked.push(marked);
+        let (stream, offsets, _) = &page_streams[index];
         objects.push(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << {font_dictionary} >> >> /Contents {content_id} 0 R >>",
@@ -2287,7 +3032,7 @@ fn write_pdf(
         );
         if with_map {
             let page_number = index + 1;
-            for (draw_index, (draw, offset)) in page.draws.iter().zip(&offsets).enumerate() {
+            for (draw_index, (draw, offset)) in page.draws.iter().zip(offsets).enumerate() {
                 let Some(block_index) = draw.block else {
                     continue;
                 };
@@ -2303,7 +3048,6 @@ fn write_pdf(
                         placement.end_page = page_number;
                         placement.end_offset = draw_end;
                         placement.length += draw.text.chars().count();
-                        placement.draws += 1;
                     }
                     None => {
                         *placement = Some(BlockPlacement {
@@ -2313,10 +3057,24 @@ fn write_pdf(
                             end_page: page_number,
                             end_offset: draw_end,
                             length: draw.text.chars().count(),
-                            draws: 1,
                             first_text_start: offset.text_start,
-                            first_text: draw.text.clone(),
                         });
+                    }
+                }
+                if let Some(cell_index) = draw.cell {
+                    if let Some(cells) = cell_placements.get_mut(block_index) {
+                        cells.insert(
+                            cell_index,
+                            BlockPlacement {
+                                page: page_number,
+                                line: draw_index + 1,
+                                start_offset: offset.start,
+                                end_page: page_number,
+                                end_offset: draw_end,
+                                length: draw.text.chars().count(),
+                                first_text_start: offset.text_start,
+                            },
+                        );
                     }
                 }
             }
@@ -2352,49 +3110,56 @@ fn write_pdf(
         .into_bytes(),
     );
     debug_assert_eq!(objects.len(), struct_tree_root_id - 1);
+    let document_id = node_id(0);
     objects.push(
         format!(
             "<< /Type /StructTreeRoot /K [{} 0 R] /ParentTree {parent_tree_id} 0 R /ParentTreeNextKey {page_count} >>",
-            document_elem_id
+            document_id
         )
         .into_bytes(),
     );
     debug_assert_eq!(objects.len(), parent_tree_id - 1);
-    let parent_entries: Vec<String> = page_marked
+    let parent_entries: Vec<String> = page_marks
         .iter()
         .enumerate()
         .filter(|(_, marked)| !marked.is_empty())
         .map(|(page_index, marked)| {
             let refs: Vec<String> = marked
                 .iter()
-                .map(|(block_index, _)| format!("{} 0 R", block_elem_id(*block_index)))
+                .map(|mark| {
+                    let node = owner.get(&(page_index, mark.mcid)).copied().unwrap_or(0);
+                    format!("{} 0 R", node_id(node))
+                })
                 .collect();
             format!("{page_index} [{}]", refs.join(" "))
         })
         .collect();
     objects.push(format!("<< /Nums [{}] >>", parent_entries.join(" ")).into_bytes());
-    debug_assert_eq!(objects.len(), document_elem_id - 1);
-    let block_refs: Vec<String> = (0..layout.len())
-        .map(|index| format!("{} 0 R", block_elem_id(index)))
-        .collect();
-    objects.push(
-        format!(
-            "<< /Type /StructElem /S /Document /P {struct_tree_root_id} 0 R /K [{}] >>",
-            block_refs.join(" ")
-        )
-        .into_bytes(),
-    );
-    for (index, block) in layout.iter().enumerate() {
-        debug_assert_eq!(objects.len(), block_elem_id(index) - 1);
-        let mcrs: Vec<String> = block_mcrs[index]
+    debug_assert_eq!(objects.len(), struct_base_id - 1);
+    for node in &struct_nodes {
+        let parent = match node.parent {
+            Some(parent) => node_id(parent),
+            None => struct_tree_root_id,
+        };
+        let mut kids: Vec<String> = node
+            .children
             .iter()
-            .map(|(page_id, mcid)| format!("<< /Type /MCR /Pg {page_id} 0 R /MCID {mcid} >>"))
+            .map(|child| format!("{} 0 R", node_id(*child)))
             .collect();
+        for (page_index, mcid) in &node.mcr {
+            let page_id = base_page_id + 2 * page_index;
+            kids.push(format!("<< /Type /MCR /Pg {page_id} 0 R /MCID {mcid} >>"));
+        }
+        let alt = node
+            .alt
+            .as_ref()
+            .map(|alt| format!(" /Alt ({})", pdf_text(alt)))
+            .unwrap_or_default();
         objects.push(
             format!(
-                "<< /Type /StructElem /S /{} /P {document_elem_id} 0 R /K [{}] >>",
-                block.tag.name(),
-                mcrs.join(" ")
+                "<< /Type /StructElem /S /{} /P {parent} 0 R /K [{}]{alt} >>",
+                node.tag,
+                kids.join(" ")
             )
             .into_bytes(),
         );
@@ -2433,7 +3198,7 @@ fn write_pdf(
         .as_bytes(),
     );
     let map = if with_map {
-        Some(build_pdf_map(layout, &placements))
+        Some(build_pdf_map(layout, &placements, &cell_placements))
     } else {
         None
     };
@@ -2466,9 +3231,14 @@ fn xmp_metadata(title: &str, locale: &str) -> String {
 }
 
 /// The source map of a laid-out PDF: every placed block maps its page and
-/// content-stream byte range to its source node; an unwrapped table row also
-/// maps each cell's text within the row's text object.
-fn build_pdf_map(layout: &[PdfBlock], placements: &[Option<BlockPlacement>]) -> MapBuilder {
+/// content-stream byte range to its source node; every table cell maps its
+/// own text object (the projection draws each cell separately so it can tag
+/// the cell's marked content) to its cell source.
+fn build_pdf_map(
+    layout: &[PdfBlock],
+    placements: &[Option<BlockPlacement>],
+    cell_placements: &[BTreeMap<usize, BlockPlacement>],
+) -> MapBuilder {
     let mut map = MapBuilder::default();
     for (index, block) in layout.iter().enumerate() {
         let Some(source) = &block.source else {
@@ -2488,42 +3258,26 @@ fn build_pdf_map(layout: &[PdfBlock], placements: &[Option<BlockPlacement>]) -> 
             placement.line,
             placement.length,
         );
-        if block.cells.is_empty() || placement.draws != 1 {
+        let Some(cells) = cell_placements.get(index) else {
+            continue;
+        };
+        if cells.is_empty() {
             continue;
         }
-        let joined = block
-            .cells
-            .iter()
-            .map(|cell| cell.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" | ");
-        if placement.first_text != joined {
-            continue;
-        }
-        let mut cursor = 0usize;
-        for cell in &block.cells {
-            if cell.text.is_empty() {
-                continue;
-            }
-            let Some(offset) = find_char_offset(&placement.first_text, &cell.text, cursor) else {
+        for (cell_index, cell) in block.cells.iter().enumerate() {
+            let Some(cell_placement) = cells.get(&cell_index) else {
                 continue;
             };
-            cursor = offset + cell.text.chars().count();
-            let byte_start = char_to_byte(&placement.first_text, offset);
-            let byte_end = byte_start + cell.text.len();
-            let prefix = pdf_text(&placement.first_text[..byte_start]);
-            let cell_text = pdf_text(&placement.first_text[byte_start..byte_end]);
-            let cell_start = placement.first_text_start + prefix.len();
-            let cell_end = cell_start + cell_text.len();
+            let cell_text = pdf_text(&cell.text);
             map.push_pdf(
                 "table-cell",
                 &source.path,
                 cell.span.or(source.span),
-                placement.page,
-                cell_start,
-                placement.page,
-                cell_end,
-                placement.line,
+                cell_placement.page,
+                cell_placement.first_text_start,
+                cell_placement.page,
+                cell_placement.first_text_start + cell_text.len(),
+                cell_placement.line,
                 cell_text.chars().count(),
             );
         }
@@ -2654,9 +3408,9 @@ mod tests {
 
         // The font rules apply: family, style and size reach the resources and
         // the content streams.
-        assert!(text.contains("/BaseFont /Times-Roman"), "{text}");
-        assert!(text.contains("/BaseFont /Helvetica-Oblique"), "{text}");
-        assert!(text.contains("/BaseFont /Courier-Bold"), "{text}");
+        assert!(text.contains("/Name /Times-Roman"), "{text}");
+        assert!(text.contains("/Name /Helvetica-Oblique"), "{text}");
+        assert!(text.contains("/Name /Courier-Bold"), "{text}");
         assert!(text.contains("/F1 12 Tf"), "{text}");
         assert!(text.contains("/F2 18 Tf"), "{text}");
 
@@ -2753,9 +3507,9 @@ mod tests {
         let doc = crate::parser::parse(source).expect("the spec's font families resolve");
         let pdf = to_pdf(&doc);
         let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains("/BaseFont /Times-Roman"), "{text}");
-        assert!(text.contains("/BaseFont /Helvetica-Bold"), "{text}");
-        assert!(text.contains("/BaseFont /Courier"), "{text}");
+        assert!(text.contains("/Name /Times-Roman"), "{text}");
+        assert!(text.contains("/Name /Helvetica-Bold"), "{text}");
+        assert!(text.contains("/Name /Courier"), "{text}");
         // A family with no standard class does not resolve.
         assert!(resolve_family("No Such Font").is_none());
         assert!(resolve_family("Source Serif").is_some());
@@ -2795,7 +3549,7 @@ mod tests {
         let pdf = to_pdf(&doc);
         let text = String::from_utf8_lossy(&pdf);
         assert_eq!(text.matches("/Type /Font").count(), 4, "{text}");
-        assert!(text.contains("/BaseFont /Helvetica "), "{text}");
+        assert!(text.contains("/Name /Helvetica "), "{text}");
         assert!(text.contains("/F4 14 Tf"), "{text}");
         assert_eq!(to_pdf(&doc), pdf, "the scoped font PDF is deterministic");
     }
@@ -2872,8 +3626,14 @@ mod tests {
         let pages = streams(&pdf);
         assert!(pages[0].contains("(Before.) Tj"), "{pages:?}");
         assert!(pages[1].contains("(Measured) Tj"), "{pages:?}");
-        assert!(pages[1].contains("(A | B) Tj"), "{pages:?}");
-        assert!(pages[1].contains("(1 | 2) Tj"), "{pages:?}");
+        assert!(
+            pages[1].contains("(A) Tj") && pages[1].contains("(B) Tj"),
+            "{pages:?}"
+        );
+        assert!(
+            pages[1].contains("(1) Tj") && pages[1].contains("(2) Tj"),
+            "{pages:?}"
+        );
         assert!(pages[2].contains("(After.) Tj"), "{pages:?}");
     }
 
@@ -2915,8 +3675,7 @@ mod tests {
             .position(|stream| stream.contains("(Table 1: Values) Tj"))
             .expect("the table caption is rendered");
         assert!(
-            pages[table_page].contains("(R0 | 0) Tj")
-                && pages[table_page].contains("(R11 | 11) Tj"),
+            pages[table_page].contains("(R0) Tj") && pages[table_page].contains("(R11) Tj"),
             "the table rows stay with the caption: {pages:?}"
         );
     }

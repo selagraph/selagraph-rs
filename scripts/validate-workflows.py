@@ -195,6 +195,10 @@ def main():
         "scripts/bench-incumbent.py",
         "scripts/engine-parity.py",
         "scripts/update-homebrew-formula.py",
+        "scripts/a11y-gate.py",
+        "scripts/fixtures/a11y-demo.sel",
+        "scripts/check-bench-report.py",
+        "scripts/verify-release.py",
         ".github/engine-parity.json",
     ):
         if not (REPO_ROOT / required).is_file():

@@ -4,6 +4,10 @@
 # Generates `Formula/selagraph.rb` from the release asset digests with
 # scripts/update-homebrew-formula.py, validates the Ruby syntax, and opens or
 # updates a pull request against the `selagraph/homebrew-tap` repository.
+#
+# The release is published before the Release Binaries workflow finishes
+# uploading the archives, so the generator waits (--wait 1800) for the asset
+# digests instead of racing the upload.
 # The tap pull request needs a token with contents: write and pull_requests:
 # write on the tap: the SELAGRAPH_CI_PAT_TOKEN secret. Without it the formula
 # is attached as the `homebrew-formula` workflow artifact.
@@ -19,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: selagraph-cli release tag (e.g. selagraph-cli-v0.0.19)
+        description: selagraph-cli release tag (e.g. selagraph-cli-v0.0.21)
         required: true
         type: string
 
@@ -51,7 +55,7 @@ jobs:
         run: |
           python3 scripts/update-homebrew-formula.py \
             --version "${{ steps.version.outputs.version }}" \
-            --release \
+            --release --wait 1800 \
             --out packaging/homebrew/Formula/selagraph.rb
           ruby -c packaging/homebrew/Formula/selagraph.rb
       - name: Upload the formula artifact

@@ -149,19 +149,31 @@ selagraph completions zsh > _selagraph
 ### Accessibility, localization and provenance
 
 * **Accessibility.** `selagraph a11y document.sel --target all --format acr`
-  prints the Accessibility Conformance Report. The SVG projection carries
-  `role="img"`, `aria-labelledby`, `lang` and `<title>`/`<desc>` when the
-  document declares `output { svg { accessible: true } }` (the default SVG
-  bytes are unchanged for compatibility). The PDF projection is tagged
-  PDF 2.0 (`struct tree`, `MarkInfo`, `Lang`, XMP `pdfuaid:part 2`) and its
-  documented measured gaps (embedded fonts, table cell structure, figure
-  alternative text) are listed in [docs/accessibility.md](docs/accessibility.md).
-  The `epub` target produces an accessible EPUB 3 package with the EPUB
-  Accessibility 1.1 schema metadata and a navigation document.
+  prints the Accessibility Conformance Report (the committed example is
+  [docs/accessibility-acr.md](docs/accessibility-acr.md)). The SVG projection
+  carries `role="img"`, `aria-labelledby`, `lang` and `<title>`/`<desc>` when
+  the document declares `output { svg { accessible: true } }`; the default SVG
+  bytes stay opt-in for the R8 conformance-suite pins (the recorded default
+  decision and owner sign-off note are in
+  [docs/accessibility.md](docs/accessibility.md)). The PDF projection is
+  tagged PDF 2.0 with embedded Type 3 subset fonts and `/ToUnicode` maps,
+  `Table`/`TR`/`TH`/`TD` table structure, `Figure`/`Formula` `/Alt`
+  alternative text, pagination artifacts, `struct tree`, `MarkInfo`, `Lang`
+  and XMP `pdfuaid:part 2`; its per-document measured gaps are recorded in
+  the report. The `epub` target produces an accessible EPUB 3 package with
+  the EPUB Accessibility 1.1 schema metadata and a navigation document. The
+  pinned external validation gate ([scripts/a11y-gate.py](scripts/a11y-gate.py),
+  workflow `.github/workflows/a11y.yml`) runs veraPDF 1.30.4 (PDF/UA-2 `ua2`
+  profile) and epubcheck 5.4.0; details in
+  [docs/accessibility.md](docs/accessibility.md).
 * **Localization.** `selagraph l10n xliff` exports XLIFF 2.2 with stable
-  unit/segment ids; `selagraph l10n import` applies translations back;
-  `selagraph l10n mf2 --locale <tag>` prints a MessageFormat 2 bundle;
-  `selagraph l10n guide` prints the generated localization guide.
+  unit/segment ids, multi-segment sentence splitting, inline markup as
+  `<ph>` placeholders with `dataRef` sources, and path/slot/locale/segments/
+  inline notes; `selagraph l10n import` applies translations back and
+  reconstructs the inline markup; `selagraph l10n mf2 --locale <tag>` prints
+  a MessageFormat 2 bundle (inline markup escaped); `selagraph l10n guide`
+  prints the generated localization guide (committed copy:
+  [docs/localization-guide.md](docs/localization-guide.md)).
 * **Provenance.** `selagraph provenance create document.sel --target html
   --out out.html --manifest manifest.json --sign-key key.pem` emits a signed
   manifest; `selagraph provenance verify manifest.json --projection out.html
@@ -282,8 +294,10 @@ command line and no rule of Selagraph is reimplemented in an editor.
   sarif` and uploads the SARIF report (`action-check/README.md`).
 - **Supply chain**: releases attach a CycloneDX SBOM, keyless Sigstore
   signatures, build-provenance and SBOM attestations; the verification
-  commands and the release workflow coverage are in
-  [docs/distribution.md](docs/distribution.md).
+  commands, the `0.0.21` exercise evidence
+  ([scripts/verify-release.py](scripts/verify-release.py), workflow
+  `.github/workflows/release-verify.yml`) and the release workflow coverage
+  are in [docs/distribution.md](docs/distribution.md).
 
 The C ABI (`selagraph-ffi`, header `selagraph-ffi/include/selagraph.h`):
 
@@ -478,12 +492,19 @@ wasmtime run --dir .::/suite target/wasm32-wasip1/release/selagraph.wasm \
   `rice.sel`; `scripts/bench-report.py` records the commit, hardware, memory
   (peak RSS), methodology, history and the baseline comparison (threshold
   1.5x, `--enforce`), and `scripts/bench-incumbent.py` compares against
-  Asciidoctor (and Metanorma where installed) on the equivalent AsciiDoc of
-  `rice.sel`. The published report is `benchmarks/report.md` (+
-  `report.json`, `history.json`; methodology in `benchmarks/README.md`).
+  Asciidoctor and Metanorma (installed in CI from Ruby 3.2) on the equivalent
+  AsciiDoc of `rice.sel`. The published report is
+  [`benchmarks/report.md`](benchmarks/report.md) (+
+  [`report.json`](benchmarks/report.json),
+  [`history.json`](benchmarks/history.json),
+  [`incumbent.json`](benchmarks/incumbent.json); methodology in
+  [benchmarks/README.md](benchmarks/README.md)).
   `.github/workflows/benchmark.yml` runs it weekly and on pull requests on a
   pinned `ubuntu-22.04` runner and toolchain, posts the report to the job
-  summary and uploads it as the `benchmark-report` artifact.
+  summary and uploads it as the `benchmark-report` artifact;
+  `scripts/check-bench-report.py` checks the published report is complete
+  and up to date with the latest release (run in CI on every PR and on every
+  generated report).
 
   ```sh
   cargo build --release -p selagraph --example bench_report

@@ -159,6 +159,7 @@ def main():
                 if command_output([resolved, "--version"])
                 else "unknown",
                 "available": operation.get("available", False),
+                "reason": operation.get("reason"),
                 "operations": [operation],
             }
         )
@@ -184,6 +185,7 @@ def main():
                 "name": "metanorma",
                 "version": command_output([which(args.metanorma_bin), "--version"], timeout=120),
                 "available": operation.get("available", False),
+                "reason": operation.get("reason"),
                 "operations": [operation],
             }
         )

@@ -15,13 +15,18 @@ incumbent-toolchain comparison is `scripts/bench-incumbent.py`.
 | `history.json` | One summary row per run (generated at, commit, CPU, total parse/project/LSP means, peak RSS). The report embeds it; `--update-history` appends to it (the last 30 runs are kept). |
 | `incumbent.json` | The end-to-end comparison against Asciidoctor (and Metanorma when available) on the equivalent AsciiDoc of `rice.sel`. |
 
-The CI workflow `.github/workflows/benchmark.yml` runs the same driver on a
-pinned runner (`ubuntu-22.04`), with a pinned toolchain (`1.89.0`, the
-workspace MSRV), on a weekly schedule, on demand and on pull requests
-touching the engine, the CLI or the benchmark scripts. Every run downloads
-the previous successful `main` run's `benchmark-report` artifact as its
-baseline and history, runs the comparison with `--enforce`, posts
-`report.md` to the job summary and uploads the four artifacts. A regression
+The committed `report.md`, `report.json`, `history.json` and
+`incumbent.json` in this directory are a generated example (the run's
+hardware, commit and toolchain are recorded in the report itself); the CI
+workflow refreshes the authoritative report from its pinned runner on every
+scheduled run. The CI workflow `.github/workflows/benchmark.yml` runs the
+same driver on a pinned runner (`ubuntu-22.04`), with a pinned toolchain
+(`1.89.0`, the workspace MSRV), on a weekly schedule, on demand and on pull
+requests touching the engine, the CLI or the benchmark scripts. Every run
+downloads the previous successful `main` run's `benchmark-report` artifact
+as its baseline and history, runs the comparison with `--enforce`, posts
+`report.md` to the job summary, checks the generated report with
+`scripts/check-bench-report.py` and uploads the four artifacts. A regression
 past the threshold fails the job.
 
 ## What is measured
@@ -105,10 +110,20 @@ renderer on the same ISO-style document:
 - every command is measured end-to-end (spawn to exit, wall-clock time and
   peak RSS), so startup is included for both sides.
 
-The CI benchmark job installs Asciidoctor and runs the comparison with
-`--skip-metanorma`, merging the result into `report.md` under "Incumbent
-toolchain comparison". A toolchain that is missing or fails is recorded as
-unavailable rather than failing the run.
+The CI benchmark job installs Ruby 3.2, Asciidoctor and Metanorma
+(`gem install metanorma-cli` plus ImageMagick and librsvg) and runs the
+comparison with Metanorma enabled, merging the result into `report.md` under
+"Incumbent toolchain comparison". Reproduce it locally with:
+
+```sh
+cargo build --release -p selagraph-cli --bin selagraph
+python3 scripts/bench-incumbent.py --iterations 5 --out benchmarks/incumbent.json
+```
+
+A toolchain that is missing or fails is recorded as unavailable (with the
+reason) rather than failing the run; `scripts/check-bench-report.py` requires
+the comparison to record all three toolchains and rejects an unexplained
+Metanorma skip.
 
 ## Local machine vs. pinned runner
 
@@ -116,9 +131,33 @@ Numbers from a laptop are not comparable with numbers from the pinned CI
 runner: the report records the hardware precisely and the history shows the
 machine each row came from. Baseline comparison is meaningful between runs on
 the same hardware class (the pinned `ubuntu-22.04` runner in CI). The
-committed `report.md` and `report.json` are a complete example produced by a
-run of the script; the CI workflow refreshes the authoritative report and its
-history on every scheduled run.
+committed `report.md` and `report.json` record the exact hardware, commit and
+toolchain they came from; the CI workflow refreshes the authoritative report
+and its history on every scheduled run.
+
+## Regression gate and up-to-date check
+
+`scripts/bench-report.py --threshold 1.5 --enforce` is the regression gate:
+a measurement whose baseline mean is at least `--min-time-ms` (0.01 ms) and
+whose current/baseline ratio exceeds the threshold fails the run (exit 1).
+
+`scripts/check-bench-report.py` checks the published report is complete and
+up to date with the latest release:
+
+- `report.json` has schema `selagraph-benchmark-report/1`, a commit, the
+  hardware, toolchain and methodology, the `rice.sel` numbers for parse,
+  evaluate and project, and the LSP JSON-RPC round-trips;
+- `report.md` carries the methodology, hardware, commit, `rice.sel` numbers,
+  incumbent comparison and history;
+- `history.json` is non-empty and its latest row matches the report commit;
+- `incumbent.json` records Selagraph, Asciidoctor and Metanorma;
+- the report's Selagraph version equals the release version (`--release`,
+  else `Cargo.toml`, else the latest `selagraph-v*` tag).
+
+The `Distribution and Workflow Checks` CI job runs the check on every pull
+request (`python3 scripts/check-bench-report.py`); the benchmark workflow runs
+it on every generated report. A stale report or an unexplained Metanorma skip
+fails the check.
 
 ## Reproducing the baseline check locally
 
@@ -126,4 +165,15 @@ history on every scheduled run.
 python3 scripts/bench-report.py --baseline benchmarks/report.json \
   --threshold 1.5 --enforce --out-json /tmp/report.json --out-md /tmp/report.md
 python3 scripts/bench-incumbent.py --iterations 5 --out benchmarks/incumbent.json
+python3 scripts/check-bench-report.py
 ```
+
+## Site integration
+
+The site repository `selagraph/selagraph.github.io` is a separate
+repository. The requested site change is to publish the report from
+`benchmarks/report.md` (or link to the file on GitHub) from the benchmarks
+section of the site and to specify the same pinned-runner methodology. This
+repository does not modify the website; the site integration request is
+tracked for the owner to file against `selagraph/selagraph.github.io` (see
+the pull request body for the draft issue text).
