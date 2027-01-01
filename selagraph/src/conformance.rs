@@ -1800,38 +1800,20 @@ mod tests {
     fn collect_suite_files(root: &Path, directory: &Path, out: &mut BTreeMap<String, String>) {
         for entry in fs::read_dir(directory).expect("the suite directory reads") {
             let entry = entry.expect("the suite entry reads");
+            if entry.file_name().to_str() == Some(".git") {
+                continue;
+            }
             let path = entry.path();
             if path.is_dir() {
                 collect_suite_files(root, &path, out);
-            } else if path.extension().is_some_and(|extension| {
-                matches!(
-                    extension.to_str(),
-                    Some(
-                        "yaml"
-                            | "yml"
-                            | "json"
-                            | "xsd"
-                            | "rng"
-                            | "xml"
-                            | "lml"
-                            | "selm"
-                            | "adoc"
-                            | "rst"
-                            | "md"
-                            | "sel"
-                            | "toml"
-                            | "table"
-                            | "cham"
-                    )
-                )
-            }) {
+            } else if let Ok(text) = fs::read_to_string(&path) {
+                // Every text file of the suite is part of the in-memory map:
+                // the suite carries fixtures of many extensions (and some
+                // none) — schemas, interop samples, models and cases alike.
                 let relative = path
                     .strip_prefix(root)
                     .expect("the file is under the suite root");
-                out.insert(
-                    relative.to_string_lossy().replace('\\', "/"),
-                    fs::read_to_string(&path).expect("the suite file reads"),
-                );
+                out.insert(relative.to_string_lossy().replace('\\', "/"), text);
             }
         }
     }
