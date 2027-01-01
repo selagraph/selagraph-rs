@@ -1,0 +1,149 @@
+# The reproducible performance report (selagraph/selagraph-rs#153).
+#
+# A scheduled and manually dispatched benchmark job on a pinned runner
+# (`ubuntu-22.04`) and a pinned toolchain (`1.89.0`, the workspace MSRV) runs
+# the release `selagraph/examples/bench_report.rs` kernel over the 21
+# syntax-v2 samples and `rice.sel`, measures parse/evaluate/project/LSP
+# timings and the peak memory of each mode, drives `selagraph lsp` over
+# JSON-RPC for the request latencies, compares every measurement against the
+# previous main-branch run with a regression threshold, and merges the
+# incumbent-toolchain comparison (`scripts/bench-incumbent.py`, Asciidoctor
+# rendering the equivalent AsciiDoc). It writes the site-ready Markdown
+# report, the machine-readable report and the history, posts the report to
+# the step summary and uploads them as the `benchmark-report` artifact.
+#
+# The job fails when a measurement regresses past the threshold and its
+# baseline mean is at least the minimum time floor. The same workflow runs on
+# pull requests touching the engine, the CLI or the benchmark scripts, against
+# the latest successful run on `main`.
+name: Benchmarks
+
+on:
+  schedule:
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      threshold:
+        description: Regression threshold factor (current / baseline)
+        required: false
+        default: "1.5"
+        type: string
+  pull_request:
+    paths:
+      - "selagraph/src/**/*.rs"
+      - "selagraph/benches/**"
+      - "selagraph/examples/**"
+      - "selagraph-cli/src/**/*.rs"
+      - "scripts/bench-*.py"
+      - "scripts/benchutil.py"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/benchmark.yml"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  benchmark:
+    name: Benchmark report
+    # A fixed runner image and toolchain keep the numbers reproducible across
+    # runs; the workflow records both in the report.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust 1.89.0
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.89.0"
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: benchmark
+          cache-on-failure: true
+      - name: Setup enprot native stack
+        uses: ./.github/actions/setup-enprot-stack
+      - name: Build the release benchmark kernel and CLI
+        run: |
+          cargo build --release -p selagraph --example bench_report
+          cargo build --release -p selagraph-cli --bin selagraph
+      - name: Fetch the previous main-branch benchmark report
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p .bench-baseline
+          run_id=$(gh run list --repo "${{ github.repository }}" --workflow benchmark.yml \
+            --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" --repo "${{ github.repository }}" \
+              --name benchmark-report --dir .bench-baseline || true
+          fi
+          if [ -f .bench-baseline/report.json ]; then
+            echo "using the report of run $run_id as baseline"
+          else
+            echo "no previous benchmark report found; this run establishes the baseline"
+          fi
+          ls -la .bench-baseline
+      - name: Install Asciidoctor
+        run: |
+          sudo gem install asciidoctor --no-document
+          asciidoctor --version
+      - name: Compare against the incumbent toolchain
+        continue-on-error: true
+        run: |
+          python3 scripts/bench-incumbent.py --iterations 5 --skip-metanorma \
+            --out benchmarks/incumbent.json \
+            || echo "::warning::the incumbent comparison was not produced; see the log above"
+      - name: Run the benchmark report
+        env:
+          THRESHOLD: ${{ inputs.threshold || '1.5' }}
+        run: |
+          args=(
+            --max-iterations 50 --min-ms 25 --lsp-iterations 5
+            --threshold "$THRESHOLD"
+            --enforce
+            --out-json benchmarks/report.json
+            --out-md benchmarks/report.md
+            --incumbent benchmarks/incumbent.json
+            --history benchmarks/history.json
+            --label "${GITHUB_WORKFLOW} ${GITHUB_SHA}"
+          )
+          if [ -f .bench-baseline/report.json ]; then
+            args+=(--baseline .bench-baseline/report.json)
+          fi
+          if [ -f .bench-baseline/history.json ]; then
+            cp .bench-baseline/history.json benchmarks/history.json
+          else
+            echo "[]" > benchmarks/history.json
+          fi
+          python3 scripts/bench-report.py "${args[@]}" --update-history
+      - name: Publish the report to the job summary
+        if: always()
+        run: |
+          if [ -f benchmarks/report.md ]; then
+            cat benchmarks/report.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the benchmark report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-report
+          path: |
+            benchmarks/report.md
+            benchmarks/report.json
+            benchmarks/history.json
+            benchmarks/incumbent.json
+          if-no-files-found: warn

@@ -74,3 +74,23 @@ Selagraph evaluates documents, so it treats a document as untrusted input:
 - **Fuzzing.** The parser, expression, evaluator, schema, message, security,
   projection and interop entry points are fuzzed (`fuzz/`) and exercised by
   the deterministic fuzz smoke test in CI.
+
+## Verifying release artifacts
+
+Every release publishes a CycloneDX SBOM, SHA-256 checksums, keyless Sigstore
+signatures of the checksums and SBOM, and GitHub build-provenance and SBOM
+attestations. Verify a download before running it:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+cosign verify-blob --bundle SHA256SUMS.bundle \
+  --certificate-identity-regexp '^https://github.com/selagraph/selagraph-rs/' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  SHA256SUMS
+gh attestation verify selagraph-x86_64-unknown-linux-gnu.tar.gz \
+  --repo selagraph/selagraph-rs
+```
+
+The install script (`install.sh`) performs the checksum verification and,
+when `cosign` is installed, the signature verification automatically. The
+full supply-chain description is in [docs/distribution.md](docs/distribution.md).

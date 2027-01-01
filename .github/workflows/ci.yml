@@ -18,6 +18,9 @@
 # - the benchmark compile and one-pass smoke (criterion)
 # - the deterministic fuzz smoke (fixed iteration count)
 # - the cargo-fuzz targets, each run for a bounded time (`fuzz-targets`)
+# - distribution channels: workflow validation, install script, action-check,
+#   Homebrew formula, benchmark and engine-parity tooling tests
+# - cross-runtime engine parity report
 # - coverage (cargo-llvm-cov)
 #
 # The jobs that compile the workspace natively set up the enprot native C
@@ -396,6 +399,63 @@ jobs:
             cargo +nightly fuzz run "$target" -- -runs=2000 -max_total_time=60 -timeout=10
             echo "::endgroup::"
           done
+
+  distribution:
+    name: Distribution and Workflow Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install PyYAML
+        run: python -m pip install --quiet pyyaml
+      - name: Validate the workflows and composite actions
+        run: python3 scripts/validate-workflows.py
+      - name: Lint the workflows (actionlint)
+        run: |
+          curl -fsSL -o /tmp/actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp actionlint
+          /tmp/actionlint -color -shellcheck=
+      - name: Test the install script
+        run: bash scripts/tests/test-install.sh
+      - name: Test the action-check action
+        run: bash scripts/tests/test-action-check.sh
+      - name: Test the distribution and benchmark tooling
+        run: python3 scripts/tests/test_distribution.py
+      - name: Test the engine parity tooling
+        run: python3 scripts/tests/test_engine_parity.py
+      - name: Validate the Homebrew formula
+        run: |
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c packaging/homebrew/Formula/selagraph.rb
+          fi
+
+  parity:
+    name: Runtime Engine Parity Report
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Report the parity status
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 scripts/engine-parity.py check --report-only --format markdown --out parity-report.md
+          cat parity-report.md >> "$GITHUB_STEP_SUMMARY"
+          cat parity-report.md
+      - name: Upload the parity report
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-parity-report
+          path: parity-report.md
+          if-no-files-found: warn
 
   coverage:
     name: Code Coverage

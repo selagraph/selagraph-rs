@@ -6,12 +6,14 @@
 //! [`crate::core::Value`] variants; the static checker types them; the
 //! projections render them.
 
+pub mod diagram;
 pub mod formula;
 pub mod temporal;
 pub mod translit;
 pub mod units;
 pub mod version;
 
+pub use diagram::{Diagram, DiagramEdge, DiagramError, DiagramNode};
 pub use formula::{Formula, FormulaError, FormulaTree};
 pub use temporal::{Date, DateTime, Duration, Era, Interval, Temporal, Time};
 pub use version::{Version, VersionComponents, VersionError, VersionRegistry, VersionScheme};

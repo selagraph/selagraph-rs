@@ -252,12 +252,61 @@ pub struct ProjectOptions {
 /// The target names this slice of the projector serves.
 pub const TARGETS: &[&str] = &[
     "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "epub", "toml", "lml",
-    "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl",
+    "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "mermaid",
+    "plantuml", "gml",
 ];
 
 /// The targets whose output is a binary container and cannot be handed
 /// through the text-based streaming API ([`project_stream`]): `epub`.
 pub const BINARY_TARGETS: &[&str] = &["epub"];
+
+/// The R4 visual and domain projection targets this processor recognises but
+/// does not render: the documented unsupported-target set. A projection or
+/// output directive for one of these is `SG-Unresolved-006` with the stated
+/// reason (Extension 3, *Unknown targets*; R4, *Diagrams and visual*).
+pub const UNSUPPORTED_TARGETS: &[(&str, &str)] = &[
+    (
+        "cgm",
+        "the eikogram vector graphic CGM rendering is not implemented by this processor",
+    ),
+    (
+        "emf",
+        "the eikogram vector graphic EMF rendering is not implemented by this processor",
+    ),
+    (
+        "wmf",
+        "the eikogram vector graphic WMF rendering is not implemented by this processor",
+    ),
+    (
+        "ps",
+        "the eikogram PostScript rendering is not implemented by this processor",
+    ),
+    (
+        "png",
+        "the eikopixel raster PNG rendering is not implemented by this processor",
+    ),
+    (
+        "apng",
+        "the eikopixel raster APNG rendering is not implemented by this processor",
+    ),
+    (
+        "mng",
+        "the eikopixel raster MNG rendering is not implemented by this processor",
+    ),
+    (
+        "jng",
+        "the eikopixel raster JNG rendering is not implemented by this processor",
+    ),
+];
+
+/// The documented reason a recognised R4 target is not served, where it is
+/// one of [`UNSUPPORTED_TARGETS`].
+pub fn unsupported_target_reason(target: &str) -> Option<&'static str> {
+    UNSUPPORTED_TARGETS
+        .iter()
+        .find(|(name, _)| *name == target)
+        .map(|(_, reason)| *reason)
+}
 
 /// One entry of the target table: the name of a target and the functions
 /// that project a document to it, project it with a source map, and encode
@@ -445,6 +494,29 @@ static TARGET_SPECS: &[TargetSpec] = &[
             )
         }),
     },
+    TargetSpec {
+        name: "mermaid",
+        project: |document, _| to_mermaid(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| text.to_string()),
+    },
+    TargetSpec {
+        name: "plantuml",
+        project: |document, _| to_plantuml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| text.to_string()),
+    },
+    TargetSpec {
+        name: "gml",
+        project: |document, _| to_gml(document).into_bytes(),
+        project_with_map: None,
+        project_text: Some(|text| {
+            format!(
+                "<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\"><gml:featureMember>{}</gml:featureMember></gml:FeatureCollection>",
+                xml_text(text)
+            )
+        }),
+    },
 ];
 
 /// The target table entry served under `name`.
@@ -487,6 +559,13 @@ pub fn project_with_options(
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
     let spec = target_spec(target).ok_or_else(|| unknown_target(document, target))?;
     let projected = apply_views(document, target)?;
+    if matches!(target, "mermaid" | "plantuml") {
+        let mut diagnostics = Vec::new();
+        crate::algebra::diagram::validate_diagrams(&projected, &mut diagnostics);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
+    }
     Ok((spec.project)(&projected, options))
 }
 
@@ -1001,6 +1080,21 @@ fn unknown_target(document: &Document, target: &str) -> Vec<Diagnostic> {
 /// The `SG-Unresolved-006` diagnostic for an unserved target, shared with the
 /// evaluator's `project` function.
 pub(crate) fn unknown_target_diagnostic(document: &Document, target: &str) -> Diagnostic {
+    if let Some(reason) = unsupported_target_reason(target) {
+        return Diagnostic {
+            constraint: Some(format!("target: enum({})", TARGETS.join(", "))),
+            suggestion: Some(format!(
+                "Render the projection to one of the served targets: {}.",
+                TARGETS.join(", ")
+            )),
+            code: "SG-Unresolved-006".to_string(),
+            path: String::new(),
+            slot: None,
+            value: Some(target.to_string()),
+            message: format!("the target `{target}` is not supported by this processor: {reason}"),
+            span: None,
+        };
+    }
     let suggestion = nearest_candidate(target, TARGETS.iter().copied())
         .map(|nearest| format!("Use \"{nearest}\"."));
     Diagnostic {
@@ -2160,6 +2254,202 @@ pub fn to_skos(document: &Document) -> String {
 /// or several records wrapped in a `<relaton-collection>`.
 pub fn to_rxl(document: &Document) -> String {
     rxl::to_rxl(document)
+}
+
+/// Whether a node is a diagram node (Extension 2, *Mermaid and PlantUML*;
+/// Extension 9, *Diagrams*).
+fn is_diagram_node(node: &Node) -> bool {
+    crate::algebra::diagram::is_diagram_node(node)
+}
+
+/// Whether a node is a geospatial feature of the GML model (R4, *Diagrams and
+/// visual*: `gml.feature → gml`).
+fn is_gml_feature_node(node: &Node) -> bool {
+    node.type_value == "gml.feature"
+        || (node.type_value.starts_with("gml.") && type_segment(&node.type_value) == "feature")
+}
+
+fn diagram_parse_diagnostic(
+    node: &Node,
+    error: &crate::algebra::diagram::DiagramError,
+) -> Diagnostic {
+    Diagnostic {
+        constraint: Some(format!(
+            "{}.surface: enum({})",
+            node.type_value,
+            crate::algebra::diagram::DIAGRAM_SURFACES.join(", ")
+        )),
+        suggestion: Some(format!(
+            "Write the diagram in the {} surface.",
+            crate::algebra::diagram::DIAGRAM_SURFACES.join(" or ")
+        )),
+        code: "SG-Surface-001".to_string(),
+        path: String::new(),
+        slot: Some("surface".to_string()),
+        value: crate::algebra::diagram::diagram_surface(node),
+        message: format!("the diagram surface cannot parse its text: {error}"),
+        span: node.slot_span("surface").or(node.span),
+    }
+}
+
+/// Render every diagram node of `document` through the diagram model to
+/// `target` (`mermaid` or `plantuml`), separated by newlines.
+fn diagram_projection(document: &Document, target: &str) -> Result<String, Vec<Diagnostic>> {
+    let mut nodes = Vec::new();
+    collect_nodes(&document.root, &mut nodes);
+    let mut rendered = Vec::new();
+    for node in nodes {
+        if !is_diagram_node(node) {
+            continue;
+        }
+        let Some(surface) = crate::algebra::diagram::diagram_surface(node) else {
+            continue;
+        };
+        let source = crate::algebra::diagram::diagram_source(node);
+        let diagram = crate::algebra::diagram::Diagram::parse(&surface, &source)
+            .map_err(|error| vec![diagram_parse_diagnostic(node, &error)])?;
+        let text = diagram
+            .render(target)
+            .map_err(|error| vec![diagram_parse_diagnostic(node, &error)])?;
+        rendered.push(text);
+    }
+    Ok(rendered.join("\n"))
+}
+
+/// Project every diagram node of a document to Mermaid source (R4,
+/// *Diagrams and visual*: `diagram (Mermaid) → mermaid`): each diagram is read
+/// through the diagram model — so a PlantUML diagram converts to Mermaid and a
+/// Mermaid diagram round-trips — and the outputs are separated by newlines.
+pub fn to_mermaid(document: &Document) -> String {
+    diagram_projection(document, "mermaid").unwrap_or_default()
+}
+
+/// Project every diagram node of a document to PlantUML source (R4,
+/// *Diagrams and visual*: `diagram (PlantUML) → plantuml`), as [`to_mermaid`].
+pub fn to_plantuml(document: &Document) -> String {
+    diagram_projection(document, "plantuml").unwrap_or_default()
+}
+
+fn gml_name(name: &str) -> String {
+    let mut out = String::new();
+    for character in name.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.') {
+            out.push(character);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "value".to_string()
+    } else if out.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("_{out}")
+    } else {
+        out
+    }
+}
+
+fn write_gml_value(out: &mut String, indent: usize, name: &str, value: &Value) {
+    let pad = "  ".repeat(indent);
+    let name = gml_name(name);
+    match value {
+        Value::Node(child) => write_gml_node(out, indent, child),
+        Value::List(items) => {
+            for item in items {
+                write_gml_value(out, indent, &name, item);
+            }
+        }
+        Value::Map(map) => {
+            out.push_str(&format!("{pad}<gml:{name}>\n"));
+            for (key, item) in map {
+                write_gml_value(out, indent + 1, key, item);
+            }
+            out.push_str(&format!("{pad}</gml:{name}>\n"));
+        }
+        Value::Localized(localized) => {
+            for (locale, text) in localized {
+                out.push_str(&format!(
+                    "{pad}<gml:{name} xml:lang=\"{}\">{}</gml:{name}>\n",
+                    xml_text(locale),
+                    xml_text(text)
+                ));
+            }
+        }
+        other => {
+            out.push_str(&format!(
+                "{pad}<gml:{name}>{}</gml:{name}>\n",
+                xml_text(&value_inline(other))
+            ));
+        }
+    }
+}
+
+fn write_gml_node(out: &mut String, indent: usize, node: &Node) {
+    let pad = "  ".repeat(indent);
+    let tag = gml_name(type_segment(&node.type_value));
+    match &node.id {
+        Some(id) => out.push_str(&format!("{pad}<gml:{tag} gml:id=\"{}\">\n", xml_text(id))),
+        None => out.push_str(&format!("{pad}<gml:{tag}>\n")),
+    }
+    if let Some(name) = node.slots.get("name") {
+        out.push_str(&format!(
+            "{pad}  <gml:name>{}</gml:name>\n",
+            xml_text(&value_inline(name))
+        ));
+    }
+    for (slot, value) in &node.slots {
+        if matches!(slot.as_str(), "name" | "surface") {
+            continue;
+        }
+        write_gml_value(out, indent + 1, slot, value);
+    }
+    for value in &node.content {
+        match value {
+            Value::Node(child) => write_gml_node(out, indent + 1, child),
+            Value::Text(text) if !text.trim().is_empty() => {
+                out.push_str(&format!(
+                    "{pad}  <gml:description>{}</gml:description>\n",
+                    xml_text(text.trim())
+                ));
+            }
+            other => {
+                let text = value_inline(other);
+                if !text.trim().is_empty() {
+                    out.push_str(&format!(
+                        "{pad}  <gml:description>{}</gml:description>\n",
+                        xml_text(text.trim())
+                    ));
+                }
+            }
+        }
+    }
+    out.push_str(&format!("{pad}</gml:{tag}>\n"));
+}
+
+/// Project the `gml.feature` nodes of a document to GML 3.2 (R4, *Diagrams and
+/// visual*: `gml.feature → gml`): a `gml:FeatureCollection` with one
+/// `gml:featureMember` per feature, its slots written as child elements and
+/// its child geometry nodes nested. A document with no GML feature has an
+/// empty output.
+pub fn to_gml(document: &Document) -> String {
+    let mut nodes = Vec::new();
+    collect_nodes(&document.root, &mut nodes);
+    let features: Vec<&Node> = nodes
+        .into_iter()
+        .filter(|node| is_gml_feature_node(node))
+        .collect();
+    if features.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gml:FeatureCollection xmlns:gml=\"http://www.opengis.net/gml/3.2\">\n",
+    );
+    for feature in features {
+        out.push_str("  <gml:featureMember>\n");
+        write_gml_node(&mut out, 2, feature);
+        out.push_str("  </gml:featureMember>\n");
+    }
+    out.push_str("</gml:FeatureCollection>\n");
+    out
 }
 
 /// Whether a node is a formula node: `math.formula`, or any node whose type
@@ -5625,6 +5915,18 @@ pub fn loss_report(document: &Document, target: &str) -> Result<Vec<Loss>, Vec<D
             document,
             "the rxl projection carries only the bibliographic record",
             is_bibliographic_node,
+            &mut losses,
+        ),
+        "mermaid" | "plantuml" => selective_losses(
+            document,
+            &format!("the {target} projection carries only diagram nodes"),
+            is_diagram_node,
+            &mut losses,
+        ),
+        "gml" => selective_losses(
+            document,
+            "the gml projection carries only `gml.feature` nodes",
+            is_gml_feature_node,
             &mut losses,
         ),
         _ => {}

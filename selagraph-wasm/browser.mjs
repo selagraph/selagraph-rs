@@ -35,6 +35,9 @@ export const TARGETS = [
   "cml",
   "skos",
   "rxl",
+  "mermaid",
+  "plantuml",
+  "gml",
 ];
 
 const encoder = new TextEncoder();
