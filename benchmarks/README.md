@@ -111,10 +111,12 @@ renderer on the same ISO-style document:
 - every command is measured end-to-end (spawn to exit, wall-clock time and
   peak RSS), so startup is included for both sides.
 
-The CI benchmark job installs Ruby 3.2, Asciidoctor and Metanorma
-(`gem install metanorma-cli` plus ImageMagick and librsvg) and runs the
-comparison with Metanorma enabled, merging the result into `report.md` under
-"Incumbent toolchain comparison". Reproduce it locally with:
+The CI benchmark job installs Ruby 3.2 and Asciidoctor; scheduled and
+manually dispatched runs also install Metanorma (`gem install metanorma-cli`
+plus ImageMagick and librsvg) and run the comparison with Metanorma enabled,
+merging the result into `report.md` under "Incumbent toolchain comparison".
+Pull-request runs compare Asciidoctor only (to keep feedback fast) and record
+Metanorma as unavailable with a reason. Reproduce it locally with:
 
 ```sh
 cargo build --release -p selagraph-cli --bin selagraph

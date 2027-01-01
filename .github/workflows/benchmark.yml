@@ -8,8 +8,10 @@
 # JSON-RPC for the request latencies, compares every measurement against the
 # previous main-branch run with a regression threshold, and merges the
 # incumbent-toolchain comparison (`scripts/bench-incumbent.py`, Asciidoctor
-# and Metanorma rendering the equivalent AsciiDoc — Metanorma is installed in
-# this workflow from the pinned Ruby setup). It writes the site-ready
+# and Metanorma rendering the equivalent AsciiDoc — Metanorma is installed on
+# scheduled and dispatched runs from the pinned Ruby setup; pull-request runs
+# compare Asciidoctor to keep feedback fast and record Metanorma as
+# unavailable with a reason). It writes the site-ready
 # Markdown report, the machine-readable report and the history, checks the
 # report is complete and up to date with the release
 # (`scripts/check-bench-report.py`), posts the report to the step summary and
@@ -110,7 +112,8 @@ jobs:
         run: |
           gem install asciidoctor --no-document
           asciidoctor --version
-      - name: Install Metanorma
+      - name: Install Metanorma (scheduled and dispatched runs)
+        if: github.event_name != 'pull_request'
         timeout-minutes: 20
         continue-on-error: true
         run: |
