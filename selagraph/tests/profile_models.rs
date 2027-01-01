@@ -302,6 +302,7 @@ fn the_embedded_selm_model_declares_the_shared_fixture_classes_and_fields() {
                 "nature",
                 "layer",
                 "attributes",
+                "acyclic",
                 "description",
                 "since",
                 "deprecated_version",

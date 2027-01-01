@@ -12,7 +12,7 @@
 //! entry points (the verbs of Selagraph G5, *The toolchain*).
 
 use std::collections::BTreeMap;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_uint, CStr, CString};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map as JsonMap, Value as Json};
@@ -26,6 +26,30 @@ use selagraph::projections::{HtmlOptions, ProjectOptions, Theme};
 /// files installed with [`selagraph_install_files`] are what the working
 /// directory holds.
 const WORKING_BASE: &str = "";
+
+/// The major version of the C ABI compiled into this library: the value of
+/// `SELAGRAPH_ABI_VERSION` in `include/selagraph.h`.
+///
+/// It is independent of the engine release version ([`selagraph_version`]):
+/// add an export or a field in 1.x and the major stays 1; remove or rename an
+/// export or field, or change its type or meaning, and it increments.
+pub const ABI_VERSION: u32 = selagraph::ABI_VERSION;
+
+/// The `SELAGRAPH_ABI_VERSION` macro of `include/selagraph.h`, read by
+/// `build.rs`. The tests assert it equals [`ABI_VERSION`] and the value
+/// [`selagraph_abi_version`] returns.
+pub const HEADER_ABI_VERSION: u32 = include!(concat!(env!("OUT_DIR"), "/abi_version.rs"));
+
+/// The major version of the C ABI the library implements.
+///
+/// A caller compares the returned value with `SELAGRAPH_ABI_VERSION` of the
+/// header it was compiled against and refuses a library whose major differs.
+/// The value is the ABI major (1 for the ABI of Edition 1.0), a different
+/// value from the engine release version `selagraph_version()`.
+#[no_mangle]
+pub extern "C" fn selagraph_abi_version() -> c_uint {
+    ABI_VERSION
+}
 
 /// The version of the engine, as the workspace declares it.
 ///
@@ -194,11 +218,13 @@ pub unsafe extern "C" fn selagraph_evaluate(
     result_string(result)
 }
 
-/// Project a Selagraph document to a target (`json` today).
+/// Project a Selagraph document to a projection target.
 ///
-/// Returns `{"ok":true,"output":"…"}` — the projected text — or
-/// `{"ok":false,"diagnostics":[…]}`, or null when `source` or `target` is
-/// null or not valid UTF-8.
+/// Returns `{"ok":true,"output":"…"}` — the projected text when the bytes are
+/// valid UTF-8 — `{"ok":true,"output":null,"output_hex":"…"}` with the
+/// lowercase hex of the bytes for a binary target such as `epub` (the same
+/// shape [`selagraph_render`] returns), or `{"ok":false,"diagnostics":[…]}`,
+/// or null when `source` or `target` is null or not valid UTF-8.
 ///
 /// # Safety
 ///
@@ -224,10 +250,12 @@ pub unsafe extern "C" fn selagraph_project(
         Ok(document) => match selagraph::eval::evaluate(&document) {
             Err(diagnostics) => diagnostics_result(&diagnostics),
             Ok(evaluated) => match selagraph::projections::project(&evaluated, target) {
-                Ok(bytes) => match String::from_utf8(bytes) {
-                    Ok(output) => format!("{{\"ok\":true,\"output\":{}}}", json_string(&output)),
-                    Err(_) => return std::ptr::null_mut(),
-                },
+                Ok(bytes) => {
+                    let mut object = JsonMap::new();
+                    object.insert("ok".to_string(), Json::Bool(true));
+                    insert_output(&mut object, &bytes);
+                    Json::Object(object).to_string()
+                }
                 Err(diagnostics) => diagnostics_result(&diagnostics),
             },
         },
@@ -2270,6 +2298,142 @@ mod tests {
         assert_eq!(version.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
     }
 
+    /// The exports of ABI 1.x: every one keeps its symbol and signature within
+    /// the major; new exports may be added (selagraph-rs#177).
+    const ABI_1_EXPORTS: &[&str] = &[
+        "selagraph_abi_version",
+        "selagraph_version",
+        "selagraph_parse",
+        "selagraph_parse_json",
+        "selagraph_check",
+        "selagraph_evaluate",
+        "selagraph_project",
+        "selagraph_fmt",
+        "selagraph_test",
+        "selagraph_test_files",
+        "selagraph_install_files",
+        "selagraph_diagnostics",
+        "selagraph_matrix",
+        "selagraph_round_trip",
+        "selagraph_describe",
+        "selagraph_types",
+        "selagraph_materialize",
+        "selagraph_diff",
+        "selagraph_merge",
+        "selagraph_review",
+        "selagraph_convert",
+        "selagraph_render",
+        "selagraph_protect",
+        "selagraph_verify_chain",
+        "selagraph_lock",
+        "selagraph_import_lml",
+        "selagraph_export_lml",
+        "selagraph_lml_round_trip",
+        "selagraph_profile_info",
+        "selagraph_profile_validate",
+        "selagraph_evaluator_check",
+        "selagraph_string_free",
+        "selagraph_alloc",
+        "selagraph_free",
+    ];
+
+    #[test]
+    fn the_header_abi_version_matches_the_compiled_abi() {
+        let header = include_str!("../include/selagraph.h");
+        let macro_value = header
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("#define SELAGRAPH_ABI_VERSION"))
+            .map(str::trim)
+            .find(|rest| {
+                !rest.is_empty() && rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+            })
+            .expect("include/selagraph.h declares SELAGRAPH_ABI_VERSION");
+        let header_version: u32 = macro_value.parse().expect("an integer constant");
+        assert_eq!(
+            header_version, HEADER_ABI_VERSION,
+            "build.rs read the header"
+        );
+        assert_eq!(
+            header_version, ABI_VERSION,
+            "the header matches the compiled crate"
+        );
+        assert_eq!(header_version, 1, "1 is the ABI major of Edition 1.0");
+        assert_eq!(selagraph_abi_version(), ABI_VERSION);
+        // The ABI major is independent of the engine release version: the
+        // release is a semver string, the ABI major an integer.
+        // SAFETY: the pointer is static and null-terminated.
+        let version = unsafe { CStr::from_ptr(selagraph_version()) }
+            .to_str()
+            .unwrap();
+        assert_eq!(version, env!("CARGO_PKG_VERSION"));
+        assert!(version
+            .split('.')
+            .all(|part| part.chars().all(|c| c.is_ascii_digit())));
+    }
+
+    #[test]
+    fn every_abi_1_export_stays_declared_by_the_header() {
+        // The 1.x policy is additive: a new export or field may be added and a
+        // caller ignores what it does not know, while an existing export
+        // keeps its symbol, parameter types and return type.
+        let header = include_str!("../include/selagraph.h");
+        for export in ABI_1_EXPORTS {
+            assert!(
+                header.contains(&format!("{export}(")),
+                "the ABI 1 export `{export}` is declared in include/selagraph.h"
+            );
+        }
+        // Every function the header declares with an exported name carries
+        // the C ABI prefix, so a rename cannot sneak past the contract.
+        for line in header.lines() {
+            let trimmed = line.trim();
+            if let Some((_, rest)) = trimmed
+                .split_once("char *selagraph_")
+                .or_else(|| trimmed.split_once("unsigned int selagraph_"))
+            {
+                let name = rest.split('(').next().unwrap_or("");
+                assert!(
+                    !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                    "the header declares a named selagraph export: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_encodes_binary_targets_as_output_hex_like_render() {
+        let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
+        let epub = CString::new("epub").unwrap();
+        // SAFETY: all are valid null-terminated strings; the result is freed.
+        let projected = parsed(unsafe { selagraph_project(source.as_ptr(), epub.as_ptr()) });
+        assert_eq!(projected["ok"], true, "{projected}");
+        assert!(projected["output"].is_null(), "{projected}");
+        let hex = projected["output_hex"]
+            .as_str()
+            .expect("a binary projection carries output_hex");
+        let bytes = decode_hex(hex);
+        assert_eq!(
+            &bytes[..4],
+            &[0x50, 0x4b, 0x03, 0x04],
+            "an EPUB is a ZIP archive"
+        );
+        assert!(
+            bytes
+                .windows(b"application/epub+zip".len())
+                .any(|window| window == b"application/epub+zip"),
+            "the EPUB carries its mimetype"
+        );
+        // SAFETY: all are valid/null strings; the result is freed.
+        let rendered =
+            parsed(unsafe { selagraph_render(source.as_ptr(), epub.as_ptr(), std::ptr::null()) });
+        assert_eq!(rendered["ok"], true, "{rendered}");
+        assert_eq!(rendered["output"], serde_json::Value::Null);
+        assert_eq!(
+            rendered["output_hex"], projected["output_hex"],
+            "project and render return the same bytes for a binary target"
+        );
+    }
+
     #[test]
     fn a_valid_document_reads() {
         let source = CString::new("~~ Scope\ntype: iso-standard.section.scope\n").unwrap();
@@ -2771,6 +2935,13 @@ mod tests {
 
     fn parsed(raw: *mut c_char) -> serde_json::Value {
         serde_json::from_str(&take(raw)).expect("the engine result is JSON")
+    }
+
+    fn decode_hex(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&text[index..index + 2], 16).expect("hex"))
+            .collect()
     }
 
     #[test]

@@ -45,6 +45,46 @@ parity report (showing every difference); it skips the cross-repository
 pull requests with a job notice. The scheduled parity check then fails until
 the pins are updated.
 
+## C ABI version and compatibility
+
+The C ABI major is `SELAGRAPH_ABI_VERSION` in
+`selagraph-ffi/include/selagraph.h`; the Rust constant is
+`selagraph::ABI_VERSION` and the library reports it as
+`unsigned int selagraph_abi_version(void)`. It is independent of the engine
+release version (`Cargo.toml`, `selagraph_version()`): every release ships a
+new release version, while the ABI major changes only on an incompatible ABI
+change. `selagraph --abi-version` prints the major.
+
+| ABI major | Editions | Policy |
+|---|---|---|
+| `1` | Edition 1.0 and every 1.x release | additive: exports and existing fields keep their symbol, type and meaning; new exports, fields and diagnostic fields may be added |
+
+Release checklist for the ABI:
+
+- The header macro, the crate constant and `selagraph_abi_version()` must
+  agree. `selagraph-ffi/build.rs` reads the header into
+  `HEADER_ABI_VERSION`; the tests
+  `the_header_abi_version_matches_the_compiled_abi` and
+  `every_abi_1_export_stays_declared_by_the_header` fail on drift, and the
+  CLI test for `--abi-version` compares the printed major with the header.
+- An additive change in 1.x (a new export, result field or diagnostic field)
+  keeps `SELAGRAPH_ABI_VERSION 1` and does not require a runtime binding
+  change beyond binding the new surface.
+- An incompatible change (removing or renaming an export or field, changing a
+  parameter or return type, or changing the meaning of an existing field or
+  result) increments the ABI major in the header and in
+  `selagraph::ABI_VERSION` together, and the runtime bindings declare the
+  new major and refuse a library whose major differs in the same release.
+- The C ABI smoke job compiles `selagraph-ffi/examples/parse.c` against the
+  header and runs `--abi-version`; it fails when the header and the library
+  disagree. A binary projection target (`epub`) is exercised through
+  `selagraph_project`, which returns `output: null` with `output_hex`.
+- The release version itself is the owner's decision through the release
+  workflow: never hand-edit version files or push tags.
+
+The full contract is Selagraph P1, *The C ABI*, in `selagraph/docs`
+(`sources/policy/document.adoc`).
+
 ## Engine release procedure
 
 1. **Release the engine** through the existing release workflow

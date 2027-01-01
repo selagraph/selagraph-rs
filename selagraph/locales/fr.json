@@ -20,7 +20,7 @@
   "SG-Type-013": "une classe ou un emplacement obsolète est utilisé : {detail}",
   "SG-Type-014": "un `match` sur un type fermé n'est pas exhaustif",
   "SG-Ref-001": "une référence ne désigne aucun nœud",
-  "SG-Ref-002": "une chaîne de références est cyclique là où le modèle interdit un cycle",
+  "SG-Ref-002": "une chaîne de références est cyclique là où le modèle interdit un cycle (nœud `{value}`)",
   "SG-Unresolved-001": "la valeur de type `{value}` ne correspond à aucune classe d'un modèle chargé",
   "SG-Unresolved-002": "un nom d'emplacement ne correspond à aucun emplacement du type du nœud",
   "SG-Unresolved-003": "`use` nomme un module introuvable",

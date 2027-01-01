@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { TARGETS, loadEngine } from "../browser.mjs";
+import { ABI_VERSION, TARGETS, loadEngine } from "../browser.mjs";
 import { repoRoot, resolveWasm, suiteFiles, workspaceVersion } from "./support.mjs";
 
 const engine = await loadEngine(readFileSync(resolveWasm()));
@@ -26,10 +26,69 @@ test("version is the workspace version", () => {
   assert.match(engine.version(), /^\d+\.\d+\.\d+$/);
 });
 
-test("TARGETS names the projection targets the engine serves", () => {
-  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff", "mermaid", "plantuml", "gml"]) {
-    assert.ok(TARGETS.includes(target), `${target} is a target`);
-  }
+test("ABI_VERSION is the header macro and the wasm reports the same major", () => {
+  const header = readFileSync(
+    join(repoRoot, "selagraph-ffi", "include", "selagraph.h"),
+    "utf8"
+  );
+  const match = header.match(/^#define SELAGRAPH_ABI_VERSION (\d+)$/m);
+  assert.ok(match, "the header declares SELAGRAPH_ABI_VERSION");
+  assert.equal(Number(match[1]), ABI_VERSION);
+  assert.equal(engine.abiVersion(), ABI_VERSION);
+  assert.equal(engine.abi_version(), ABI_VERSION);
+  assert.notEqual(engine.abiVersion(), engine.version());
+});
+
+test("TARGETS matches the engine projection target table", () => {
+  const expected = [
+    "json",
+    "yaml",
+    "xml",
+    "csv",
+    "text",
+    "jsonld",
+    "html",
+    "pdf",
+    "svg",
+    "epub",
+    "toml",
+    "lml",
+    "urn",
+    "rdf",
+    "mathml",
+    "latex",
+    "omml",
+    "openmath",
+    "cml",
+    "skos",
+    "rxl",
+    "niso-sts",
+    "jats",
+    "dita",
+    "s1000d",
+    "iirds",
+    "aas-json",
+    "linkml",
+    "shacl",
+    "owl",
+    "xliff",
+    "mermaid",
+    "plantuml",
+    "gml",
+  ];
+  assert.deepEqual(TARGETS, expected);
+  assert.equal(TARGETS.length, 34);
+  assert.ok(TARGETS.includes("epub"), "epub is a target");
+  const source = readFileSync(
+    join(repoRoot, "selagraph", "src", "projections.rs"),
+    "utf8"
+  );
+  const table = source.match(
+    /pub const TARGETS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/
+  );
+  assert.ok(table, "the engine's TARGETS table is readable");
+  const engineTargets = [...table[1].matchAll(/"([^"]+)"/g)].map((match) => match[1]);
+  assert.deepEqual(TARGETS, engineTargets, "the wasm list matches projections.rs");
 });
 
 test("parse and parseJson read a document", () => {
@@ -92,6 +151,22 @@ test("project writes the targets and reports unknown targets", () => {
   const html = engine.project(source, "html");
   assert.equal(html.ok, true);
   assert.ok(html.output.includes("Scope"), html.output);
+  // A binary target returns the hex of the bytes, never null, and agrees
+  // with render byte for byte.
+  const epub = engine.project(source, "epub");
+  assert.equal(epub.ok, true, JSON.stringify(epub));
+  assert.equal(epub.output, null);
+  assert.match(epub.output_hex, /^504b0304/, epub.output_hex.slice(0, 8));
+  assert.ok(
+    Buffer.from(epub.output_hex, "hex")
+      .toString("latin1")
+      .includes("application/epub+zip"),
+    "the EPUB carries its mimetype"
+  );
+  const renderedEpub = engine.render(source, "epub");
+  assert.equal(renderedEpub.ok, true, JSON.stringify(renderedEpub));
+  assert.equal(renderedEpub.output, null);
+  assert.equal(renderedEpub.output_hex, epub.output_hex);
   const unknown = engine.project(source, "htmk");
   assert.equal(unknown.ok, false);
   assert.equal(unknown.diagnostics[0].code, "SG-Unresolved-006");

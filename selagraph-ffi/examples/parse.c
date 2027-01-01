@@ -8,6 +8,20 @@ int main(int argc, char **argv) {
         printf("%s\n", selagraph_version());
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "--abi-version") == 0) {
+        if ((unsigned int)SELAGRAPH_ABI_VERSION != selagraph_abi_version()) {
+            fprintf(stderr, "header ABI %d != library ABI %u\n",
+                    SELAGRAPH_ABI_VERSION, selagraph_abi_version());
+            return 1;
+        }
+        printf("%u\n", selagraph_abi_version());
+        return 0;
+    }
+    if ((unsigned int)SELAGRAPH_ABI_VERSION != selagraph_abi_version()) {
+        fprintf(stderr, "header ABI %d != library ABI %u\n",
+                SELAGRAPH_ABI_VERSION, selagraph_abi_version());
+        return 1;
+    }
     char *result = selagraph_parse("~~ Scope\ntype: iso-standard.section.scope\n");
     if (result == NULL) {
         return 1;
@@ -55,6 +69,18 @@ int main(int argc, char **argv) {
     printf("%s\n", projected);
     int projected_ok = strstr(projected, "\"output\":") != NULL;
     selagraph_string_free(projected);
+
+    /* A binary projection target (`epub`) returns the lowercase hex of the
+     * bytes: {"ok":true,"output":null,"output_hex":"…"}, never NULL. */
+    char *epub = selagraph_project("~~ Scope\ntype: iso-standard.section.scope\n", "epub");
+    if (epub == NULL) {
+        return 1;
+    }
+    printf("%s\n", epub);
+    int epub_ok = strstr(epub, "\"ok\":true") != NULL &&
+                  strstr(epub, "\"output\":null") != NULL &&
+                  strstr(epub, "\"output_hex\":\"504b0304") != NULL;
+    selagraph_string_free(epub);
 
     char *formatted = selagraph_fmt("~~   Scope\ntype:iso-standard.section.scope\n");
     if (formatted == NULL) {
@@ -191,7 +217,7 @@ int main(int argc, char **argv) {
     }
 
     return ok && diagnosed && graphed && checked_ok && evaluated_ok && projected_ok &&
-                   formatted_ok && tested_ok && evaluated_options_ok && diffed_ok &&
+                   epub_ok && formatted_ok && tested_ok && evaluated_options_ok && diffed_ok &&
                    merged_ok && conflicted_ok && reviewed_ok && converted_ok &&
                    rendered_ok && streamed_ok && protected_ok && verified_ok && locked_ok
                ? 0
