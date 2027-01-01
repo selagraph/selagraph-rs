@@ -1223,8 +1223,8 @@ fn matrix_prints_the_projection_matrix_of_the_loaded_models() {
     assert_eq!(
         value,
         serde_json::json!([
-            {"type": "m.sample", "model": "m", "projection": "card", "target": "html"},
-            {"type": "m.sample", "model": "m", "projection": "data", "target": "json"}
+            {"type": "m.sample", "model": "m", "projection": "card", "target": "html", "served": true},
+            {"type": "m.sample", "model": "m", "projection": "data", "target": "json", "served": true}
         ])
     );
 }
@@ -1253,6 +1253,7 @@ fn matrix_rows_carry_the_model_documentation() {
                 "model": "m",
                 "projection": "card",
                 "target": "html",
+                "served": true,
                 "description": "A sample of rice."
             }
         ])

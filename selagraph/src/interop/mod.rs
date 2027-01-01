@@ -31,6 +31,7 @@ pub mod markdown_write;
 pub mod niso_sts;
 pub mod owl;
 pub mod pandoc;
+pub mod rdfxml;
 pub mod rst;
 pub mod rst_write;
 pub mod s1000d;
@@ -40,6 +41,7 @@ pub mod support;
 pub mod turtle;
 pub mod vocab;
 pub mod xliff;
+pub mod zip;
 
 /// A document surface the converter reads or writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,17 +367,18 @@ pub fn adapter_fidelity() -> &'static [AdapterFidelity] {
         AdapterFidelity { surface: Surface::Jats, direction: Import, construct: "article front matter (article-title, journal-title, article-id, volume, issue, pages, year, abstract), body sections and blocks, back references", class: Lossless, loss: None },
         AdapterFidelity { surface: Surface::Jats, direction: Export, construct: "the ISO document model: sections, paragraphs and common inline markup, lists, tables, figures, code, boxed notes, quotes, references and the metadata fields", class: Lossless, loss: None },
         AdapterFidelity { surface: Surface::Jats, direction: Export, construct: "node types, slots and inline constructs with no JATS element; code language and code-block titles; an unknown XML element on import", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
-        AdapterFidelity { surface: Surface::Dita, direction: RoundTrip, construct: "topic title, section nesting and identifiers, paragraphs with DITA inline markup, lists, tables with header rows, figures, code blocks (language in outputclass), notes and quotes; map topicrefs", class: Lossless, loss: None },
-        AdapterFidelity { surface: Surface::Dita, direction: RoundTrip, construct: "slots and node types with no DITA element (a note title, a quote attribution, a bibliographic item, an unknown node), DITA 2.0 preview differences", class: Lossy, loss: Some("the path of the construct and the fallback paragraph it was written as") },
+        AdapterFidelity { surface: Surface::Dita, direction: RoundTrip, construct: "topic title, section nesting, identifiers and locales, paragraphs with DITA inline markup, lists, tables with header rows, figures, code blocks (language in outputclass), notes and quotes; map topicrefs; the DITA 2.0 preview namespace and quote element", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Dita, direction: RoundTrip, construct: "slots and node types with no DITA element (a note title, a quote attribution, a bibliographic item, an unknown node)", class: Lossy, loss: Some("the path of the construct and the fallback paragraph it was written as") },
         AdapterFidelity { surface: Surface::Dita, direction: Export, construct: "the topic title, section nesting and identifiers, paragraphs with DITA inline markup, lists, tables with header rows, figures, code blocks (language in outputclass), notes and quotes; a map with topicrefs", class: Lossless, loss: None },
-        AdapterFidelity { surface: Surface::Dita, direction: Export, construct: "slots and node types with no DITA element, a note title, quote attribution/source/locality, a bibliographic item and DITA 2.0 preview syntax differences", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
-        AdapterFidelity { surface: Surface::S1000d, direction: Import, construct: "dmodule identAndStatusSection (dmCode attributes, language, issue, date, title) and content description/levelledPara/para/lists/tables/figures/verbatim/notes; brex structureObjectRule and objectUseRule rules", class: Lossless, loss: None },
-        AdapterFidelity { surface: Surface::S1000d, direction: Export, construct: "data module metadata and levelledPara section nesting, paragraphs, lists, tables, figures, verbatim, notes/warnings; BREX rules", class: Lossless, loss: None },
-        AdapterFidelity { surface: Surface::S1000d, direction: Export, construct: "section identifiers and locales, code language and title, figure alt text, quote attributions, bibliographic items and any node type or slot with no S1000D element; BREX identAndStatusSection metadata on import", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
+        AdapterFidelity { surface: Surface::Dita, direction: Export, construct: "slots and node types with no DITA element, a note title, quote attribution/source/locality and a bibliographic item; an unknown DITA version falls back to 1.3", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
+        AdapterFidelity { surface: Surface::S1000d, direction: Import, construct: "dmodule and brex identAndStatusSection (dmCode attributes, language, country, issue, date, title), section identifiers and locales, and content description/levelledPara/para/lists/tables/figures/verbatim/notes; brex structureObjectRule and objectUseRule rules", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::S1000d, direction: Export, construct: "data module and BREX identAndStatusSection metadata, levelledPara section nesting with identifiers and locales, paragraphs, lists, tables, figures, verbatim, notes/warnings; BREX rules", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::S1000d, direction: Export, construct: "code language and title, figure alt text, quote attributions, bibliographic items and any node type or slot with no S1000D element", class: Lossy, loss: Some("the path of the construct and the fallback paragraph or slot it was written as") },
         AdapterFidelity { surface: Surface::Iirds, direction: RoundTrip, construct: "the package RDF metadata graph: package IRI, coreMetadata title and identifier, documents and topics with IRIs, titles and language tags, identifiers, topic/document type, lifecycle status and relates-to-information-unit relations", class: Lossless, loss: None },
-        AdapterFidelity { surface: Surface::Iirds, direction: Import, construct: "the iiRDS package container (zip archive, mimetype entry, binary content renditions) and RDF predicates or subjects with no mapping", class: Lossy, loss: Some("the path of the subject or predicate; the surface is the package's Turtle metadata graph") },
+        AdapterFidelity { surface: Surface::Iirds, direction: Import, construct: "the .iirds container (mimetype, META-INF/metadata.rdf, rendition metadata and UTF-8 text rendition content); binary rendition bytes, unreferenced entries and RDF predicates or subjects with no mapping", class: Lossy, loss: Some("the path of the binary rendition, unreferenced entry, subject or predicate") },
+        AdapterFidelity { surface: Surface::Iirds, direction: Export, construct: "the .iirds container with mimetype first and stored, META-INF/metadata.rdf and one content entry per rendition carrying a content slot", class: Normalized, loss: Some("a rendition without content, a binary rendition, or a source outside a content subdirectory is reported by path") },
         AdapterFidelity { surface: Surface::Iirds, direction: Export, construct: "a generic document mapped to a package: document title and identifier, section titles as topics, section hierarchy as has-topic relations", class: Normalized, loss: Some("body paragraphs and non-section blocks are reported per node as content the RDF metadata does not carry") },
-        AdapterFidelity { surface: Surface::AasJson, direction: RoundTrip, construct: "the AAS environment arrays: shells (id, idShort, asset information, submodel references), submodels and their submodel elements (Property, MultiLanguageProperty, SubmodelElementCollection/List, Range, ReferenceElement, File, Blob, Operation, Entity, relationships, events, Capability), concept descriptions and embedded data specifications; unmapped JSON fields are preserved opaquely in extra-* slots", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::AasJson, direction: RoundTrip, construct: "the AAS environment arrays: shells (id, idShort, administration, asset information including assetType, submodel references), submodels and their submodel elements (Property, MultiLanguageProperty, SubmodelElementCollection/List including typeValueListElement and semanticIdListElement, Range, ReferenceElement, File, Blob, Operation, Entity, relationships, events, Capability, qualifiers), concept descriptions (including administration) and embedded data specifications; remaining unmapped JSON fields are preserved opaquely in extra-* slots", class: Lossless, loss: None },
         AdapterFidelity { surface: Surface::AasJson, direction: Export, construct: "a generic document mapped to a shell and submodel: sections to SubmodelElementCollection, paragraphs to string Property, tables/code/quotes/admonitions flattened as documented, inline constructs flattened to text", class: Lossy, loss: Some("the path of the table, block type, code language/title, figure slot, sanitized idShort and inline construct") },
         AdapterFidelity { surface: Surface::LinkMl, direction: RoundTrip, construct: "schema id, name, title, description, default_prefix, default_range, imports, prefixes, classes (description, is_a, abstract, slots, slot_usage, attributes), slots, enums and permissible values, types", class: Lossless, loss: None },
         AdapterFidelity { surface: Surface::LinkMl, direction: Import, construct: "LinkML schema keys with no linkml.* slot (rules, subsets, synthetic keys, annotations)", class: Lossy, loss: Some("the path of the schema key and its LinkML name") },
@@ -386,9 +389,9 @@ pub fn adapter_fidelity() -> &'static [AdapterFidelity] {
         AdapterFidelity { surface: Surface::Shacl, direction: Export, construct: "SHACL 1.2 constraint components beyond the property-shape constraints listed (sh:or, sh:and, sh:node, sh:sparql, ...)", class: Lossy, loss: Some("the shape path and predicate IRI") },
         AdapterFidelity { surface: Surface::Owl, direction: RoundTrip, construct: "prefixes, ontology IRI, classes (IRI, label, comment, subclass, equivalent class), object/datatype/annotation properties (IRI, label, comment, domain, range, superproperty, inverse), named individuals (IRI, type, label)", class: Lossless, loss: None },
         AdapterFidelity { surface: Surface::Owl, direction: Import, construct: "OWL triples whose subject or predicate has no owl.* slot", class: Lossy, loss: Some("the subject path and predicate IRI") },
-        AdapterFidelity { surface: Surface::Owl, direction: Export, construct: "a generic document's model classes and slots as OWL classes with object/datatype properties, domain, range and labels", class: Normalized, loss: Some("instance content at document; derived slots, enumerated values, required/collection cardinalities, patterns and named instances at their path") },
-        AdapterFidelity { surface: Surface::Xliff, direction: RoundTrip, construct: "an xliff.document: version, srcLang, trgLang, files, units (id, name, file, source, target) in order", class: Lossless, loss: None },
-        AdapterFidelity { surface: Surface::Xliff, direction: RoundTrip, construct: "XLIFF unit inline markup (ph/pc/mr/etc.), multiple segments per unit, notes/originalData/skeleton", class: Lossy, loss: Some("the unit path and the flattened markup or joined segments") },
+        AdapterFidelity { surface: Surface::Owl, direction: Export, construct: "a generic document's model classes and slots as OWL classes with object/datatype properties, domain, range and labels, and its document nodes as owl:NamedIndividual resources with rdf:type and slot assertions", class: Normalized, loss: Some("document containment (parent/child structure), expressions and references at their path; derived slots, enumerated values, required/collection cardinalities, patterns and named instances at their path") },
+        AdapterFidelity { surface: Surface::Xliff, direction: RoundTrip, construct: "an xliff.document: version, srcLang, trgLang, files, units (id, name, file, source, target) in order, segments (id, state, source and target inline markup) and notes (id, appliesTo, category, priority, text)", class: Lossless, loss: None },
+        AdapterFidelity { surface: Surface::Xliff, direction: RoundTrip, construct: "originalData, ignorable units, skeleton and unknown unit/note attributes", class: Lossy, loss: Some("the unit path and the element or attribute not carried") },
         AdapterFidelity { surface: Surface::Xliff, direction: Export, construct: "a generic document flattened to units: titles, paragraphs, list items, table rows and code text; unit name carries the source path", class: Lossy, loss: Some("document structure at document; inline constructs, block metadata and unsupported nodes at their path") },
     ]
 }
@@ -500,25 +503,25 @@ pub fn round_trip_classes() -> &'static [ConstructClass] {
         },
         ConstructClass {
             surface: Surface::Dita,
-            construct: "topic title, sections, blocks, DITA inline markup and map topicrefs",
+            construct: "topic title, sections with identifiers and locales, blocks, DITA inline markup, map topicrefs and the DITA 2.0 preview namespace and quote element",
             class: RoundTripClass::Lossless,
             loss: None,
         },
         ConstructClass {
             surface: Surface::Dita,
-            construct: "slots and node types with no DITA element and DITA 2.0 preview differences",
+            construct: "slots and node types with no DITA element",
             class: RoundTripClass::Lossy,
             loss: Some("the path of the construct and the fallback it was written as"),
         },
         ConstructClass {
             surface: Surface::S1000d,
-            construct: "data module metadata, levelledPara sections, blocks and BREX rules",
+            construct: "data module and BREX metadata, levelledPara sections with identifiers and locales, blocks and BREX rules",
             class: RoundTripClass::Lossless,
             loss: None,
         },
         ConstructClass {
             surface: Surface::S1000d,
-            construct: "section identifiers and locales, code language and title, figure alt text, quote attributions and bibliographic items",
+            construct: "code language and title, figure alt text, quote attributions and bibliographic items",
             class: RoundTripClass::Lossy,
             loss: Some("the path of the construct and the fallback it was written as"),
         },
@@ -530,13 +533,13 @@ pub fn round_trip_classes() -> &'static [ConstructClass] {
         },
         ConstructClass {
             surface: Surface::Iirds,
-            construct: "the package zip container, unmapped RDF predicates and generic document body content",
+            construct: "the .iirds container metadata, UTF-8 text rendition content, unmapped RDF predicates and generic document body content",
             class: RoundTripClass::Lossy,
-            loss: Some("the package container is not read or written; each unmapped predicate or body content is named by path"),
+            loss: Some("binary rendition bytes, unreferenced entries, unmapped predicates or body content are named by path"),
         },
         ConstructClass {
             surface: Surface::AasJson,
-            construct: "the AAS environment (shells, submodels, submodel elements, concept descriptions, opaque extra fields)",
+            construct: "the AAS environment (shells, submodels, submodel elements, qualifiers, administration, concept descriptions, opaque extra fields)",
             class: RoundTripClass::Lossless,
             loss: None,
         },
@@ -578,13 +581,13 @@ pub fn round_trip_classes() -> &'static [ConstructClass] {
         },
         ConstructClass {
             surface: Surface::Owl,
-            construct: "instance content and constraints OWL 2 does not express in the generated ontology",
+            construct: "document instance content as named individuals and constraints OWL 2 does not express in the generated ontology",
             class: RoundTripClass::Lossy,
-            loss: Some("document instance content or the class/slot path of the constraint"),
+            loss: Some("document containment (parent/child structure) or the class/slot path of the constraint"),
         },
         ConstructClass {
             surface: Surface::Xliff,
-            construct: "XLIFF 2.2 units with identifier, name, file, source and target",
+            construct: "XLIFF 2.2 units with identifier, name, file, source, target, segments with inline markup and notes",
             class: RoundTripClass::Lossless,
             loss: None,
         },

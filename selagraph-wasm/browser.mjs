@@ -48,6 +48,8 @@ export const TARGETS = [
   "mermaid",
   "plantuml",
   "gml",
+  "ps",
+  "png",
 ];
 
 const encoder = new TextEncoder();

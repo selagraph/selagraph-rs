@@ -327,6 +327,15 @@ fn scalar_analysis(
                 if let Some(type_name) = element.attribute("type") {
                     info.type_name = rng_scalar_type(type_name);
                     saw_type = true;
+                    if !rng_datatype_known(type_name) {
+                        push_unique(
+                            &mut info.annotations,
+                            format!(
+                                "the datatype `{type_name}` has no LML equivalent; the slot is `{}`",
+                                info.type_name
+                            ),
+                        );
+                    }
                 }
                 for param in &element.children {
                     if param.local_name() != "param" {
@@ -803,7 +812,15 @@ impl RngBuilder {
                     ),
                 );
             }
-            "value" | "text" | "empty" => {}
+            "value" => push_unique(
+                annotations,
+                "the `value` pattern at the content level has no LML equivalent".to_string(),
+            ),
+            "text" => push_unique(
+                annotations,
+                "the `text` pattern at the content level has no LML equivalent".to_string(),
+            ),
+            "empty" => {}
             "div" | "grammar" => {
                 for slot in self.collect_slots(
                     parent,
@@ -844,6 +861,19 @@ impl RngBuilder {
                 ..Default::default()
             };
         };
+        if element.children.iter().any(|child| {
+            matches!(
+                child.local_name(),
+                "anyName" | "nsName" | "except" | "choice"
+            ) && element.child("name").is_none()
+        }) {
+            push_unique(
+                annotations,
+                format!(
+                    "the name class of the element `{name}` (wildcard/choice/except) has no LML equivalent; the first local name is derived"
+                ),
+            );
+        }
         let slot_name = sanitize_slot_name(&name);
         if slot_name != name {
             push_unique(
@@ -1375,7 +1405,10 @@ enum RncPattern {
     ZeroOrMore(Box<RncPattern>),
     OneOrMore(Box<RncPattern>),
     Ref(String),
-    Data(String),
+    Data {
+        type_name: String,
+        params: Vec<(String, String)>,
+    },
     Value(String),
     List(Box<RncPattern>),
     Mixed(Box<RncPattern>),
@@ -1425,9 +1458,18 @@ impl RncPattern {
                 attributes.insert("name".to_string(), name.clone());
                 Vec::new()
             }
-            RncPattern::Data(name) => {
-                attributes.insert("type".to_string(), name.clone());
-                Vec::new()
+            RncPattern::Data { type_name, params } => {
+                attributes.insert("type".to_string(), type_name.clone());
+                params
+                    .iter()
+                    .map(|(name, value)| Element {
+                        name: "param".to_string(),
+                        attributes: BTreeMap::from([("name".to_string(), name.clone())]),
+                        text: value.clone(),
+                        children: Vec::new(),
+                        nodes: Vec::new(),
+                    })
+                    .collect()
             }
             RncPattern::Value(_) => Vec::new(),
             RncPattern::List(inner) => vec![inner.to_element()],
@@ -1454,7 +1496,7 @@ impl RncPattern {
             RncPattern::ZeroOrMore(_) => "zeroOrMore",
             RncPattern::OneOrMore(_) => "oneOrMore",
             RncPattern::Ref(_) => "ref",
-            RncPattern::Data(_) => "data",
+            RncPattern::Data { .. } => "data",
             RncPattern::Value(_) => "value",
             RncPattern::List(_) => "list",
             RncPattern::Mixed(_) => "mixed",
@@ -1478,6 +1520,7 @@ struct RncParser {
     tokens: Vec<RncTokenized>,
     position: usize,
     location: String,
+    annotations: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -1572,7 +1615,13 @@ impl RncParser {
                 || self.peek_ident("namespace")
                 || self.peek_ident("datatypes")
             {
-                // Namespace declarations: skip to the end of the line.
+                // Namespace declarations: skip to the end of the line and
+                // record them as constructs with no LML equivalent.
+                if let RncToken::Ident(keyword) = self.peek_token().clone() {
+                    self.annotations.push(format!(
+                        "the compact syntax `{keyword}` declaration has no LML equivalent"
+                    ));
+                }
                 while !matches!(self.peek_token(), RncToken::Newline | RncToken::Eof) {
                     self.advance();
                 }
@@ -1635,6 +1684,11 @@ impl RncParser {
                 || self.peek_ident("namespace")
                 || self.peek_ident("datatypes")
             {
+                if let RncToken::Ident(keyword) = self.peek_token().clone() {
+                    self.annotations.push(format!(
+                        "the compact syntax `{keyword}` declaration has no LML equivalent"
+                    ));
+                }
                 while !matches!(self.peek_token(), RncToken::Newline | RncToken::Eof)
                     && !(stop_at_brace && matches!(self.peek_token(), RncToken::RBrace))
                 {
@@ -1914,6 +1968,8 @@ impl RncParser {
             "grammar" if matches!(self.peek_token(), RncToken::LBrace) => {
                 // A nested grammar pattern is preserved as a scalar
                 // annotation; the loader handles the top-level grammar.
+                self.annotations
+                    .push("a nested `grammar` pattern has no LML equivalent".to_string());
                 self.skip_braced_block()?;
                 Ok(RncPattern::Text)
             }
@@ -1933,14 +1989,70 @@ impl RncParser {
             }
             other => {
                 // A data pattern with parameters: `xsd:string { pattern =
-                // "..." }`.
+                // "..." }`. The parameters are preserved as `<param>`
+                // children so the shared scalar analysis maps `pattern` to
+                // the slot pattern and annotates the remaining facets.
                 if matches!(self.peek_token(), RncToken::LBrace) {
-                    self.skip_braced_block()?;
-                    return Ok(RncPattern::Data(other.to_string()));
+                    let params = self.parse_data_facets()?;
+                    return Ok(RncPattern::Data {
+                        type_name: other.to_string(),
+                        params,
+                    });
                 }
                 Ok(RncPattern::Ref(other.to_string()))
             }
         }
+    }
+
+    fn parse_data_facets(&mut self) -> Result<Vec<(String, String)>, Vec<Diagnostic>> {
+        self.expect(RncToken::LBrace, "`{`")?;
+        let mut params = Vec::new();
+        loop {
+            self.skip_newlines();
+            if matches!(self.peek_token(), RncToken::RBrace) {
+                self.advance();
+                break;
+            }
+            if matches!(self.peek_token(), RncToken::Eof) {
+                return Err(rnc_error(
+                    &self.location,
+                    self.peek(),
+                    "unterminated data pattern `{ … }` block",
+                ));
+            }
+            let RncToken::Ident(name) = self.peek_token().clone() else {
+                return Err(rnc_error(
+                    &self.location,
+                    self.peek(),
+                    "expected a data facet name",
+                ));
+            };
+            self.advance();
+            self.expect(RncToken::Equals, "`=` in a data facet")?;
+            let value = match self.peek_token().clone() {
+                RncToken::StringLit(value) => {
+                    self.advance();
+                    value
+                }
+                RncToken::Ident(value) => {
+                    self.advance();
+                    value
+                }
+                _ => {
+                    return Err(rnc_error(
+                        &self.location,
+                        self.peek(),
+                        "expected a data facet value",
+                    ))
+                }
+            };
+            params.push((name, value));
+            self.skip_newlines();
+            if matches!(self.peek_token(), RncToken::Comma) {
+                self.advance();
+            }
+        }
+        Ok(params)
     }
 
     fn skip_braced_block(&mut self) -> Result<(), Vec<Diagnostic>> {
@@ -1996,13 +2108,16 @@ impl RncParser {
                         ))
                     }
                 };
-                // Consume the rest of the name class choice.
+                // Consume the rest of the name class choice, recording that
+                // only the first name is derived.
                 let mut depth = 1usize;
+                let mut extra_names = 0usize;
                 while depth > 0 {
                     let token = self.advance();
                     match token.token {
                         RncToken::LParen => depth += 1,
                         RncToken::RParen => depth -= 1,
+                        RncToken::Ident(_) | RncToken::Star if depth == 1 => extra_names += 1,
                         RncToken::Eof => {
                             return Err(rnc_error(
                                 &self.location,
@@ -2012,6 +2127,11 @@ impl RncParser {
                         }
                         _ => {}
                     }
+                }
+                if extra_names > 0 {
+                    self.annotations.push(format!(
+                        "a name-class choice (`{name} | …`) has no LML equivalent; only the first name is derived"
+                    ));
                 }
                 Ok((name.clone(), name == "*"))
             }
@@ -2030,8 +2150,15 @@ fn parse_rnc_schema(text: &str, location: &str) -> Result<RncSchema, Vec<Diagnos
         tokens,
         position: 0,
         location: location.to_string(),
+        annotations: Vec::new(),
     };
-    parser.parse_schema()
+    let mut schema = parser.parse_schema()?;
+    for annotation in parser.annotations {
+        if !schema.annotations.contains(&annotation) {
+            schema.annotations.push(annotation);
+        }
+    }
+    Ok(schema)
 }
 
 struct RncLoader {

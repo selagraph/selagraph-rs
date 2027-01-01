@@ -216,6 +216,7 @@ enum ExpressType {
         collection: bool,
         required: bool,
         element: Box<ExpressType>,
+        bounds: SlotBounds,
     },
 }
 
@@ -227,6 +228,7 @@ enum AliasKind {
         collection: bool,
         required: bool,
         element: Box<ExpressType>,
+        bounds: SlotBounds,
     },
     Enum(String),
     Select,
@@ -517,10 +519,12 @@ impl ExpressParser {
                     collection,
                     required,
                     element,
+                    bounds,
                 } => AliasKind::Collection {
                     collection,
                     required,
                     element,
+                    bounds,
                 },
             },
         );
@@ -585,14 +589,19 @@ impl ExpressParser {
                         self.expect_punct(']')?;
                     }
                     let _ = self.consume_keyword("OF");
-                    let _ = self.consume_keyword("UNIQUE");
+                    let unique = self.consume_keyword("UNIQUE");
                     let element = self.parse_type_spec()?;
                     let collection = upper.map(|upper| upper > 1).unwrap_or(true);
                     let required = lower > 0;
+                    let mut bounds = SlotBounds::default();
+                    bounds.min_items = Some(lower as u64);
+                    bounds.max_items = upper.map(|upper| upper as u64);
+                    bounds.unique_items = unique;
                     return Ok(ExpressType::Collection {
                         collection,
                         required,
                         element: Box::new(element),
+                        bounds,
                     });
                 }
                 "OPTIONAL" => {
@@ -622,6 +631,11 @@ impl ExpressParser {
                             } else if token.tok == Tok::Punct(')') {
                                 depth -= 1;
                             }
+                        }
+                        if upper == "STRING" {
+                            self.annotations.push(
+                                "the EXPRESS STRING length facet has no LML equivalent".to_string(),
+                            );
                         }
                     }
                     return Ok(ExpressType::Scalar("String".to_string()));
@@ -670,10 +684,18 @@ impl ExpressParser {
                 continue;
             }
             if self.peek_keyword("SUPERTYPE") || self.peek_keyword("ENTITY") {
+                let keyword = if self.peek_keyword("SUPERTYPE") {
+                    "SUPERTYPE"
+                } else {
+                    "ENTITY"
+                };
                 self.advance();
                 if self.consume_keyword("OF") {
                     self.skip_balanced('(', ')');
                 }
+                annotations.push(format!(
+                    "the entity `{name}` declares a `{keyword}` clause, which has no LML equivalent"
+                ));
                 continue;
             }
             // Skip any remaining header token.
@@ -812,7 +834,7 @@ impl ExpressParser {
                 values: resolved.values.clone(),
                 default: None,
                 description: None,
-                bounds: SlotBounds::default(),
+                bounds: resolved.bounds.clone(),
                 const_value: None,
             };
             push_or_merge_slot(slots, slot);
@@ -831,6 +853,7 @@ impl ExpressParser {
                 required: true,
                 collection: false,
                 values: Vec::new(),
+                bounds: SlotBounds::default(),
             },
             ExpressType::Named(named) => {
                 self.resolve_named(named, annotations, &mut BTreeSet::new())
@@ -839,10 +862,12 @@ impl ExpressParser {
                 collection,
                 required,
                 element,
+                bounds,
             } => {
                 let mut inner = self.resolve_express_type(element, annotations);
                 inner.collection |= *collection;
                 inner.required = *required;
+                merge_bounds(&mut inner.bounds, bounds);
                 inner
             }
         }
@@ -865,6 +890,7 @@ impl ExpressParser {
                 required: true,
                 collection: false,
                 values: Vec::new(),
+                bounds: SlotBounds::default(),
             };
         }
         let result = match self.aliases.get(name).cloned() {
@@ -873,24 +899,28 @@ impl ExpressParser {
                 required: true,
                 collection: false,
                 values: Vec::new(),
+                bounds: SlotBounds::default(),
             },
             Some(AliasKind::Enum(enum_name)) => ResolvedExpressType {
                 type_name: enum_name,
                 required: true,
                 collection: false,
                 values: Vec::new(),
+                bounds: SlotBounds::default(),
             },
             Some(AliasKind::Select) => ResolvedExpressType {
                 type_name: "String".to_string(),
                 required: true,
                 collection: false,
                 values: Vec::new(),
+                bounds: SlotBounds::default(),
             },
             Some(AliasKind::Named(named)) => self.resolve_named(&named, annotations, visiting),
             Some(AliasKind::Collection {
                 collection,
                 required,
                 element,
+                bounds: alias_bounds,
             }) => {
                 let mut inner = match element.as_ref() {
                     ExpressType::Scalar(scalar) => ResolvedExpressType {
@@ -898,12 +928,14 @@ impl ExpressParser {
                         required: true,
                         collection: false,
                         values: Vec::new(),
+                        bounds: SlotBounds::default(),
                     },
                     ExpressType::Named(named) => self.resolve_named(named, annotations, visiting),
                     ExpressType::Collection {
                         collection,
                         required,
                         element,
+                        bounds,
                     } => {
                         let mut inner = match element.as_ref() {
                             ExpressType::Scalar(scalar) => ResolvedExpressType {
@@ -911,6 +943,7 @@ impl ExpressParser {
                                 required: true,
                                 collection: false,
                                 values: Vec::new(),
+                                bounds: SlotBounds::default(),
                             },
                             ExpressType::Named(named) => {
                                 self.resolve_named(named, annotations, visiting)
@@ -919,11 +952,13 @@ impl ExpressParser {
                         };
                         inner.collection |= *collection;
                         inner.required = *required;
+                        merge_bounds(&mut inner.bounds, bounds);
                         inner
                     }
                 };
                 inner.collection |= collection;
                 inner.required = required;
+                merge_bounds(&mut inner.bounds, &alias_bounds);
                 inner
             }
             None => {
@@ -941,6 +976,7 @@ impl ExpressParser {
                         required: true,
                         collection: false,
                         values: Vec::new(),
+                        bounds: SlotBounds::default(),
                     }
                 } else {
                     let class_name = self
@@ -953,6 +989,7 @@ impl ExpressParser {
                         required: true,
                         collection: false,
                         values: Vec::new(),
+                        bounds: SlotBounds::default(),
                     }
                 }
             }
@@ -989,6 +1026,7 @@ struct ResolvedExpressType {
     required: bool,
     collection: bool,
     values: Vec<String>,
+    bounds: SlotBounds,
 }
 
 impl ResolvedExpressType {
@@ -998,6 +1036,7 @@ impl ResolvedExpressType {
             required: true,
             collection: false,
             values: Vec::new(),
+            bounds: SlotBounds::default(),
         }
     }
 }
@@ -1084,6 +1123,28 @@ pub(super) fn derive_express(
             is_abstract: entity.is_abstract,
             closed: false,
         });
+    }
+    // Report slot types that name neither a scalar, a derived class nor an
+    // enum of the schema.
+    let known_class_names: BTreeSet<String> = class_names.values().cloned().collect();
+    let known_enum_names: BTreeSet<String> = parser.enum_names.values().cloned().collect();
+    for class in &mut classes {
+        for slot in &class.slots {
+            let known_scalar = matches!(
+                slot.type_name.as_str(),
+                "String" | "Integer" | "Number" | "Boolean"
+            );
+            if !known_scalar
+                && !known_class_names.contains(&slot.type_name)
+                && !known_enum_names.contains(&slot.type_name)
+            {
+                let annotation = format!(
+                    "the type `{}` of attribute `{}` resolves to no declaration in the schema",
+                    slot.type_name, slot.name
+                );
+                push_unique(&mut class.annotations, annotation);
+            }
+        }
     }
     let schema_annotations = parser.annotations.clone();
     if let Some(first) = classes.first_mut() {

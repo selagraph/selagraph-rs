@@ -239,6 +239,47 @@ fn iirds_block(
         }
     }
     let mut blocks = Vec::new();
+    for rendition in graph.objects(subject, &iirds("has-rendition")) {
+        if let RdfValue::Node(rendition_subject) = rendition {
+            handled.push(rendition_subject.clone());
+            let mut rendition_slots = vec![(
+                "iri".to_string(),
+                inline::quote_sel_string(&rendition_subject.text()),
+            )];
+            for (predicate, slot_name) in [(iirds("source"), "source"), (iirds("format"), "format")]
+            {
+                if let Some(value) = graph.first(rendition_subject, &predicate) {
+                    let text = value
+                        .literal()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| value.text());
+                    rendition_slots.push((slot_name.to_string(), inline::quote_sel_string(&text)));
+                }
+            }
+            let known_rendition = [format!("{RDF}type"), iirds("source"), iirds("format")];
+            for predicate in graph.predicates(rendition_subject) {
+                if !known_rendition.contains(&predicate) {
+                    losses.push(Loss {
+                        path: format!("iirds.{}", short_iri(&rendition_subject.text())),
+                        reason: format!(
+                            "the RDF predicate `{predicate}` of the rendition has no iiRDS mapping; it is not carried"
+                        ),
+                    });
+                }
+            }
+            let source = graph
+                .first_literal(rendition_subject, &iirds("source"))
+                .unwrap_or("rendition")
+                .to_string();
+            blocks.push(Block::Typed {
+                type_value: "iirds.rendition".to_string(),
+                id: None,
+                title: Some(inline::quote_sel_string(&source)),
+                slots: rendition_slots,
+                blocks: Vec::new(),
+            });
+        }
+    }
     for predicate in [iirds("has-topic"), iirds("relates-to-information-unit")] {
         for value in graph.objects(subject, &predicate) {
             if let RdfValue::Node(child) = value {
@@ -280,6 +321,7 @@ fn iirds_block(
         iirds("has-content-lifecycle-status"),
         iirds("has-topic"),
         iirds("relates-to-information-unit"),
+        iirds("has-rendition"),
         iirds("coreMetadata"),
         iirds("has-document"),
     ];
@@ -462,6 +504,19 @@ fn write_iirds_node(
         graph.add_iri(&ident, &format!("{RDF}type"), &iirds("Identifier"));
         graph.add_literal(&ident, &iirds("identifierValue"), Literal::new(identifier));
     }
+    let mut known_slots = vec![
+        "iri",
+        "title",
+        "title-lang",
+        "identifier",
+        "topic-type",
+        "document-type",
+        "lifecycle-status",
+        "relates-to",
+    ];
+    if node.type_value == "iirds.rendition" {
+        known_slots.extend(["source", "format", "content", "content-base64", "iri"]);
+    }
     for (slot, predicate) in [
         ("topic-type", iirds("has-topic-type")),
         ("document-type", iirds("has-document-type")),
@@ -486,17 +541,7 @@ fn write_iirds_node(
         }
     }
     for (slot, value) in &node.slots {
-        if !matches!(
-            slot.as_str(),
-            "iri"
-                | "title"
-                | "title-lang"
-                | "identifier"
-                | "topic-type"
-                | "document-type"
-                | "lifecycle-status"
-                | "relates-to"
-        ) {
+        if !known_slots.contains(&slot.as_str()) {
             losses.push(Loss {
                 path: format!("{path}.{slot}"),
                 reason: format!("the iiRDS slot `{slot}` has no RDF predicate"),
@@ -506,6 +551,54 @@ fn write_iirds_node(
     }
     for child in &node.content {
         match child {
+            Value::Node(child) if child.type_value == "iirds.rendition" => {
+                let rendition_subject = match slot_text(child, "iri") {
+                    Some(text) if !text.is_empty() => NodeId::Iri(text),
+                    _ => {
+                        *counter += 1;
+                        NodeId::Iri(format!("urn:selagraph:iirds:rendition:{}", *counter))
+                    }
+                };
+                graph.add_iri(
+                    &rendition_subject,
+                    &format!("{RDF}type"),
+                    &iirds("Rendition"),
+                );
+                if let Some(source) = slot_text(child, "source") {
+                    graph.add_literal(
+                        &rendition_subject,
+                        &iirds("source"),
+                        Literal::new(source),
+                    );
+                }
+                if let Some(format) = slot_text(child, "format") {
+                    graph.add_literal(
+                        &rendition_subject,
+                        &iirds("format"),
+                        Literal::new(format),
+                    );
+                }
+                for slot in child.slots.keys() {
+                    if !matches!(
+                        slot.as_str(),
+                        "iri" | "source" | "format" | "content" | "content-base64"
+                            | "title"
+                    ) {
+                        losses.push(Loss {
+                            path: format!(
+                                "iirds.{}.{slot}",
+                                child.id.clone().unwrap_or_else(|| "rendition".to_string())
+                            ),
+                            reason: format!("the iiRDS rendition slot `{slot}` has no RDF predicate"),
+                        });
+                    }
+                }
+                graph.add(
+                    subject.clone(),
+                    &iirds("has-rendition"),
+                    RdfValue::Node(rendition_subject),
+                );
+            }
             Value::Node(child) if matches!(child.type_value.as_str(), "iirds.topic" | "iirds.document") => {
                 let child_subject = write_iirds_node(graph, child, losses, blank, counter);
                 let predicate = if child.type_value == "iirds.topic" {
@@ -715,6 +808,298 @@ fn truncate(text: &str, limit: usize) -> String {
     } else {
         let prefix: String = text.chars().take(limit).collect();
         format!("{prefix}…")
+    }
+}
+
+// --- package container --------------------------------------------------------
+
+/// The mimetype entry every `.iirds` package archive carries, first and
+/// stored uncompressed (iiRDS 1.3, *Package container*).
+pub const PACKAGE_MIMETYPE: &str = "application/iirds+zip";
+
+/// The RDF/XML metadata entry of an `.iirds` package.
+pub const PACKAGE_METADATA_ENTRY: &str = "META-INF/metadata.rdf";
+
+/// Normalize a rendition source path to its archive entry name: leading
+/// slashes and `./` segments are removed, `\` becomes `/`, and `..` segments
+/// that escape the archive are rejected.
+fn normalize_package_path(source: &str) -> Option<String> {
+    let replaced = source.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in replaced.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Read an `.iirds` package container (ZIP archive) into the surface document
+/// model with its losses: the archive's `mimetype` entry is checked
+/// (`application/iirds+zip`, first and stored), `META-INF/metadata.rdf` is
+/// read as RDF/XML into the package metadata graph, and every content entry
+/// matching an `iirds.rendition` node's `source` is read into that node's
+/// `content` slot when it is UTF-8 text. Binary rendition bytes and entries
+/// with no rendition metadata are reported as losses.
+pub fn parse_container(bytes: &[u8]) -> Result<SurfaceDoc, String> {
+    let entries = crate::interop::zip::read(bytes)?;
+    let Some(first) = entries.first() else {
+        return Err("the iiRDS package is empty".to_string());
+    };
+    if first.name != "mimetype" {
+        return Err(format!(
+            "the iiRDS package does not start with the `mimetype` entry (first entry is `{}`)",
+            first.name
+        ));
+    }
+    if first.data != PACKAGE_MIMETYPE.as_bytes() {
+        return Err(format!(
+            "the iiRDS package mimetype is `{}`, not `{PACKAGE_MIMETYPE}`",
+            String::from_utf8_lossy(&first.data)
+        ));
+    }
+    let metadata = entries
+        .iter()
+        .find(|entry| entry.name == PACKAGE_METADATA_ENTRY)
+        .ok_or_else(|| "the iiRDS package has no META-INF/metadata.rdf entry".to_string())?;
+    let metadata_text = std::str::from_utf8(&metadata.data)
+        .map_err(|_| "the iiRDS package metadata is not UTF-8".to_string())?;
+    let graph = crate::interop::rdfxml::parse(metadata_text)?;
+    let turtle = graph.serialize();
+    let mut doc = parse(&turtle)?;
+    // Attach the content entries to their rendition nodes where the
+    // rendition's `source` names an archive entry.
+    for entry in &entries {
+        if entry.name == "mimetype" || entry.name.starts_with("META-INF/") {
+            continue;
+        }
+        match std::str::from_utf8(&entry.data) {
+            Ok(text) => {
+                if !attach_rendition_content(&mut doc.blocks, &entry.name, text) {
+                    doc.losses.push(Loss {
+                        path: format!("iirds.package.{}", entry.name),
+                        reason: format!(
+                            "the package entry `{}` has no iirds:has-rendition metadata; its bytes are not carried",
+                            entry.name
+                        ),
+                    });
+                }
+            }
+            Err(_) => {
+                let known = rendition_source_exists(&doc.blocks, &entry.name);
+                if known {
+                    doc.losses.push(Loss {
+                        path: format!("iirds.rendition[{}]", entry.name),
+                        reason: format!(
+                            "the binary rendition `{}` is read from the container metadata only; its bytes are not carried into the model graph",
+                            entry.name
+                        ),
+                    });
+                } else {
+                    doc.losses.push(Loss {
+                        path: format!("iirds.package.{}", entry.name),
+                        reason: format!(
+                            "the package entry `{}` has no iirds:has-rendition metadata; its bytes are not carried",
+                            entry.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(doc)
+}
+
+fn attach_rendition_content(blocks: &mut [Block], entry: &str, text: &str) -> bool {
+    for block in blocks {
+        match block {
+            Block::Typed {
+                type_value,
+                slots,
+                blocks,
+                ..
+            } => {
+                if type_value == "iirds.rendition" {
+                    if let Some((_, source)) = slots.iter().find(|(slot, _)| slot == "source") {
+                        if normalize_package_path(&unquote_sel(source)).as_deref() == Some(entry) {
+                            if !slots.iter().any(|(slot, _)| slot == "content") {
+                                slots.push(("content".to_string(), inline::quote_sel_string(text)));
+                            }
+                            return true;
+                        }
+                    }
+                }
+                if attach_rendition_content(blocks, entry, text) {
+                    return true;
+                }
+            }
+            Block::Section { blocks, .. }
+            | Block::Admonition { blocks, .. }
+            | Block::Example { blocks, .. }
+            | Block::Quote { blocks, .. } => {
+                if attach_rendition_content(blocks, entry, text) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn rendition_source_exists(blocks: &[Block], entry: &str) -> bool {
+    for block in blocks {
+        match block {
+            Block::Typed {
+                type_value,
+                slots,
+                blocks,
+                ..
+            } => {
+                if type_value == "iirds.rendition" {
+                    if let Some((_, source)) = slots.iter().find(|(slot, _)| slot == "source") {
+                        if normalize_package_path(&unquote_sel(source)).as_deref() == Some(entry) {
+                            return true;
+                        }
+                    }
+                }
+                if rendition_source_exists(blocks, entry) {
+                    return true;
+                }
+            }
+            Block::Section { blocks, .. }
+            | Block::Admonition { blocks, .. }
+            | Block::Example { blocks, .. }
+            | Block::Quote { blocks, .. } => {
+                if rendition_source_exists(blocks, entry) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Remove the surrounding Sel string quotes from a rendered slot value.
+fn unquote_sel(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Project a model graph to an `.iirds` package container (ZIP archive) with
+/// its loss report: `mimetype` first and stored, `META-INF/metadata.rdf` with
+/// the package RDF/XML metadata, and one content entry per `iirds.rendition`
+/// node that carries a `content` slot (UTF-8 text). A rendition whose content
+/// is not carried in the model, or whose source lies in the package root or
+/// `META-INF/`, is reported as a loss. Binary renditions cannot be carried by
+/// this text-graph representation and are reported in the loss of
+/// [`parse_container`].
+pub fn write_container(document: &Document) -> (Vec<u8>, Vec<Loss>) {
+    let (turtle, mut losses) = write(document);
+    let rdf_xml = match Graph::parse(&turtle) {
+        Ok(graph) => crate::interop::rdfxml::serialize(&graph),
+        Err(error) => {
+            losses.push(Loss {
+                path: "document".to_string(),
+                reason: format!("the iiRDS metadata graph cannot be written as RDF/XML: {error}"),
+            });
+            String::new()
+        }
+    };
+    let mut entries = vec![
+        crate::interop::zip::ZipEntry {
+            name: "mimetype".to_string(),
+            data: PACKAGE_MIMETYPE.as_bytes().to_vec(),
+        },
+        crate::interop::zip::ZipEntry {
+            name: PACKAGE_METADATA_ENTRY.to_string(),
+            data: rdf_xml.into_bytes(),
+        },
+    ];
+    let mut nodes = Vec::new();
+    collect_nodes(&document.root, &mut nodes);
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for node in nodes {
+        if node.type_value != "iirds.rendition" {
+            continue;
+        }
+        let source = slot_text(node, "source").unwrap_or_default();
+        let Some(path) = normalize_package_path(&source) else {
+            losses.push(Loss {
+                path: format!("iirds.rendition.{source}"),
+                reason:
+                    "the rendition source is not a valid archive path; no content entry is written"
+                        .to_string(),
+            });
+            continue;
+        };
+        if path == "mimetype" || path.starts_with("META-INF/") || !path.contains('/') {
+            losses.push(Loss {
+                path: format!("iirds.rendition.{path}"),
+                reason: "the rendition source must be a file in a content subdirectory, not the package root or META-INF; no content entry is written"
+                    .to_string(),
+            });
+            continue;
+        }
+        let Some(content) = slot_text(node, "content") else {
+            losses.push(Loss {
+                path: format!("iirds.rendition.{path}"),
+                reason: "the rendition has no content slot; the package entry is not written"
+                    .to_string(),
+            });
+            continue;
+        };
+        if !seen.insert(path.clone()) {
+            losses.push(Loss {
+                path: format!("iirds.rendition.{path}"),
+                reason: "two renditions name the same archive entry; the later one is not written"
+                    .to_string(),
+            });
+            continue;
+        }
+        entries.push(crate::interop::zip::ZipEntry {
+            name: path,
+            data: content.into_bytes(),
+        });
+    }
+    (crate::interop::zip::write(&entries), losses)
+}
+
+fn collect_nodes<'a>(node: &'a Node, out: &mut Vec<&'a Node>) {
+    out.push(node);
+    for value in node.slots.values() {
+        collect_nodes_in_value(value, out);
+    }
+    for value in &node.content {
+        collect_nodes_in_value(value, out);
+    }
+}
+
+fn collect_nodes_in_value<'a>(value: &'a Value, out: &mut Vec<&'a Node>) {
+    match value {
+        Value::Node(node) => collect_nodes(node, out),
+        Value::List(items) => {
+            for item in items {
+                collect_nodes_in_value(item, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_nodes_in_value(item, out);
+            }
+        }
+        _ => {}
     }
 }
 

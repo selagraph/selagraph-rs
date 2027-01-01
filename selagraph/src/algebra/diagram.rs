@@ -2019,177 +2019,26 @@ impl Diagram {
 // SVG rendering
 // ---------------------------------------------------------------------------
 
-fn svg_escape(text: &str) -> String {
-    let mut out = String::new();
-    for character in text.chars() {
-        match character {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-fn box_height(node: &DiagramNode) -> usize {
-    36 + if node.members.is_empty() {
-        0
-    } else {
-        16 * node.members.len() + 8
-    }
-}
-
 fn render_diagram_svg(diagram: &Diagram) -> String {
-    const WIDTH: usize = 800;
-    const MARGIN: usize = 24;
-    let box_width = 140usize;
-    let mut out = String::new();
-    if diagram.kind == "sequence" {
-        let count = diagram.nodes.len().max(1);
-        let spacing = ((WIDTH - 2 * MARGIN) / count).max(box_width + 16);
-        let height = MARGIN * 2 + 60 + diagram.edges.len().max(1) * 36;
-        out.push_str(&format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\">\n"
-        ));
-        out.push_str(&format!(
-            "<rect width=\"{WIDTH}\" height=\"{height}\" fill=\"#ffffff\"/>\n"
-        ));
-        let mut positions = Vec::new();
-        for (index, node) in diagram.nodes.iter().enumerate() {
-            let x = MARGIN + index * spacing;
-            let y = MARGIN;
-            let center = x + box_width / 2;
-            positions.push((node.id.clone(), center, y + 30));
-            out.push_str(&format!(
-                "<rect x=\"{x}\" y=\"{y}\" width=\"{box_width}\" height=\"32\" fill=\"#f4f4f4\" stroke=\"#333333\"/>\n"
-            ));
-            out.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"13\" fill=\"#000000\">{}</text>\n",
-                center,
-                y + 21,
-                svg_escape(&node.label)
-            ));
-            out.push_str(&format!(
-                "<line x1=\"{center}\" y1=\"{}\" x2=\"{center}\" y2=\"{}\" stroke=\"#999999\" stroke-dasharray=\"4 4\"/>\n",
-                y + 32,
-                height - MARGIN
-            ));
-        }
-        for (index, edge) in diagram.edges.iter().enumerate() {
-            let y = MARGIN + 56 + index * 36;
-            let from = positions
-                .iter()
-                .find(|(id, _, _)| id == &edge.from)
-                .map(|(_, x, _)| *x)
-                .unwrap_or(MARGIN + box_width / 2);
-            let to = positions
-                .iter()
-                .find(|(id, _, _)| id == &edge.to)
-                .map(|(_, x, _)| *x)
-                .unwrap_or(MARGIN + box_width / 2);
-            let dash = if edge.dashed {
-                " stroke-dasharray=\"5 4\""
-            } else {
-                ""
-            };
-            out.push_str(&format!(
-                "<line x1=\"{from}\" y1=\"{y}\" x2=\"{to}\" y2=\"{y}\" stroke=\"#333333\"{dash}/>\n"
-            ));
-            if let Some(label) = &edge.label {
-                if !label.is_empty() {
-                    let mid = (from + to) / 2;
-                    out.push_str(&format!(
-                        "<text x=\"{mid}\" y=\"{}\" text-anchor=\"middle\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"12\" fill=\"#000000\">{}</text>\n",
-                        y - 5,
-                        svg_escape(label)
-                    ));
-                }
-            }
-        }
-        out.push_str("</svg>\n");
-        return out;
+    crate::algebra::diagram_render::render_svg(diagram)
+}
+
+impl Diagram {
+    /// The size of the diagram canvas: width and height in pixels/points.
+    pub fn dimensions(&self) -> (usize, usize) {
+        let layout = crate::algebra::diagram_render::layout(self);
+        (layout.width, layout.height)
     }
-    // Box layout: a grid of up to three columns.
-    let columns = diagram.nodes.len().clamp(1, 3);
-    let rows = diagram.nodes.len().div_ceil(columns).max(1);
-    let cell_width = (WIDTH - 2 * MARGIN) / columns;
-    let max_height = diagram.nodes.iter().map(box_height).max().unwrap_or(36) + 32;
-    let height = MARGIN * 2 + rows * max_height;
-    out.push_str(&format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\">\n"
-    ));
-    out.push_str(&format!(
-        "<rect width=\"{WIDTH}\" height=\"{height}\" fill=\"#ffffff\"/>\n"
-    ));
-    let mut boxes: Vec<(&str, usize, usize, usize, usize)> = Vec::new();
-    for (index, node) in diagram.nodes.iter().enumerate() {
-        let column = index % columns;
-        let row = index / columns;
-        let x = MARGIN + column * cell_width + 8;
-        let y = MARGIN + row * max_height + 8;
-        let width = cell_width - 16;
-        let box_h = box_height(node);
-        boxes.push((node.id.as_str(), x, y, width, box_h));
-        out.push_str(&format!(
-            "<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{box_h}\" fill=\"#f4f4f4\" stroke=\"#333333\"/>\n"
-        ));
-        out.push_str(&format!(
-            "<text x=\"{}\" y=\"{}\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"13\" font-weight=\"bold\" fill=\"#000000\">{}</text>\n",
-            x + 8,
-            y + 20,
-            svg_escape(&node.label)
-        ));
-        for (member_index, member) in node.members.iter().enumerate() {
-            out.push_str(&format!(
-                "<text x=\"{}\" y=\"{}\" font-family=\"Courier, monospace\" font-size=\"11\" fill=\"#000000\">{}</text>\n",
-                x + 8,
-                y + 38 + member_index * 16,
-                svg_escape(member)
-            ));
-        }
+
+    /// Render the diagram model to PostScript (R4 visual target `ps`).
+    pub fn to_ps(&self) -> String {
+        crate::algebra::diagram_render::render_ps(self)
     }
-    for edge in &diagram.edges {
-        let Some((_, fx, fy, fw, fh)) = boxes
-            .iter()
-            .find(|(id, ..)| *id == edge.from.as_str())
-            .copied()
-        else {
-            continue;
-        };
-        let Some((_, tx, ty, tw, th)) = boxes
-            .iter()
-            .find(|(id, ..)| *id == edge.to.as_str())
-            .copied()
-        else {
-            continue;
-        };
-        let x1 = fx + fw / 2;
-        let y1 = fy + fh / 2;
-        let x2 = tx + tw / 2;
-        let y2 = ty + th / 2;
-        let dash = if edge.dashed {
-            " stroke-dasharray=\"5 4\""
-        } else {
-            ""
-        };
-        out.push_str(&format!(
-            "<line x1=\"{x1}\" y1=\"{y1}\" x2=\"{x2}\" y2=\"{y2}\" stroke=\"#333333\"{dash}/>\n"
-        ));
-        if let Some(label) = &edge.label {
-            if !label.is_empty() {
-                out.push_str(&format!(
-                    "<text x=\"{}\" y=\"{}\" text-anchor=\"middle\" font-family=\"Helvetica, Arial, sans-serif\" font-size=\"12\" fill=\"#000000\">{}</text>\n",
-                    (x1 + x2) / 2,
-                    (y1 + y2) / 2 - 5,
-                    svg_escape(label)
-                ));
-            }
-        }
+
+    /// Render the diagram model to PNG (R4 visual target `png`).
+    pub fn to_png(&self) -> Vec<u8> {
+        crate::algebra::diagram_render::render_png(self)
     }
-    out.push_str("</svg>\n");
-    out
 }
 
 // ---------------------------------------------------------------------------

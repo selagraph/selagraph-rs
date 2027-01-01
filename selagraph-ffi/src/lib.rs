@@ -420,7 +420,7 @@ pub unsafe extern "C" fn selagraph_diagnostics(source: *const c_char) -> *mut c_
 /// Generate the projection matrix of a Selagraph document (Selagraph R4, *The
 /// projection matrix*) from the projection declarations of its loaded models.
 ///
-/// Returns `{"ok":true,"matrix":[{"type","model","projection","target"},…]}`
+/// Returns `{"ok":true,"matrix":[{"type","model","projection","target","served",…}]}`
 /// (an empty array when the document's models declare no projection),
 /// `{"ok":false,"diagnostics":[…]}`, and null when `source` is null or not
 /// valid UTF-8.
@@ -444,9 +444,16 @@ pub unsafe extern "C" fn selagraph_matrix(source: *const c_char) -> *mut c_char 
                         "model": row.model,
                         "projection": row.projection,
                         "target": row.target,
+                        "served": row.served,
                     });
                     if let Some(description) = row.description {
                         entry["description"] = serde_json::Value::String(description);
+                    }
+                    if let Some(diagnostic) = row.diagnostic {
+                        entry["diagnostic"] = serde_json::Value::String(diagnostic.to_string());
+                    }
+                    if let Some(reason) = row.reason {
+                        entry["reason"] = serde_json::Value::String(reason.to_string());
                     }
                     entry
                 })
@@ -2599,8 +2606,8 @@ mod tests {
             serde_json::json!({
                 "ok": true,
                 "matrix": [
-                    {"type": "m.sample", "model": "m", "projection": "card", "target": "html"},
-                    {"type": "m.sample", "model": "m", "projection": "data", "target": "json"}
+                    {"type": "m.sample", "model": "m", "projection": "card", "target": "html", "served": true},
+                    {"type": "m.sample", "model": "m", "projection": "data", "target": "json", "served": true}
                 ]
             })
         );

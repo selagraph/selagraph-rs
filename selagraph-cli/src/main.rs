@@ -1700,6 +1700,65 @@ fn run_convert(args: &[String]) -> ExitCode {
     let source = match fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) => {
+            // An `.iirds` package is a binary ZIP container; read it as the
+            // iiRDS container when the surface is iiRDS.
+            let container_surface = from
+                .as_deref()
+                .and_then(selagraph::interop::Surface::parse_name)
+                .unwrap_or(selagraph::interop::Surface::Iirds);
+            let is_iirds_path = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("iirds"));
+            if container_surface == selagraph::interop::Surface::Iirds && is_iirds_path {
+                let bytes = match fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(read_error) => {
+                        eprintln!("{}: {read_error}", path.display());
+                        return ExitCode::from(1);
+                    }
+                };
+                let to_surface = match to
+                    .as_deref()
+                    .and_then(selagraph::interop::Surface::parse_name)
+                {
+                    Some(surface) => surface,
+                    None => selagraph::interop::Surface::Sel,
+                };
+                let doc = match selagraph::interop::iirds::parse_container(&bytes) {
+                    Ok(doc) => doc,
+                    Err(message) => {
+                        eprintln!("selagraph convert: {message}");
+                        return ExitCode::from(1);
+                    }
+                };
+                let (text, mut losses) = selagraph::interop::ast::render_sel(&doc);
+                if to_surface == selagraph::interop::Surface::Sel {
+                    for loss in &losses {
+                        eprintln!("loss: {}: {}", loss.path, loss.reason);
+                    }
+                    return write_converted(&text, out.as_deref());
+                }
+                let base = path.parent();
+                match selagraph::interop::convert_with_base(
+                    &text,
+                    selagraph::interop::Surface::Sel,
+                    to_surface,
+                    base,
+                ) {
+                    Ok(output) => {
+                        losses.extend(output.losses);
+                        for loss in &losses {
+                            eprintln!("loss: {}: {}", loss.path, loss.reason);
+                        }
+                        return write_converted(&output.text, out.as_deref());
+                    }
+                    Err(diagnostics) => {
+                        print_errors(path, &diagnostics);
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             eprintln!("{}: {error}", path.display());
             return ExitCode::from(1);
         }
@@ -1774,6 +1833,43 @@ fn run_convert(args: &[String]) -> ExitCode {
             }
         }
     }
+    // Exporting to an `.iirds` output path writes the package container
+    // (mimetype, META-INF/metadata.rdf and text rendition entries) rather
+    // than the Turtle metadata graph.
+    if to_surface == selagraph::interop::Surface::Iirds
+        && out.as_deref().is_some_and(|out_path| {
+            Path::new(out_path)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("iirds"))
+        })
+    {
+        let (document, diagnostics) = match selagraph::interop::read_sel(&source, base) {
+            Ok(read) => read,
+            Err(diagnostics) => {
+                print_errors(path, &diagnostics);
+                return ExitCode::from(1);
+            }
+        };
+        for diagnostic in &diagnostics {
+            eprintln!("{}", format_diagnostic(path, Some(&source), diagnostic));
+        }
+        let (bytes, losses) = selagraph::interop::iirds::write_container(&document);
+        for loss in &losses {
+            eprintln!("loss: {}: {}", loss.path, loss.reason);
+        }
+        let out_path = out.as_deref().unwrap_or_default();
+        return match fs::write(out_path, bytes) {
+            Ok(()) => {
+                println!("{out_path}");
+                ExitCode::from(0)
+            }
+            Err(error) => {
+                eprintln!("{out_path}: {error}");
+                ExitCode::from(1)
+            }
+        };
+    }
     match selagraph::interop::convert_with_base(&source, from_surface, to_surface, base) {
         Ok(output) => {
             for diagnostic in &output.diagnostics {
@@ -1846,10 +1942,17 @@ fn run_matrix(args: &[String]) -> ExitCode {
                 "type": row.type_value,
                 "model": row.model,
                 "projection": row.projection,
-                "target": row.target
+                "target": row.target,
+                "served": row.served
             });
             if let Some(description) = row.description {
                 entry["description"] = serde_json::Value::String(description);
+            }
+            if let Some(diagnostic) = row.diagnostic {
+                entry["diagnostic"] = serde_json::Value::String(diagnostic.to_string());
+            }
+            if let Some(reason) = row.reason {
+                entry["reason"] = serde_json::Value::String(reason.to_string());
             }
             entry
         })

@@ -199,6 +199,196 @@ fn field_slot(key: &str) -> String {
     out
 }
 
+/// Read the typed AAS `administration` fields (IDTA 02004 AdministrativeInformation)
+/// into slots: `version`, `revision`, `creator` and `template-id`; any other
+/// administration field is reported as a loss rather than carried opaquely.
+fn import_administration(
+    object: &Map<String, Json>,
+    slots: &mut Vec<(String, String)>,
+    losses: &mut Vec<Loss>,
+    path: &str,
+) {
+    let Some(admin) = object.get("administration").and_then(Json::as_object) else {
+        return;
+    };
+    for (field, slot) in [
+        ("version", "version"),
+        ("revision", "revision"),
+        ("creator", "creator"),
+        ("templateId", "template-id"),
+    ] {
+        if let Some(value) = admin.get(field) {
+            if let Some(text) = value_text_json(value) {
+                slots.push((slot.to_string(), inline::quote_sel_string(&text)));
+            } else {
+                slots.push((
+                    slot.to_string(),
+                    inline::quote_sel_string(&value.to_string()),
+                ));
+            }
+        }
+    }
+    for key in admin.keys() {
+        if !matches!(
+            key.as_str(),
+            "version" | "revision" | "creator" | "templateId"
+        ) {
+            losses.push(Loss {
+                path: format!("{path}.administration.{key}"),
+                reason: format!(
+                    "the AAS administration field `{key}` has no typed slot; it is not carried"
+                ),
+            });
+        }
+    }
+}
+
+/// Write the typed `administration` object from its slots, and report any
+/// carried `administration-*` loss.
+fn write_administration(
+    node: &Node,
+    object: &mut Map<String, Json>,
+    path: &str,
+    losses: &mut Vec<Loss>,
+) {
+    let mut admin = Map::new();
+    for (slot, key) in [
+        ("version", "version"),
+        ("revision", "revision"),
+        ("creator", "creator"),
+        ("template-id", "templateId"),
+    ] {
+        if let Some(value) = slot_text(node, slot) {
+            let json = match serde_json::from_str::<Json>(&value) {
+                Ok(parsed) if slot == "creator" => parsed,
+                _ => Json::String(value),
+            };
+            admin.insert(key.to_string(), json);
+        }
+    }
+    if !admin.is_empty() {
+        object.insert("administration".to_string(), Json::Object(admin));
+    }
+    let _ = (path, losses);
+}
+
+/// Read the typed `qualifiers` array into `aas.qualifier` child blocks.
+fn import_qualifiers(
+    object: &Map<String, Json>,
+    blocks: &mut Vec<Block>,
+    path: &str,
+    losses: &mut Vec<Loss>,
+) {
+    let Some(qualifiers) = object.get("qualifiers").and_then(Json::as_array) else {
+        return;
+    };
+    for (index, qualifier) in qualifiers.iter().enumerate() {
+        let Some(qualifier) = qualifier.as_object() else {
+            losses.push(Loss {
+                path: format!("{path}.qualifiers[{index}]"),
+                reason: "the AAS qualifier is not a JSON object; it is skipped".to_string(),
+            });
+            continue;
+        };
+        let mut slots = Vec::new();
+        for (field, slot) in [
+            ("type", "type"),
+            ("valueType", "value-type"),
+            ("value", "value"),
+            ("kind", "kind"),
+            ("semanticId", "semantic-id"),
+            ("valueId", "value-id"),
+        ] {
+            if let Some(value) = qualifier.get(field) {
+                if let Some(text) = value_text_json(value) {
+                    slots.push((slot.to_string(), inline::quote_sel_string(&text)));
+                } else {
+                    slots.push((
+                        slot.to_string(),
+                        inline::quote_sel_string(&value.to_string()),
+                    ));
+                }
+            }
+        }
+        for key in qualifier.keys() {
+            if !matches!(
+                key.as_str(),
+                "type" | "valueType" | "value" | "kind" | "semanticId" | "valueId"
+            ) {
+                losses.push(Loss {
+                    path: format!("{path}.qualifiers[{index}].{key}"),
+                    reason: format!(
+                        "the AAS qualifier field `{key}` has no typed slot; it is not carried"
+                    ),
+                });
+            }
+        }
+        blocks.push(Block::Typed {
+            type_value: "aas.qualifier".to_string(),
+            id: None,
+            title: Some(text_title(
+                qualifier
+                    .get("type")
+                    .and_then(Json::as_str)
+                    .unwrap_or("Qualifier"),
+            )),
+            slots,
+            blocks: Vec::new(),
+        });
+    }
+}
+
+/// Write the `aas.qualifier` children of a node as a JSON `qualifiers` array.
+fn export_qualifiers(
+    node: &Node,
+    object: &mut Map<String, Json>,
+    path: &str,
+    losses: &mut Vec<Loss>,
+) {
+    let mut qualifiers = Vec::new();
+    for value in &node.content {
+        let Value::Node(child) = value else { continue };
+        if child.type_value != "aas.qualifier" {
+            continue;
+        }
+        let mut qualifier = Map::new();
+        for (slot, field) in [
+            ("type", "type"),
+            ("value-type", "valueType"),
+            ("value", "value"),
+            ("kind", "kind"),
+            ("semantic-id", "semanticId"),
+            ("value-id", "valueId"),
+        ] {
+            if let Some(text) = slot_text(child, slot) {
+                let json = if matches!(slot, "semantic-id" | "value-id") {
+                    serde_json::from_str::<Json>(&text).unwrap_or(Json::String(text))
+                } else {
+                    Json::String(text)
+                };
+                qualifier.insert(field.to_string(), json);
+            }
+        }
+        for slot in child.slots.keys() {
+            if !matches!(
+                slot.as_str(),
+                "type" | "value-type" | "value" | "kind" | "semantic-id" | "value-id" | "title"
+            ) {
+                losses.push(Loss {
+                    path: format!("{path}.qualifiers.{slot}"),
+                    reason: format!("the aas.qualifier slot `{slot}` is not carried"),
+                });
+            }
+        }
+        if !qualifier.is_empty() {
+            qualifiers.push(Json::Object(qualifier));
+        }
+    }
+    if !qualifiers.is_empty() {
+        object.insert("qualifiers".to_string(), Json::Array(qualifiers));
+    }
+}
+
 fn import_shell(shell: &Map<String, Json>, _index: usize, losses: &mut Vec<Loss>) -> Block {
     let id_short = json_string(shell.get("idShort")).unwrap_or_else(|| "Shell".to_string());
     let mut slots = Vec::new();
@@ -218,8 +408,18 @@ fn import_shell(shell: &Map<String, Json>, _index: usize, losses: &mut Vec<Loss>
                 inline::quote_sel_string(&global),
             ));
         }
+        if let Some(asset_type) = info.get("assetType") {
+            if let Some(text) = value_text_json(asset_type) {
+                slots.push(("asset-type".to_string(), inline::quote_sel_string(&text)));
+            } else {
+                slots.push((
+                    "asset-type".to_string(),
+                    inline::quote_sel_string(&asset_type.to_string()),
+                ));
+            }
+        }
         for (key, value) in info {
-            if !matches!(key.as_str(), "assetKind" | "globalAssetId") {
+            if !matches!(key.as_str(), "assetKind" | "globalAssetId" | "assetType") {
                 slots.push((
                     format!("asset-{}", field_slot(key)),
                     inline::quote_sel_string(&value.to_string()),
@@ -256,6 +456,7 @@ fn import_shell(shell: &Map<String, Json>, _index: usize, losses: &mut Vec<Loss>
             });
         }
     }
+    import_administration(shell, &mut slots, losses, &format!("aas.shells[{_index}]"));
     preserve_extras(
         shell,
         &[
@@ -268,6 +469,7 @@ fn import_shell(shell: &Map<String, Json>, _index: usize, losses: &mut Vec<Loss>
             "submodels",
             "description",
             "displayName",
+            "administration",
         ],
         &mut slots,
     );
@@ -326,6 +528,12 @@ fn import_submodel(submodel: &Map<String, Json>, index: usize, losses: &mut Vec<
             ));
         }
     }
+    import_administration(
+        submodel,
+        &mut slots,
+        losses,
+        &format!("aas.submodels[{index}]"),
+    );
     preserve_extras(
         submodel,
         &[
@@ -338,6 +546,7 @@ fn import_submodel(submodel: &Map<String, Json>, index: usize, losses: &mut Vec<
             "submodelElements",
             "description",
             "displayName",
+            "administration",
         ],
         &mut slots,
     );
@@ -518,12 +727,20 @@ fn import_submodel_element(
         ("direction", "direction"),
         ("state", "state"),
         ("orderRelevant", "order-relevant"),
+        ("typeValueListElement", "type-value-list-element"),
+        ("valueTypeListElement", "value-type-list-element"),
     ] {
         if let Some(value) = element.get(field) {
             if let Some(text) = value_text_json(value) {
                 slots.push((slot.to_string(), inline::quote_sel_string(&text)));
             }
         }
+    }
+    if let Some(list_element) = element.get("semanticIdListElement") {
+        slots.push((
+            "semantic-id-list-element".to_string(),
+            inline::quote_sel_string(&list_element.to_string()),
+        ));
     }
     if let Some(first) = element.get("first") {
         slots.push((
@@ -538,6 +755,7 @@ fn import_submodel_element(
         ));
     }
     let mut blocks = Vec::new();
+    import_qualifiers(element, &mut blocks, path, losses);
     if let Some(values) = element.get("value").and_then(Json::as_array) {
         match model_type.as_str() {
             "MultiLanguageProperty" => {
@@ -616,6 +834,10 @@ fn import_submodel_element(
             "direction",
             "state",
             "orderRelevant",
+            "typeValueListElement",
+            "valueTypeListElement",
+            "semanticIdListElement",
+            "qualifiers",
             "first",
             "second",
             "statements",
@@ -746,6 +968,7 @@ fn import_concept_description(
             }
         }
     }
+    import_administration(concept, &mut slots, losses, "aas.conceptDescriptions");
     preserve_extras(
         concept,
         &[
@@ -754,6 +977,7 @@ fn import_concept_description(
             "idShort",
             "isCaseOf",
             "embeddedDataSpecifications",
+            "administration",
         ],
         &mut slots,
     );
@@ -908,8 +1132,17 @@ fn export_shell(node: &Node, path: &str, losses: &mut Vec<Loss>) -> Json {
     if let Some(global) = slot_text(node, "global-asset-id") {
         information.insert("globalAssetId".to_string(), Json::String(global));
     }
+    if let Some(asset_type) = node.slots.get("asset-type") {
+        if let Some(text) = value_text(asset_type) {
+            let json = serde_json::from_str::<Json>(&text).unwrap_or(Json::String(text));
+            information.insert("assetType".to_string(), json);
+        }
+    }
     for (slot, value) in &node.slots {
-        if matches!(slot.as_str(), "asset-kind" | "global-asset-id") {
+        if matches!(
+            slot.as_str(),
+            "asset-kind" | "global-asset-id" | "asset-type"
+        ) {
             continue;
         }
         if let Some(key) = slot.strip_prefix("asset-") {
@@ -955,6 +1188,7 @@ fn export_shell(node: &Node, path: &str, losses: &mut Vec<Loss>) -> Json {
     if !references.is_empty() {
         object.insert("submodels".to_string(), Json::Array(references));
     }
+    write_administration(node, &mut object, path, losses);
     apply_lang_strings(node, &mut object, path, losses);
     apply_extras(node, &mut object, path, losses);
     Json::Object(object)
@@ -985,6 +1219,7 @@ fn export_submodel(node: &Node, path: &str, losses: &mut Vec<Loss>) -> Json {
     if !elements.is_empty() {
         object.insert("submodelElements".to_string(), Json::Array(elements));
     }
+    write_administration(node, &mut object, path, losses);
     apply_lang_strings(node, &mut object, path, losses);
     apply_extras(node, &mut object, path, losses);
     Json::Object(object)
@@ -1002,6 +1237,18 @@ fn export_submodel_element(node: &Node, path: &str, losses: &mut Vec<Loss>) -> J
         });
     }
     let mut object = base_element(node, model_type, path, losses);
+    for (slot, key) in [
+        ("type-value-list-element", "typeValueListElement"),
+        ("value-type-list-element", "valueTypeListElement"),
+    ] {
+        if let Some(value) = slot_text(node, slot) {
+            object.insert(key.to_string(), Json::String(value));
+        }
+    }
+    if let Some(value) = slot_text(node, "semantic-id-list-element") {
+        let json = serde_json::from_str::<Json>(&value).unwrap_or(Json::String(value));
+        object.insert("semanticIdListElement".to_string(), json);
+    }
     for (slot, key) in [("min", "min"), ("max", "max"), ("value", "value")] {
         if let Some(value) = node.slots.get(slot) {
             let json = match value {
@@ -1031,6 +1278,8 @@ fn export_submodel_element(node: &Node, path: &str, losses: &mut Vec<Loss>) -> J
         };
         if child.type_value == "aas.lang-string" {
             lang_strings.push(child.as_ref());
+        } else if child.type_value == "aas.qualifier" {
+            // Qualifiers are exported as the element's `qualifiers` array.
         } else {
             children.push(export_submodel_element(
                 child,
@@ -1067,6 +1316,7 @@ fn export_submodel_element(node: &Node, path: &str, losses: &mut Vec<Loss>) -> J
             }
         }
     }
+    export_qualifiers(node, &mut object, path, losses);
     apply_lang_strings_with(node, &mut object, &lang_strings, path, losses);
     apply_extras(node, &mut object, path, losses);
     Json::Object(object)
@@ -1204,6 +1454,14 @@ fn apply_extras(node: &Node, object: &mut Map<String, Json>, path: &str, losses:
                 | "element"
                 | "field"
                 | "language"
+                | "version"
+                | "revision"
+                | "creator"
+                | "template-id"
+                | "asset-type"
+                | "type-value-list-element"
+                | "value-type-list-element"
+                | "semantic-id-list-element"
         ) && !slot.starts_with("asset-")
         {
             losses.push(Loss {
@@ -1345,6 +1603,7 @@ fn export_concept_description(node: &Node, path: &str, losses: &mut Vec<Loss>) -
         );
     }
     populate_lang_groups(&lang_children, &mut object);
+    write_administration(node, &mut object, path, losses);
     apply_extras(node, &mut object, path, losses);
     Json::Object(object)
 }

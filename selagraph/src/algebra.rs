@@ -7,6 +7,7 @@
 //! projections render them.
 
 pub mod diagram;
+pub mod diagram_render;
 pub mod formula;
 pub mod temporal;
 pub mod translit;

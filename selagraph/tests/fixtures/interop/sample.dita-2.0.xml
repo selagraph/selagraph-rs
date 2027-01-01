@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<topic id="rice2" xml:lang="en" xmlns="urn:oasis:names:tc:dita:xsd:topic.xsd:2.0">
+  <title>Rice Guide 2.0</title>
+  <body>
+    <section id="scope" xml:lang="ja">
+      <title>Scope</title>
+      <p>This guide covers <i>Oryza sativa</i>.</p>
+      <quote><p>Rice is life.</p></quote>
+    </section>
+  </body>
+</topic>

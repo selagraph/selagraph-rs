@@ -27,7 +27,7 @@ test("version is the workspace version", () => {
 });
 
 test("TARGETS names the projection targets the engine serves", () => {
-  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff", "mermaid", "plantuml", "gml"]) {
+  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff", "mermaid", "plantuml", "gml", "ps", "png"]) {
     assert.ok(TARGETS.includes(target), `${target} is a target`);
   }
 });
@@ -151,8 +151,8 @@ test("installFiles lets model imports resolve; matrix, describe and materialize 
     assert.deepEqual(matrix, {
       ok: true,
       matrix: [
-        { type: "m.sample", model: "m", projection: "card", target: "html" },
-        { type: "m.sample", model: "m", projection: "data", target: "json" },
+        { type: "m.sample", model: "m", projection: "card", target: "html", served: true },
+        { type: "m.sample", model: "m", projection: "data", target: "json", served: true },
       ],
     });
 

@@ -81,10 +81,13 @@ A runtime conforms to a clause when every case of that clause passes.
   text, TOML, LML, URN, RDF, the formula targets (MathML, LaTeX, OMML,
   OpenMath), the domain targets (CML, SKOS, RXL), the diagram sources
   (`mermaid`, `plantuml`), GML (`gml`), the HTML/PDF/SVG targets and the
-  accessible EPUB 3 target (Extension 3, R4). The R4 visual targets `cgm`,
-  `emf`, `wmf`, `ps`, `png`, `apng`, `mng` and `jng` are recognised and
-  diagnosed as unsupported targets; the diagram model itself renders to SVG
-  (`Diagram::to_svg`).
+  accessible EPUB 3 target (Extension 3, R4). The R4 visual targets `ps` and
+  `png` render diagram nodes (PostScript pages and a PNG image, alongside the
+  diagram model's `Diagram::to_svg` embedded in the document `svg` target);
+  `cgm`, `emf`, `wmf`, `apng`, `mng` and `jng` remain recognised and diagnosed
+  as unsupported targets under the documented R4 amendment
+  (`docs/projections.md`). `selagraph matrix` rows carry `served` and, for an
+  unserved target, `diagnostic` (`SG-Unresolved-006`) and `reason`.
 
 ## Usage
 
