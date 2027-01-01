@@ -27,7 +27,7 @@ test("version is the workspace version", () => {
 });
 
 test("TARGETS names the projection targets the engine serves", () => {
-  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl"]) {
+  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "mermaid", "plantuml", "gml"]) {
     assert.ok(TARGETS.includes(target), `${target} is a target`);
   }
 });

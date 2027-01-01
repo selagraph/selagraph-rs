@@ -2705,7 +2705,8 @@ selagraph project [--locale <tag>] <file> --target <target>
 Evaluate a document and print its projection to the target on standard output.
 The target names a projection of the engine (json, yaml, xml, csv, text,
 jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath,
-cml, skos, rxl).
+cml, skos, rxl, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps,
+png, apng, mng and jng are recognised and diagnosed as unsupported.
 "
         }
         "render" => {
@@ -2718,7 +2719,8 @@ of a lossy target are reported on standard error.
 
   --target, -t <target>  the projection target (json, yaml, xml, csv, text,
                          jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml,
-                         latex, omml, openmath, cml, skos, rxl)
+                         latex, omml, openmath, cml, skos, rxl, mermaid,
+                         plantuml, gml)
   --out, -o <dir>        write the output into a directory
   --watch                render again when the document changes
   --stream               write the projected nodes in graph order as they are produced
