@@ -16,6 +16,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.22 ([#192](https://github.com/selagraph/selagraph-rs/pull/192))
+
+### Added
+
+- Harden adapters, complete schema import coverage and serve PNG/PS visual targets (#180, #182, #183) ([#187](https://github.com/selagraph/selagraph-rs/pull/187))
+- Accessibility/localization validation, benchmark report and release supply-chain verification (#181, #184, #185) ([#189](https://github.com/selagraph/selagraph-rs/pull/189))
+- Remote registry lookup, cache and verification ([#186](https://github.com/selagraph/selagraph-rs/pull/186)) ([#190](https://github.com/selagraph/selagraph-rs/pull/190))
+- C ABI version contract, acyclic SG-Ref-002 and binary projection outputs ([#188](https://github.com/selagraph/selagraph-rs/pull/188))
+
+### Other
+
 - Bump the testsuite submodule to the 527-case suite ([#175](https://github.com/selagraph/selagraph-rs/pull/175))
 
 ### Added
