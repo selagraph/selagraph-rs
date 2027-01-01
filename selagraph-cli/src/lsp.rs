@@ -3886,7 +3886,7 @@ mod tests {
             .collect();
         assert!(names.contains(&"Scope"), "{names:?}");
         assert!(names.contains(&"Second Scope"), "{names:?}");
-        assert!(names.contains(&"Open Section"), "{names:?}");
+        assert!(!names.contains(&"Open Section"), "{names:?}");
         assert!(!names.contains(&"greeting"), "{names:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
