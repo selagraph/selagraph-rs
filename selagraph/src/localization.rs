@@ -486,7 +486,7 @@ fn element_blocks(text: &str, name: &str) -> Vec<String> {
         };
         let body_start = at + open.len() + open_end + 1;
         let tail = &text[body_start..];
-        if tail.starts_with(&format!("/>")) {
+        if tail.starts_with("/>") {
             blocks.push(text[at..body_start].to_string());
             search = body_start;
             continue;
@@ -738,7 +738,7 @@ pub fn import_xliff(document: &Document, xliff: &str) -> Result<ImportOutcome, L
         &mut seen,
     );
     let mut unresolved = Vec::new();
-    for (_, units) in &grouped {
+    for units in grouped.values() {
         for unit in units {
             if !seen.contains(&unit.id) {
                 unresolved.push(unit.id.clone());

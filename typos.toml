@@ -42,3 +42,7 @@ tha = "tha"
 
 # The OpenMath error element `<OME>`
 ome = "ome"
+
+# Acronyms and package-document terms
+CNA = "CNA"
+opf = "opf"

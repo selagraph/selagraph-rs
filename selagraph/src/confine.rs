@@ -325,7 +325,8 @@ mod tests {
         let inside = root.join("doc.sel");
         std::fs::write(&inside, "~~ Scope\n").unwrap();
         let outside = temp_dir("outside");
-        let confinement = PathConfinement::from_roots(&[root.clone()]).expect("the root resolves");
+        let confinement =
+            PathConfinement::from_roots(std::slice::from_ref(&root)).expect("the root resolves");
         assert!(!confinement.is_unrestricted());
         assert!(confinement.check_path(&inside, "file").is_ok());
         let error = confinement
@@ -343,7 +344,8 @@ mod tests {
     #[test]
     fn lexical_parent_traversal_cannot_escape_a_root() {
         let root = temp_dir("traverse");
-        let confinement = PathConfinement::from_roots(&[root.clone()]).expect("the root resolves");
+        let confinement =
+            PathConfinement::from_roots(std::slice::from_ref(&root)).expect("the root resolves");
         let escape = root.join("../elsewhere/file.sel");
         let error = confinement
             .check_path(&escape, "file")
@@ -362,8 +364,8 @@ mod tests {
             std::fs::write(&target, "~~ Secret\n").unwrap();
             let link = root.join("link.sel");
             std::os::unix::fs::symlink(&target, &link).expect("the symlink creates");
-            let confinement =
-                PathConfinement::from_roots(&[root.clone()]).expect("the root resolves");
+            let confinement = PathConfinement::from_roots(std::slice::from_ref(&root))
+                .expect("the root resolves");
             assert!(confinement.check_path(&link, "file").is_err());
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_dir_all(&outside);
@@ -379,7 +381,8 @@ mod tests {
         std::fs::write(&inner, "include \"../../outside.sel\"\n").unwrap();
         let escaped = root.parent().unwrap().join("outside.sel");
         std::fs::write(&escaped, "~~ Outside\n").unwrap();
-        let confinement = PathConfinement::from_roots(&[root.clone()]).expect("the root resolves");
+        let confinement =
+            PathConfinement::from_roots(std::slice::from_ref(&root)).expect("the root resolves");
         let text = format!("include \"{}\"\n", inner.display());
         let error = confinement
             .check_source_references(&text, Some(&root))

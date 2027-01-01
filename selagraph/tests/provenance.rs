@@ -167,7 +167,7 @@ fn a_tampered_projection_source_or_manifest_fails_verification() {
     let report = verify_manifest(
         &manifest,
         &VerifyOptions {
-            projection: Some(tampered_projection),
+            projection: Some(tampered_projection.clone()),
             source_canonical: Some(canonical.clone()),
             public_key: Some(key.public_key.clone()),
         },

@@ -293,7 +293,7 @@ fn css_palettes(css: &str) -> Vec<BTreeMap<String, String>> {
             };
             let name = name.trim();
             if name.starts_with("--") {
-                let value = value.trim().split_whitespace().next().unwrap_or("");
+                let value = value.split_whitespace().next().unwrap_or("");
                 if parse_hex_color(value).is_some() {
                     variables.insert(name.to_string(), value.to_string());
                 }
@@ -469,7 +469,7 @@ pub fn check_html(html: &str) -> Report {
     );
 
     // 2.4.2 Page Titled.
-    let title = element_body(html, "title").map(|body| stripped_text(body));
+    let title = element_body(html, "title").map(stripped_text);
     let title_ok = title.as_deref().is_some_and(|title| !title.is_empty());
     report.check(
         "2.4.2",
@@ -527,9 +527,8 @@ pub fn check_html(html: &str) -> Report {
             continue;
         }
         let rest = &html[index + 1..];
-        let mut characters = rest.chars();
         let mut name = String::new();
-        while let Some(character) = characters.next() {
+        for character in rest.chars() {
             if character.is_ascii_alphanumeric() {
                 name.push(character.to_ascii_lowercase());
             } else {
