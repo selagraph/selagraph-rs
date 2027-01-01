@@ -186,7 +186,9 @@ fn mode_evaluate(
 /// The documents the projection benchmark projects: the `templating` sample
 /// (or the first sample that parses and evaluates) and `rice.sel` when it
 /// evaluates.
-fn projection_subjects(samples: &[(String, PathBuf, String)]) -> Vec<(String, selagraph::Document)> {
+fn projection_subjects(
+    samples: &[(String, PathBuf, String)],
+) -> Vec<(String, selagraph::Document)> {
     let mut subjects = Vec::new();
     let mut ordered: Vec<&(String, PathBuf, String)> = Vec::new();
     if let Some(sample) = samples.iter().find(|(name, _, _)| name == "templating") {
@@ -341,5 +343,8 @@ fn main() {
         "min_ms": min_ms,
         "results": results
     });
-    println!("{}", serde_json::to_string(&report).expect("the report serializes"));
+    println!(
+        "{}",
+        serde_json::to_string(&report).expect("the report serializes")
+    );
 }

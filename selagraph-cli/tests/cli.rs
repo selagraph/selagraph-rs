@@ -3771,9 +3771,21 @@ fn lsp_serves_references_semantic_tokens_inlay_hints_links_and_workspace_symbols
     );
     let capabilities = lsp_read(&mut reader);
     let server = &capabilities["result"]["capabilities"];
-    assert_eq!(server["referencesProvider"], serde_json::json!(true), "{capabilities}");
-    assert_eq!(server["inlayHintProvider"], serde_json::json!(true), "{capabilities}");
-    assert_eq!(server["workspaceSymbolProvider"], serde_json::json!(true), "{capabilities}");
+    assert_eq!(
+        server["referencesProvider"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        server["inlayHintProvider"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        server["workspaceSymbolProvider"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
     assert_eq!(
         server["documentLinkProvider"]["resolveProvider"],
         serde_json::json!(false),
@@ -3803,9 +3815,7 @@ fn lsp_serves_references_semantic_tokens_inlay_hints_links_and_workspace_symbols
     let opened = lsp_read(&mut reader);
     assert_eq!(opened["method"], "textDocument/publishDiagnostics");
 
-    let request = |id: u64, method: &str, params: serde_json::Value| {
-        serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-    };
+    let request = |id: u64, method: &str, params: serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
 
     // References: the `id:` declaration and the `#scope` reference.
     lsp_send(
@@ -3893,11 +3903,7 @@ fn lsp_serves_references_semantic_tokens_inlay_hints_links_and_workspace_symbols
     // workspace files.
     lsp_send(
         &mut stdin,
-        &request(
-            6,
-            "workspace/symbol",
-            serde_json::json!({"query": "scope"}),
-        ),
+        &request(6, "workspace/symbol", serde_json::json!({"query": "scope"})),
     );
     let symbols = lsp_read(&mut reader);
     let names: Vec<&str> = symbols["result"]
