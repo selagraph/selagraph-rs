@@ -7,16 +7,18 @@
 //! constraints — and records every construct of the source schema that has no
 //! LML equivalent as an annotation on the derived class.
 //!
-//! The engine supports XML Schema (`.xsd`) and JSON Schema (`.json`): the
-//! source is read into an intermediate derived model, rendered as LutaML LML,
-//! and compiled by `lutaml-rs` through the same path a `.lml` model file takes
-//! ([`crate::lml`]), so a schema-derived module validates, describes and
+//! The engine supports every schema language Extension 1 names: XML Schema
+//! (`.xsd`), RELAX NG in XML and compact syntax (`.rng`, `.rnc`), JSON
+//! Schema (`.json`), EXPRESS (`.expr`, `.exp`) and UML/XMI (`.xmi`, `.uml`):
+//! the source is read into an intermediate derived model, rendered as LutaML
+//! LML, and compiled by `lutaml-rs` through the same path a `.lml` model file
+//! takes ([`crate::lml`]), so a schema-derived module validates, describes and
 //! materializes like any other model. External schema references — XSD
-//! `include`/`import`, and JSON Schema external `$ref` files — resolve
-//! relative to the schema's directory through the engine's virtual file map
-//! ([`crate::vfs`]). A schema language the processor does not support — RELAX
-//! NG, EXPRESS, UML/XMI, or a language with another suffix — is
-//! `SG-Schema-002`, and so is a schema that cannot be read or resolved.
+//! `include`/`import`, JSON Schema external `$ref` files, RELAX NG
+//! `include`/`externalRef` files and RNC `include` files — resolve relative to
+//! the schema's directory through the engine's virtual file map
+//! ([`crate::vfs`]). A schema language the processor does not support, and a
+//! schema that cannot be read, resolved or derived, is `SG-Schema-002`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,6 +28,10 @@ use serde_json::Value as Json;
 use crate::core::{Diagnostic, Value};
 use crate::data::xml::Element;
 use crate::lml::{class_path, ModuleSchema, SlotBounds};
+
+mod express;
+mod relax_ng;
+mod uml;
 
 /// A schema language named by the suffix of an import path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +85,15 @@ impl SchemaLanguage {
 
     /// Whether the engine derives a model from the language.
     pub fn is_supported(&self) -> bool {
-        matches!(self, SchemaLanguage::Xsd | SchemaLanguage::JsonSchema)
+        matches!(
+            self,
+            SchemaLanguage::Xsd
+                | SchemaLanguage::JsonSchema
+                | SchemaLanguage::Rng
+                | SchemaLanguage::Rnc
+                | SchemaLanguage::Express
+                | SchemaLanguage::Xmi
+        )
     }
 }
 
@@ -92,6 +106,18 @@ struct DerivedClass {
     annotations: Vec<String>,
     slots: Vec<DerivedSlot>,
     is_abstract: bool,
+    /// Whether the source schema forbids properties beyond the declared ones
+    /// (`additionalProperties: false`, `unevaluatedProperties: false`).
+    closed: bool,
+}
+
+/// An enum derived from a schema source (EXPRESS enumerations, UML
+/// enumerations): rendered as a LML enum declaration.
+#[derive(Debug, Clone, Default)]
+struct DerivedEnum {
+    name: String,
+    description: Option<String>,
+    values: Vec<String>,
 }
 
 /// A slot of a derived schema model.
@@ -114,6 +140,7 @@ struct DerivedSlot {
 struct DerivedModel {
     uri: Option<String>,
     classes: Vec<DerivedClass>,
+    enums: Vec<DerivedEnum>,
 }
 
 /// Import the schema at `location` (whose text is `text`) as the module
@@ -154,7 +181,11 @@ pub fn import_schema_at(
         SchemaLanguage::JsonSchema => {
             derive_json_schema(module, location, text, path, dependencies)
         }
-        _ => unreachable!("the language was checked as supported"),
+        SchemaLanguage::Rng => relax_ng::derive_rng(module, location, text, path, dependencies),
+        SchemaLanguage::Rnc => relax_ng::derive_rnc(module, location, text, path, dependencies),
+        SchemaLanguage::Express => express::derive_express(location, text, path, dependencies),
+        SchemaLanguage::Xmi => uml::derive_xmi(location, text),
+        SchemaLanguage::Unsupported(_) => unreachable!("the language was checked as supported"),
     }?;
     compile_derived(module, location, &derived)
 }
@@ -211,6 +242,9 @@ fn compile_derived(
         if class.is_abstract {
             target.is_abstract = true;
         }
+        if class.closed {
+            target.closed = true;
+        }
         for annotation in &class.annotations {
             if !target.annotations.contains(annotation) {
                 target.annotations.push(annotation.clone());
@@ -235,6 +269,17 @@ fn compile_derived(
                 if let Some(constant) = &slot.const_value {
                     target_slot.const_value = Some(constant.clone());
                 }
+            }
+        }
+    }
+    for enumeration in &derived.enums {
+        let path = class_path(&enumeration.name);
+        let Some(target) = schema.enums.get_mut(&path) else {
+            continue;
+        };
+        if target.description.is_none() {
+            if let Some(description) = &enumeration.description {
+                target.description = Some(description.clone());
             }
         }
     }
@@ -540,6 +585,7 @@ impl JsonDeriver {
                 annotations,
                 slots,
                 is_abstract: false,
+                closed: json_closed(&pending.schema),
             });
         }
         Ok(())
@@ -1159,7 +1205,12 @@ impl JsonDeriver {
                 ),
             );
         }
+        let not_schema = schema.get("not");
+        let not_handled = apply_json_not(slot, slot_name, not_schema, annotations);
         for keyword in json_unsupported_keywords(schema) {
+            if keyword == "not" && not_handled {
+                continue;
+            }
             push_unique(
                 annotations,
                 format!("the property `{slot_name}` uses `{keyword}`, which has no LML equivalent"),
@@ -1176,14 +1227,27 @@ impl JsonDeriver {
         let mut current = schema.clone();
         let mut last_key = None;
         let mut seen = BTreeSet::new();
-        while let Some(reference) = current
+        while let Some((reference, keyword)) = current
             .get("$ref")
             .and_then(Json::as_str)
-            .map(str::to_string)
+            .map(|reference| (reference.to_string(), "$ref"))
+            .or_else(|| {
+                current
+                    .get("$dynamicRef")
+                    .and_then(Json::as_str)
+                    .map(|reference| (reference.to_string(), "$dynamicRef"))
+            })
+            .or_else(|| {
+                current
+                    .get("$recursiveRef")
+                    .and_then(Json::as_str)
+                    .map(|reference| (reference.to_string(), "$recursiveRef"))
+            })
         {
             let siblings = current.as_object().cloned().unwrap_or_default();
             let (next_doc, key, target) = self.resolve_ref(&current_doc, &reference)?;
-            if !seen.insert(key.clone()) {
+            let cycle_key = format!("{keyword}:{key}");
+            if !seen.insert(cycle_key) {
                 return Err(vec![schema_diagnostic(
                     &self.location,
                     format!("the schema reference `{reference}` is cyclic"),
@@ -1227,7 +1291,14 @@ impl JsonDeriver {
             self.load_external_doc(&resolved)?
         };
         let fragment = fragment.unwrap_or("");
-        let canonical = if fragment.is_empty() {
+        let root_anchor = !fragment.is_empty()
+            && !fragment.starts_with('/')
+            && self.docs.get(&doc_id).is_some_and(|doc| {
+                ["$anchor", "$dynamicAnchor"].iter().any(|keyword| {
+                    doc.schema.get(*keyword).and_then(Json::as_str) == Some(fragment)
+                })
+            });
+        let canonical = if fragment.is_empty() || root_anchor {
             format!("{doc_id}#")
         } else if let Some(name) = fragment
             .strip_prefix("/$defs/")
@@ -1235,6 +1306,8 @@ impl JsonDeriver {
             .filter(|name| !name.contains('/'))
         {
             format!("{doc_id}#def:{name}")
+        } else if !fragment.starts_with('/') {
+            format!("{doc_id}#anchor:{fragment}")
         } else {
             format!("{doc_id}#{fragment}")
         };
@@ -1256,6 +1329,15 @@ impl JsonDeriver {
                     vec![schema_diagnostic(
                         &self.location,
                         format!("the schema reference `{reference}` resolves to no definition"),
+                    )]
+                })?
+            } else if !fragment.starts_with('/') {
+                json_anchor(&doc.schema, fragment).ok_or_else(|| {
+                    vec![schema_diagnostic(
+                        &self.location,
+                        format!(
+                            "the schema reference `{reference}` resolves to no anchor `{fragment}`"
+                        ),
                     )]
                 })?
             } else {
@@ -1420,7 +1502,7 @@ fn merge_json_siblings(target: &mut Json, original: &serde_json::Map<String, Jso
         return;
     };
     for (key, value) in original {
-        if key == "$ref" {
+        if matches!(key.as_str(), "$ref" | "$dynamicRef" | "$recursiveRef") {
             continue;
         }
         match key.as_str() {
@@ -1575,6 +1657,43 @@ fn json_pointer(root: &Json, pointer: &str) -> Option<Json> {
     Some(current.clone())
 }
 
+/// The schema carrying the `$anchor` or `$dynamicAnchor` named `name` in
+/// `root`, in document order.
+fn json_anchor(root: &Json, name: &str) -> Option<Json> {
+    match root {
+        Json::Object(map) => {
+            for keyword in ["$anchor", "$dynamicAnchor"] {
+                if map.get(keyword).and_then(Json::as_str) == Some(name) {
+                    return Some(root.clone());
+                }
+            }
+            for value in map.values() {
+                if let Some(found) = json_anchor(value, name) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Json::Array(items) => items.iter().find_map(|item| json_anchor(item, name)),
+        _ => None,
+    }
+}
+
+/// Whether a derived object class is closed: its source schema forbids
+/// properties beyond the declared ones through `additionalProperties: false`
+/// or `unevaluatedProperties: false`, directly or in an `allOf` branch.
+fn json_closed(schema: &Json) -> bool {
+    let direct = matches!(schema.get("additionalProperties"), Some(Json::Bool(false)))
+        || matches!(schema.get("unevaluatedProperties"), Some(Json::Bool(false)));
+    if direct {
+        return true;
+    }
+    schema
+        .get("allOf")
+        .and_then(Json::as_array)
+        .is_some_and(|branches| branches.iter().any(json_closed))
+}
+
 fn json_scalar_value(value: &Json) -> Option<Value> {
     match value {
         Json::String(text) => Some(Value::Text(text.clone())),
@@ -1594,8 +1713,6 @@ fn json_unsupported_keywords(schema: &Json) -> Vec<&'static str> {
         "unevaluatedProperties",
         "unevaluatedItems",
         "contains",
-        "$dynamicRef",
-        "$recursiveRef",
     ];
     UNSUPPORTED
         .iter()
@@ -1621,6 +1738,67 @@ fn json_unsupported_annotations(schema: &Json) -> Vec<String> {
         }
     }
     annotations
+}
+
+/// Enforce the simple `not` constraints LML can express: the exclusion of
+/// values a slot's enum admits (`not: {const: …}` or `not: {enum: […]}`).
+/// Returns whether the `not` was enforced; otherwise the caller records the
+/// construct as an annotation.
+fn apply_json_not(
+    slot: &mut DerivedSlot,
+    slot_name: &str,
+    not_schema: Option<&Json>,
+    annotations: &mut Vec<String>,
+) -> bool {
+    let Some(not_schema) = not_schema else {
+        return false;
+    };
+    let excluded: Vec<String> =
+        if let Some(constant) = not_schema.get("const").and_then(Json::as_str) {
+            vec![constant.to_string()]
+        } else if let Some(values) = not_schema.get("enum").and_then(Json::as_array) {
+            let mut excluded = Vec::new();
+            for value in values {
+                match value.as_str() {
+                    Some(text) => excluded.push(text.to_string()),
+                    None => return false,
+                }
+            }
+            excluded
+        } else {
+            return false;
+        };
+    if slot.values.is_empty() {
+        return false;
+    }
+    let removed: Vec<String> = slot
+        .values
+        .iter()
+        .filter(|value| excluded.contains(value))
+        .cloned()
+        .collect();
+    if removed.is_empty() {
+        push_unique(
+            annotations,
+            format!(
+                "the `not` of the property `{slot_name}` excludes no value of its enum and has no LML equivalent"
+            ),
+        );
+        return false;
+    }
+    slot.values.retain(|value| !excluded.contains(value));
+    push_unique(
+        annotations,
+        format!(
+            "the property `{slot_name}` excludes {} through `not`",
+            removed
+                .iter()
+                .map(|value| format!("`{value}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    true
 }
 
 fn json_class_hint(key: &str, schema: &Json) -> String {
@@ -1781,6 +1959,7 @@ fn derive_xsd(
         model: DerivedModel {
             uri: registry.uri.clone(),
             classes: Vec::new(),
+            enums: Vec::new(),
         },
     };
     for (name, _) in &registry.complex_types {
@@ -1821,6 +2000,7 @@ fn derive_xsd(
     Ok(DerivedModel {
         uri: registry.uri.clone(),
         classes,
+        enums: Vec::new(),
     })
 }
 
@@ -2067,6 +2247,7 @@ impl XsdDeriver<'_> {
             annotations: Vec::new(),
             slots: Vec::new(),
             is_abstract: element.attribute("abstract") == Some("true"),
+            closed: false,
         };
         if let Some(complex) = element.child("complexType") {
             let derived = self.derive_complex_type(class_name, complex);
@@ -2137,6 +2318,7 @@ impl XsdDeriver<'_> {
             annotations: Vec::new(),
             slots: Vec::new(),
             is_abstract: complex.attribute("abstract") == Some("true"),
+            closed: false,
         };
         if complex.attribute("mixed") == Some("true") {
             class
@@ -3076,6 +3258,13 @@ fn render_lml(module: &str, model: &DerivedModel) -> String {
                 out.push_str(&format!(" {{ {} }}", options.join(" ")));
             }
             out.push('\n');
+        }
+        out.push_str("  }\n");
+    }
+    for enumeration in &model.enums {
+        out.push_str(&format!("  enum {} {{\n", enumeration.name));
+        for value in &enumeration.values {
+            out.push_str(&format!("    value {}\n", render_lml_word(value)));
         }
         out.push_str("  }\n");
     }

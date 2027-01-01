@@ -215,6 +215,12 @@ pub struct ClassSchema {
     /// Annotations of constructs of the source schema that have no LML
     /// equivalent (Extension 1, *Schema import*).
     pub annotations: Vec<String>,
+    /// Whether a node of the class admits only the slots the class declares:
+    /// set for a class derived from a JSON Schema with
+    /// `additionalProperties: false` or `unevaluatedProperties: false`. A
+    /// slot the class does not declare on a node of a closed class is
+    /// `SG-Unresolved-002`.
+    pub closed: bool,
 }
 
 /// An enum of an imported model: its values and its documentation.
@@ -1066,6 +1072,7 @@ fn synthesize_profile_classes(schema: &mut ModuleSchema) {
                 deprecation: declaration.documentation.deprecated.clone(),
                 instances: BTreeMap::new(),
                 annotations: Vec::new(),
+                closed: false,
             });
             if class.type_value.is_empty() {
                 class.type_value = type_value;
@@ -1429,6 +1436,7 @@ fn module_from_runtime_with(
                 deprecation: class_docs.and_then(|docs| docs.deprecated.clone()),
                 instances: BTreeMap::new(),
                 annotations: Vec::new(),
+                closed: false,
             },
         );
     }
@@ -2585,6 +2593,33 @@ fn validate_slots(
     skip_required: bool,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
+    if class.closed {
+        let declared: Vec<&str> = class.slots.keys().map(String::as_str).collect();
+        for name in node.slots.keys() {
+            if class.slots.contains_key(name) {
+                continue;
+            }
+            let suggestion = crate::core::nearest_candidate(name, declared.iter().copied())
+                .map(|nearest| format!("Use \"{nearest}\"."));
+            diagnostics.push(Diagnostic {
+                constraint: Some(format!(
+                    "{}.slots: enum({})",
+                    class.type_value,
+                    declared.join(", ")
+                )),
+                suggestion,
+                code: "SG-Unresolved-002".to_string(),
+                path: format!("{path}.{name}"),
+                slot: Some(name.clone()),
+                value: Some(name.clone()),
+                message: format!(
+                    "`{name}` resolves to no slot of `{}`: the schema admits no additional property",
+                    class.type_value
+                ),
+                span: node.slot_span(name),
+            });
+        }
+    }
     for slot in class.slots.values() {
         let filled = node
             .slots

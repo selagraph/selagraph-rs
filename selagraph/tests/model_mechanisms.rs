@@ -675,16 +675,17 @@ fn an_xml_schema_is_imported_as_a_model() {
 #[test]
 fn an_unsupported_schema_language_is_sg_schema_002() {
     let model = TempModel::with_files(&[
-        ("schemas/sample.rng", "<element name=\"sample\"/>"),
-        ("schemas/sample.rnc", "element sample { text }"),
-        ("schemas/sample.expr", "ENTITY sample;"),
-        ("schemas/sample.xmi", "<xmi:XMI/>"),
+        (
+            "schemas/sample.proto",
+            "message Sample { string mass = 1; }",
+        ),
+        ("schemas/sample.avro", "{}"),
+        ("schemas/sample.txt", "plain text"),
     ]);
     for path in [
-        "schemas/sample.rng",
-        "schemas/sample.rnc",
-        "schemas/sample.expr",
-        "schemas/sample.xmi",
+        "schemas/sample.proto",
+        "schemas/sample.avro",
+        "schemas/sample.txt",
     ] {
         let source = format!("use sample from \"{path}\"\n");
         let error = model
@@ -692,6 +693,12 @@ fn an_unsupported_schema_language_is_sg_schema_002() {
             .expect_err("the language is not supported");
         assert!(
             codes(&error).contains(&"SG-Schema-002"),
+            "{path}: {error:?}"
+        );
+        assert!(
+            error
+                .iter()
+                .any(|diagnostic| diagnostic.message.contains("not supported")),
             "{path}: {error:?}"
         );
     }
@@ -704,12 +711,32 @@ fn a_malformed_schema_is_sg_schema_002() {
         ("schemas/no-object.json", "{\n  \"type\": \"string\"\n}"),
         ("schemas/bad.xsd", "<xs:schema"),
         ("schemas/not-schema.xsd", "<root/>"),
+        (
+            "schemas/bad.rng",
+            "<grammar><start><ref name=\"missing\"/></start></grammar>",
+        ),
+        ("schemas/empty.rng", "<element name=\"sample\"/>"),
+        ("schemas/bad.rnc", "start = element sample { "),
+        ("schemas/bad.expr", "ENTITY sample"),
+        ("schemas/no-entity.expr", "SCHEMA empty; END_SCHEMA;"),
+        ("schemas/bad.xmi", "<xmi:XMI"),
+        (
+            "schemas/no-class.xmi",
+            "<xmi:XMI><uml:Model name=\"Empty\"/></xmi:XMI>",
+        ),
     ]);
     for path in [
         "schemas/bad.json",
         "schemas/no-object.json",
         "schemas/bad.xsd",
         "schemas/not-schema.xsd",
+        "schemas/bad.rng",
+        "schemas/empty.rng",
+        "schemas/bad.rnc",
+        "schemas/bad.expr",
+        "schemas/no-entity.expr",
+        "schemas/bad.xmi",
+        "schemas/no-class.xmi",
     ] {
         let source = format!("use sample from \"{path}\"\n");
         let error = model
@@ -1775,4 +1802,396 @@ fn migration_transforms_apply_in_version_order() {
         value,
         Value::Node(node) if node.type_value == "m.item-v1"
     )));
+}
+
+// ---------------------------------------------------------------------------
+// Schema import: RELAX NG, EXPRESS, UML/XMI and the remaining JSON Schema
+// keywords
+// ---------------------------------------------------------------------------
+
+const RNG_SAMPLE: &str = r#"<grammar xmlns="http://relaxng.org/ns/structure/1.0" datatypeLibrary="http://www.w3.org/2001/XMLSchema-datatypes">
+  <start>
+    <ref name="sample"/>
+  </start>
+  <define name="sample">
+    <element name="sample">
+      <attribute name="code"><text/></attribute>
+      <element name="mass"><data type="decimal"/></element>
+      <optional><element name="moisture"><data type="decimal"/></element></optional>
+      <zeroOrMore><ref name="grain"/></zeroOrMore>
+      <choice><element name="note"><text/></element></choice>
+    </element>
+  </define>
+  <define name="grain">
+    <element name="grain">
+      <attribute name="variety"><text/></attribute>
+    </element>
+  </define>
+</grammar>
+"#;
+
+const RNC_SAMPLE: &str = r#"start = sample
+sample = element sample {
+  attribute code { text },
+  element mass { xsd:decimal },
+  element moisture { xsd:decimal }?,
+  element grain { attribute variety { text } }*
+}
+"#;
+
+#[test]
+fn a_relax_ng_xml_schema_is_imported_as_a_model() {
+    let model = TempModel::with_files(&[("schemas/sample.rng", RNG_SAMPLE)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.rng\"\n")
+        .expect("the RELAX NG schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let sample = module.class("sample").expect("the root class is derived");
+    assert!(sample.slots["code"].required);
+    assert_eq!(sample.slots["code"].type_name.as_deref(), Some("String"));
+    assert_eq!(sample.slots["mass"].type_name.as_deref(), Some("Number"));
+    assert!(sample.slots["mass"].required);
+    assert!(!sample.slots["moisture"].required);
+    assert_eq!(
+        sample.slots["moisture"].type_name.as_deref(),
+        Some("Number")
+    );
+    assert!(sample.slots["grain"].collection);
+    assert!(!sample.slots["grain"].required);
+    assert_eq!(sample.slots["grain"].type_name.as_deref(), Some("grain"));
+    assert!(sample
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("choice")));
+    let grain = module.class("grain").expect("the grain class is derived");
+    assert!(grain.slots["variety"].required);
+
+    let described = eval::evaluate_expression(&document, "model.describe(\"sample.sample\")")
+        .expect("model.describe evaluates");
+    let Value::Map(description) = described else {
+        panic!("expected a map");
+    };
+    assert!(matches!(
+        description.get("annotations"),
+        Some(Value::List(_))
+    ));
+    let Value::Map(details) = description.get("slot-details").expect("slot-details") else {
+        panic!("expected slot-details");
+    };
+    let Value::Map(grain_detail) = details.get("grain").expect("grain detail") else {
+        panic!("expected grain detail");
+    };
+    assert_eq!(grain_detail.get("collection"), Some(&Value::Boolean(true)));
+}
+
+#[test]
+fn a_relax_ng_compact_schema_derives_the_same_model() {
+    let rng = TempModel::with_files(&[("schemas/sample.rng", RNG_SAMPLE)]);
+    let rnc = TempModel::with_files(&[("schemas/sample.rnc", RNC_SAMPLE)]);
+    let from_rng = rng
+        .parse("use sample from \"schemas/sample.rng\"\n")
+        .expect("the RNG schema imports");
+    let from_rnc = rnc
+        .parse("use sample from \"schemas/sample.rnc\"\n")
+        .expect("the RNC schema imports");
+    let rng_module = from_rng.vocabulary.module("sample").expect("rng module");
+    let rnc_module = from_rnc.vocabulary.module("sample").expect("rnc module");
+    let rng_sample = rng_module.class("sample").expect("rng sample");
+    let rnc_sample = rnc_module.class("sample").expect("rnc sample");
+    assert_eq!(
+        rng_sample
+            .slots
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        rnc_sample
+            .slots
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rnc_sample.slots["mass"].type_name.as_deref(),
+        Some("Number")
+    );
+    assert!(!rnc_sample.slots["moisture"].required);
+    assert!(rnc_sample.slots["grain"].collection);
+}
+
+#[test]
+fn an_express_schema_is_imported_as_a_model() {
+    let schema = r#"SCHEMA paddy;
+TYPE quantity = REAL;
+END_TYPE;
+TYPE colour = ENUMERATION OF (red, green);
+END_TYPE;
+TYPE choice = SELECT (paddy, quantity);
+END_TYPE;
+ENTITY paddy;
+  code : STRING;
+  mass : quantity;
+  moisture : OPTIONAL REAL;
+  tags : LIST [0:?] OF STRING;
+  colour : colour;
+  pick : choice;
+END_ENTITY;
+ENTITY grain
+  SUBTYPE OF (paddy);
+  variety : STRING;
+END_ENTITY;
+END_SCHEMA;
+"#;
+    let model = TempModel::with_files(&[("schemas/sample.exp", schema)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.exp\"\n")
+        .expect("the EXPRESS schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let paddy = module.class("paddy").expect("the entity class is derived");
+    assert!(paddy.slots["code"].required);
+    assert_eq!(paddy.slots["mass"].type_name.as_deref(), Some("Number"));
+    assert!(!paddy.slots["moisture"].required);
+    assert!(paddy.slots["tags"].collection);
+    assert!(!paddy.slots["tags"].required);
+    assert_eq!(paddy.slots["colour"].type_name.as_deref(), Some("colour"));
+    assert_eq!(paddy.slots["colour"].values, vec!["red", "green"]);
+    assert!(paddy
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("SELECT")));
+    let grain = module.class("grain").expect("the subtype class is derived");
+    assert_eq!(grain.parent.as_deref(), Some("paddy"));
+    assert!(grain.slots["variety"].required);
+    let colour = module.enums.get("colour").expect("the enum is derived");
+    assert_eq!(
+        colour
+            .values
+            .iter()
+            .map(|value| value.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["red", "green"]
+    );
+    let described = eval::evaluate_expression(&document, "model.describe(\"sample.colour\")")
+        .expect("model.describe evaluates");
+    let Value::Map(description) = described else {
+        panic!("expected a map");
+    };
+    assert_eq!(
+        description.get("values"),
+        Some(&Value::List(vec![
+            Value::Text("red".to_string()),
+            Value::Text("green".to_string())
+        ]))
+    );
+}
+
+#[test]
+fn a_uml_xmi_schema_is_imported_as_a_model() {
+    let schema = r#"<?xml version="1.0" encoding="UTF-8"?>
+<xmi:XMI xmlns:xmi="http://www.omg.org/spec/XMI/20131001" xmlns:uml="http://www.omg.org/spec/UML/20161101">
+  <uml:Model xmi:id="model" name="Paddy">
+    <packagedElement xmi:type="uml:Class" xmi:id="cls_paddy" name="Paddy">
+      <ownedAttribute xmi:type="uml:Property" xmi:id="a_mass" name="mass" type="cls_quantity"/>
+      <ownedAttribute xmi:type="uml:Property" xmi:id="a_tags" name="tags" type="uml:PrimitiveTypes::String">
+        <lowerValue xmi:type="uml:LiteralInteger" value="0"/>
+        <upperValue xmi:type="uml:LiteralUnlimitedNatural" value="*"/>
+      </ownedAttribute>
+      <ownedOperation name="weigh"/>
+    </packagedElement>
+    <packagedElement xmi:type="uml:Class" xmi:id="cls_quantity" name="Quantity">
+      <ownedAttribute xmi:type="uml:Property" name="value" type="uml:PrimitiveTypes::Real"/>
+    </packagedElement>
+    <packagedElement xmi:type="uml:Class" xmi:id="cls_grain" name="Grain">
+      <generalization general="cls_paddy"/>
+      <ownedAttribute name="variety" type="uml:PrimitiveTypes::String"/>
+    </packagedElement>
+    <packagedElement xmi:type="uml:Enumeration" xmi:id="enum_colour" name="Colour">
+      <ownedLiteral name="red"/>
+      <ownedLiteral name="green"/>
+    </packagedElement>
+  </uml:Model>
+</xmi:XMI>
+"#;
+    let model = TempModel::with_files(&[("schemas/sample.xmi", schema)]);
+    let document = model
+        .parse("use sample from \"schemas/sample.xmi\"\n")
+        .expect("the UML/XMI schema imports");
+    let module = document
+        .vocabulary
+        .module("sample")
+        .expect("the module is loaded");
+    let paddy = module.class("paddy").expect("the class is derived");
+    assert_eq!(paddy.slots["mass"].type_name.as_deref(), Some("Quantity"));
+    assert!(paddy.slots["mass"].required);
+    assert!(paddy.slots["tags"].collection);
+    assert!(!paddy.slots["tags"].required);
+    assert!(
+        paddy
+            .annotations
+            .iter()
+            .any(|annotation| annotation.contains("operation")),
+        "{:?}",
+        paddy.annotations
+    );
+    let grain = module.class("grain").expect("the subclass is derived");
+    assert_eq!(grain.parent.as_deref(), Some("Paddy"));
+    assert_eq!(grain.slots["variety"].type_name.as_deref(), Some("String"));
+    let quantity = module
+        .class("quantity")
+        .expect("the quantity class is derived");
+    assert_eq!(quantity.slots["value"].type_name.as_deref(), Some("Number"));
+    let colour = module.enums.get("colour").expect("the enum is derived");
+    assert_eq!(
+        colour
+            .values
+            .iter()
+            .map(|value| value.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["red", "green"]
+    );
+}
+
+#[test]
+fn json_schema_dynamic_refs_resolve_and_not_filters_enum_values() {
+    let schema = r##"{
+  "title": "node",
+  "type": "object",
+  "$dynamicAnchor": "node",
+  "properties": {
+    "next": {"$dynamicRef": "#node"},
+    "kind": {"type": "string", "enum": ["a", "b", "c"], "not": {"const": "b"}}
+  }
+}"##;
+    let model = TempModel::with_files(&[("schemas/node.schema.json", schema)]);
+    let document = model
+        .parse("use node from \"schemas/node.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document.vocabulary.module("node").expect("the module");
+    let node = module.class("node").expect("the root class");
+    assert_eq!(node.slots["next"].type_name.as_deref(), Some("node"));
+    assert_eq!(node.slots["kind"].values, vec!["a", "c"]);
+    assert!(node
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("excludes `b` through `not`")));
+    assert!(!node
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("$dynamicRef")));
+}
+
+#[test]
+fn json_schema_additional_properties_false_closes_the_derived_class() {
+    let schema = r#"{
+  "title": "closed",
+  "type": "object",
+  "properties": {"name": {"type": "string"}},
+  "additionalProperties": false
+}"#;
+    let model = TempModel::with_files(&[("schemas/closed.schema.json", schema)]);
+    let valid = model
+        .parse("use closed from \"schemas/closed.schema.json\"\n\n{\ntype: closed.closed\nname: ok\n}\n")
+        .expect("the declared slot is admitted");
+    let module = valid.vocabulary.module("closed").expect("the module");
+    let class = module.class("closed").expect("the class");
+    assert!(class.closed);
+    assert!(class
+        .annotations
+        .iter()
+        .any(|annotation| annotation == "`additionalProperties: false` has no LML equivalent"));
+
+    let error = model
+        .parse("use closed from \"schemas/closed.schema.json\"\n\n{\ntype: closed.closed\nname: ok\nextra: no\n}\n")
+        .expect_err("an undeclared property is rejected");
+    assert!(codes(&error).contains(&"SG-Unresolved-002"), "{error:?}");
+    assert!(
+        error
+            .iter()
+            .any(|diagnostic| diagnostic.slot.as_deref() == Some("extra")),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn json_schema_remaining_keywords_are_recorded_as_annotations() {
+    let schema = r#"{
+  "title": "demo",
+  "type": "object",
+  "properties": {
+    "labels": {
+      "type": "object",
+      "patternProperties": {"^[a-z]+$": {"type": "string"}}
+    },
+    "list": {"type": "array", "items": {"type": "string"}, "contains": {"const": "x"}},
+    "kind": {"type": "string"}
+  },
+  "propertyNames": {"pattern": "^[a-z]+$"},
+  "dependentRequired": {"kind": ["labels"]}
+}"#;
+    let model = TempModel::with_files(&[("schemas/demo.schema.json", schema)]);
+    let document = model
+        .parse("use demo from \"schemas/demo.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document.vocabulary.module("demo").expect("the module");
+    let demo = module.class("demo").expect("the class");
+    assert!(demo
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("propertyNames")));
+    assert!(demo
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("dependentRequired")));
+    let labels = module
+        .class("demo-labels")
+        .expect("the inline object class");
+    assert!(labels
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("patternProperties")));
+    assert!(demo
+        .annotations
+        .iter()
+        .any(|annotation| annotation.contains("contains")));
+
+    let described = eval::evaluate_expression(&document, "model.describe(\"demo.demo\")")
+        .expect("model.describe evaluates");
+    let Value::Map(description) = described else {
+        panic!("expected a map");
+    };
+    let Some(Value::List(annotations)) = description.get("annotations") else {
+        panic!("the description carries annotations");
+    };
+    assert!(annotations.iter().any(
+        |annotation| matches!(annotation, Value::Text(text) if text.contains("propertyNames"))
+    ));
+}
+
+#[test]
+fn json_schema_recursive_ref_resolves_to_the_root_class() {
+    let schema = r##"{
+  "title": "node",
+  "type": "object",
+  "$recursiveAnchor": true,
+  "properties": {
+    "child": {"$recursiveRef": "#"},
+    "label": {"type": "string"}
+  }
+}"##;
+    let model = TempModel::with_files(&[("schemas/node.schema.json", schema)]);
+    let document = model
+        .parse("use node from \"schemas/node.schema.json\"\n")
+        .expect("the schema imports");
+    let module = document.vocabulary.module("node").expect("the module");
+    let node = module.class("node").expect("the root class");
+    assert_eq!(node.slots["child"].type_name.as_deref(), Some("node"));
+    assert!(node
+        .annotations
+        .iter()
+        .all(|annotation| !annotation.contains("$recursiveRef")));
 }
