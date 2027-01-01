@@ -245,6 +245,7 @@ fn import_s1000d(root: &Element) -> Result<SurfaceDoc, String> {
     if let Some(id) = root.attribute("id") {
         push_meta(&mut doc, "dmodule-id", id);
     }
+    read_s1000d_ident_meta(root, &mut doc);
     if root.local_name() == "brex" {
         push_meta(&mut doc, "s1000d-kind", "brex");
         if let Some(title) = element_find(root, "techName") {
@@ -294,73 +295,9 @@ fn import_s1000d(root: &Element) -> Result<SurfaceDoc, String> {
                 blocks: Vec::new(),
             });
         }
-        doc.losses.push(Loss {
-            path: "document".to_string(),
-            reason:
-                "the BREX identAndStatusSection metadata is read as the document metadata; rules are kept as typed s1000d.brex-rule nodes"
-                    .to_string(),
-        });
         return Ok(doc);
     }
     push_meta(&mut doc, "s1000d-kind", "dmodule");
-    if let Some(section) = element_find(root, "identAndStatusSection") {
-        let mut dm_codes = Vec::new();
-        element_find_all(section, "dmCode", &mut dm_codes);
-        if let Some(code) = dm_codes.first() {
-            for attribute in [
-                "modelIdentCode",
-                "systemDiffCode",
-                "systemCode",
-                "subSystemCode",
-                "subSubSystemCode",
-                "assyCode",
-                "disassyCode",
-                "disassyCodeVariant",
-                "infoCode",
-                "infoCodeVariant",
-                "itemLocationCode",
-            ] {
-                if let Some(value) = code.attribute(attribute) {
-                    let key = format!(
-                        "dmcode-{}",
-                        attribute
-                            .chars()
-                            .enumerate()
-                            .flat_map(|(index, character)| {
-                                if character.is_ascii_uppercase() && index > 0 {
-                                    vec!['-', character.to_ascii_lowercase()]
-                                } else {
-                                    vec![character.to_ascii_lowercase()]
-                                }
-                            })
-                            .collect::<String>()
-                    );
-                    push_meta(&mut doc, &key, value);
-                }
-            }
-        }
-        if let Some(language) = element_find(section, "language") {
-            if let Some(value) = language.attribute("languageIsoCode") {
-                push_meta(&mut doc, "language", value);
-            }
-            if let Some(value) = language.attribute("countryIsoCode") {
-                push_meta(&mut doc, "country", value);
-            }
-        }
-        if let Some(issue) = element_find(section, "issueInfo") {
-            if let Some(value) = issue.attribute("issueNumber") {
-                push_meta(&mut doc, "issue-number", value);
-            }
-            if let Some(value) = issue.attribute("inWork") {
-                push_meta(&mut doc, "in-work", value);
-            }
-        }
-        if let Some(date) = element_find(section, "issueDate") {
-            if let Some(value) = date.attribute("year") {
-                push_meta(&mut doc, "year", value);
-            }
-        }
-    }
     if let Some(title) = element_find(root, "techName") {
         doc.title = Some(element_text_content(title));
     }
@@ -369,6 +306,71 @@ fn import_s1000d(root: &Element) -> Result<SurfaceDoc, String> {
             .extend(blocks_from_children(content, XmlFlavor::S1000d, 2));
     }
     Ok(doc)
+}
+
+/// Read the `identAndStatusSection` data-module metadata shared by a data
+/// module and a BREX: the `dmCode` attributes, the language/country, the
+/// issue number/in-work, the issue year and the `techName` title.
+fn read_s1000d_ident_meta(root: &Element, doc: &mut SurfaceDoc) {
+    let Some(section) = element_find(root, "identAndStatusSection") else {
+        return;
+    };
+    let mut dm_codes = Vec::new();
+    element_find_all(section, "dmCode", &mut dm_codes);
+    if let Some(code) = dm_codes.first() {
+        for attribute in [
+            "modelIdentCode",
+            "systemDiffCode",
+            "systemCode",
+            "subSystemCode",
+            "subSubSystemCode",
+            "assyCode",
+            "disassyCode",
+            "disassyCodeVariant",
+            "infoCode",
+            "infoCodeVariant",
+            "itemLocationCode",
+        ] {
+            if let Some(value) = code.attribute(attribute) {
+                let key = format!(
+                    "dmcode-{}",
+                    attribute
+                        .chars()
+                        .enumerate()
+                        .flat_map(|(index, character)| {
+                            if character.is_ascii_uppercase() && index > 0 {
+                                vec!['-', character.to_ascii_lowercase()]
+                            } else {
+                                vec![character.to_ascii_lowercase()]
+                            }
+                        })
+                        .collect::<String>()
+                );
+                push_meta(doc, &key, value);
+            }
+        }
+    }
+    if let Some(language) = element_find(section, "language") {
+        if let Some(value) = language.attribute("languageIsoCode") {
+            push_meta(doc, "language", value);
+        }
+        if let Some(value) = language.attribute("countryIsoCode") {
+            push_meta(doc, "country", value);
+        }
+    }
+    if let Some(issue) = element_find(section, "issueInfo") {
+        if let Some(value) = issue.attribute("issueNumber") {
+            push_meta(doc, "issue-number", value);
+        }
+        if let Some(value) = issue.attribute("inWork") {
+            push_meta(doc, "in-work", value);
+        }
+    }
+    if let Some(date) = element_find(section, "issueDate") {
+        if let Some(value) = date.attribute("year") {
+            push_meta(doc, "year", value);
+        }
+    }
 }
 
 /// Read child elements of a container into surface blocks.
@@ -397,6 +399,9 @@ fn block_from_element(element: &Element, flavor: XmlFlavor, depth: usize) -> Vec
             let mut slots = Vec::new();
             if let Some(region) = region {
                 slots.push(("title-from".to_string(), region.to_string()));
+            }
+            if let Some(locale) = element.attribute("xml:lang") {
+                slots.push(("locale".to_string(), inline::quote_sel_string(locale)));
             }
             let blocks = blocks_from_children(element, flavor, depth + 1);
             vec![Block::Section {
@@ -729,6 +734,8 @@ struct Export {
     out: String,
     losses: Vec<Loss>,
     refs: Vec<(String, String)>,
+    /// The DITA version the writer emits (`1.3` or `2.0`).
+    dita_version: String,
 }
 
 impl Export {
@@ -738,6 +745,7 @@ impl Export {
             out: String::new(),
             losses: Vec::new(),
             refs: Vec::new(),
+            dita_version: "1.3".to_string(),
         }
     }
 
@@ -750,6 +758,10 @@ impl Export {
 
     fn format_name(&self) -> &'static str {
         self.flavor.name()
+    }
+
+    fn dita_v2(&self) -> bool {
+        self.dita_version.starts_with("2.")
     }
 
     fn inline(&mut self, text: &str, path: &str) -> String {
@@ -1044,44 +1056,75 @@ fn write_niso_sts(document: &Document, export: &mut Export) {
 fn write_dita(document: &Document, export: &mut Export) {
     let meta = root_meta(document);
     let title = root_title(document).unwrap_or_default();
+    let requested = meta_value(&meta, "dita-version").unwrap_or_else(|| "1.3".to_string());
+    let version = if requested.starts_with("2.") {
+        "2.0"
+    } else {
+        "1.3"
+    };
+    export.dita_version = version.to_string();
     export
         .out
         .push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let is_map = meta_value(&meta, "dita-kind").as_deref() == Some("map");
+    let map_ns = if version == "2.0" {
+        "urn:oasis:names:tc:dita:xsd:map.xsd:2.0"
+    } else {
+        DITA_MAP_NS
+    };
+    let topic_ns = if version == "2.0" {
+        "urn:oasis:names:tc:dita:xsd:topic.xsd:2.0"
+    } else {
+        DITA_TOPIC_NS
+    };
+    let version_attrs = if version == "2.0" {
+        String::new()
+    } else {
+        " xmlns:ditaarch=\"http://dita.oasis-open.org/architecture/2005/\" ditaarch:DITAArchVersion=\"1.3\"".to_string()
+    };
     if is_map {
-        export.out.push_str(&format!(
-            "<map xmlns=\"{DITA_MAP_NS}\" xmlns:ditaarch=\"http://dita.oasis-open.org/architecture/2005/\" ditaarch:DITAArchVersion=\"1.3\">\n"
-        ));
+        export
+            .out
+            .push_str(&format!("<map xmlns=\"{map_ns}\"{version_attrs}>\n"));
         let title_xml = export.inline(&title, "document.title");
         export
             .out
             .push_str(&format!("  <title>{title_xml}</title>\n"));
         for value in &document.root.content {
-            if let Value::Node(node) = value {
-                if leaf(&node.type_value) == "use" {
-                    continue;
-                }
-                if leaf(&node.type_value) == "topicref" || node.type_value == "dita.topicref" {
-                    let href = slot_text(node, "href").unwrap_or_default();
-                    let navtitle = slot_text(node, "title").unwrap_or_else(|| href.clone());
-                    export.out.push_str(&format!(
-                        "  <topicref href=\"{}\" navtitle=\"{}\"/>\n",
-                        escape_attr(&href),
-                        escape_attr(&navtitle)
-                    ));
-                } else {
-                    let path = child_path("document", node);
-                    export.loss(
-                        &path,
-                        format!(
-                            "the DITA map carries topicrefs only; the `{}` node is not carried",
-                            node.type_value
-                        ),
-                    );
-                }
+            let Value::Node(node) = value else {
+                continue;
+            };
+            if leaf(&node.type_value) == "use" {
+                continue;
+            }
+            if leaf(&node.type_value) == "topicref" || node.type_value == "dita.topicref" {
+                let href = slot_text(node, "href").unwrap_or_default();
+                let navtitle = slot_text(node, "title").unwrap_or_else(|| href.clone());
+                export.out.push_str(&format!(
+                    "  <topicref href=\"{}\" navtitle=\"{}\"/>\n",
+                    escape_attr(&href),
+                    escape_attr(&navtitle)
+                ));
+            } else {
+                let path = child_path("document", node);
+                export.loss(
+                    &path,
+                    format!(
+                        "the DITA map carries topicrefs only; the `{}` node is not carried",
+                        node.type_value
+                    ),
+                );
             }
         }
         export.out.push_str("</map>\n");
+        if !matches!(requested.as_str(), "1.3" | "2.0") {
+            export.loss(
+                "document.meta.dita-version",
+                format!(
+                    "the document declares DITA version `{requested}`; the writer emits DITA 1.3 syntax"
+                ),
+            );
+        }
         report_unused_meta(export, &meta, &["dita-version", "dita-kind"]);
         return;
     }
@@ -1094,7 +1137,7 @@ fn write_dita(document: &Document, export: &mut Export) {
     let topic_id = escape_attr(&topic_id);
     let root_attrs = root_attributes(document);
     export.out.push_str(&format!(
-        "<topic id=\"{topic_id}\" xmlns=\"{DITA_TOPIC_NS}\" xmlns:ditaarch=\"http://dita.oasis-open.org/architecture/2005/\" ditaarch:DITAArchVersion=\"1.3\"{root_attrs}>\n"
+        "<topic id=\"{topic_id}\" xmlns=\"{topic_ns}\"{version_attrs}{root_attrs}>\n"
     ));
     let title_xml = export.inline(&title, "document.title");
     export
@@ -1111,14 +1154,12 @@ fn write_dita(document: &Document, export: &mut Export) {
     );
     export.out.push_str(&content);
     export.out.push_str("  </body>\n</topic>\n");
-    if meta_value(&meta, "dita-version")
-        .as_deref()
-        .is_some_and(|version| version != "1.3")
-    {
+    if !matches!(requested.as_str(), "1.3" | "2.0") {
         export.loss(
             "document.meta.dita-version",
-            "the document declares a DITA version other than 1.3; the writer emits DITA 1.3 syntax"
-                .to_string(),
+            format!(
+                "the document declares DITA version `{requested}`; the writer emits DITA 1.3 syntax"
+            ),
         );
     }
     report_unused_meta(
@@ -1138,14 +1179,30 @@ fn write_s1000d(document: &Document, export: &mut Export) {
     export
         .out
         .push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let used_meta = [
+        "s1000d-kind",
+        "dmodule-id",
+        "language",
+        "country",
+        "issue-number",
+        "in-work",
+        "year",
+    ];
     if is_brex {
-        export
-            .out
-            .push_str(&format!("<brex xmlns=\"{S1000D_NS}\" issue=\"6\">\n"));
-        let title_xml = export.inline(&title, "document.title");
+        let brex_id = document
+            .root
+            .id
+            .clone()
+            .or_else(|| meta_value(&meta, "dmodule-id"));
+        let id_attr = brex_id
+            .as_ref()
+            .map(|id| format!(" id=\"{}\"", escape_attr(id)))
+            .unwrap_or_default();
         export.out.push_str(&format!(
-            "  <identAndStatusSection><dmAddress><dmIdent><dmTitle><techName>{title_xml}</techName></dmTitle></dmIdent></dmAddress></identAndStatusSection>\n"
+            "<brex xmlns=\"{S1000D_NS}\" issue=\"6\"{id_attr}>\n"
         ));
+        let title_xml = export.inline(&title, "document.title");
+        write_s1000d_ident_and_status(&meta, &title_xml, export);
         export.out.push_str("  <content>\n    <nonContextRules>\n");
         for value in &document.root.content {
             if let Value::Node(node) = value {
@@ -1189,7 +1246,15 @@ fn write_s1000d(document: &Document, export: &mut Export) {
         export
             .out
             .push_str("    </nonContextRules>\n  </content>\n</brex>\n");
-        report_unused_meta(export, &meta, &["s1000d-kind", "dmodule-id", "year"]);
+        report_unused_meta(
+            export,
+            &meta
+                .iter()
+                .filter(|(key, _)| !key.starts_with("dmcode-"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            &used_meta,
+        );
         return;
     }
     let dmodule_id = document
@@ -1202,9 +1267,36 @@ fn write_s1000d(document: &Document, export: &mut Export) {
         "<dmodule xmlns=\"{S1000D_NS}\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" id=\"{}\">\n",
         escape_attr(&dmodule_id)
     ));
+    let title_xml = export.inline(&title, "document.title");
+    write_s1000d_ident_and_status(&meta, &title_xml, export);
+    export.out.push_str("  <content>\n");
+    export.out.push_str(&format!(
+        "    <description><levelledPara><title>{title_xml}</title>\n"
+    ));
+    let mut content = String::new();
+    write_s1000d_content(&document.root.content, "document", 6, export, &mut content);
+    export.out.push_str(&content);
     export
         .out
-        .push_str("  <identAndStatusSection>\n    <dmAddress>\n      <dmIdent>\n");
+        .push_str("    </levelledPara></description>\n  </content>\n</dmodule>\n");
+    // dmcode-* keys are all carried by the dmCode attributes.
+    report_unused_meta(
+        export,
+        &meta
+            .iter()
+            .filter(|(key, _)| !key.starts_with("dmcode-"))
+            .cloned()
+            .collect::<Vec<_>>(),
+        &used_meta,
+    );
+}
+
+/// Write the S1000D `identAndStatusSection` metadata shared by a data module
+/// and a BREX.
+fn write_s1000d_ident_and_status(meta: &[(String, String)], title_xml: &str, export: &mut Export) {
+    export
+        .out
+        .push_str("  <identAndStatusSection>\n    <dmAddress>\n      <dmIdent>\n        <dmCode");
     let code_attributes = [
         ("modelIdentCode", "smodel_ident_code", "SELAGRAPH"),
         ("systemDiffCode", "sdmcode_system-diff-code", "AAA"),
@@ -1218,7 +1310,6 @@ fn write_s1000d(document: &Document, export: &mut Export) {
         ("infoCodeVariant", "smcode_info-code-variant", "A"),
         ("itemLocationCode", "smcode_item-location-code", "A"),
     ];
-    export.out.push_str("        <dmCode");
     for (attribute, key, default) in code_attributes {
         let derived_key = format!(
             "dmcode-{}",
@@ -1234,67 +1325,38 @@ fn write_s1000d(document: &Document, export: &mut Export) {
                 })
                 .collect::<String>()
         );
-        let value = meta_value(&meta, &derived_key)
-            .or_else(|| meta_value(&meta, key))
+        let value = meta_value(meta, &derived_key)
+            .or_else(|| meta_value(meta, key))
             .unwrap_or_else(|| default.to_string());
         export
             .out
             .push_str(&format!(" {attribute}=\"{}\"", escape_attr(&value)));
     }
     export.out.push_str("/>\n");
-    let language = meta_value(&meta, "language").unwrap_or_else(|| "en".to_string());
-    let country = meta_value(&meta, "country").unwrap_or_else(|| "US".to_string());
+    let language = meta_value(meta, "language").unwrap_or_else(|| "en".to_string());
+    let country = meta_value(meta, "country").unwrap_or_else(|| "US".to_string());
     export.out.push_str(&format!(
         "        <language languageIsoCode=\"{}\" countryIsoCode=\"{}\"/>\n",
         escape_attr(&language),
         escape_attr(&country)
     ));
-    let issue_number = meta_value(&meta, "issue-number").unwrap_or_else(|| "001".to_string());
-    let in_work = meta_value(&meta, "in-work").unwrap_or_else(|| "00".to_string());
+    let issue_number = meta_value(meta, "issue-number").unwrap_or_else(|| "001".to_string());
+    let in_work = meta_value(meta, "in-work").unwrap_or_else(|| "00".to_string());
     export.out.push_str(&format!(
         "        <issueInfo issueNumber=\"{}\" inWork=\"{}\"/>\n",
         escape_attr(&issue_number),
         escape_attr(&in_work)
     ));
-    export
-        .out
-        .push_str("      </dmIdent>\n      <dmAddressItems>\n");
-    if let Some(year) = meta_value(&meta, "year") {
+    export.out.push_str(&format!(
+        "        <dmTitle><techName>{title_xml}</techName></dmTitle>\n      </dmIdent>\n      <dmAddressItems>\n"
+    ));
+    if let Some(year) = meta_value(meta, "year") {
         export.out.push_str(&format!(
             "        <issueDate year=\"{}\"/>\n",
             escape_attr(&year)
         ));
     }
-    export.out.push_str("      </dmAddressItems>\n    </dmAddress>\n    <dmStatus issueType=\"new\"/>\n  </identAndStatusSection>\n  <content>\n");
-    let title_xml = export.inline(&title, "document.title");
-    export.out.push_str(&format!(
-        "    <description><levelledPara><title>{title_xml}</title>\n"
-    ));
-    let mut content = String::new();
-    write_s1000d_content(&document.root.content, "document", 6, export, &mut content);
-    export.out.push_str(&content);
-    export
-        .out
-        .push_str("    </levelledPara></description>\n  </content>\n</dmodule>\n");
-    let used = [
-        "s1000d-kind",
-        "dmodule-id",
-        "language",
-        "country",
-        "issue-number",
-        "in-work",
-        "year",
-    ];
-    // dmcode-* keys are all carried by the dmCode attributes.
-    report_unused_meta(
-        export,
-        &meta
-            .iter()
-            .filter(|(key, _)| !key.starts_with("dmcode-"))
-            .cloned()
-            .collect::<Vec<_>>(),
-        &used,
-    );
+    export.out.push_str("      </dmAddressItems>\n    </dmAddress>\n    <dmStatus issueType=\"new\"/>\n  </identAndStatusSection>\n");
 }
 
 // --- export traversal -------------------------------------------------------
@@ -2179,21 +2241,19 @@ fn write_s1000d_node(
     let has_depth = node.slots.contains_key("depth");
     if has_depth || matches!(kind, "section" | "clause" | "chapter" | "topic" | "annex") {
         let title = section_title(export, node, path);
-        out.push_str(&format!("{pad}<levelledPara>\n"));
+        let id_attr = node
+            .id
+            .as_ref()
+            .map(|id| format!(" id=\"{}\"", escape_attr(id)))
+            .unwrap_or_default();
+        let locale_attr = node
+            .locale
+            .as_ref()
+            .map(|locale| format!(" xml:lang=\"{}\"", escape_attr(locale)))
+            .unwrap_or_default();
+        out.push_str(&format!("{pad}<levelledPara{id_attr}{locale_attr}>\n"));
         if !title.is_empty() {
             out.push_str(&format!("{pad}  <title>{title}</title>\n"));
-        }
-        if let Some(id) = &node.id {
-            export.loss(
-                format!("{path}.id"),
-                format!("an S1000D levelledPara carries no identifier (`{id}`)"),
-            );
-        }
-        if node.locale.is_some() {
-            export.loss(
-                format!("{path}.locale"),
-                "the S1000D levelledPara carries no locale attribute",
-            );
         }
         for slot in node.slots.keys() {
             section_slot_loss(export, node, slot, path);
@@ -2935,14 +2995,15 @@ fn write_quote(
                 .as_ref()
                 .map(|id| format!(" id=\"{}\"", escape_attr(id)))
                 .unwrap_or_default();
-            out.push_str(&format!("{pad}<lq{id_attr}>\n{inner}"));
+            let tag = if export.dita_v2() { "quote" } else { "lq" };
+            out.push_str(&format!("{pad}<{tag}{id_attr}>\n{inner}"));
             if !author.is_empty() {
                 export.loss(
                     format!("{path}.author"),
-                    "a DITA lq carries no quote attribution",
+                    format!("a DITA {tag} carries no quote attribution"),
                 );
             }
-            out.push_str(&format!("{pad}</lq>\n"));
+            out.push_str(&format!("{pad}</{tag}>\n"));
         }
         XmlFlavor::S1000d => {
             export.loss(

@@ -2314,6 +2314,7 @@ dependencies = [
  "aes-siv",
  "argon2",
  "base64 0.22.1",
+ "crc32fast",
  "criterion",
  "ed25519-dalek",
  "enprot",

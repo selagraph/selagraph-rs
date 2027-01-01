@@ -631,19 +631,25 @@ fn s1000d_data_module_imports_and_exports() {
 fn s1000d_brex_imports_and_exports() {
     let (sel, document, losses) = import("sample.brex.xml", Surface::S1000d);
     // The BREX identAndStatusSection metadata is read into the document
-    // metadata and reported on import.
-    assert!(
-        losses.iter().any(|loss| loss.reason.contains("BREX")),
-        "{losses:?}"
-    );
+    // metadata without loss.
+    assert!(losses.is_empty(), "{losses:?}");
     assert_eq!(
         slot_text(&document.root, "title").as_deref(),
         Some("Rice BREX")
     );
+    let meta = meta_slots(&document);
+    assert_eq!(meta.get("s1000d-kind").map(String::as_str), Some("brex"));
     assert_eq!(
-        meta_slots(&document).get("s1000d-kind").map(String::as_str),
-        Some("brex")
+        meta.get("dmodule-id").map(String::as_str),
+        Some("DMC-RICE-AAA-D00-00-00-00A-000A-A")
     );
+    assert_eq!(
+        meta.get("dmcode-model-ident-code").map(String::as_str),
+        Some("RICE")
+    );
+    assert_eq!(meta.get("language").map(String::as_str), Some("en"));
+    assert_eq!(meta.get("issue-number").map(String::as_str), Some("002"));
+    assert_eq!(meta.get("year").map(String::as_str), Some("2026"));
     let rules = nodes_of_type(&document, "s1000d.brex-rule");
     assert_eq!(rules.len(), 2);
     let object_rule = rules
@@ -678,6 +684,10 @@ fn s1000d_brex_imports_and_exports() {
     let (xml, export_losses) = export(&sel, Surface::S1000d);
     assert!(export_losses.is_empty(), "{export_losses:?}");
     assert!(xml.contains("<brex "), "{xml}");
+    assert!(xml.contains("modelIdentCode=\"RICE\""), "{xml}");
+    assert!(xml.contains("languageIsoCode=\"en\""), "{xml}");
+    assert!(xml.contains("issueNumber=\"002\""), "{xml}");
+    assert!(xml.contains("issueDate year=\"2026\""), "{xml}");
     assert!(
         xml.contains("<objectUseRule objectUseRuleId=\"BR-001\">"),
         "{xml}"
@@ -1412,6 +1422,12 @@ fn owl_exports_an_ontology_from_a_model_vocabulary() {
         output.text
     );
     assert!(output.text.contains("rdfs:domain"), "{}", output.text);
+    let individuals = graph.subjects_with_type("http://www.w3.org/2002/07/owl#NamedIndividual");
+    assert!(!individuals.is_empty(), "{:?}", output.text);
+    assert!(graph.triples.iter().any(|triple| {
+        triple.predicate == "https://www.selagraph.org/ns/rice#mass"
+            && triple.object.literal() == Some("2.5 µg")
+    }));
     assert!(
         output
             .losses
@@ -1516,6 +1532,339 @@ fn xliff_reports_losses_when_flattening_a_generic_document() {
     let parsed =
         selagraph::data::xml::parse(&output.text).expect("the exported XLIFF is well-formed");
     assert_eq!(parsed.local_name(), "xliff");
+}
+
+// --- follow-up hardening (#180) ---------------------------------------------
+
+#[test]
+fn dita_2_0_preview_exports_and_imports() {
+    let (sel, document, losses) = import("sample.dita-2.0.xml", Surface::Dita);
+    assert!(losses.is_empty(), "{losses:?}");
+    assert_eq!(
+        meta_slots(&document)
+            .get("dita-version")
+            .map(String::as_str),
+        Some("2.0")
+    );
+    let all_sections = sections(&document);
+    let scope = all_sections
+        .iter()
+        .find(|node| node.id.as_deref() == Some("scope"))
+        .expect("the scope section");
+    assert_eq!(scope.locale.as_deref(), Some("ja"));
+
+    let (xml, export_losses) = export(&sel, Surface::Dita);
+    assert!(export_losses.is_empty(), "{export_losses:?}");
+    assert!(
+        xml.contains("xmlns=\"urn:oasis:names:tc:dita:xsd:topic.xsd:2.0\""),
+        "{xml}"
+    );
+    assert!(!xml.contains("DITAArchVersion"), "{xml}");
+    assert!(!xml.contains("xmlns:ditaarch"), "{xml}");
+    assert!(xml.contains("<quote>"), "{xml}");
+    assert!(!xml.contains("<lq"), "{xml}");
+    assert!(xml.contains("xml:lang=\"ja\""), "{xml}");
+    let back = import_text(&xml, Surface::Dita);
+    assert_eq!(
+        meta_slots(&back.1).get("dita-version").map(String::as_str),
+        Some("2.0")
+    );
+    let exported_again = export(&back.0, Surface::Dita).0;
+    assert!(exported_again.contains("<quote>"), "{exported_again}");
+    assert!(
+        !exported_again.contains("DITAArchVersion"),
+        "{exported_again}"
+    );
+}
+
+fn import_text(source: &str, from: Surface) -> (String, Document, Vec<Loss>) {
+    let output = convert(source, from, Surface::Sel)
+        .unwrap_or_else(|diagnostics| panic!("import: {diagnostics:?}"));
+    let document = selagraph::parser::parse(&output.text).unwrap_or_else(|diagnostics| {
+        panic!("imported text parses: {diagnostics:?}\n{}", output.text)
+    });
+    (output.text, document, output.losses)
+}
+
+#[test]
+fn s1000d_levelledpara_carries_identifiers_and_locales() {
+    let source = "title: \"Rice data module\"\ntype: iso-standard.document\n\n~~ Requirements\nid: req-1\nlocale: fr\n\nMoisture shall not exceed 15 %.\n";
+    let document = selagraph::parser::parse(source).expect("the document parses");
+    let output =
+        selagraph::interop::project_surface(&document, Surface::S1000d).expect("the export runs");
+    assert!(output.losses.is_empty(), "{:?}", output.losses);
+    assert!(
+        output
+            .text
+            .contains("<levelledPara id=\"req-1\" xml:lang=\"fr\">"),
+        "{}",
+        output.text
+    );
+    let (_, back, losses) = import_text(&output.text, Surface::S1000d);
+    assert!(losses.is_empty(), "{losses:?}");
+    let back_sections = sections(&back);
+    let requirement = back_sections
+        .iter()
+        .find(|node| node.id.as_deref() == Some("req-1"))
+        .expect("the section id survives");
+    assert_eq!(requirement.locale.as_deref(), Some("fr"));
+}
+
+#[test]
+fn aas_types_administration_qualifiers_and_list_fields() {
+    let json = r##"{
+  "assetAdministrationShells": [
+    {
+      "modelType": "AssetAdministrationShell",
+      "id": "urn:example:shell",
+      "idShort": "Shell",
+      "administration": {"version": "1", "revision": "2"},
+      "assetInformation": {"assetKind": "Instance", "assetType": "urn:example:type"}
+    }
+  ],
+  "submodels": [
+    {
+      "modelType": "Submodel",
+      "id": "urn:example:submodel",
+      "idShort": "Submodel",
+      "administration": {"version": "3"},
+      "submodelElements": [
+        {
+          "modelType": "SubmodelElementList",
+          "idShort": "Items",
+          "typeValueListElement": "Property",
+          "valueTypeListElement": "xs:string",
+          "semanticIdListElement": {"type": "ExternalReference", "keys": [{"type": "GlobalReference", "value": "urn:sem"}]},
+          "value": [{"modelType": "Property", "idShort": "Item", "value": "one"}]
+        },
+        {
+          "modelType": "Property",
+          "idShort": "Mass",
+          "valueType": "xs:double",
+          "value": "15.0",
+          "qualifiers": [{"type": "Multiplicity", "valueType": "xs:string", "value": "1", "kind": "TemplateQualifier"}]
+        }
+      ]
+    }
+  ],
+  "conceptDescriptions": []
+}"##;
+    let (sel, document, losses) = import_text(json, Surface::AasJson);
+    assert!(losses.is_empty(), "{losses:?}");
+    let shells = top_blocks(&document, "aas.asset-administration-shell");
+    assert_eq!(slot_text(shells[0], "version").as_deref(), Some("1"));
+    assert_eq!(slot_text(shells[0], "revision").as_deref(), Some("2"));
+    assert_eq!(
+        slot_text(shells[0], "asset-type").as_deref(),
+        Some("urn:example:type")
+    );
+    let submodels = top_blocks(&document, "aas.submodel");
+    assert_eq!(slot_text(submodels[0], "version").as_deref(), Some("3"));
+    let lists = nodes_of_type(&document, "aas.submodel-element-list");
+    assert_eq!(
+        slot_text(lists[0], "type-value-list-element").as_deref(),
+        Some("Property")
+    );
+    assert!(slot_text(lists[0], "semantic-id-list-element").is_some());
+    let qualifiers = nodes_of_type(&document, "aas.qualifier");
+    assert_eq!(qualifiers.len(), 1);
+    assert_eq!(
+        slot_text(qualifiers[0], "qualifier-type").as_deref(),
+        Some("Multiplicity")
+    );
+    assert_eq!(slot_text(qualifiers[0], "value").as_deref(), Some("1"));
+    assert!(!sel.contains("extra-administration"), "{sel}");
+
+    let (out, export_losses) = export(&sel, Surface::AasJson);
+    assert!(export_losses.is_empty(), "{export_losses:?}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    assert_eq!(
+        value["assetAdministrationShells"][0]["administration"]["version"],
+        "1"
+    );
+    assert_eq!(
+        value["assetAdministrationShells"][0]["assetInformation"]["assetType"],
+        "urn:example:type"
+    );
+    assert_eq!(value["submodels"][0]["administration"]["version"], "3");
+    assert_eq!(
+        value["submodels"][0]["submodelElements"][0]["typeValueListElement"],
+        "Property"
+    );
+    assert_eq!(
+        value["submodels"][0]["submodelElements"][1]["qualifiers"][0]["type"],
+        "Multiplicity"
+    );
+    let report = round_trip(&document, Surface::AasJson).expect("the round trip runs");
+    assert!(report.differences.is_empty(), "{:?}", report.differences);
+}
+
+#[test]
+fn xliff_preserves_segments_inline_markup_and_notes() {
+    let (sel, document, losses) = import("sample-rich.xliff", Surface::Xliff);
+    assert!(losses.is_empty(), "{losses:?}");
+    let units = nodes_of_type(&document, "xliff.unit");
+    assert_eq!(units.len(), 1);
+    let segments = nodes_of_type(&document, "xliff.segment");
+    assert_eq!(segments.len(), 2);
+    assert_eq!(segments[0].id.as_deref(), Some("s1"));
+    assert_eq!(
+        slot_text(segments[0], "state").as_deref(),
+        Some("translated")
+    );
+    let source = slot_text(segments[0], "source").unwrap_or_default();
+    assert!(
+        source.contains("<ph equiv-text=\"{code}\" id=\"p1\"/>"),
+        "{source}"
+    );
+    let target = slot_text(segments[0], "target").unwrap_or_default();
+    assert!(
+        target.contains("<pc equiv-text=\"{code}\" id=\"p2\">仕様</pc>"),
+        "{target}"
+    );
+    let notes = nodes_of_type(&document, "xliff.note");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].id.as_deref(), Some("n1"));
+    assert_eq!(slot_text(notes[0], "applies-to").as_deref(), Some("source"));
+    assert_eq!(
+        slot_text(notes[0], "text").as_deref(),
+        Some("Translator note.")
+    );
+    // The unit keeps the flattened source and target for generic readers.
+    assert_eq!(
+        slot_text(units[0], "source").as_deref(),
+        Some("Rice  specification Second segment.")
+    );
+
+    let (xml, export_losses) = export(&sel, Surface::Xliff);
+    assert!(export_losses.is_empty(), "{export_losses:?}");
+    assert!(xml.contains("<notes>"), "{xml}");
+    assert!(
+        xml.contains("<note id=\"n1\" appliesTo=\"source\">Translator note.</note>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<segment id=\"s1\" state=\"translated\">"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<source>Rice <ph equiv-text=\"{code}\" id=\"p1\"/> specification</source>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<target>米 <pc equiv-text=\"{code}\" id=\"p2\">仕様</pc></target>"),
+        "{xml}"
+    );
+    assert!(xml.contains("<source>Second segment.</source>"), "{xml}");
+    let parsed = selagraph::data::xml::parse(&xml).expect("the exported XLIFF is well-formed");
+    assert_eq!(parsed.local_name(), "xliff");
+    let (_back_sel, back, back_losses) = import_text(&xml, Surface::Xliff);
+    assert!(back_losses.is_empty(), "{back_losses:?}");
+    assert_eq!(nodes_of_type(&back, "xliff.segment").len(), 2);
+    assert_eq!(nodes_of_type(&back, "xliff.note").len(), 1);
+}
+
+#[test]
+fn iirds_container_round_trips_metadata_and_renditions() {
+    let source = "title: \"Rice handbook\"\ntype: iirds.package\niri: \"urn:selagraph:iirds:package:sample\"\nidentifier: DOC-001\ntitle-lang: en\n\n{\ntype: iirds.document\niri: \"urn:selagraph:iirds:document:sample\"\ntitle: \"Rice handbook\"\ntitle-lang: en\n\n{\ntype: iirds.topic\niri: \"urn:selagraph:iirds:topic:scope\"\ntitle: \"Scope\"\ntitle-lang: en\n\n{\ntype: iirds.rendition\niri: \"urn:selagraph:iirds:rendition:1\"\nsource: \"renditions/scope.html\"\nmedia-type: \"text/html\"\ncontent: \"<p>Scope</p>\"\n}\n}\n}\n";
+    let document = selagraph::parser::parse(source).expect("the package parses");
+    let (bytes, losses) = selagraph::interop::iirds::write_container(&document);
+    assert!(losses.is_empty(), "{losses:?}");
+    let entries = selagraph::interop::zip::read(&bytes).expect("the container is a ZIP archive");
+    assert_eq!(entries[0].name, "mimetype");
+    assert_eq!(entries[0].data, b"application/iirds+zip");
+    let metadata = entries
+        .iter()
+        .find(|entry| entry.name == "META-INF/metadata.rdf")
+        .expect("the RDF/XML metadata entry");
+    let metadata_text = String::from_utf8(metadata.data.clone()).unwrap();
+    assert!(metadata_text.contains("<rdf:RDF"), "{metadata_text}");
+    assert!(
+        metadata_text.contains("iirds:has-rendition"),
+        "{metadata_text}"
+    );
+    let rendition = entries
+        .iter()
+        .find(|entry| entry.name == "renditions/scope.html")
+        .expect("the rendition content entry");
+    assert_eq!(rendition.data, b"<p>Scope</p>");
+
+    let doc = selagraph::interop::iirds::parse_container(&bytes).expect("the package parses");
+    assert!(doc.losses.is_empty(), "{:?}", doc.losses);
+    let (sel, _) = selagraph::interop::ast::render_sel(&doc);
+    let back = selagraph::parser::parse(&sel).expect("imported package parses");
+    let renditions = nodes_of_type(&back, "iirds.rendition");
+    assert_eq!(renditions.len(), 1);
+    assert_eq!(
+        slot_text(renditions[0], "source").as_deref(),
+        Some("renditions/scope.html")
+    );
+    assert_eq!(
+        slot_text(renditions[0], "media-type").as_deref(),
+        Some("text/html")
+    );
+    assert_eq!(
+        slot_text(renditions[0], "content").as_deref(),
+        Some("<p>Scope</p>")
+    );
+}
+
+#[test]
+fn iirds_container_reports_binary_renditions_as_losses() {
+    let rdf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:iirds="https://iirds.tekom.de/iirds#">
+  <rdf:Description rdf:about="urn:p">
+    <rdf:type rdf:resource="https://iirds.tekom.de/iirds#Package"/>
+    <iirds:has-document rdf:resource="urn:d"/>
+  </rdf:Description>
+  <rdf:Description rdf:about="urn:d">
+    <rdf:type rdf:resource="https://iirds.tekom.de/iirds#Document"/>
+    <iirds:has-title xml:lang="en">Doc</iirds:has-title>
+    <iirds:has-topic rdf:resource="urn:t"/>
+  </rdf:Description>
+  <rdf:Description rdf:about="urn:t">
+    <rdf:type rdf:resource="https://iirds.tekom.de/iirds#Topic"/>
+    <iirds:has-title xml:lang="en">Topic</iirds:has-title>
+    <iirds:has-rendition rdf:resource="urn:r"/>
+  </rdf:Description>
+  <rdf:Description rdf:about="urn:r">
+    <rdf:type rdf:resource="https://iirds.tekom.de/iirds#Rendition"/>
+    <iirds:source>renditions/img.png</iirds:source>
+    <iirds:format>image/png</iirds:format>
+  </rdf:Description>
+</rdf:RDF>
+"#;
+    let entries = vec![
+        selagraph::interop::zip::ZipEntry {
+            name: "mimetype".to_string(),
+            data: b"application/iirds+zip".to_vec(),
+        },
+        selagraph::interop::zip::ZipEntry {
+            name: "META-INF/metadata.rdf".to_string(),
+            data: rdf.as_bytes().to_vec(),
+        },
+        selagraph::interop::zip::ZipEntry {
+            name: "renditions/img.png".to_string(),
+            data: vec![0x89, 0x50, 0x4e, 0x47],
+        },
+    ];
+    let bytes = selagraph::interop::zip::write(&entries);
+    let doc = selagraph::interop::iirds::parse_container(&bytes).expect("the package parses");
+    assert!(
+        doc.losses
+            .iter()
+            .any(|loss| loss.reason.contains("binary rendition")),
+        "{:?}",
+        doc.losses
+    );
+    let (sel, _) = selagraph::interop::ast::render_sel(&doc);
+    let back = selagraph::parser::parse(&sel).expect("imported package parses");
+    let renditions = nodes_of_type(&back, "iirds.rendition");
+    assert_eq!(renditions.len(), 1);
+    assert_eq!(
+        slot_text(renditions[0], "media-type").as_deref(),
+        Some("image/png")
+    );
 }
 
 // --- names, detection, targets, fidelity -----------------------------------

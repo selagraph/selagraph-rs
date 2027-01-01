@@ -136,7 +136,8 @@ char *selagraph_diagnostics(const char *source);
 
 /* Generate the projection matrix of a document from the projection
  * declarations of its loaded models (Selagraph R4): returns
- * {"ok":true,"matrix":[{"type","model","projection","target"},…]} (an empty
+ * {"ok":true,"matrix":[{"type","model","projection","target","served",
+ * "diagnostic","reason"},…]} (an empty
  * array when the models declare no projection), {"ok":false,"diagnostics":[…]},
  * and null when `source` is null or not valid UTF-8. */
 char *selagraph_matrix(const char *source);

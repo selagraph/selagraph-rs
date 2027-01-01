@@ -28,6 +28,7 @@ struct XmiClass {
     parent_ref: Option<String>,
     attributes: Vec<XmiAttribute>,
     annotations: Vec<String>,
+    description: Option<String>,
     is_abstract: bool,
 }
 
@@ -131,6 +132,27 @@ fn xmi_multiplicity(element: &Element) -> (bool, bool) {
 }
 
 fn walk_xmi(element: &Element, model: &mut XmiModel) {
+    if matches!(
+        element.local_name(),
+        "packagedElement" | "nestedClassifier" | "ownedClassifier" | "ownedMember"
+    ) && xmi_element_kind(element).is_none()
+    {
+        let type_name = element
+            .attributes
+            .iter()
+            .find(|(key, _)| key.as_str() == "xmi:type" || key.ends_with(":type"))
+            .map(|(_, value)| local_after_colon(value).to_string())
+            .unwrap_or_default();
+        if !type_name.is_empty() && !matches!(type_name.as_str(), "Package" | "Model") {
+            let name = element.attribute("name").unwrap_or("").trim();
+            model.annotations.push(format!(
+                "the UML `{type_name}` `{name}` has no LML equivalent; its nested declarations are visited"
+            ));
+        }
+        if type_name == "Package" || type_name == "Model" {
+            let _ = type_name;
+        }
+    }
     match xmi_element_kind(element) {
         Some("Class") | Some("Interface") | Some("DataType") => {
             let name = element.attribute("name").unwrap_or("").trim().to_string();
@@ -142,10 +164,11 @@ fn walk_xmi(element: &Element, model: &mut XmiModel) {
             } else {
                 let mut class = XmiClass {
                     id: xmi_id(element),
-                    name,
+                    name: name.clone(),
                     parent_ref: None,
                     attributes: Vec::new(),
                     annotations: Vec::new(),
+                    description: None,
                     is_abstract: element.attribute("isAbstract") == Some("true"),
                 };
                 for child in &element.children {
@@ -170,6 +193,28 @@ fn walk_xmi(element: &Element, model: &mut XmiModel) {
                                     "the attribute `{attr_name}` is a composite aggregation, which has no LML equivalent"
                                 ));
                             }
+                            for (field, label) in [
+                                ("defaultValue", "default value"),
+                                ("isStatic", "static flag"),
+                                ("isReadOnly", "read-only flag"),
+                                ("isOrdered", "ordered flag"),
+                                ("isUnique", "unique flag"),
+                                ("visibility", "visibility"),
+                            ] {
+                                if child.attribute(field).is_some() {
+                                    annotations.push(format!(
+                                        "the {label} of attribute `{attr_name}` has no LML equivalent"
+                                    ));
+                                }
+                            }
+                            for grandchild in &child.children {
+                                if !matches!(grandchild.local_name(), "lowerValue" | "upperValue") {
+                                    annotations.push(format!(
+                                        "the UML construct `{}` on attribute `{attr_name}` has no LML equivalent",
+                                        grandchild.local_name()
+                                    ));
+                                }
+                            }
                             class.attributes.push(XmiAttribute {
                                 name: attr_name,
                                 type_ref: xmi_type_ref(child),
@@ -183,14 +228,42 @@ fn walk_xmi(element: &Element, model: &mut XmiModel) {
                             class
                                 .annotations
                                 .push(format!("the operation `{operation}` has no LML equivalent"));
+                            for parameter in &child.children {
+                                if matches!(parameter.local_name(), "ownedParameter" | "parameter")
+                                {
+                                    class.annotations.push(format!(
+                                        "the parameter `{}` of operation `{operation}` has no LML equivalent",
+                                        parameter.attribute("name").unwrap_or("").trim()
+                                    ));
+                                }
+                            }
                         }
                         "generalization" => {
                             if let Some(general) = child.attribute("general") {
                                 class.parent_ref = Some(general.to_string());
+                            } else {
+                                class.annotations.push(format!(
+                                    "a generalization of `{name}` declares no `general` and is not derived"
+                                ));
                             }
                         }
-                        "ownedComment" => {}
-                        _ => {}
+                        "ownedComment" => {
+                            let body = element_text(child);
+                            if !body.is_empty() && class.description.is_none() {
+                                class.description = Some(body);
+                            }
+                        }
+                        "ownedRule" => {
+                            let rule_name = child.attribute("name").unwrap_or("").trim();
+                            class.annotations.push(format!(
+                                "the constraint `{rule_name}` of `{name}` has no LML equivalent"
+                            ));
+                        }
+                        other => {
+                            class.annotations.push(format!(
+                                "the UML construct `{other}` on `{name}` has no LML equivalent"
+                            ));
+                        }
                     }
                 }
                 model.classes.push(class);
@@ -250,6 +323,17 @@ fn uml_scalar_type(name: &str) -> &'static str {
         "boolean" | "bool" => "Boolean",
         _ => "String",
     }
+}
+
+fn element_text(element: &Element) -> String {
+    let mut text = String::new();
+    for node in &element.nodes {
+        match node {
+            crate::data::xml::XmlNode::Text(chunk) => text.push_str(chunk),
+            crate::data::xml::XmlNode::Element(child) => text.push_str(&element_text(child)),
+        }
+    }
+    text.trim().to_string()
 }
 
 fn is_uml_primitive(name: &str) -> bool {
@@ -413,7 +497,7 @@ pub(super) fn derive_xmi(location: &str, text: &str) -> Result<DerivedModel, Vec
         classes.push(DerivedClass {
             name,
             parent,
-            description: None,
+            description: class.description.clone(),
             annotations,
             slots,
             is_abstract: class.is_abstract,

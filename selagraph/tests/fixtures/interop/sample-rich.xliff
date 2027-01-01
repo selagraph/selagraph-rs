@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xliff xmlns="urn:oasis:names:tc:xliff:document:2.0" version="2.2" srcLang="en" trgLang="ja">
+  <file id="f1">
+    <unit id="u1" name="title">
+      <notes>
+        <note id="n1" appliesTo="source">Translator note.</note>
+      </notes>
+      <segment id="s1" state="translated">
+        <source>Rice <ph id="p1" equiv-text="{code}"/> specification</source>
+        <target>米 <pc id="p2" equiv-text="{code}">仕様</pc></target>
+      </segment>
+      <segment id="s2">
+        <source>Second segment.</source>
+        <target>二番目のセグメント。</target>
+      </segment>
+    </unit>
+  </file>
+</xliff>

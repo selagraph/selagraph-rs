@@ -752,6 +752,8 @@ fn diagram_module() -> BuiltinModule {
             "diagram",
             &[
                 ("svg", "svg"),
+                ("png", "png"),
+                ("postscript", "ps"),
                 ("mermaid-source", "mermaid"),
                 ("plantuml-source", "plantuml"),
             ],
@@ -761,8 +763,13 @@ fn diagram_module() -> BuiltinModule {
 }
 
 /// The `vector` module: the eikogram vector graphic model (R5, *Visual
-/// models*) and its R4 projection rows; `svg` and `pdf` are served, while the
-/// CGM, EMF, WMF and PostScript targets are documented unsupported targets.
+/// models*) and its R4 projection rows. The R4 visual-target amendment
+/// (`docs/projections.md`) documents the served subset: `svg`, `pdf`, `ps`
+/// and `png` are served targets of the processor (the `ps` and `png` targets
+/// currently render diagram nodes, and vector.graphic payloads are reported
+/// in the loss report), while the CGM, EMF and WMF targets remain
+/// recognised unsupported targets with the stable `SG-Unresolved-006`
+/// diagnostic.
 fn vector_module() -> BuiltinModule {
     let graphic = class(
         "Graphic",
@@ -795,8 +802,10 @@ fn vector_module() -> BuiltinModule {
 }
 
 /// The `raster` module: the eikopixel raster image model (R5, *Visual
-/// models*). The PNG, APNG, MNG and JNG targets are documented unsupported
-/// targets.
+/// models*). Under the R4 visual-target amendment the `png` target is served
+/// (it renders diagram nodes; raster.image payloads are reported in the loss
+/// report), while the APNG, MNG and JNG targets remain recognised unsupported
+/// targets with the stable `SG-Unresolved-006` diagnostic.
 fn raster_module() -> BuiltinModule {
     let image = class(
         "Image",

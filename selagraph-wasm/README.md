@@ -76,7 +76,7 @@ const protectedDoc = engine.protect(source, { holder: "alice", keys: { alice: "â
 const verified = engine.verifyChain(source); // { ok: true, anchors }
 const locked = engine.lock(source);      // { ok: true, lock, entries }
 const formatted = engine.fmt(source);             // { ok: true, text } | { ok: false, diagnostics }
-const matrix = engine.matrix(source);             // { ok: true, matrix: [{type, model, projection, target}] }
+const matrix = engine.matrix(source);             // { ok: true, matrix: [{type, model, projection, target, served, diagnostic?, reason?}] }
 const roundTrip = engine.roundTrip(source);       // { ok: true, lossless, differences }
 const described = engine.describe("rice.sample"); // { ok: true, description }
 const available = engine.types();                 // { ok: true, types }
@@ -156,15 +156,15 @@ cannot resolve or verify).
 
 `loadEngine(source)` accepts the URL of `selagraph.wasm` (the default is
 `selagraph.wasm` beside the module), a `Response`, a `WebAssembly.Module`, or
-the wasm bytes as an `ArrayBuffer` or typed array. `TARGETS` lists the 34
+the wasm bytes as an `ArrayBuffer` or typed array. `TARGETS` lists the 36
 projection targets the engine serves â€” the engine's
 `selagraph::projections::TARGETS`: `json`, `yaml`, `xml`, `csv`, `text`,
 `jsonld`, `html`, `pdf`, `svg`, `epub`, `toml`, `lml`, `urn`, `rdf`, `mathml`,
 `latex`, `omml`, `openmath`, `cml`, `skos`, `rxl`, `niso-sts`, `jats`, `dita`,
 `s1000d`, `iirds`, `aas-json`, `linkml`, `shacl`, `owl`, `xliff`, `mermaid`,
-`plantuml`, `gml`. `epub` is a binary target: `project` and `render` return
-its bytes as `output_hex`. The Node test compares `TARGETS` with
-`selagraph/src/projections.rs`.
+`plantuml`, `gml`, `ps`, `png`. `epub` and `png` are binary targets:
+`project` and `render` return their bytes as `output_hex`. The Node test
+compares `TARGETS` with `selagraph/src/projections.rs`.
 
 ### ABI version
 

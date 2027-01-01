@@ -246,26 +246,78 @@ fn a_gml_feature_projects_to_gml() {
 
 #[test]
 fn the_r4_visual_targets_are_served_or_documented_unsupported() {
-    for target in ["mermaid", "plantuml", "gml"] {
+    for target in ["mermaid", "plantuml", "gml", "ps", "png"] {
         assert!(
             selagraph::projections::TARGETS.contains(&target),
             "{target} is a served target"
         );
         assert!(unsupported_target_reason(target).is_none());
     }
-    for target in ["cgm", "emf", "wmf", "ps", "png", "apng", "mng", "jng"] {
+    for target in ["cgm", "emf", "wmf", "apng", "mng", "jng"] {
         assert!(
             !selagraph::projections::TARGETS.contains(&target),
             "{target} is not served"
         );
         let reason = unsupported_target_reason(target).expect("a documented reason");
         assert!(reason.contains("not implemented"), "{reason}");
+        assert!(reason.contains("R4 visual-target amendment"), "{reason}");
         let document = document("~~ Scope\n\nBody.\n");
         let error = project(&document, target).expect_err("the unsupported target is a diagnostic");
         assert_eq!(error[0].code, "SG-Unresolved-006");
         assert!(error[0].message.contains(target), "{:?}", error[0]);
         assert!(error[0].message.contains("not supported"), "{:?}", error[0]);
     }
+}
+
+#[test]
+fn a_diagram_document_projects_to_png_and_ps() {
+    let doc = document(MERMAID_SEQUENCE);
+    let png = project(&doc, "png").expect("png projects");
+    assert_eq!(
+        &png[..8],
+        &[137, 80, 78, 71, 13, 10, 26, 10],
+        "PNG signature"
+    );
+    assert_eq!(&png[12..16], b"IHDR");
+    let width = u32::from_be_bytes(png[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(png[20..24].try_into().unwrap());
+    assert_eq!(width, 800);
+    assert!(height > 48, "the sequence diagram has a positive height");
+    assert_eq!(png, project(&doc, "png").unwrap(), "deterministic");
+    let diagram = Diagram::parse("mermaid", &source_text(MERMAID_SEQUENCE)).unwrap();
+    assert_eq!(png, diagram.to_png());
+
+    let ps = String::from_utf8(project(&doc, "ps").expect("ps projects")).unwrap();
+    assert!(ps.starts_with("%!PS-Adobe-3.0\n"), "{ps}");
+    assert!(ps.contains("%%BoundingBox: 0 0 800 "), "{ps}");
+    assert!(ps.contains("(Author)"), "{ps}");
+    assert!(ps.contains("(declare)"), "{ps}");
+    assert!(ps.contains("showpage"), "{ps}");
+    assert!(ps.trim_end().ends_with("%%EOF"), "{ps}");
+    let diagram_ps = Diagram::parse("mermaid", &source_text(MERMAID_SEQUENCE)).unwrap();
+    assert_eq!(ps, diagram_ps.to_ps());
+
+    // A document with no diagram still produces a valid, empty visual output.
+    let empty = document("~~ Scope\n\nBody.\n");
+    let blank = project(&empty, "png").expect("blank png projects");
+    assert_eq!(&blank[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    let blank_ps = String::from_utf8(project(&empty, "ps").unwrap()).unwrap();
+    assert!(blank_ps.starts_with("%!PS-Adobe-3.0\n"), "{blank_ps}");
+    assert!(blank_ps.contains("showpage"), "{blank_ps}");
+}
+
+#[test]
+fn the_document_svg_embeds_the_diagram_model_svg() {
+    let doc = document(MERMAID_SEQUENCE);
+    let svg = String::from_utf8(project(&doc, "svg").expect("svg projects")).unwrap();
+    assert!(svg.contains("<g class=\"diagram\""), "{svg}");
+    assert!(svg.contains(">Author<"), "{svg}");
+    assert!(svg.contains(">declare<"), "{svg}");
+    assert!(
+        !svg.contains("sequenceDiagram"),
+        "the raw diagram source is not text flow: {svg}"
+    );
+    assert_eq!(svg, selagraph::projections::to_svg(&doc));
 }
 
 #[test]
@@ -310,6 +362,14 @@ fn the_projection_matrix_lists_the_visual_model_rows() {
         entries.contains(&("diagram.diagram", "plantuml-source", "plantuml")),
         "{entries:?}"
     );
+    assert!(
+        entries.contains(&("diagram.diagram", "png", "png")),
+        "{entries:?}"
+    );
+    assert!(
+        entries.contains(&("diagram.diagram", "postscript", "ps")),
+        "{entries:?}"
+    );
 
     let vector = document("use vector\n");
     let rows = matrix(&vector);
@@ -317,14 +377,33 @@ fn the_projection_matrix_lists_the_visual_model_rows() {
     for target in ["svg", "pdf", "cgm", "emf", "wmf", "ps"] {
         assert!(targets.contains(&target), "{target} in {targets:?}");
     }
+    for row in &rows {
+        if matches!(row.target.as_str(), "cgm" | "emf" | "wmf") {
+            assert!(!row.served, "{:?}", row);
+            assert_eq!(row.diagnostic, Some("SG-Unresolved-006"));
+            assert!(row.reason.is_some());
+        } else {
+            assert!(row.served, "{:?}", row);
+            assert!(row.diagnostic.is_none());
+        }
+    }
 
     let raster = document("use raster\n");
-    let targets: Vec<String> = matrix(&raster).into_iter().map(|row| row.target).collect();
+    let rows = matrix(&raster);
+    let targets: Vec<String> = rows.iter().map(|row| row.target.clone()).collect();
     for target in ["png", "apng", "mng", "jng"] {
         assert!(
             targets.iter().any(|value| value == target),
             "{target} in {targets:?}"
         );
+    }
+    for row in &rows {
+        if matches!(row.target.as_str(), "apng" | "mng" | "jng") {
+            assert!(!row.served, "{:?}", row);
+            assert_eq!(row.diagnostic, Some("SG-Unresolved-006"));
+        } else {
+            assert!(row.served, "{:?}", row);
+        }
     }
 
     let gml = document("use gml\n");

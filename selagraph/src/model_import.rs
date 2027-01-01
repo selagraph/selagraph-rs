@@ -5,7 +5,21 @@
 //! Schema (XSD), RELAX NG, JSON Schema, EXPRESS or UML/XMI. The import
 //! produces the LML part of the model only — its classes, slots and
 //! constraints — and records every construct of the source schema that has no
-//! LML equivalent as an annotation on the derived class.
+//! LML equivalent as an annotation on the derived class. Unsupported constructs
+//! are never silently ignored: each schema language maps what LML can express
+//! (for example RELAX NG compact data facets — `pattern` is enforced as the
+//! slot pattern and the remaining facets are annotated — and EXPRESS
+//! collection bounds and uniqueness), and every remaining `SELECT`, clause,
+//! operation, association, unknown name class or datatype, or JSON Schema
+//! keyword (`not`, `patternProperties`, `propertyNames`, `dependentRequired`,
+//! `dependentSchemas`, `unevaluatedItems`, `contains`, `minContains`,
+//! `maxContains`, `minProperties`, `maxProperties`, `format`, content
+//! keywords, `unevaluatedProperties` other than `false`, …) is recorded in the
+//! derived class's `annotations` and exposed by `model.describe`. The JSON
+//! Schema keywords LML can enforce are enforced: `not` with a string
+//! `const`/`enum` filters the slot values, and `additionalProperties: false`
+//! and `unevaluatedProperties: false` close the derived class
+//! (`SG-Unresolved-002` for an undeclared slot).
 //!
 //! The engine supports every schema language Extension 1 names: XML Schema
 //! (`.xsd`), RELAX NG in XML and compact syntax (`.rng`, `.rnc`), JSON
@@ -748,6 +762,16 @@ impl JsonDeriver {
         for slot in &mut slots {
             if required.contains(&slot.name) {
                 slot.required = true;
+            }
+        }
+        for name in &required {
+            if !slots.iter().any(|slot| slot.name == *name) {
+                push_unique(
+                    annotations,
+                    format!(
+                        "the required property `{name}` is not declared in `properties`; it derives no LML slot"
+                    ),
+                );
             }
         }
         Ok((parent_class, slots))
@@ -1713,15 +1737,31 @@ fn json_unsupported_keywords(schema: &Json) -> Vec<&'static str> {
         "propertyNames",
         "dependentRequired",
         "dependentSchemas",
-        "unevaluatedProperties",
         "unevaluatedItems",
         "contains",
+        "minProperties",
+        "maxProperties",
+        "format",
+        "contentEncoding",
+        "contentMediaType",
+        "contentSchema",
+        "minContains",
+        "maxContains",
     ];
-    UNSUPPORTED
+    let mut keywords: Vec<&'static str> = UNSUPPORTED
         .iter()
         .copied()
         .filter(|keyword| schema.get(*keyword).is_some())
-        .collect()
+        .collect();
+    // `unevaluatedProperties: false` closes the derived class and is enforced
+    // (`json_closed`); any other value has no LML equivalent.
+    if schema
+        .get("unevaluatedProperties")
+        .is_some_and(|value| value != &Json::Bool(false))
+    {
+        keywords.push("unevaluatedProperties");
+    }
+    keywords
 }
 
 fn json_unsupported_annotations(schema: &Json) -> Vec<String> {
@@ -1735,6 +1775,12 @@ fn json_unsupported_annotations(schema: &Json) -> Vec<String> {
         {
             annotations
                 .push("`additionalProperties` as a schema has no LML equivalent".to_string());
+        }
+        if object.get("unevaluatedProperties") == Some(&Json::Bool(false)) {
+            annotations.push(
+                "`unevaluatedProperties: false` closes the derived class and is enforced"
+                    .to_string(),
+            );
         }
         for keyword in json_unsupported_keywords(schema) {
             annotations.push(format!("the keyword `{keyword}` has no LML equivalent"));

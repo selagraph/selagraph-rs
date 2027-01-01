@@ -19,8 +19,8 @@
 export const ABI_VERSION = 1;
 
 /** The projection targets the engine serves (selagraph::projections::TARGETS).
- * `epub` is a binary target: `project` and `render` return its bytes as
- * `output_hex`. */
+ * `epub` and `png` are binary targets: `project` and `render` return their
+ * bytes as `output_hex`. */
 export const TARGETS = [
   "json",
   "yaml",
@@ -56,6 +56,8 @@ export const TARGETS = [
   "mermaid",
   "plantuml",
   "gml",
+  "ps",
+  "png",
 ];
 
 const encoder = new TextEncoder();

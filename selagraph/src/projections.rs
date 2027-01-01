@@ -254,12 +254,12 @@ pub const TARGETS: &[&str] = &[
     "json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "epub", "toml", "lml",
     "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats",
     "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff", "mermaid",
-    "plantuml", "gml",
+    "plantuml", "gml", "ps", "png",
 ];
 
-/// The targets whose output is a binary container and cannot be handed
-/// through the text-based streaming API ([`project_stream`]): `epub`.
-pub const BINARY_TARGETS: &[&str] = &["epub"];
+/// The targets whose output is binary and cannot be handed through the
+/// text-based streaming API ([`project_stream`]): `epub` and `png`.
+pub const BINARY_TARGETS: &[&str] = &["epub", "png"];
 
 /// The R4 visual and domain projection targets this processor recognises but
 /// does not render: the documented unsupported-target set. A projection or
@@ -268,35 +268,27 @@ pub const BINARY_TARGETS: &[&str] = &["epub"];
 pub const UNSUPPORTED_TARGETS: &[(&str, &str)] = &[
     (
         "cgm",
-        "the eikogram vector graphic CGM rendering is not implemented by this processor",
+        "the eikogram vector graphic CGM rendering is not implemented by this processor (R4 visual-target amendment)",
     ),
     (
         "emf",
-        "the eikogram vector graphic EMF rendering is not implemented by this processor",
+        "the eikogram vector graphic EMF rendering is not implemented by this processor (R4 visual-target amendment)",
     ),
     (
         "wmf",
-        "the eikogram vector graphic WMF rendering is not implemented by this processor",
-    ),
-    (
-        "ps",
-        "the eikogram PostScript rendering is not implemented by this processor",
-    ),
-    (
-        "png",
-        "the eikopixel raster PNG rendering is not implemented by this processor",
+        "the eikogram vector graphic WMF rendering is not implemented by this processor (R4 visual-target amendment)",
     ),
     (
         "apng",
-        "the eikopixel raster APNG rendering is not implemented by this processor",
+        "the eikopixel raster APNG rendering is not implemented by this processor (R4 visual-target amendment)",
     ),
     (
         "mng",
-        "the eikopixel raster MNG rendering is not implemented by this processor",
+        "the eikopixel raster MNG rendering is not implemented by this processor (R4 visual-target amendment)",
     ),
     (
         "jng",
-        "the eikopixel raster JNG rendering is not implemented by this processor",
+        "the eikopixel raster JNG rendering is not implemented by this processor (R4 visual-target amendment)",
     ),
 ];
 
@@ -578,6 +570,18 @@ static TARGET_SPECS: &[TargetSpec] = &[
             )
         }),
     },
+    TargetSpec {
+        name: "ps",
+        project: |document, _| to_diagram_ps(document).into_bytes(),
+        project_with_map: None,
+        project_text: None,
+    },
+    TargetSpec {
+        name: "png",
+        project: |document, _| to_diagram_png(document),
+        project_with_map: None,
+        project_text: None,
+    },
 ];
 
 /// The target table entry served under `name`.
@@ -620,7 +624,7 @@ pub fn project_with_options(
 ) -> Result<Vec<u8>, Vec<Diagnostic>> {
     let spec = target_spec(target).ok_or_else(|| unknown_target(document, target))?;
     let projected = apply_views(document, target)?;
-    if matches!(target, "mermaid" | "plantuml") {
+    if matches!(target, "mermaid" | "plantuml" | "png" | "ps") {
         let mut diagnostics = Vec::new();
         crate::algebra::diagram::validate_diagrams(&projected, &mut diagnostics);
         if !diagnostics.is_empty() {
@@ -2389,6 +2393,50 @@ pub fn to_mermaid(document: &Document) -> String {
 /// *Diagrams and visual*: `diagram (PlantUML) → plantuml`), as [`to_mermaid`].
 pub fn to_plantuml(document: &Document) -> String {
     diagram_projection(document, "plantuml").unwrap_or_default()
+}
+
+/// The diagram nodes of a document parsed through the diagram model, in
+/// graph order. A node whose surface does not parse is skipped here: the
+/// projection pipeline reports it as `SG-Surface-001` before rendering.
+fn diagram_models(document: &Document) -> Vec<crate::algebra::diagram::Diagram> {
+    let mut nodes = Vec::new();
+    collect_nodes(&document.root, &mut nodes);
+    let mut diagrams = Vec::new();
+    for node in nodes {
+        if !is_diagram_node(node) {
+            continue;
+        }
+        let Some(surface) = crate::algebra::diagram::diagram_surface(node) else {
+            continue;
+        };
+        let source = crate::algebra::diagram::diagram_source(node);
+        if let Ok(diagram) = crate::algebra::diagram::Diagram::parse(&surface, &source) {
+            diagrams.push(diagram);
+        }
+    }
+    diagrams
+}
+
+/// Project every diagram node of a document to a PostScript 3 document (R4,
+/// *Diagrams and visual*: the visual target `ps`): one page per diagram, laid
+/// out by the diagram model. The target carries diagram nodes only; every
+/// other node is reported in the loss report. A document with no diagram node
+/// produces one empty page.
+pub fn to_diagram_ps(document: &Document) -> String {
+    let diagrams = diagram_models(document);
+    let refs: Vec<&crate::algebra::diagram::Diagram> = diagrams.iter().collect();
+    crate::algebra::diagram_render::render_ps_document(&refs)
+}
+
+/// Project every diagram node of a document to a PNG image (R4, *Diagrams and
+/// visual*: the visual target `png`): the diagram layouts stacked in one
+/// truecolour image. The target carries diagram nodes only; every other node
+/// is reported in the loss report. A document with no diagram node produces a
+/// blank white canvas.
+pub fn to_diagram_png(document: &Document) -> Vec<u8> {
+    let diagrams = diagram_models(document);
+    let refs: Vec<&crate::algebra::diagram::Diagram> = diagrams.iter().collect();
+    crate::algebra::diagram_render::render_png_document(&refs)
 }
 
 fn gml_name(name: &str) -> String {
@@ -4909,6 +4957,10 @@ pub(crate) struct FlowContext<'a> {
     pub(crate) rules: &'a pdf::FlowRules,
     /// The locale the document selects, for localized titles and alt text.
     pub(crate) locale: String,
+    /// Whether diagram nodes are left out of the text flow because the target
+    /// renders them as graphics (the `svg` document projection embeds the
+    /// diagram model's SVG).
+    pub(crate) skip_diagrams: bool,
     next_group: usize,
     next_table: usize,
 }
@@ -4923,6 +4975,7 @@ impl<'a> FlowContext<'a> {
             numbering,
             rules,
             locale,
+            skip_diagrams: false,
             next_group: 0,
             next_table: 0,
         }
@@ -5130,6 +5183,9 @@ fn flow_node_body(
     path: &str,
 ) {
     let numbering = context.numbering;
+    if context.skip_diagrams && is_diagram_node(node) {
+        return;
+    }
     let node_kind = classify_node(node);
     let source = node_source(node, node_kind, path);
     if let Some(xref) = numbering::xref_parts(node) {
@@ -5885,10 +5941,18 @@ fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder
     }
     let rules = pdf::FlowRules::default();
     let mut context = FlowContext::new(&numbering, &rules, locale.clone());
+    context.skip_diagrams = true;
     flow_blocks(&document.root, &mut blocks, &mut context, None, "document");
     let lines = svg_lines(&blocks);
+    let diagrams = diagram_models(document);
+    let diagram_gap = 16usize;
+    let diagrams_height: usize = diagrams
+        .iter()
+        .map(|diagram| diagram.dimensions().1 + diagram_gap)
+        .sum();
+    let flow_height = MARGIN * 2 + lines.len() * LINE_HEIGHT;
+    let height = (flow_height + diagrams_height).max(48);
     let mut map = with_map.then(MapBuilder::default);
-    let height = (MARGIN * 2 + lines.len() * LINE_HEIGHT).max(48);
     let accessible = numbering::svg_accessible(document);
     let mut out = if accessible {
         let title = document_title(&document.root, &locale);
@@ -5896,10 +5960,18 @@ fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder
             .iter()
             .filter(|line| matches!(line.kind, SvgKind::Heading(_)))
             .count();
-        let description = format!(
-            "{title} — {heading_count} heading(s), {} line(s).",
-            lines.len()
-        );
+        let description = if diagrams.is_empty() {
+            format!(
+                "{title} — {heading_count} heading(s), {} line(s).",
+                lines.len()
+            )
+        } else {
+            format!(
+                "{title} — {heading_count} heading(s), {} line(s), {} diagram(s).",
+                lines.len(),
+                diagrams.len()
+            )
+        };
         format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{WIDTH}\" height=\"{height}\" viewBox=\"0 0 {WIDTH} {height}\" role=\"img\" aria-labelledby=\"svg-title svg-desc\" lang=\"{}\" xml:lang=\"{}\">\n<title id=\"svg-title\">{}</title>\n<desc id=\"svg-desc\">{}</desc>\n",
             html_escape(&locale),
@@ -5982,6 +6054,22 @@ fn render_svg(document: &Document, with_map: bool) -> (String, Option<MapBuilder
                 cell_end,
             );
         }
+    }
+    let mut diagram_y = flow_height;
+    for diagram in &diagrams {
+        let (_, diagram_height) = diagram.dimensions();
+        let svg = diagram.to_svg();
+        let inner = svg
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or(&svg)
+            .trim_end()
+            .strip_suffix("</svg>")
+            .unwrap_or("");
+        out.push_str(&format!(
+            "<g class=\"diagram\" transform=\"translate(0, {diagram_y})\">\n{inner}</g>\n"
+        ));
+        diagram_y += diagram_height + diagram_gap;
     }
     out.push_str("</svg>\n");
     (out, map)
@@ -6082,7 +6170,7 @@ pub fn loss_report(document: &Document, target: &str) -> Result<Vec<Loss>, Vec<D
         "shacl" => losses.extend(crate::interop::shacl::write(document).1),
         "owl" => losses.extend(crate::interop::owl::write(document).1),
         "xliff" => losses.extend(crate::interop::xliff::write(document).1),
-        "mermaid" | "plantuml" => selective_losses(
+        "mermaid" | "plantuml" | "png" | "ps" => selective_losses(
             document,
             &format!("the {target} projection carries only diagram nodes"),
             is_diagram_node,
@@ -6187,6 +6275,12 @@ pub struct MatrixRow {
     pub target: String,
     /// The documentation comment (`///`) of the class, where it carries one.
     pub description: Option<String>,
+    /// Whether this processor serves the target.
+    pub served: bool,
+    /// The diagnostic code of an unserved target (`SG-Unresolved-006`).
+    pub diagnostic: Option<&'static str>,
+    /// The documented reason an unserved target is not served.
+    pub reason: Option<&'static str>,
 }
 
 /// Generate the projection matrix of a document from the projection
@@ -6211,12 +6305,21 @@ pub fn matrix(document: &Document) -> Vec<MatrixRow> {
         classes.sort_by(|left, right| left.type_value.cmp(&right.type_value));
         for class in classes {
             for projection in &projections {
+                let served = TARGETS.contains(&projection.target.as_str());
+                let reason = unsupported_target_reason(&projection.target);
                 rows.push(MatrixRow {
                     type_value: class.type_value.clone(),
                     model: module.name.clone(),
                     projection: projection.name.clone(),
                     target: projection.target.clone(),
                     description: class.description.clone(),
+                    served,
+                    diagnostic: (!served).then_some("SG-Unresolved-006"),
+                    reason: if served {
+                        None
+                    } else {
+                        Some(reason.unwrap_or("the target is not served by this processor"))
+                    },
                 });
             }
         }

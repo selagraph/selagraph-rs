@@ -34,6 +34,7 @@ use crate::interop::support::slot_text;
 use crate::interop::turtle::{Graph, Literal, NodeId, RdfValue, OWL, RDF, RDFS, XSD};
 use crate::interop::vocab::{
     class_for_type_name, instance_types, model_classes, slot_multivalued, type_iri, xsd_datatype,
+    DEFAULT_NAMESPACE,
 };
 use crate::projections::Loss;
 
@@ -678,11 +679,239 @@ fn write_generated_ontology(document: &Document) -> (String, Vec<Loss>) {
             }
         }
     }
-    losses.push(Loss {
-        path: "document".to_string(),
-        reason:
-            "the OWL 2 ontology describes the classes and properties of the document's types; instance content is not emitted"
-                .to_string(),
-    });
+    emit_individuals(document, &mut graph, &mut ensure_prefix, &mut losses);
     (graph.serialize(), losses)
+}
+
+/// A document node with the IRI its OWL individual takes.
+struct OwlIndividual<'a> {
+    node: &'a Node,
+    iri: String,
+    path: String,
+}
+
+/// Collect the document's nodes in document order with deterministic
+/// individual IRIs: a node identifier that is already an IRI is used as is;
+/// any other identifier and an anonymous node take an IRI under the
+/// Selagraph namespace or a generated `urn:selagraph:instance:` IRI.
+fn collect_individuals<'a>(
+    node: &'a Node,
+    path: &str,
+    counter: &mut usize,
+    used: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<OwlIndividual<'a>>,
+) {
+    let base = match node.id.as_deref() {
+        Some(id)
+            if id.starts_with("http://")
+                || id.starts_with("https://")
+                || id.starts_with("urn:") =>
+        {
+            id.to_string()
+        }
+        Some(id) => format!("{DEFAULT_NAMESPACE}selagraph#{id}"),
+        None => {
+            *counter += 1;
+            format!("urn:selagraph:instance:{counter}")
+        }
+    };
+    let mut iri = base.clone();
+    let mut serial = 1usize;
+    while !used.insert(iri.clone()) {
+        serial += 1;
+        iri = format!("{base}-{serial}");
+    }
+    out.push(OwlIndividual {
+        node,
+        iri,
+        path: path.to_string(),
+    });
+    for value in node.slots.values() {
+        collect_individuals_value(value, path, counter, used, out);
+    }
+    for value in &node.content {
+        collect_individuals_value(value, path, counter, used, out);
+    }
+}
+
+fn collect_individuals_value<'a>(
+    value: &'a Value,
+    path: &str,
+    counter: &mut usize,
+    used: &mut std::collections::BTreeSet<String>,
+    out: &mut Vec<OwlIndividual<'a>>,
+) {
+    match value {
+        Value::Node(child) => {
+            let child_path = child_path(path, child);
+            collect_individuals(child, &child_path, counter, used, out);
+        }
+        Value::List(items) => {
+            for item in items {
+                collect_individuals_value(item, path, counter, used, out);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_individuals_value(item, path, counter, used, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn value_literal(value: &Value) -> Option<Literal> {
+    match value {
+        Value::Text(text) => Some(Literal::new(text.clone())),
+        Value::Number(number) => Some(Literal::new(format!("{number}"))),
+        Value::Boolean(flag) => Some(Literal::new(flag.to_string())),
+        Value::Quantity(quantity) => Some(Literal::new(quantity.render())),
+        Value::Temporal(temporal) => Some(Literal::new(temporal.render())),
+        Value::Version(version) => Some(Literal::new(version.render())),
+        Value::Formula(formula) => Some(Literal::new(formula.render())),
+        Value::Localized(map) => Some(Literal::new(
+            map.values().next().cloned().unwrap_or_default(),
+        )),
+        _ => None,
+    }
+}
+
+fn emit_individuals(
+    document: &Document,
+    graph: &mut Graph,
+    ensure_prefix: &mut impl FnMut(&mut Graph, &str),
+    losses: &mut Vec<Loss>,
+) {
+    let mut nodes = Vec::new();
+    let mut counter = 0usize;
+    let mut used = std::collections::BTreeSet::new();
+    collect_individuals(
+        &document.root,
+        "document",
+        &mut counter,
+        &mut used,
+        &mut nodes,
+    );
+    let mut containment = false;
+    for individual in &nodes {
+        let node = individual.node;
+        let subject = NodeId::Iri(individual.iri.clone());
+        let class_iri = type_iri(document, &node.type_value);
+        ensure_prefix(graph, &class_iri);
+        graph.add_iri(&subject, &format!("{RDF}type"), &class_iri);
+        graph.add_iri(
+            &subject,
+            &format!("{RDF}type"),
+            &format!("{OWL}NamedIndividual"),
+        );
+        let label = slot_text(node, "title")
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| node.id.clone());
+        if let Some(label) = label {
+            graph.add_literal(
+                &subject,
+                &format!("{RDFS}label"),
+                Literal::new(label.trim()),
+            );
+        }
+        for (slot, value) in &node.slots {
+            if matches!(
+                slot.as_str(),
+                "depth" | "meta" | "title" | "prefixes" | "locale" | "id" | "output"
+            ) {
+                continue;
+            }
+            let predicate = crate::interop::vocab::slot_iri(document, &node.type_value, slot);
+            ensure_prefix(graph, &predicate);
+            let mut values: Vec<&Value> = Vec::new();
+            match value {
+                Value::List(items) => values.extend(items.iter()),
+                Value::Map(map) => values.extend(map.values()),
+                Value::Nil => {}
+                other => values.push(other),
+            }
+            for item in values {
+                match item {
+                    Value::Node(child) => {
+                        if let Some(target) = nodes
+                            .iter()
+                            .find(|candidate| std::ptr::eq(candidate.node, child.as_ref()))
+                        {
+                            graph.add_iri(&subject, &predicate, &target.iri);
+                        } else {
+                            losses.push(Loss {
+                                path: format!("{}.{slot}", individual.path),
+                                reason: format!(
+                                    "the slot `{slot}` names a node outside the document graph; it is not emitted as an OWL property assertion"
+                                ),
+                            });
+                        }
+                    }
+                    Value::Expression(expression) => {
+                        losses.push(Loss {
+                            path: format!("{}.{slot}", individual.path),
+                            reason: format!(
+                                "the expression `= {expression}` is not emitted as an OWL property assertion"
+                            ),
+                        });
+                    }
+                    Value::Reference(reference) => {
+                        losses.push(Loss {
+                            path: format!("{}.{slot}", individual.path),
+                            reason: format!(
+                                "the reference `#{reference}` is not emitted as an OWL property assertion"
+                            ),
+                        });
+                    }
+                    other => {
+                        if let Some(literal) = value_literal(other) {
+                            graph.add_literal(&subject, &predicate, literal);
+                        }
+                    }
+                }
+            }
+        }
+        for value in &node.content {
+            match value {
+                Value::Node(_) => containment = true,
+                Value::Text(text) if !text.trim().is_empty() => {
+                    emit_text_assertion(graph, &subject, text, ensure_prefix);
+                }
+                Value::List(items) => {
+                    for item in items {
+                        if let Value::Node(_) = item {
+                            containment = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if containment {
+        losses.push(Loss {
+            path: "document".to_string(),
+            reason: "instance content is emitted as owl:NamedIndividual resources with their type and slot assertions; document containment (the parent/child structure) is not expressed as an OWL property"
+                .to_string(),
+        });
+    } else {
+        losses.push(Loss {
+            path: "document".to_string(),
+            reason: "instance content is emitted as owl:NamedIndividual resources with their type and slot assertions"
+                .to_string(),
+        });
+    }
+}
+
+/// Attach a block's text content to its individual as an `rdfs:comment`
+/// literal; block containment is still not expressed as an OWL property.
+fn emit_text_assertion(
+    graph: &mut Graph,
+    subject: &NodeId,
+    text: &str,
+    ensure_prefix: &mut impl FnMut(&mut Graph, &str),
+) {
+    let comment = format!("{RDFS}comment");
+    ensure_prefix(graph, &comment);
+    graph.add_literal(subject, &comment, Literal::new(text.trim()));
 }

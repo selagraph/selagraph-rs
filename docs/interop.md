@@ -69,78 +69,98 @@ What survives and what is reported as a loss, per adapter:
 
 ### DITA 1.3/2.0 preview (`interop/dita.rs`)
 
-- **Survives:** topic title, `id`, locale, sections (`<section>` nesting) and
+- **Survives:** topic title, `id`, `xml:lang` locale, sections (`<section>` nesting) and
   blocks, DITA inline markup (`b`, `i`, `codeph`, `xref`, `fn`, `image`),
   lists (`ul`/`ol`), tables (`tgroup` with `thead`/`tbody`), figures
   (`image` with `href`), code blocks (`codeblock` with the language in
-  `outputclass`), notes (`note` and its `type`), quotes (`lq`); a DITA map
-  with its title and `topicref`s (as typed `dita.topicref` nodes carrying
-  `href` and `navtitle`); `dita-version`/`dita-kind` metadata.
+  `outputclass`), notes (`note` and its `type`), quotes (`lq` in 1.3, `quote`
+  in 2.0); a DITA map with its title and `topicref`s (as typed
+  `dita.topicref` nodes carrying `href` and `navtitle`); `dita-version` and
+  `dita-kind` metadata.
+- **DITA 2.0 preview:** a document declaring `dita-version: 2.0` is written
+  with the `urn:oasis:names:tc:dita:xsd:topic.xsd:2.0` (or `map.xsd:2.0`)
+  namespace, without the removed `xmlns:ditaarch`/`ditaarch:DITAArchVersion`
+  attributes, and quotes use the DITA 2.0 `<quote>` element. Import recognises
+  both preview namespaces and reads `<quote>` and `<lq>`.
 - **Reported as loss:** slots and node types with no DITA element (a note
   title, quote attribution/source/locality, a bibliographic item written as
   a paragraph, unknown nodes as paragraphs); a document declaring a DITA
-  version other than 1.3 is written as DITA 1.3 syntax with a loss note
-  (2.0 preview differences are not distinguished in the output).
+  version other than 1.3 or 2.0 is written as DITA 1.3 syntax with a loss
+  note.
 
 ### S1000D Issue 6/7 (`interop/s1000d.rs`)
 
 - **Survives (data module):** `dmCode` attributes, language/country, issue
   number/in-work, `issueDate` year, `techName` title, `description`/
-  `levelledPara` section nesting, `para`, lists (`randomList` /
-  `sequentialList`), tables with header rows, figures with
-  `graphic/@infoEntityIdent`, `verbatim`, notes/warnings.
-- **Survives (BREX):** `structureObjectRule` (`structureObjectRuleId`,
-  `objectPath`, `allowedObjectFlag`, `objectUse`) and `objectUseRule`
-  (`objectUseRuleId`, `objectDescription`) rules as typed
-  `s1000d.brex-rule` nodes; a document carrying those nodes (or the
-  `s1000d-kind: brex` metadata) exports as `<brex>`.
-- **Reported as loss:** section identifiers and locales (`levelledPara`
-  carries neither), code language and code-block titles, figure alternative
-  text, quote attributions and bibliographic items (paragraphs), any node
-  type or slot with no S1000D element; the BREX `identAndStatusSection`
-  metadata beyond the title is read into the document metadata and reported
-  on import.
+  `levelledPara` section nesting with `id` and `xml:lang` locale attributes,
+  `para`, lists (`randomList` / `sequentialList`), tables with header rows,
+  figures with `graphic/@infoEntityIdent`, `verbatim`, notes/warnings.
+- **Survives (BREX):** the `identAndStatusSection` metadata (`dmCode`,
+  language/country, issue number/in-work, issue year, `techName`),
+  `structureObjectRule` (`structureObjectRuleId`, `objectPath`,
+  `allowedObjectFlag`, `objectUse`) and `objectUseRule` (`objectUseRuleId`,
+  `objectDescription`) rules as typed `s1000d.brex-rule` nodes; a document
+  carrying those nodes (or the `s1000d-kind: brex` metadata) exports as
+  `<brex>` with its metadata.
+- **Reported as loss:** code language and code-block titles, figure
+  alternative text, quote attributions and bibliographic items (paragraphs),
+  any node type or slot with no S1000D element.
 
-### iiRDS 1.3/H RDF packages (`interop/iirds.rs`)
+### iiRDS 1.3/H RDF packages and `.iirds` containers (`interop/iirds.rs`)
 
-- **Survives:** the package's Turtle RDF metadata graph — `iirds:Package`
-  IRI, `iirds:coreMetadata` title (with language tag) and identifier
-  (`iirds:Identifier`/`identifierValue`), `iirds:Document` and `iirds:Topic`
-  resources with IRIs, titles and language tags, identifiers, topic document
-  types, content lifecycle status, `iirds:has-topic` nesting and
-  `iirds:relates-to-information-unit` relations.
-- **Reported as loss:** the package container (the zip archive, its
-  `mimetype` entry and binary content renditions) is not read or written —
-  the surface is the RDF metadata graph (Turtle); RDF predicates and
-  subjects outside the mapping; for a generic Selagraph document, body
-  paragraphs and non-section blocks are reported per node while the document
-  title, section titles, identifiers and topic hierarchy become the package
-  metadata.
+- **Survives (metadata graph):** the package's Turtle RDF metadata graph —
+  `iirds:Package` IRI, `iirds:coreMetadata` title (with language tag) and
+  identifier (`iirds:Identifier`/`identifierValue`), `iirds:Document` and
+  `iirds:Topic` resources with IRIs, titles and language tags, identifiers,
+  topic document types, content lifecycle status, `iirds:has-topic` nesting
+  and `iirds:relates-to-information-unit` relations; `iirds:has-rendition`
+  renditions as `iirds.rendition` nodes with `source` and `media-type`.
+- **`.iirds` container (`iirds::parse_container` / `iirds::write_container`):**
+  the package is a ZIP archive whose first entry is `mimetype` stored
+  uncompressed with the content `application/iirds+zip`, whose
+  `META-INF/metadata.rdf` entry is read and written as RDF 1.1 XML, and whose
+  content entries are matched to `iirds.rendition` nodes by their `source`.
+  UTF-8 text rendition content (single-line text) is carried in the node's `content` slot and
+  written back as a content entry in a content subdirectory.
+- **Reported as loss:** binary rendition bytes are read from the container
+  metadata only and reported as a loss; entries with no rendition metadata,
+  renditions without `content`, sources in the package root or `META-INF/`,
+  and RDF predicates or subjects outside the mapping are reported by path.
+  For a generic Selagraph document, body paragraphs and non-section blocks are
+  reported per node while the document title, section titles, identifiers and
+  topic hierarchy become the package metadata.
 
 ### AAS JSON (`interop/aas.rs`)
 
 - **Survives:** an IDTA 02099-1 environment — shells (`id`, `idShort`,
-  `assetInformation` asset kind/global asset id, submodel references),
-  submodels (`id`, `idShort`, `kind`, `semanticId`, `submodelElements`),
-  submodel elements of the IDTA 02004 metamodel (`Property`,
-  `MultiLanguageProperty`, `SubmodelElementCollection`,
-  `SubmodelElementList`, `Range`, `ReferenceElement`, `File`, `Blob`,
-  `Operation`, `Entity`, `RelationshipElement`,
-  `AnnotatedRelationshipElement`, `BasicEventElement`, `Capability`) with
-  their `idShort`, category, semantic id, value type, scalar value,
-  multi-language values, nested values, range bounds, content type and file
-  value, and concept descriptions with embedded IEC 61360 data
-  specifications (`preferredName`, `shortName`, `definition`, `dataType`,
-  `unit`, value list/id). JSON fields the mapping does not name are carried
-  **opaquely** in `extra-*` slots and restored on export so the round trip
-  preserves them; opaque fields are not interpreted as typed slots.
+  `administration` version/revision/creator/templateId, `assetInformation`
+  asset kind/global asset id/asset type, submodel references), submodels
+  (`id`, `idShort`, `kind`, `administration`, `semanticId`,
+  `submodelElements`), submodel elements of the IDTA 02004 metamodel
+  (`Property`, `MultiLanguageProperty`, `SubmodelElementCollection`,
+  `SubmodelElementList` including `typeValueListElement`,
+  `valueTypeListElement` and `semanticIdListElement`, `Range`,
+  `ReferenceElement`, `File`, `Blob`, `Operation`, `Entity`,
+  `RelationshipElement`, `AnnotatedRelationshipElement`,
+  `BasicEventElement`, `Capability`) with their `idShort`, category,
+  semantic id, value type, scalar value, multi-language values, nested
+  values, range bounds, content type and file value, typed `qualifiers`
+  (`aas.qualifier` children: type, valueType, value, kind, semanticId,
+  valueId), and concept descriptions (with `administration`) with embedded
+  IEC 61360 data specifications (`preferredName`, `shortName`, `definition`,
+  `dataType`, `unit`, value list/id). JSON fields still outside this typed
+  mapping are carried **opaquely** in `extra-*` slots and restored on export
+  so the round trip preserves them; opaque fields are not interpreted as
+  typed slots (the boundary of the typed mapping).
 - **Reported as loss:** converting a generic Selagraph document to AAS —
   sections become `SubmodelElementCollection`, paragraphs become string
   `Property`, tables/code/quotes/admonitions/lists/bibliographic items are
   flattened with a loss entry per construct, a figure becomes `File` with
   its title/alt reported, a sanitized `idShort` that changed is reported,
   and inline constructs are flattened to text; unknown `aas.*` nodes and
-  unmapped slots in an `aas.environment` document are reported.
+  unmapped slots in an `aas.environment` document are reported. Unknown
+  `administration` or `qualifier` fields are reported rather than dropped
+  silently.
 
 ### LinkML (`interop/linkml.rs`)
 
@@ -157,7 +177,9 @@ What survives and what is reported as a loss, per adapter:
 - **Reported as loss:** LinkML schema keys with no `linkml.*` slot (rules,
   subsets, annotations, synthetic keys); for a generated schema, instance
   content at `document`, and derived slots, enumerated slot values,
-  constants, field mappings and named instances at their path.
+  constants, field mappings and named instances at their path. LinkML is a
+  schema language: instance data is not a LinkML schema construct, so document
+  instance content is explicitly reported as a loss rather than emitted.
 
 ### SHACL 1.2 (`interop/shacl.rs`)
 
@@ -174,7 +196,9 @@ What survives and what is reported as a loss, per adapter:
   constraints on import and export (`sh:or`, `sh:and`, `sh:node`,
   `sh:sparql`, …); for a generated shapes graph, instance content at
   `document`, and derived slots, constants, named instances and non-scalar
-  slot types at their path.
+  slot types at their path. SHACL is a shapes language: the shapes graph
+  describes constraints, not instance data, so instance content remains an
+  explicit loss boundary.
 
 ### OWL/Turtle (`interop/owl.rs`)
 
@@ -184,23 +208,34 @@ What survives and what is reported as a loss, per adapter:
   superproperty, inverse), named individuals (IRI, type, label). A generic
   model graph exports its model classes and slots as `owl:Class` with
   `owl:ObjectProperty`/`owl:DatatypeProperty`, `rdfs:domain`, `rdfs:range`
-  and labels.
+  and labels, and emits the document's nodes as `owl:NamedIndividual`
+  resources with their `rdf:type`, `rdfs:label`, scalar slot assertions and
+  child-node links. Text content of a node is attached as an `rdfs:comment`.
 - **Reported as loss:** OWL triples whose subject or predicate has no
-  `owl.*` slot; for a generated ontology, instance content at `document`,
-  and derived slots, enumerated values, required/collection cardinalities,
-  patterns and named instances at their path.
+  `owl.*` slot; for a generated ontology, document containment (the
+  parent/child structure is not expressed as an OWL property), expressions
+  and references at their path, and derived slots, enumerated values,
+  required/collection cardinalities, patterns and named instances at their
+  path. OWL instance individuals are emitted as a normalized projection:
+  reading the generated ontology back produces an `owl.ontology` document,
+  not the original Selagraph graph.
 
 ### XLIFF 2.2 (`interop/xliff.rs`)
 
 - **Survives:** an `xliff.document` — `version`, `srcLang`, `trgLang`,
   files, and units (identifier, name, `file`, `source`, `target`) in order;
-  a round trip of an `xliff.document` is lossless.
-- **Reported as loss:** XLIFF unit inline markup (`ph`/`pc`/`mr`/…),
-  multiple segments per unit (joined), `notes`/`originalData`/`skeleton`;
-  exporting a generic document flattens its section and block structure
-  into translation units named by source path (reported at `document`),
-  with inline constructs, block metadata and unsupported nodes reported at
-  their path.
+  each unit's segments as `xliff.segment` children (identifier, state, and
+  `source`/`target` markup preserving inline elements such as `ph`, `pc`,
+  `mr`, `g`, `x` and their attributes), and each unit's notes as
+  `xliff.note` children (identifier, `appliesTo`, category, priority, text).
+  A round trip of an `xliff.document` with segments, inline markup and notes
+  is lossless. The unit-level `source`/`target` slots keep the flattened plain
+  text of all segments for generic readers.
+- **Reported as loss:** `originalData`, `ignorable` units and skeleton;
+  unknown unit, segment, note or file attributes/elements; exporting a generic
+  document flattens its section and block structure into translation units
+  named by source path (reported at `document`), with inline constructs, block
+  metadata and unsupported nodes reported at their path.
 
 ## Round-trip classes
 
@@ -212,12 +247,30 @@ projects, reads the projection back and reports every graph difference
 together with the adapter's losses.
 
 Full round-trip fidelity is **not** claimed where the format is lossy: for
-example the iiRDS zip container, DITA 2.0 preview syntax, S1000D section
-identifiers and code language, generic-document AAS/LinkML/SHACL/OWL/XLIFF
-exports, and every unmapped node type, slot or inline construct are reported
-in the loss report (and appear as differences of a round trip). Only
-`xliff.document` and the mapped AAS environment claim lossless round trips;
-the other import/export pairs carry the loss entries listed above.
+example the iiRDS binary renditions and package container boundary, code
+language and unspecified S1000D constructs, generic-document
+AAS/LinkML/SHACL/OWL/XLIFF exports, OWL document containment, and every
+unmapped node type, slot or inline construct are reported in the loss report
+(and appear as differences of a round trip). Lossless round trips are claimed
+for the mapped `xliff.document` (including segments, inline markup and
+notes), the mapped AAS environment, DITA 1.3 and 2.0 topics/maps, S1000D data
+modules and BREX within the mapped subset, and the iiRDS metadata graph; the
+other import/export pairs carry the loss entries listed above.
+
+## Schema validation
+
+`selagraph/tests/interop_schema_validation.rs` validates every exported
+fixture against the published structural profile of its standard: root element
+and namespace, required attributes and children, namespace consistency, and
+well-formedness; SHACL/OWL exports are parsed as Turtle graphs and LinkML as a
+YAML schema. When authoritative XSDs are available locally, set
+`SELAGRAPH_INTEROP_SCHEMA_DIR` to a directory holding `niso-sts.xsd`,
+`jats.xsd`, `dita-topic.xsd`, `dita-map.xsd`, `s1000d.xsd` and `xliff.xsd`:
+the same test runs `xmllint --noout --schema` on each export whose XSD is
+present. The structural profile always runs, so the gate holds offline; the
+optional `xmllint` pass records authoritative-schema validation where the
+schemas are supplied. ReqIF has no adapter in this tree, so no ReqIF schema
+validation applies.
 
 ## Command line, C ABI and browser
 
@@ -234,27 +287,37 @@ selagraph project doc.sel --target xliff
 selagraph render doc.sel --target jats
 ```
 
+`selagraph convert` reads an `.iirds` package container (ZIP with `mimetype`,
+`META-INF/metadata.rdf` and text rendition entries) when its `--from` or the
+file extension is `iirds`, and writes the container when `--to iirds` names
+an `--out` path ending in `.iirds`; the library entry points are
+`selagraph::interop::iirds::parse_container` and `write_container`.
+
 `selagraph_convert(source, from_surface, to_surface)` in the C ABI returns
 `{"ok":true,"text":"…","losses":[{"path","reason"}],"diagnostics":[…]}` and
 names the same surfaces; `selagraph_render(source, target, options)` and
 `selagraph_project(source, target)` accept the new targets. The browser
 bundle (`selagraph-wasm/browser.mjs`) exposes `engine.convert`,
-`engine.project`, `engine.render` and the extended `TARGETS` list (34 targets,
-including the binary `epub`) over the same C ABI. `project` and `render`
-return one output shape: text projections carry `output`; a binary target
-(`epub`) carries `output: null` with `output_hex` (the lowercase hex of the
-bytes), so the TypeScript and browser runtimes reach binary projections
-through both verbs without a `render` workaround.
+`engine.project`, `engine.render` and the extended `TARGETS` list (36 targets,
+including the binary `epub` and `png`) over the same C ABI. `project` and
+`render` return one output shape: text projections carry `output`; a binary
+target (`epub`, `png`) carries `output: null` with `output_hex` (the lowercase
+hex of the bytes), so the TypeScript and browser runtimes reach binary
+projections through both verbs without a `render` workaround. The C ABI
+`selagraph_convert` takes text surfaces: the binary `.iirds` container is a
+CLI and library surface, not a text conversion input.
 
 ## Fixtures and tests
 
 - Fixtures: `selagraph/tests/fixtures/interop/` — `sample.niso-sts.xml`,
   `sample.jats.xml`, `sample.dita.xml`, `sample.dita-map.xml`,
-  `sample.s1000d.xml`, `sample.brex.xml`, `sample.iirds.ttl`,
-  `sample.aas.json`, `rice.linkml.yaml`, `sample.shacl.ttl`,
-  `sample.owl.ttl`, `sample.xliff`.
+  `sample.dita-2.0.xml`, `sample.s1000d.xml`, `sample.brex.xml`,
+  `sample.iirds.ttl`, `sample.aas.json`, `rice.linkml.yaml`,
+  `sample.shacl.ttl`, `sample.owl.ttl`, `sample.xliff`, `sample-rich.xliff`.
 - Engine tests: `selagraph/tests/interop_adapters.rs` (import, export,
-  format shape, losses, round trip, target and fidelity coverage) and CLI,
-  C ABI and wasm tests for the new surfaces and targets.
+  format shape, losses, round trip, target and fidelity coverage),
+  `selagraph/tests/interop_schema_validation.rs` (structural and optional
+  authoritative-XSD validation) and CLI, C ABI and wasm tests for the new
+  surfaces and targets.
 - The pinned conformance suite is unchanged; the adapters are covered by the
   engine tests above.

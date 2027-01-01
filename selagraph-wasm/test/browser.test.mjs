@@ -75,10 +75,13 @@ test("TARGETS matches the engine projection target table", () => {
     "mermaid",
     "plantuml",
     "gml",
+    "ps",
+    "png",
   ];
   assert.deepEqual(TARGETS, expected);
-  assert.equal(TARGETS.length, 34);
+  assert.equal(TARGETS.length, 36);
   assert.ok(TARGETS.includes("epub"), "epub is a target");
+  assert.ok(TARGETS.includes("png"), "png is a target");
   const source = readFileSync(
     join(repoRoot, "selagraph", "src", "projections.rs"),
     "utf8"
@@ -226,8 +229,8 @@ test("installFiles lets model imports resolve; matrix, describe and materialize 
     assert.deepEqual(matrix, {
       ok: true,
       matrix: [
-        { type: "m.sample", model: "m", projection: "card", target: "html" },
-        { type: "m.sample", model: "m", projection: "data", target: "json" },
+        { type: "m.sample", model: "m", projection: "card", target: "html", served: true },
+        { type: "m.sample", model: "m", projection: "data", target: "json", served: true },
       ],
     });
 

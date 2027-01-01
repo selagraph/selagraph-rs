@@ -1,7 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<brex xmlns="http://www.s1000d.org/S1000D_6/xml_schema_flat">
+<brex xmlns="http://www.s1000d.org/S1000D_6/xml_schema_flat" id="DMC-RICE-AAA-D00-00-00-00A-000A-A">
   <identAndStatusSection>
-    <dmAddress><dmIdent><dmTitle><techName>Rice BREX</techName></dmTitle></dmIdent></dmAddress>
+    <dmAddress>
+      <dmIdent>
+        <dmCode modelIdentCode="RICE" systemDiffCode="AAA" systemCode="D00" subSystemCode="0" subSubSystemCode="0" assyCode="00" disassyCode="00" disassyCodeVariant="A" infoCode="000" infoCodeVariant="A" itemLocationCode="A"/>
+        <language languageIsoCode="en" countryIsoCode="US"/>
+        <issueInfo issueNumber="002" inWork="01"/>
+        <dmTitle><techName>Rice BREX</techName></dmTitle>
+      </dmIdent>
+      <dmAddressItems>
+        <issueDate year="2026"/>
+      </dmAddressItems>
+    </dmAddress>
+    <dmStatus issueType="new"/>
   </identAndStatusSection>
   <content>
     <nonContextRules>
