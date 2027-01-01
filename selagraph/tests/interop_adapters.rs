@@ -830,7 +830,7 @@ fn aas_json_imports_and_exports_the_environment() {
     assert_eq!(shells.len(), 1);
     assert_eq!(slot_text(shells[0], "title").as_deref(), Some("RiceShell"));
     assert_eq!(
-        slot_text(shells[0], "id").as_deref(),
+        slot_text(shells[0], "aas-id").as_deref(),
         Some("urn:example:aas:rice-shell")
     );
     assert_eq!(
@@ -1030,7 +1030,7 @@ fn linkml_imports_and_exports_a_schema() {
     assert!(losses.is_empty(), "{losses:?}");
     assert_eq!(document.root.type_value, "linkml.schema");
     assert_eq!(
-        slot_text(&document.root, "id").as_deref(),
+        slot_text(&document.root, "schema-id").as_deref(),
         Some("https://example.org/rice")
     );
     assert_eq!(slot_text(&document.root, "name").as_deref(), Some("rice"));
@@ -1088,8 +1088,14 @@ fn linkml_imports_and_exports_a_schema() {
         .find(|node| slot_text(node, "title").as_deref() == Some("moisture"))
         .expect("the moisture slot");
     assert_eq!(slot_text(moisture, "range").as_deref(), Some("decimal"));
-    assert_eq!(slot_text(moisture, "minimum-value").as_deref(), Some("0"));
-    assert_eq!(slot_text(moisture, "maximum-value").as_deref(), Some("15"));
+    assert_eq!(
+        moisture.slots.get("minimum-value"),
+        Some(&Value::Number(0.0))
+    );
+    assert_eq!(
+        moisture.slots.get("maximum-value"),
+        Some(&Value::Number(15.0))
+    );
     let enums = nodes_of_type(&document, "linkml.enum");
     assert_eq!(enums.len(), 1);
     assert_eq!(slot_text(enums[0], "title").as_deref(), Some("Grade"));
@@ -1337,7 +1343,7 @@ fn owl_imports_and_exports_an_ontology() {
         Some("Sample 1")
     );
     assert_eq!(
-        slot_text(&individuals[0], "type").as_deref(),
+        slot_text(&individuals[0], "rdf-type").as_deref(),
         Some("https://example.org/rice#Sample")
     );
 

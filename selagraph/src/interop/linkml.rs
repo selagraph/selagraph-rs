@@ -57,6 +57,12 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
     }
     let mut doc = SurfaceDoc::default();
     doc.root_type = Some("linkml.schema".to_string());
+    doc.prefixes
+        .push(("linkml".to_string(), "https://w3id.org/linkml/".to_string()));
+    doc.prefixes.push((
+        "xsd".to_string(),
+        "http://www.w3.org/2001/XMLSchema#".to_string(),
+    ));
     for key in [
         "id",
         "name",
@@ -67,8 +73,12 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
     ] {
         if let Some(value) = object.get(key) {
             if let Some(text) = json_scalar(value) {
-                doc.root_slots
-                    .push((key.replace('_', "-"), inline::quote_sel_string(&text)));
+                let slot = if key == "id" {
+                    "schema-id".to_string()
+                } else {
+                    key.replace('_', "-")
+                };
+                doc.root_slots.push((slot, inline::quote_sel_string(&text)));
             }
         }
     }
@@ -112,6 +122,7 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
                     .to_string(),
                 _ => String::new(),
             };
+            doc.prefixes.push((prefix.clone(), iri.clone()));
             doc.blocks.push(Block::Typed {
                 type_value: "linkml.prefix".to_string(),
                 id: None,
@@ -395,6 +406,11 @@ fn write_linkml_document(document: &Document) -> (Json, Vec<Loss>) {
     let mut losses = Vec::new();
     for (slot, value) in &document.root.slots {
         match slot.as_str() {
+            "schema-id" => {
+                if let Some(text) = value_text(value) {
+                    object.insert("id".to_string(), Json::String(text));
+                }
+            }
             "id" | "name" | "title" | "description" => {
                 if let Some(text) = value_text(value) {
                     object.insert(slot.clone(), Json::String(text));
@@ -422,7 +438,7 @@ fn write_linkml_document(document: &Document) -> (Json, Vec<Loss>) {
                     object.insert("imports".to_string(), json!([text]));
                 }
             }
-            "meta" => {}
+            "meta" | "prefixes" => {}
             other => losses.push(Loss {
                 path: format!("document.{other}"),
                 reason: format!("the linkml.schema slot `{other}` is not carried"),

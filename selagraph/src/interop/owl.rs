@@ -169,7 +169,7 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
                     if iri == individual_type {
                         continue;
                     }
-                    slots.push(("type".to_string(), inline::quote_sel_string(iri)));
+                    slots.push(("rdf-type".to_string(), inline::quote_sel_string(iri)));
                 }
             } else if triple.predicate == format!("{RDFS}label") {
                 slots.push(("label".to_string(), value_slot(&triple.object)));
@@ -401,7 +401,7 @@ fn write_ontology_document(document: &Document) -> (String, Vec<Loss>) {
                 for (slot, value) in &node.slots {
                     match slot.as_str() {
                         "iri" | "title" => {}
-                        "type" => {
+                        "rdf-type" => {
                             if let Some(text) = scalar(value) {
                                 graph.add_iri(&subject, &format!("{RDF}type"), &text);
                             }

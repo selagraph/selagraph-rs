@@ -74,6 +74,14 @@ pub fn parse(source: &str) -> Result<SurfaceDoc, String> {
     }
     let mut doc = SurfaceDoc::default();
     doc.root_type = Some("aas.environment".to_string());
+    doc.prefixes.push((
+        "xs".to_string(),
+        "http://www.w3.org/2001/XMLSchema#".to_string(),
+    ));
+    doc.prefixes.push((
+        "xsd".to_string(),
+        "http://www.w3.org/2001/XMLSchema#".to_string(),
+    ));
     let mut losses = Vec::new();
     let empty_shells = Vec::new();
     let empty_submodels = Vec::new();
@@ -193,7 +201,7 @@ fn import_shell(shell: &Map<String, Json>, _index: usize, losses: &mut Vec<Loss>
     let id_short = json_string(shell.get("idShort")).unwrap_or_else(|| "Shell".to_string());
     let mut slots = Vec::new();
     if let Some(id) = json_string(shell.get("id")) {
-        slots.push(("id".to_string(), inline::quote_sel_string(&id)));
+        slots.push(("aas-id".to_string(), inline::quote_sel_string(&id)));
     }
     if let Some(id_short) = json_string(shell.get("idShort")) {
         slots.push(("id-short".to_string(), inline::quote_sel_string(&id_short)));
@@ -283,7 +291,7 @@ fn import_submodel(submodel: &Map<String, Json>, index: usize, losses: &mut Vec<
     let id_short = json_string(submodel.get("idShort")).unwrap_or_else(|| "Submodel".to_string());
     let mut slots = Vec::new();
     if let Some(id) = json_string(submodel.get("id")) {
-        slots.push(("id".to_string(), inline::quote_sel_string(&id)));
+        slots.push(("aas-id".to_string(), inline::quote_sel_string(&id)));
     }
     if let Some(id_short) = json_string(submodel.get("idShort")) {
         slots.push(("id-short".to_string(), inline::quote_sel_string(&id_short)));
@@ -645,7 +653,7 @@ fn import_concept_description(
         json_string(concept.get("idShort")).unwrap_or_else(|| "ConceptDescription".to_string());
     let mut slots = Vec::new();
     if let Some(id) = json_string(concept.get("id")) {
-        slots.push(("id".to_string(), inline::quote_sel_string(&id)));
+        slots.push(("aas-id".to_string(), inline::quote_sel_string(&id)));
     }
     if let Some(id_short) = json_string(concept.get("idShort")) {
         slots.push(("id-short".to_string(), inline::quote_sel_string(&id_short)));
@@ -802,7 +810,7 @@ fn write_environment_document(document: &Document) -> (String, Vec<Loss>) {
     environment.insert("submodels".to_string(), Json::Array(submodels));
     environment.insert("conceptDescriptions".to_string(), Json::Array(concepts));
     for slot in document.root.slots.keys() {
-        if slot != "meta" && slot != "title" {
+        if slot != "meta" && slot != "title" && slot != "prefixes" {
             losses.push(Loss {
                 path: format!("document.{slot}"),
                 reason: format!("the aas.environment slot `{slot}` is not carried"),
@@ -889,7 +897,7 @@ fn slot_short(node: &Node) -> Option<String> {
 
 fn export_shell(node: &Node, path: &str, losses: &mut Vec<Loss>) -> Json {
     let mut object = base_element(node, "AssetAdministrationShell", path, losses);
-    if let Some(id) = slot_text(node, "id") {
+    if let Some(id) = slot_text(node, "aas-id").or_else(|| node.id.clone()) {
         object.insert("id".to_string(), Json::String(id));
     }
     let mut information = Map::new();
@@ -953,7 +961,7 @@ fn export_shell(node: &Node, path: &str, losses: &mut Vec<Loss>) -> Json {
 
 fn export_submodel(node: &Node, path: &str, losses: &mut Vec<Loss>) -> Json {
     let mut object = base_element(node, "Submodel", path, losses);
-    if let Some(id) = slot_text(node, "id") {
+    if let Some(id) = slot_text(node, "aas-id").or_else(|| node.id.clone()) {
         object.insert("id".to_string(), Json::String(id));
     }
     if let Some(kind) = slot_text(node, "kind") {
@@ -1166,7 +1174,7 @@ fn apply_extras(node: &Node, object: &mut Map<String, Json>, path: &str, losses:
         } else if !matches!(
             slot.as_str(),
             "title"
-                | "id"
+                | "aas-id"
                 | "id-short"
                 | "category"
                 | "semantic-id"
@@ -1227,7 +1235,7 @@ fn export_concept_description(node: &Node, path: &str, losses: &mut Vec<Loss>) -
         "modelType".to_string(),
         Json::String("ConceptDescription".to_string()),
     );
-    if let Some(id) = slot_text(node, "id") {
+    if let Some(id) = slot_text(node, "aas-id").or_else(|| node.id.clone()) {
         object.insert("id".to_string(), Json::String(id));
     }
     if let Some(id_short) = slot_text(node, "title").or_else(|| slot_short(node)) {
@@ -1439,6 +1447,9 @@ fn write_generated_environment(document: &Document) -> (String, Vec<Loss>) {
                 ));
             }
             Value::Node(node) => {
+                if node.type_value == "use" {
+                    continue;
+                }
                 let path = child_path("document", node);
                 if node.slots.contains_key("depth") {
                     elements.push(section_element(node, &path, &mut losses));

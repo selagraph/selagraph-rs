@@ -1058,6 +1058,9 @@ fn write_dita(document: &Document, export: &mut Export) {
             .push_str(&format!("  <title>{title_xml}</title>\n"));
         for value in &document.root.content {
             if let Value::Node(node) = value {
+                if leaf(&node.type_value) == "use" {
+                    continue;
+                }
                 if leaf(&node.type_value) == "topicref" || node.type_value == "dita.topicref" {
                     let href = slot_text(node, "href").unwrap_or_default();
                     let navtitle = slot_text(node, "title").unwrap_or_else(|| href.clone());
@@ -1146,6 +1149,9 @@ fn write_s1000d(document: &Document, export: &mut Export) {
         export.out.push_str("  <content>\n    <nonContextRules>\n");
         for value in &document.root.content {
             if let Value::Node(node) = value {
+                if leaf(&node.type_value) == "use" {
+                    continue;
+                }
                 if node.type_value == "s1000d.brex-rule" {
                     let id = node.id.clone().unwrap_or_else(|| "rule".to_string());
                     let kind = slot_text(node, "rule-kind").unwrap_or_default();

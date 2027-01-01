@@ -19,6 +19,9 @@ pub struct SurfaceDoc {
     /// model (`linkml.schema`, `shacl.shapes-graph`, `aas.environment`);
     /// `None` for the ISO document model (`iso-standard.document`).
     pub root_type: Option<String>,
+    /// The prefix bindings of the document (`prefix), as a top-level
+    /// `prefixes` group; binds the CURIEs the surface values carry.
+    pub prefixes: Vec<(String, String)>,
     /// The document title, where the surface declares one.
     pub title: Option<String>,
     /// Further root slots, as `(key, Sel value text)`.
@@ -179,6 +182,16 @@ pub fn render_sel(doc: &SurfaceDoc) -> (String, Vec<Loss>) {
     }
     if !doc.uses.is_empty() {
         out.push('\n');
+    }
+    if !doc.prefixes.is_empty() {
+        out.push_str("prefixes {\n");
+        for (prefix, iri) in &doc.prefixes {
+            out.push_str(&format!(
+                "  {prefix}: {}\n",
+                crate::interop::inline::quote_sel_string(iri)
+            ));
+        }
+        out.push_str("}\n\n");
     }
     if let Some(title) = &doc.title {
         out.push_str(&format!(
