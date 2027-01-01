@@ -47,6 +47,7 @@ pub const DEFAULT_REGISTRY_URL: Option<&str> = None;
 
 /// The network timeout of a registry fetch: the whole request, including
 /// reading the body.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FETCH_TIMEOUT_SECS: u64 = 8;
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
@@ -666,6 +667,7 @@ pub(crate) fn model_url_for_entry(base: &str, entry: &IndexEntry) -> String {
     join_url(base, &relative)
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum Fetch {
     Found(Vec<u8>),
     NotFound,
