@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Other
 
+- Release v0.0.21 ([#174](https://github.com/selagraph/selagraph-rs/pull/174))
+- Bump the testsuite submodule to the 527-case suite ([#175](https://github.com/selagraph/selagraph-rs/pull/175))
+
+### Other
+
 - Bump the testsuite submodule to the 527-case suite ([#175](https://github.com/selagraph/selagraph-rs/pull/175))
 
 ### Added
