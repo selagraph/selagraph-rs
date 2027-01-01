@@ -208,6 +208,41 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","method":"exit"}' | selagraph mcp
 ```
 
+### The language server
+
+`selagraph lsp` is the engine's Language Server Protocol server over stdin and
+stdout. It serves diagnostics, formatting and range formatting, hover,
+definition, references, completion, document symbols, workspace symbols,
+rename, code actions, semantic tokens (full), inlay hints and document links
+for model imports and includes; the capability list, the semantic token
+legend, the inlay-hint and link rules and the editor notes are in
+[docs/lsp.md](docs/lsp.md). The protocol-level tests are the `lsp_*` tests of
+`selagraph-cli/tests/cli.rs`; the server runs on the same engine as the
+command line and no rule of Selagraph is reimplemented in an editor.
+
+### Installation
+
+- **curl install script** (verifies the release checksum and, with `cosign`,
+  the keyless Sigstore signature):
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/selagraph/selagraph-rs/main/install.sh | sh
+  ```
+
+- **Homebrew**: `brew tap selagraph/tap && brew install selagraph`
+  (formula: `packaging/homebrew/Formula/selagraph.rb`, regenerated per
+  release).
+- **Docker**: `docker build -t selagraph .` (or
+  `docker run --rm ghcr.io/selagraph/selagraph --version`); the image carries
+  the CLI and the wasm builds (`Dockerfile`).
+- **cargo**: `cargo install selagraph-cli`.
+- **GitHub Action** `selagraph/action-check` runs `selagraph check --format
+  sarif` and uploads the SARIF report (`action-check/README.md`).
+- **Supply chain**: releases attach a CycloneDX SBOM, keyless Sigstore
+  signatures, build-provenance and SBOM attestations; the verification
+  commands and the release workflow coverage are in
+  [docs/distribution.md](docs/distribution.md).
+
 The C ABI (`selagraph-ffi`, header `selagraph-ffi/include/selagraph.h`):
 
 ```c
@@ -290,6 +325,19 @@ runtime re-implements LML parsing, profile validation or Primmel semantics.
   (TypeScript declarations), the `selagraph/browser` npm export map, and the
   Node and browser tests that run the conformance suite in memory.
 - `testsuite/` — the submodule of selagraph/testsuite.
+- `install.sh`, `Dockerfile`, `action-check/`, `packaging/homebrew/` — the
+  distribution channels (the curl installer, the CLI + wasm image, the
+  reusable `selagraph/action-check` GitHub Action, the Homebrew formula).
+- `benchmarks/` — the published performance report (`report.md`,
+  `report.json`, `history.json`, `incumbent.json`) and its methodology;
+  `scripts/bench-report.py`, `scripts/bench-incumbent.py` and
+  `selagraph/examples/bench_report.rs` produce it.
+- `docs/` — the language server capability reference (`docs/lsp.md`),
+  distribution and supply chain (`docs/distribution.md`) and the release
+  runbook (`docs/RELEASE-RUNBOOK.md`).
+- `scripts/validate-workflows.py`, `scripts/tests/` — workflow validation and
+  the tests of the install script, the action, the formula generator, the
+  benchmark comparison and the engine-pin tooling.
 - `deny.toml`, `typos.toml`, `release-plz.toml`, `.pre-commit-config.yaml`,
   `.githooks/pre-commit` — the gates and the processes.
 
@@ -383,6 +431,25 @@ wasmtime run --dir .::/suite target/wasm32-wasip1/release/selagraph.wasm \
   under `--min-time`). CI compiles the benchmarks and runs the one-pass smoke;
   it does not hold a machine-specific baseline.
 
+- **Performance report** — `selagraph/examples/bench_report.rs` measures
+  parse/evaluate/project/LSP timings over the 21 syntax-v2 samples and
+  `rice.sel`; `scripts/bench-report.py` records the commit, hardware, memory
+  (peak RSS), methodology, history and the baseline comparison (threshold
+  1.5x, `--enforce`), and `scripts/bench-incumbent.py` compares against
+  Asciidoctor (and Metanorma where installed) on the equivalent AsciiDoc of
+  `rice.sel`. The published report is `benchmarks/report.md` (+
+  `report.json`, `history.json`; methodology in `benchmarks/README.md`).
+  `.github/workflows/benchmark.yml` runs it weekly and on pull requests on a
+  pinned `ubuntu-22.04` runner and toolchain, posts the report to the job
+  summary and uploads it as the `benchmark-report` artifact.
+
+  ```sh
+  cargo build --release -p selagraph --example bench_report
+  cargo build --release -p selagraph-cli --bin selagraph
+  python3 scripts/bench-report.py --update-history
+  python3 scripts/bench-incumbent.py --iterations 5 --out benchmarks/incumbent.json
+  ```
+
 - **Property tests** — `selagraph/tests/properties.rs` (proptest, part of
   `cargo test --workspace`): `parse(format(x)) == parse(x)` and idempotent
   formatting for documents from a syntax-v2 generator, deterministic
@@ -401,10 +468,22 @@ wasmtime run --dir .::/suite target/wasm32-wasip1/release/selagraph.wasm \
 The gates of `ci.yml` mirror the parsanol-rs stack: typos, pre-flight, security
 (`cargo-audit`, `cargo-deny`), format and lint, rustdoc, `cargo-machete`, a
 publish dry run, a multi-platform test matrix with MSRV and beta, the C ABI
-smoke, the suite gate, the benchmark compile and smoke, the fuzz smoke and
-coverage. Releases go through `release-plz` on `main` (conventional commits); a
-pull request labelled `auto-merge`, approved and green, merges itself. See
+smoke, the suite gate, the benchmark compile and smoke, the fuzz smoke,
+distribution and workflow checks (workflow validation, `actionlint`,
+install-script and action tests, Homebrew formula, benchmark and engine-parity
+tooling tests), the cross-runtime engine parity report and coverage. Releases
+go through `release-plz` on `main` (conventional commits); a pull request
+labelled `auto-merge`, approved and green, merges itself. See
 [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+- **Distribution and supply chain** — `docs/distribution.md` documents the
+  install paths (curl script, Homebrew tap, Docker image, `action-check`
+  GitHub Action) and the release SBOM, signatures and attestations.
+- **Release runbook** — `docs/RELEASE-RUNBOOK.md` documents the engine
+  release, the automated cross-runtime engine-pin pull requests
+  (`.github/workflows/engine-pin.yml`), the parity check
+  (`.github/workflows/engine-parity.yml`, `.github/engine-parity.json`,
+  `scripts/engine-parity.py`) and the manual fallback.
 
 ## Status
 

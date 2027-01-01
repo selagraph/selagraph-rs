@@ -1,0 +1,60 @@
+{
+  "engine": {
+    "repo": "selagraph/selagraph-rs",
+    "tag_prefix": "selagraph-v",
+    "crate": "selagraph",
+    "crate_version_file": "Cargo.toml",
+    "targets_file": "selagraph/src/projections.rs"
+  },
+  "runtimes": [
+    {
+      "name": "python",
+      "repo": "selagraph/selagraph-py",
+      "branch": "main",
+      "pins": [
+        {
+          "file": "pyproject.toml",
+          "description": "the selagraph-rs release the wheel binds and embeds (selagraph_engine_version)",
+          "regex": "^selagraph_engine_version\\s*=\\s*\"(?P<version>[^\"\\n]+)\""
+        }
+      ]
+    },
+    {
+      "name": "ruby",
+      "repo": "selagraph/selagraph-ruby",
+      "branch": "main",
+      "pins": [
+        {
+          "file": "ext/selagraph_native/Cargo.toml",
+          "description": "the selagraph crate dependency of the native extension",
+          "regex": "^selagraph\\s*=\\s*\"(?P<version>[^\"\\n]+)\""
+        },
+        {
+          "file": ".github/workflows/ci.yml",
+          "description": "the engine checkout tag of the CI workflow",
+          "regex": "selagraph-v(?P<version>\\d+\\.\\d+\\.\\d+)"
+        },
+        {
+          "file": ".github/workflows/release.yml",
+          "description": "the engine checkout tag of the release workflow",
+          "regex": "selagraph-v(?P<version>\\d+\\.\\d+\\.\\d+)"
+        }
+      ],
+      "lockfile": "ext/selagraph_native/Cargo.lock"
+    },
+    {
+      "name": "typescript",
+      "repo": "selagraph/selagraph-ts",
+      "branch": "main",
+      "pins": [
+        {
+          "file": "package.json",
+          "description": "the selagraph-rs release the wasm embeds (selagraphEngineVersion)",
+          "regex": "\"selagraphEngineVersion\"\\s*:\\s*\"(?P<version>[^\"\\n]+)\""
+        }
+      ],
+      "targets_file": "src/engine.mjs",
+      "targets_regex": "export const TARGETS = \\[(?P<targets>[^\\]]*)\\]"
+    }
+  ]
+}

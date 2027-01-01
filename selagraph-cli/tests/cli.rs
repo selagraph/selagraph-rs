@@ -3733,3 +3733,195 @@ fn evaluator_degrades_explicitly_when_unavailable() {
         "{value}"
     );
 }
+
+#[test]
+fn lsp_serves_references_semantic_tokens_inlay_hints_links_and_workspace_symbols() {
+    use std::process::Stdio;
+    let document = TempDocument::new(
+        "lsp-complete",
+        "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\n\nThe mass is #scope.\n",
+    );
+    fs::create_dir_all(document.directory.join("models")).expect("the models directory creates");
+    fs::write(
+        document.directory.join("models/m.lml"),
+        "lml \"1.0\"\n\nmodels M {\n  class Sample {\n    attribute mass, String { cardinality 1 }\n    attribute moisture, String\n  }\n}\n",
+    )
+    .expect("the model writes");
+    let uri = format!("file://{}", document.path.display());
+    let root_uri = format!("file://{}", document.directory.display());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_selagraph"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the language server starts");
+    let mut stdin = child.stdin.take().expect("the server stdin");
+    let stdout = child.stdout.take().expect("the server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"rootUri": root_uri}
+        }),
+    );
+    let capabilities = lsp_read(&mut reader);
+    let server = &capabilities["result"]["capabilities"];
+    assert_eq!(
+        server["referencesProvider"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        server["inlayHintProvider"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        server["workspaceSymbolProvider"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
+    assert_eq!(
+        server["documentLinkProvider"]["resolveProvider"],
+        serde_json::json!(false),
+        "{capabilities}"
+    );
+    assert_eq!(
+        server["semanticTokensProvider"]["full"],
+        serde_json::json!(true),
+        "{capabilities}"
+    );
+    assert!(
+        server["semanticTokensProvider"]["legend"]["tokenTypes"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|name| name == "variable")),
+        "{capabilities}"
+    );
+
+    let source = fs::read_to_string(&document.path).expect("the document reads");
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": uri, "languageId": "selagraph", "version": 1, "text": source}}
+        }),
+    );
+    let opened = lsp_read(&mut reader);
+    assert_eq!(opened["method"], "textDocument/publishDiagnostics");
+
+    let request = |id: u64, method: &str, params: serde_json::Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+
+    // References: the `id:` declaration and the `#scope` reference.
+    lsp_send(
+        &mut stdin,
+        &request(
+            2,
+            "textDocument/references",
+            serde_json::json!({
+                "textDocument": {"uri": uri},
+                "position": {"line": 4, "character": 5},
+                "context": {"includeDeclaration": true}
+            }),
+        ),
+    );
+    let references = lsp_read(&mut reader);
+    let locations = references["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("references are an array: {references}"));
+    assert_eq!(locations.len(), 2, "{references}");
+    let lines: Vec<u64> = locations
+        .iter()
+        .map(|location| location["range"]["start"]["line"].as_u64().unwrap())
+        .collect();
+    assert!(lines.contains(&4), "{references}");
+    assert!(lines.contains(&8), "{references}");
+
+    // Semantic tokens: a multiple of the five-integer encoding.
+    lsp_send(
+        &mut stdin,
+        &request(
+            3,
+            "textDocument/semanticTokens/full",
+            serde_json::json!({"textDocument": {"uri": uri}}),
+        ),
+    );
+    let semantic = lsp_read(&mut reader);
+    let data = semantic["result"]["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("semantic tokens carry data: {semantic}"));
+    assert!(!data.is_empty(), "{semantic}");
+    assert_eq!(data.len() % 5, 0, "{semantic}");
+
+    // Inlay hints: the class of the type and the slot type.
+    lsp_send(
+        &mut stdin,
+        &request(
+            4,
+            "textDocument/inlayHint",
+            serde_json::json!({"textDocument": {"uri": uri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 8, "character": 0}}}),
+        ),
+    );
+    let hints = lsp_read(&mut reader);
+    let labels: Vec<&str> = hints["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("hints are an array: {hints}"))
+        .iter()
+        .filter_map(|hint| hint["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"class Sample"), "{hints}");
+    assert!(labels.contains(&": String"), "{hints}");
+
+    // Document links: the model import path links to the model file.
+    lsp_send(
+        &mut stdin,
+        &request(
+            5,
+            "textDocument/documentLink",
+            serde_json::json!({"textDocument": {"uri": uri}}),
+        ),
+    );
+    let links = lsp_read(&mut reader);
+    let links = links["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("links are an array: {links}"));
+    assert_eq!(links.len(), 1, "{links:?}");
+    let target = links[0]["target"].as_str().unwrap_or("");
+    assert!(
+        target.ends_with("models/m.lml") || target.ends_with("models\\m.lml"),
+        "{links:?}"
+    );
+
+    // Workspace symbols: the section of the open document and of the
+    // workspace files.
+    lsp_send(
+        &mut stdin,
+        &request(6, "workspace/symbol", serde_json::json!({"query": "scope"})),
+    );
+    let symbols = lsp_read(&mut reader);
+    let names: Vec<&str> = symbols["result"]
+        .as_array()
+        .unwrap_or_else(|| panic!("symbols are an array: {symbols}"))
+        .iter()
+        .filter_map(|symbol| symbol["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Scope"), "{symbols}");
+
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "shutdown", "params": null}),
+    );
+    let _ = lsp_read(&mut reader);
+    lsp_send(
+        &mut stdin,
+        &serde_json::json!({"jsonrpc": "2.0", "method": "exit", "params": null}),
+    );
+    drop(stdin);
+    let status = child.wait().expect("the server exits");
+    assert_eq!(status.code(), Some(0));
+}

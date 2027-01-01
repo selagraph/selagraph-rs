@@ -1,0 +1,51 @@
+# Engine parity check (selagraph/selagraph-rs#157).
+#
+# Verifies that every runtime repository pins the latest engine release
+# (`selagraph-v<version>`) and that the TypeScript projection `TARGETS` list
+# matches the engine's `selagraph::projections::TARGETS`. It fails when a
+# runtime drifts: no runtime can silently ship an older (or newer) engine
+# than its declared pin, or list a stale projection target set.
+#
+# The same check runs on pull requests as a report in ci.yml; this scheduled
+# workflow is the enforcing gate. The pin locations live in
+# `.github/engine-parity.json`; the release runbook is docs/RELEASE-RUNBOOK.md.
+name: Engine Parity
+
+on:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  parity:
+    name: Runtime engine pins
+    runs-on: ubuntu-latest
+    if: github.event_name != 'release' || startsWith(github.event.release.tag_name, 'selagraph-v')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check the runtime pins against the latest engine tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set +e
+          python3 scripts/engine-parity.py check --format markdown --out parity-report.md
+          code=$?
+          set -e
+          cat parity-report.md >> "$GITHUB_STEP_SUMMARY"
+          cat parity-report.md
+          exit "$code"
+      - name: Upload the parity report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-parity-report
+          path: parity-report.md
+          if-no-files-found: warn

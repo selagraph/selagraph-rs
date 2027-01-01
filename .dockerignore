@@ -1,0 +1,10 @@
+target/
+fuzz/target/
+fuzz/artifacts/
+fuzz/corpus/
+.git/
+.github/
+node_modules/
+.vscode/
+*.vsix
+benchmarks/
