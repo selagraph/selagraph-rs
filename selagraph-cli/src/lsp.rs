@@ -3764,7 +3764,12 @@ mod tests {
         let links = links.as_array().expect("links are an array");
         assert_eq!(links.len(), 2, "{links:?}");
         let model_target = links[0]["target"].as_str().unwrap_or("");
-        assert!(model_target.ends_with("models/m.lml"), "{links:?}");
+        let model_path = Path::new(model_target.strip_prefix("file://").unwrap_or(model_target));
+        assert_eq!(
+            normalize_path(model_path),
+            normalize_path(&dir.join("models/m.lml")),
+            "{links:?}"
+        );
         assert_eq!(links[0]["tooltip"], "Model import `m`");
         assert_eq!(
             links[0]["range"]["start"],
@@ -3775,7 +3780,16 @@ mod tests {
             serde_json::json!({"line": 0, "character": 24})
         );
         let include_target = links[1]["target"].as_str().unwrap_or("");
-        assert!(include_target.ends_with("parts/extra.sel"), "{links:?}");
+        let include_path = Path::new(
+            include_target
+                .strip_prefix("file://")
+                .unwrap_or(include_target),
+        );
+        assert_eq!(
+            normalize_path(include_path),
+            normalize_path(&dir.join("parts/extra.sel")),
+            "{links:?}"
+        );
         assert_eq!(links[1]["tooltip"], "Include `parts/extra.sel`");
         std::fs::remove_dir_all(&dir).ok();
     }

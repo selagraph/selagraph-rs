@@ -3891,11 +3891,9 @@ fn lsp_serves_references_semantic_tokens_inlay_hints_links_and_workspace_symbols
         .as_array()
         .unwrap_or_else(|| panic!("links are an array: {links}"));
     assert_eq!(links.len(), 1, "{links:?}");
+    let target = links[0]["target"].as_str().unwrap_or("");
     assert!(
-        links[0]["target"]
-            .as_str()
-            .unwrap_or("")
-            .ends_with("models/m.lml"),
+        target.ends_with("models/m.lml") || target.ends_with("models\\m.lml"),
         "{links:?}"
     );
 
