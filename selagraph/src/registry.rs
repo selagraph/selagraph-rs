@@ -853,22 +853,19 @@ fn resolve_named_details(
         }
     }
     if config.url.is_some() {
-        match remote::resolve_remote(module, constraint, config)? {
-            Some(resolved) => {
-                return Ok(Some(ResolutionDetails {
-                    model: resolved.model,
-                    source: if resolved.cached {
-                        RegistrySource::Cache
-                    } else {
-                        RegistrySource::Remote
-                    },
-                    transparency: resolved.transparency,
-                    transparency_head: resolved.transparency_head,
-                    cached: resolved.cached,
-                    registry: Some(resolved.registry),
-                }));
-            }
-            None => {}
+        if let Some(resolved) = remote::resolve_remote(module, constraint, config)? {
+            return Ok(Some(ResolutionDetails {
+                model: resolved.model,
+                source: if resolved.cached {
+                    RegistrySource::Cache
+                } else {
+                    RegistrySource::Remote
+                },
+                transparency: resolved.transparency,
+                transparency_head: resolved.transparency_head,
+                cached: resolved.cached,
+                registry: Some(resolved.registry),
+            }));
         }
     }
     match first_error {
@@ -888,7 +885,10 @@ fn resolve_local_registry(
     constraint: Option<&str>,
     registry: &Path,
 ) -> Result<LocalResolution, Diagnostic> {
-    if let Some((entries, transparency, head)) = remote::local_registry_index(registry)? {
+    if let Some(local_index) = remote::local_registry_index(registry)? {
+        let entries = local_index.entries;
+        let transparency = local_index.transparency;
+        let head = local_index.head;
         let module_entries: Vec<&remote::IndexEntry> = entries
             .iter()
             .filter(|entry| entry.module == module)
@@ -2132,7 +2132,7 @@ mod tests {
         for (module, version, bytes) in route_list {
             routes.insert(format!("/{module}/{version}/model.selm"), bytes);
         }
-        let mut model_routes = routes.clone();
+        let model_routes = routes.clone();
         routes.insert("/index.yaml".to_string(), index.into_bytes());
         routes.insert("/transparency.yaml".to_string(), transparency.into_bytes());
         (routes, model_routes)

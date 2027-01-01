@@ -1454,12 +1454,19 @@ pub fn verification_json(report: &RegistryVerification) -> Json {
     })
 }
 
+/// The parsed local registry index and transparency state.
+pub(crate) struct LocalRegistryIndex {
+    pub entries: Vec<IndexEntry>,
+    pub transparency: TransparencyState,
+    pub head: Option<String>,
+}
+
 /// Read and parse the local registry index and transparency record when the
 /// directory carries an index; `Ok(None)` when it has none (directory-scan
 /// fallback).
 pub(crate) fn local_registry_index(
     directory: &Path,
-) -> Result<Option<(Vec<IndexEntry>, TransparencyState, Option<String>)>, Diagnostic> {
+) -> Result<Option<LocalRegistryIndex>, Diagnostic> {
     let index_path = directory.join("index.yaml");
     if !index_path.is_file() {
         return Ok(None);
@@ -1476,7 +1483,11 @@ pub(crate) fn local_registry_index(
     let entries = parse_registry_index(&bytes, &index_path.display().to_string())?;
     let transparency_path = directory.join("transparency.yaml");
     if !transparency_path.is_file() {
-        return Ok(Some((entries, TransparencyState::Absent, None)));
+        return Ok(Some(LocalRegistryIndex {
+            entries,
+            transparency: TransparencyState::Absent,
+            head: None,
+        }));
     }
     let tbytes = std::fs::read(&transparency_path).map_err(|error| {
         verification_diagnostic(
@@ -1489,11 +1500,11 @@ pub(crate) fn local_registry_index(
     })?;
     let report =
         verify_transparency_bytes(&tbytes, &entries, &transparency_path.display().to_string())?;
-    Ok(Some((
+    Ok(Some(LocalRegistryIndex {
         entries,
-        TransparencyState::Verified,
-        Some(report.head),
-    )))
+        transparency: TransparencyState::Verified,
+        head: Some(report.head),
+    }))
 }
 
 #[cfg(test)]
