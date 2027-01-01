@@ -172,8 +172,8 @@ fn surface_from_root(root: &Element) -> Result<SurfaceDoc, String> {
                 }
             }
             let mut slots = vec![("file".to_string(), inline::quote_sel_string(&file_id))];
-            let source = sources.join("\n");
-            let target = targets.join("\n");
+            let source = sources.join(" ");
+            let target = targets.join(" ");
             slots.push(("source".to_string(), inline::quote_sel_string(&source)));
             if !target.is_empty() {
                 slots.push(("target".to_string(), inline::quote_sel_string(&target)));

@@ -30,7 +30,7 @@ fn fixture(name: &str) -> String {
 }
 
 fn export(name: &str, from: Surface, to: Surface) -> (String, Vec<selagraph::projections::Loss>) {
-    let output = convert(&fixture(name), from, to)
+    let output = convert(&fixture(name), from, Surface::Sel)
         .unwrap_or_else(|diagnostics| panic!("{name} imports: {diagnostics:?}"));
     let projected = convert(&output.text, Surface::Sel, to)
         .unwrap_or_else(|diagnostics| panic!("{name} exports to {}: {diagnostics:?}", to.name()));
@@ -107,7 +107,17 @@ fn niso_sts_export_matches_its_structural_profile() {
         default_namespace(&root),
         "http://www.niso.org/schemas/sts/1.2"
     );
-    assert!(root.child("std-meta").is_some(), "std-meta is present");
+    let front = root.child("front").expect("front is present");
+    let std_meta = front.child("std-meta").expect("std-meta is present");
+    assert!(
+        std_meta.child("title-wrap").is_some(),
+        "title-wrap is present"
+    );
+    let std_ident = std_meta.child("std-ident").expect("std-ident is present");
+    assert!(std_ident.child("designation").is_some());
+    if let Some(identifier) = std_ident.child("identifier") {
+        assert!(identifier.attribute("content-type").is_some());
+    }
     assert!(root.child("body").is_some(), "body is present");
     let body = root.child("body").expect("body");
     let sections = body
@@ -116,37 +126,6 @@ fn niso_sts_export_matches_its_structural_profile() {
         .filter(|child| child.local_name() == "sec")
         .count();
     assert!(sections >= 1, "the body carries sections");
-    let identifier = root
-        .children
-        .iter()
-        .find_map(|child| {
-            if child.local_name() == "std-meta" {
-                child
-                    .children
-                    .iter()
-                    .find(|entry| entry.local_name() == "identifier")
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            root.children.iter().find_map(|child| {
-                if child.local_name() == "std-meta" {
-                    fn find(element: &Element) -> Option<&Element> {
-                        if element.local_name() == "identifier" {
-                            return Some(element);
-                        }
-                        element.children.iter().find_map(find)
-                    }
-                    child.children.iter().find_map(find)
-                } else {
-                    None
-                }
-            })
-        });
-    if let Some(identifier) = identifier {
-        assert!(identifier.attribute("content-type").is_some());
-    }
     assert_all_elements_in_namespace(&root, &["xlink", "mml", "m"]);
     xmllint_validate("niso-sts", "niso-sts.xsd", &xml);
 }

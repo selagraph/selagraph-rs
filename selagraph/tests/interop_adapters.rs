@@ -1669,7 +1669,7 @@ fn aas_types_administration_qualifiers_and_list_fields() {
     let qualifiers = nodes_of_type(&document, "aas.qualifier");
     assert_eq!(qualifiers.len(), 1);
     assert_eq!(
-        slot_text(qualifiers[0], "type").as_deref(),
+        slot_text(qualifiers[0], "qualifier-type").as_deref(),
         Some("Multiplicity")
     );
     assert_eq!(slot_text(qualifiers[0], "value").as_deref(), Some("1"));
@@ -1733,7 +1733,7 @@ fn xliff_preserves_segments_inline_markup_and_notes() {
     // The unit keeps the flattened source and target for generic readers.
     assert_eq!(
         slot_text(units[0], "source").as_deref(),
-        Some("Rice  specification\nSecond segment.")
+        Some("Rice  specification Second segment.")
     );
 
     let (xml, export_losses) = export(&sel, Surface::Xliff);
@@ -1766,7 +1766,7 @@ fn xliff_preserves_segments_inline_markup_and_notes() {
 
 #[test]
 fn iirds_container_round_trips_metadata_and_renditions() {
-    let source = "title: \"Rice handbook\"\ntype: iirds.package\niri: \"urn:selagraph:iirds:package:sample\"\nidentifier: DOC-001\ntitle-lang: en\n\n{\ntype: iirds.document\niri: \"urn:selagraph:iirds:document:sample\"\ntitle: \"Rice handbook\"\ntitle-lang: en\n\n{\ntype: iirds.topic\niri: \"urn:selagraph:iirds:topic:scope\"\ntitle: \"Scope\"\ntitle-lang: en\n\n{\ntype: iirds.rendition\niri: \"urn:selagraph:iirds:rendition:1\"\nsource: \"renditions/scope.html\"\nformat: \"text/html\"\ncontent: \"<p>Scope</p>\"\n}\n}\n}\n";
+    let source = "title: \"Rice handbook\"\ntype: iirds.package\niri: \"urn:selagraph:iirds:package:sample\"\nidentifier: DOC-001\ntitle-lang: en\n\n{\ntype: iirds.document\niri: \"urn:selagraph:iirds:document:sample\"\ntitle: \"Rice handbook\"\ntitle-lang: en\n\n{\ntype: iirds.topic\niri: \"urn:selagraph:iirds:topic:scope\"\ntitle: \"Scope\"\ntitle-lang: en\n\n{\ntype: iirds.rendition\niri: \"urn:selagraph:iirds:rendition:1\"\nsource: \"renditions/scope.html\"\nmedia-type: \"text/html\"\ncontent: \"<p>Scope</p>\"\n}\n}\n}\n";
     let document = selagraph::parser::parse(source).expect("the package parses");
     let (bytes, losses) = selagraph::interop::iirds::write_container(&document);
     assert!(losses.is_empty(), "{losses:?}");
@@ -1800,7 +1800,7 @@ fn iirds_container_round_trips_metadata_and_renditions() {
         Some("renditions/scope.html")
     );
     assert_eq!(
-        slot_text(renditions[0], "format").as_deref(),
+        slot_text(renditions[0], "media-type").as_deref(),
         Some("text/html")
     );
     assert_eq!(
@@ -1862,7 +1862,7 @@ fn iirds_container_reports_binary_renditions_as_losses() {
     let renditions = nodes_of_type(&back, "iirds.rendition");
     assert_eq!(renditions.len(), 1);
     assert_eq!(
-        slot_text(renditions[0], "format").as_deref(),
+        slot_text(renditions[0], "media-type").as_deref(),
         Some("image/png")
     );
 }

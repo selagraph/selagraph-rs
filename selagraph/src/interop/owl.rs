@@ -799,6 +799,11 @@ fn emit_individuals(
         let class_iri = type_iri(document, &node.type_value);
         ensure_prefix(graph, &class_iri);
         graph.add_iri(&subject, &format!("{RDF}type"), &class_iri);
+        graph.add_iri(
+            &subject,
+            &format!("{RDF}type"),
+            &format!("{OWL}NamedIndividual"),
+        );
         let label = slot_text(node, "title")
             .filter(|text| !text.trim().is_empty())
             .or_else(|| node.id.clone());

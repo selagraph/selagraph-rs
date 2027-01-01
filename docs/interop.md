@@ -114,13 +114,13 @@ What survives and what is reported as a loss, per adapter:
   `iirds:Topic` resources with IRIs, titles and language tags, identifiers,
   topic document types, content lifecycle status, `iirds:has-topic` nesting
   and `iirds:relates-to-information-unit` relations; `iirds:has-rendition`
-  renditions as `iirds.rendition` nodes with `source` and `format`.
+  renditions as `iirds.rendition` nodes with `source` and `media-type`.
 - **`.iirds` container (`iirds::parse_container` / `iirds::write_container`):**
   the package is a ZIP archive whose first entry is `mimetype` stored
   uncompressed with the content `application/iirds+zip`, whose
   `META-INF/metadata.rdf` entry is read and written as RDF 1.1 XML, and whose
   content entries are matched to `iirds.rendition` nodes by their `source`.
-  UTF-8 text rendition content is carried in the node's `content` slot and
+  UTF-8 text rendition content (single-line text) is carried in the node's `content` slot and
   written back as a content entry in a content subdirectory.
 - **Reported as loss:** binary rendition bytes are read from the container
   metadata only and reported as a loss; entries with no rendition metadata,

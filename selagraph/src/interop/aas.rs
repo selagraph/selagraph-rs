@@ -292,7 +292,7 @@ fn import_qualifiers(
         };
         let mut slots = Vec::new();
         for (field, slot) in [
-            ("type", "type"),
+            ("type", "qualifier-type"),
             ("valueType", "value-type"),
             ("value", "value"),
             ("kind", "kind"),
@@ -353,7 +353,7 @@ fn export_qualifiers(
         }
         let mut qualifier = Map::new();
         for (slot, field) in [
-            ("type", "type"),
+            ("qualifier-type", "type"),
             ("value-type", "valueType"),
             ("value", "value"),
             ("kind", "kind"),
@@ -372,7 +372,13 @@ fn export_qualifiers(
         for slot in child.slots.keys() {
             if !matches!(
                 slot.as_str(),
-                "type" | "value-type" | "value" | "kind" | "semantic-id" | "value-id" | "title"
+                "qualifier-type"
+                    | "value-type"
+                    | "value"
+                    | "kind"
+                    | "semantic-id"
+                    | "value-id"
+                    | "title"
             ) {
                 losses.push(Loss {
                     path: format!("{path}.qualifiers.{slot}"),

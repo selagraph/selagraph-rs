@@ -217,10 +217,8 @@ fn json_schema_not_excludes_enum_values_positive_and_negative() {
         .parse("use node from \"schemas/node.schema.json\"\n\n{\ntype: node.node\nkind: a\n}\n")
         .expect("an allowed value parses");
     assert!(materialize::materialize(&valid, "json").is_ok());
-    let invalid = model
+    let error = model
         .parse("use node from \"schemas/node.schema.json\"\n\n{\ntype: node.node\nkind: b\n}\n")
-        .expect("the graph parses; validation happens at materialization");
-    let error = materialize::materialize(&invalid, "json")
         .expect_err("the excluded enum value is rejected");
     assert!(
         error

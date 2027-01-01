@@ -246,7 +246,8 @@ fn iirds_block(
                 "iri".to_string(),
                 inline::quote_sel_string(&rendition_subject.text()),
             )];
-            for (predicate, slot_name) in [(iirds("source"), "source"), (iirds("format"), "format")]
+            for (predicate, slot_name) in
+                [(iirds("source"), "source"), (iirds("format"), "media-type")]
             {
                 if let Some(value) = graph.first(rendition_subject, &predicate) {
                     let text = value
@@ -515,7 +516,7 @@ fn write_iirds_node(
         "relates-to",
     ];
     if node.type_value == "iirds.rendition" {
-        known_slots.extend(["source", "format", "content", "content-base64", "iri"]);
+        known_slots.extend(["source", "media-type", "content", "content-base64", "iri"]);
     }
     for (slot, predicate) in [
         ("topic-type", iirds("has-topic-type")),
@@ -571,17 +572,21 @@ fn write_iirds_node(
                         Literal::new(source),
                     );
                 }
-                if let Some(format) = slot_text(child, "format") {
+                if let Some(media_type) = slot_text(child, "media-type") {
                     graph.add_literal(
                         &rendition_subject,
                         &iirds("format"),
-                        Literal::new(format),
+                        Literal::new(media_type),
                     );
                 }
                 for slot in child.slots.keys() {
                     if !matches!(
                         slot.as_str(),
-                        "iri" | "source" | "format" | "content" | "content-base64"
+                        "iri"
+                            | "source"
+                            | "media-type"
+                            | "content"
+                            | "content-base64"
                             | "title"
                     ) {
                         losses.push(Loss {
