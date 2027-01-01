@@ -207,15 +207,15 @@ fn xliff_import_applies_edited_targets_and_adds_a_locale() {
     let document = localized_document();
     let exported = localization::export_xliff(&document);
     let edited = exported.replace(
-        "<target state=\"initial\">Domaine d'application</target>",
-        "<target state=\"initial\">Champ d'application</target>",
+        "<target state=\"initial\">Domaine d&apos;application</target>",
+        "<target state=\"initial\">Champ d&apos;application</target>",
     );
     assert_ne!(edited, exported);
     let outcome = localization::import_xliff(&document, &edited).expect("the edited xliff imports");
     assert!(outcome.unresolved.is_empty());
     let reexported = localization::export_xliff(&outcome.document);
     assert!(
-        reexported.contains(">Champ d'application</target>"),
+        reexported.contains(">Champ d&apos;application</target>"),
         "{reexported}"
     );
     // The unit and segment ids of the original export survive the edit.
@@ -324,7 +324,9 @@ fn mf2_output_renders_plural_select_patterns_and_diagnostics() {
     let diagnostics = localization::mf2_diagnostic_bundle("fr");
     assert!(diagnostics.contains("# SG-Type-002"), "{diagnostics}");
     assert!(diagnostics.contains("{$detail}"), "{diagnostics}");
-    assert!(localization::mf2_diagnostic_bundle("xx").contains("no catalogue"));
+    // An unknown locale falls back to the English catalogue through
+    // `locales::catalog`.
+    assert!(localization::mf2_diagnostic_bundle("xx").contains("# SG-Type-002"));
 }
 
 #[test]

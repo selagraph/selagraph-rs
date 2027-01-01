@@ -3821,7 +3821,7 @@ fn l10n_verb_round_trips_xliff_and_prints_mf2_and_the_guide() {
         "{xliff}"
     );
     assert!(xliff.contains("<segment id=\""), "{xliff}");
-    assert!(xliff.contains("Domaine d'application"), "{xliff}");
+    assert!(xliff.contains("Domaine d&apos;application"), "{xliff}");
     let xliff_path = document.directory.join("out.xliff");
     fs::write(&xliff_path, &xliff).expect("the xliff writes");
 
@@ -3837,8 +3837,8 @@ fn l10n_verb_round_trips_xliff_and_prints_mf2_and_the_guide() {
 
     // Editing a target and importing applies the translation.
     let edited_xliff = xliff.replace(
-        "<target state=\"initial\">Domaine d'application</target>",
-        "<target state=\"initial\">Champ d'application</target>",
+        "<target state=\"initial\">Domaine d&apos;application</target>",
+        "<target state=\"initial\">Champ d&apos;application</target>",
     );
     let edited_path = document.directory.join("edited.xliff");
     fs::write(&edited_path, edited_xliff).expect("the edited xliff writes");

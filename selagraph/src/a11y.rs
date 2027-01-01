@@ -879,14 +879,16 @@ pub fn check_pdf(pdf: &[u8]) -> Report {
     );
     let marked = text.contains("/MarkInfo << /Marked true >>");
     let bdc = text.matches(" BDC").count();
+    let bmc = text.matches(" BMC").count();
+    let sequences = bdc + bmc;
     let emc = text.matches("EMC").count();
     let mcids = text.matches("/MCID ").count();
     report.check(
         "PDFUA-2",
         "Tagged PDF: marked content",
-        marked && bdc > 0 && bdc == emc && mcids > 0,
+        marked && sequences > 0 && sequences == emc && mcids > 0,
         format!(
-            "MarkInfo marked={marked}, {bdc} marked-content sequence(s) ({mcids} with MCID), {emc} EMC"
+            "MarkInfo marked={marked}, {sequences} marked-content sequence(s) ({bdc} BDC, {bmc} BMC, {mcids} MCID references), {emc} EMC"
         ),
     );
     let structure = text.contains("/StructTreeRoot") && text.contains("/Type /StructElem");
