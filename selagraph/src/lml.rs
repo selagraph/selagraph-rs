@@ -2036,17 +2036,14 @@ pub(crate) fn is_model_path(path: &str) -> bool {
 /// Whether an import path names a schema in a non-LML schema language that
 /// the engine imports as a model (Extension 1, *Schema import*): XML Schema
 /// (`.xsd`), JSON Schema (`.json`), RELAX NG (`.rng`, `.rnc`), EXPRESS
-/// (`.expr`, `.exp`) or UML/XMI (`.xmi`, `.uml`).
+/// (`.expr`, `.exp`) or UML/XMI (`.xmi`, `.uml`). A path with any other
+/// suffix is still a schema import so an unsupported schema language is
+/// reported as `SG-Schema-002` (Extension 1, *Schema import*, SHALL 2).
 pub(crate) fn is_schema_path(path: &str) -> bool {
     Path::new(path)
         .extension()
         .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "xsd" | "json" | "rng" | "rnc" | "expr" | "exp" | "xmi" | "uml"
-            )
-        })
+        .is_some_and(|extension| !matches!(extension.to_ascii_lowercase().as_str(), "lml" | "selm"))
 }
 
 /// Whether an import path names a file the import loader resolves: a model

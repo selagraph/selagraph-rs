@@ -168,11 +168,14 @@ pub fn import_schema_at(
 ) -> Result<ModuleSchema, Vec<Diagnostic>> {
     let language = SchemaLanguage::for_location(location);
     if !language.is_supported() {
+        let label = match &language {
+            SchemaLanguage::Unsupported(extension) => format!("`.{extension}`"),
+            other => other.label().to_string(),
+        };
         return Err(vec![schema_diagnostic(
             location,
             format!(
-                "the schema language {} is not supported by this processor (supported: XML Schema, JSON Schema)",
-                language.label()
+                "the schema language {label} is not supported by this processor (supported: XML Schema, RELAX NG XML and compact, JSON Schema, EXPRESS, UML/XMI)"
             ),
         )]);
     }

@@ -1835,7 +1835,8 @@ sample = element sample {
   attribute code { text },
   element mass { xsd:decimal },
   element moisture { xsd:decimal }?,
-  element grain { attribute variety { text } }*
+  element grain { attribute variety { text } }*,
+  element note { text }?
 }
 "#;
 
