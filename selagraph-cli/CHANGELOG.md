@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Other
+
+- Bump the testsuite submodule to the 527-case suite ([#175](https://github.com/selagraph/selagraph-rs/pull/175))
+
 ### Added
 
 - Accessibility, provenance and security hardening (#150, #151, #152) ([#171](https://github.com/selagraph/selagraph-rs/pull/171))
