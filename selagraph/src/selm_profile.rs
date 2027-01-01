@@ -403,6 +403,9 @@ fn encode_profile_class(class: &ProfileClassDecl) -> LmlInstance {
     if let Some(layer) = &class.layer {
         attributes.push(list_attr("layer", layer));
     }
+    if let Some(acyclic) = &class.acyclic {
+        attributes.push(list_attr("acyclic", acyclic));
+    }
     if !class.attributes.is_empty() {
         attributes.push(map_attr("attributes", &class.attributes));
     }
@@ -796,6 +799,11 @@ fn decode_profile_class(instance: &LmlInstance) -> ProfileClassDecl {
             .iter()
             .find(|attribute| attribute.name_str() == "layer")
             .map(|_| attr_list(instance, "layer")),
+        acyclic: instance
+            .attributes
+            .iter()
+            .find(|attribute| attribute.name_str() == "acyclic")
+            .map(|_| attr_list(instance, "acyclic")),
         attributes: attr_map(instance, "attributes"),
         documentation: documentation_of(instance),
     };
@@ -1110,6 +1118,9 @@ fn render_profile_class(class: &ProfileClassDecl) -> String {
     }
     if let Some(layer) = &class.layer {
         out.push_str(&format!("    layer: enum({})\n", layer.join(", ")));
+    }
+    if let Some(acyclic) = &class.acyclic {
+        out.push_str(&format!("    acyclic: [{}]\n", acyclic.join(", ")));
     }
     for (name, type_name) in &class.attributes {
         out.push_str(&format!("    {name}: {type_name}\n"));

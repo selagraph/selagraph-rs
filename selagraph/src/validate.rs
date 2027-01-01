@@ -9,6 +9,8 @@
 //! * `SG-Lex-007` — a triple-braced span `{{{` is opened and not closed;
 //! * `SG-Lex-009` — a table row has a different number of cells from its
 //!   header row;
+//! * `SG-Ref-002` — a reference chain that follows a slot the model declares
+//!   acyclic (Extension 1, *Constraints*) revisits a node;
 //! * `SG-Ref-003` — two nodes carry the same identifier;
 //! * `SG-Ref-004` — two attachments carry the same resource identifier (the
 //!   resource groups are checked by `crate::surface::validate_surfaces`);
@@ -18,16 +20,13 @@
 //! * `SG-Unresolved-009` — a language code or script code is not in its
 //!   register.
 //!
-//! `SG-Ref-002` — *a reference chain is cyclic where the model forbids a
-//! cycle* (R3, *Reference diagnostics*) — is catalogued and its locale
-//! templates are shipped, but it is not emitted: the catalogue row is its
-//! only specification, and no construct of Core I, Core II, Extension 1
-//! (*Model import and vocabulary*), Extension 5 (*Validation*) or Extension 6
-//! (*Types*) declares that a model forbids a cycle. An unconditional cycle
-//! check would reject legitimate bidirectional references (Core II,
-//! *References and back-references*; Extension 9, *Terminology*). Emitting the
-//! code requires a model-declared acyclicity constraint the specifications do
-//! not define.
+//! `SG-Ref-002` is emitted only where the model declares the traversed slot
+//! acyclic (`acyclic: [slot, …]` in a profile class block; Extension 1,
+//! *Constraints*; Extension 5, *The constraints checked*): a chain that
+//! follows such a slot and revisits a node is reported, naming the repeated
+//! node. A model that declares no acyclic slot admits every reference chain,
+//! including a legitimate bidirectional one (Core II, *References and
+//! back-references*; Extension 9, *Terminology*).
 //!
 //! A value that fails a check is preserved as authored: no diagnostic removes
 //! content (Extension 5, *Validation*).
@@ -49,6 +48,178 @@ pub fn validate(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
         prefixes: collect_prefixes(document),
     };
     validator.node(&document.root, "document");
+    check_acyclic_references(document, diagnostics);
+}
+
+/// A node of the document graph with its path, for the acyclic reference
+/// check.
+struct AcyclicNode<'a> {
+    path: String,
+    node: &'a Node,
+}
+
+/// The colours of the depth-first search over the acyclic reference edges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AcyclicColor {
+    White,
+    Gray,
+    Black,
+}
+
+/// Report every reference chain that follows a slot the model declares acyclic
+/// (Extension 1, *Constraints*) and revisits a node (`SG-Ref-002`, Extension 5,
+/// *The constraints checked*; R3).
+///
+/// The graph is walked in document order and the edges are the reference
+/// values of the acyclic slots of the node's class: the class's `acyclic`
+/// declaration, inherited along the profile class parent chain and the model
+/// superclass chain. A depth-first search over those edges finds every back
+/// edge to a node on the current chain; the diagnostic names the repeated
+/// node. A model that declares no acyclic slot has no edges and admits every
+/// chain, including a bidirectional one.
+fn check_acyclic_references(document: &Document, diagnostics: &mut Vec<Diagnostic>) {
+    // Most documents load models that declare no acyclic slot: no edge
+    // exists, so the pass has nothing to check.
+    let declares_acyclic = document.vocabulary.modules.values().any(|module| {
+        module
+            .classes
+            .values()
+            .any(|class| !class.acyclic.is_empty())
+            || module
+                .profiles
+                .iter()
+                .flat_map(|profile| profile.classes.iter())
+                .any(|class| {
+                    class
+                        .acyclic
+                        .as_ref()
+                        .is_some_and(|slots| !slots.is_empty())
+                })
+    });
+    if !declares_acyclic {
+        return;
+    }
+    let mut nodes: Vec<AcyclicNode> = Vec::new();
+    collect_acyclic_nodes(&document.root, "document", &mut nodes);
+    let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, entry) in nodes.iter().enumerate() {
+        if let Some(id) = &entry.node.id {
+            by_id.entry(id.clone()).or_insert(index);
+        }
+    }
+    let mut edges: Vec<Vec<(String, usize)>> = Vec::with_capacity(nodes.len());
+    for entry in &nodes {
+        let mut out = Vec::new();
+        let mut seen: BTreeSet<(String, usize)> = BTreeSet::new();
+        for slot in document
+            .vocabulary
+            .class_acyclic_slots(&entry.node.type_value)
+        {
+            let Some(value) = entry.node.slots.get(&slot) else {
+                continue;
+            };
+            for reference in reference_values(value) {
+                if reference.contains('#') {
+                    // A cross-document reference `#alias#anchor` resolves
+                    // through the collection, not the document graph.
+                    continue;
+                }
+                let id = reference.split('.').next().unwrap_or(reference.as_str());
+                let Some(&target) = by_id.get(id) else {
+                    continue;
+                };
+                if seen.insert((slot.clone(), target)) {
+                    out.push((slot.clone(), target));
+                }
+            }
+        }
+        edges.push(out);
+    }
+    let mut color = vec![AcyclicColor::White; nodes.len()];
+    for start in 0..nodes.len() {
+        if color[start] == AcyclicColor::White {
+            visit_acyclic(start, &nodes, &edges, &mut color, diagnostics);
+        }
+    }
+}
+
+fn visit_acyclic(
+    index: usize,
+    nodes: &[AcyclicNode],
+    edges: &[Vec<(String, usize)>],
+    color: &mut [AcyclicColor],
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    color[index] = AcyclicColor::Gray;
+    for (slot, target) in &edges[index] {
+        match color[*target] {
+            AcyclicColor::White => visit_acyclic(*target, nodes, edges, color, diagnostics),
+            AcyclicColor::Gray => {
+                let from = &nodes[index];
+                let repeated = &nodes[*target];
+                let repeated_id = repeated.node.id.as_deref().unwrap_or(&repeated.path);
+                diagnostics.push(Diagnostic {
+                    constraint: Some(format!("{slot}: acyclic in {}", from.node.type_value)),
+                    suggestion: Some(format!(
+                        "Break the cycle at the node `{}`.",
+                        repeated.path
+                    )),
+                    code: "SG-Ref-002".to_string(),
+                    path: from.path.clone(),
+                    slot: Some(slot.clone()),
+                    value: Some(format!("#{repeated_id}")),
+                    message: format!(
+                        "the reference chain through the acyclic slot `{slot}` revisits the node `{}`; the model declares `{slot}` acyclic",
+                        repeated.path
+                    ),
+                    span: from.node.slot_span(slot).or(from.node.span),
+                });
+            }
+            AcyclicColor::Black => {}
+        }
+    }
+    color[index] = AcyclicColor::Black;
+}
+
+/// Index every node of the graph with its path (the paths
+/// [`crate::lml::validate`] and [`Validator`] report) in document order.
+fn collect_acyclic_nodes<'a>(node: &'a Node, path: &str, nodes: &mut Vec<AcyclicNode<'a>>) {
+    nodes.push(AcyclicNode {
+        path: path.to_string(),
+        node,
+    });
+    for value in &node.content {
+        if let Value::Node(child) = value {
+            collect_acyclic_nodes(child, &child_path(path, child), nodes);
+        }
+    }
+    for (name, value) in &node.slots {
+        let slot_path = format!("{path}.{name}");
+        collect_acyclic_nodes_in_value(value, &slot_path, nodes);
+    }
+}
+
+fn collect_acyclic_nodes_in_value<'a>(
+    value: &'a Value,
+    path: &str,
+    nodes: &mut Vec<AcyclicNode<'a>>,
+) {
+    match value {
+        Value::Node(child) => {
+            collect_acyclic_nodes(child, &child_path(path, child), nodes);
+        }
+        Value::List(items) => {
+            for item in items {
+                collect_acyclic_nodes_in_value(item, path, nodes);
+            }
+        }
+        Value::Map(map) => {
+            for item in map.values() {
+                collect_acyclic_nodes_in_value(item, path, nodes);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The state of one validation pass: the graph, the diagnostics collected and
@@ -1285,11 +1456,125 @@ mod tests {
 
     #[test]
     fn bidirectional_references_are_not_a_cycle_diagnostic() {
-        // R3, SG-Ref-002: the specs define no construct by which a model
-        // forbids a cycle, so legitimate bidirectional references report
-        // nothing.
+        // A model that declares no acyclic slot admits every reference chain,
+        // including a legitimate bidirectional one (Core II, *References and
+        // back-references*).
         let source = "{\ntype: note\nid: a\nnext: #b\n}\n\n{\ntype: note\nid: b\nnext: #a\n}\n";
         assert!(codes(source).is_empty());
+    }
+
+    /// A model whose `Concept` class declares `broader` acyclic (Extension 1,
+    /// *Constraints*).
+    const ACYCLIC_MODEL: &str = "lml \"1.0\"\n\nmodels M {\n  class Concept {\n    attribute name, String\n    attribute broader, Concept\n    attribute related, Concept\n  }\n}\n\nprofile m {\n  class Concept {\n    acyclic: [broader]\n  }\n}\n";
+
+    fn acyclic_model_document(body: &str) -> Vec<Diagnostic> {
+        let dir = temp_model(ACYCLIC_MODEL, "m.selm");
+        let source = format!("use m from \"models/m.selm\"\n\n{body}");
+        let diagnostics = model_codes(&source, &dir);
+        std::fs::remove_dir_all(&dir).ok();
+        diagnostics
+    }
+
+    #[test]
+    fn a_cycle_through_an_acyclic_slot_is_sg_ref_002_naming_the_repeated_node() {
+        let diagnostics = acyclic_model_document(
+            "{\ntype: m.concept\nid: a\nbroader: #b\n}\n\n{\ntype: m.concept\nid: b\nbroader: #c\n}\n\n{\ntype: m.concept\nid: c\nbroader: #a\n}\n",
+        );
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["SG-Ref-002"]
+        );
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.path, "document.#c");
+        assert_eq!(diagnostic.slot.as_deref(), Some("broader"));
+        assert_eq!(diagnostic.value.as_deref(), Some("#a"));
+        assert_eq!(
+            diagnostic.constraint.as_deref(),
+            Some("broader: acyclic in m.concept")
+        );
+        assert_eq!(
+            diagnostic.suggestion.as_deref(),
+            Some("Break the cycle at the node `document.#a`.")
+        );
+        assert!(
+            diagnostic.message.contains("document.#a"),
+            "{}",
+            diagnostic.message
+        );
+        assert!(diagnostic.span.is_some());
+    }
+
+    #[test]
+    fn a_self_reference_through_an_acyclic_slot_is_sg_ref_002() {
+        let diagnostics = acyclic_model_document("{\ntype: m.concept\nid: a\nbroader: #a\n}\n");
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|d| d.code.as_str())
+                .collect::<Vec<_>>(),
+            vec!["SG-Ref-002"]
+        );
+        let diagnostic = &diagnostics[0];
+        assert_eq!(diagnostic.path, "document.#a");
+        assert_eq!(diagnostic.slot.as_deref(), Some("broader"));
+        assert_eq!(diagnostic.value.as_deref(), Some("#a"));
+        assert!(diagnostic.message.contains("document.#a"));
+    }
+
+    #[test]
+    fn every_cycle_through_an_acyclic_slot_is_reported() {
+        let diagnostics = acyclic_model_document(
+            "{\ntype: m.concept\nid: a\nbroader: #b\n}\n\n{\ntype: m.concept\nid: b\nbroader: #a\n}\n\n{\ntype: m.concept\nid: c\nbroader: #d\n}\n\n{\ntype: m.concept\nid: d\nbroader: #c\n}\n",
+        );
+        let cycles: Vec<(&str, Option<&str>)> = diagnostics
+            .iter()
+            .filter(|d| d.code == "SG-Ref-002")
+            .map(|d| (d.path.as_str(), d.value.as_deref()))
+            .collect();
+        assert_eq!(
+            cycles,
+            vec![("document.#b", Some("#a")), ("document.#d", Some("#c"))],
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn an_acyclic_slot_without_a_cycle_is_clean() {
+        let diagnostics = acyclic_model_document(
+            "{\ntype: m.concept\nid: a\nbroader: #b\n}\n\n{\ntype: m.concept\nid: b\n}\n",
+        );
+        // The chain a → b ends at b and does not revisit a node.
+        assert!(
+            diagnostics.iter().all(|d| d.code != "SG-Ref-002"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_cycle_through_a_slot_not_declared_acyclic_is_clean() {
+        // `related` is not declared acyclic: the bidirectional chain is
+        // admitted even though the class declares `broader` acyclic.
+        let diagnostics = acyclic_model_document(
+            "{\ntype: m.concept\nid: a\nrelated: #b\n}\n\n{\ntype: m.concept\nid: b\nrelated: #a\n}\n",
+        );
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn an_acyclic_declaration_of_an_unknown_slot_is_sg_model_004() {
+        let model = "lml \"1.0\"\n\nmodels M {\n  class Concept {\n    attribute broader, Concept\n  }\n}\n\nprofile m {\n  class Concept {\n    acyclic: [nosuch]\n  }\n}\n";
+        let dir = temp_model(model, "m.selm");
+        let diagnostics = model_codes("use m from \"models/m.selm\"\n", &dir);
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code == "SG-Model-004" && d.message.contains("nosuch")),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]

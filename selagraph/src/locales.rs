@@ -287,6 +287,7 @@ mod tests {
         "SG-Type-016",
         "SG-Confine-001",
         "SG-Ref-001",
+        "SG-Ref-002",
         "SG-Ref-003",
         "SG-Ref-004",
         "SG-Ref-005",
@@ -360,11 +361,12 @@ mod tests {
         "SG-Security-011",
     ];
 
-    /// A code in the catalogue that the engine does not emit: `SG-Ref-002` (R3,
-    /// *Reference diagnostics*) requires a model-declared forbidden cycle, and
-    /// no construct of Core I, Core II, Extension 1, Extension 5 or Extension
-    /// 6 declares one; see [`crate::validate`]. Its templates stay shipped.
-    const UNEMITTED_CODES: &[&str] = &["SG-Ref-002"];
+    /// A code in the catalogue that the engine does not emit. The list is
+    /// empty: every catalogued code is emitted, `SG-Ref-002` included — it
+    /// is reported for a reference chain that follows a slot the model
+    /// declares acyclic and revisits a node (Extension 1, *Constraints*;
+    /// Extension 5, *The constraints checked*; [`crate::validate`]).
+    const UNEMITTED_CODES: &[&str] = &[];
 
     fn missing_slot_document(locale: &str) -> Vec<Diagnostic> {
         let source =
@@ -429,6 +431,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_catalogued_code_is_emitted() {
+        assert!(
+            UNEMITTED_CODES.is_empty(),
+            "the reference engine emits every catalogued code: {UNEMITTED_CODES:?}"
+        );
+    }
+
+    #[test]
+    fn sg_ref_002_is_localized_in_every_shipped_catalogue() {
+        let diagnostic = Diagnostic {
+            constraint: Some("broader: acyclic in rice.concept".to_string()),
+            suggestion: Some("Break the cycle at the node `document.#a`.".to_string()),
+            code: "SG-Ref-002".to_string(),
+            path: "document.#b".to_string(),
+            slot: Some("broader".to_string()),
+            value: Some("#a".to_string()),
+            message: "the reference chain through the acyclic slot `broader` revisits the node `document.#a`; the model declares `broader` acyclic".to_string(),
+            span: None,
+        };
+        let english = message("en", &diagnostic);
+        let japanese = message("ja", &diagnostic);
+        let french = message("fr", &diagnostic);
+        assert!(english.contains("document.#a"), "{english}");
+        assert!(japanese.contains("循環"), "{japanese}");
+        assert!(japanese.contains("#a"), "{japanese}");
+        assert!(french.contains("cyclique"), "{french}");
+        assert!(french.contains("#a"), "{french}");
+        assert_ne!(japanese, english);
+        assert_ne!(french, english);
     }
 
     #[test]

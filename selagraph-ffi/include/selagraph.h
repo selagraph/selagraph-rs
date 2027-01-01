@@ -1,21 +1,49 @@
 #ifndef SELAGRAPH_H
 #define SELAGRAPH_H
 
+#include <stddef.h>
+
 /* The C ABI of the Selagraph engine — the one engine every runtime binds to.
  *
  * A result string is JSON. Free every string the engine returns with
  * selagraph_string_free; the version string is static and is never freed.
+ *
+ * PROJECTION OUTPUT. A text projection result is {"ok":true,"output":"…"}.
+ * A binary projection target (`epub`) returns {"ok":true,"output":null,
+ * "output_hex":"…"} with the lowercase hex of the bytes; `selagraph_project`
+ * and `selagraph_render` share this shape.
+ *
+ * THE ABI VERSION. `SELAGRAPH_ABI_VERSION` is the major version of the C ABI,
+ * independent of the engine release `selagraph_version()`. It is 1 for the
+ * ABI of Edition 1.0 and is bumped only by an incompatible change. Within a
+ * fixed major every change is additive: an export keeps its symbol, its
+ * parameter types and its return type; a result keeps the name, type and
+ * meaning of every existing field; and new exports, fields and diagnostic
+ * fields may be added (a caller ignores what it does not know). Removing or
+ * renaming an export or field, changing a parameter or return type, or
+ * changing the meaning of an existing field is incompatible and requires a
+ * new ABI major. The full policy is in README.md and docs/RELEASE-RUNBOOK.md.
  *
  * Relative model imports (`use m from "models/m.lml"`) resolve against the
  * working directory; on a target without a filesystem (the wasm build) it is
  * the virtual file map installed with selagraph_install_files.
  */
 
+/* The major version of the C ABI. Bumped only on an incompatible ABI change. */
+#define SELAGRAPH_ABI_VERSION 1
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* The version of the engine, as the workspace declares it. */
+/* The major version of the C ABI the library implements: the value of
+ * SELAGRAPH_ABI_VERSION the library was compiled with. A caller compares it
+ * with the header macro and refuses a library whose major differs. */
+unsigned int selagraph_abi_version(void);
+
+/* The version of the engine, as the workspace declares it. This is the
+ * release version, a different value from the ABI major: it may change in any
+ * 1.x revision without an ABI change. */
 const char *selagraph_version(void);
 
 /* Parse a Selagraph document.
@@ -57,8 +85,15 @@ char *selagraph_check(const char *source);
  * of recognized options (or a field has the wrong type). */
 char *selagraph_evaluate(const char *source, const char *options_json);
 
-/* Project a Selagraph document to a target (`json` today): returns
- * {"ok":true,"output":"…"} or {"ok":false,"diagnostics":[…]}. */
+/* Project a Selagraph document to a projection target (see `selagraph_render`
+ * for the served targets, including the binary `epub`).
+ *
+ * Returns {"ok":true,"output":"…"} when the projected bytes are valid UTF-8,
+ * {"ok":true,"output":null,"output_hex":"…"} with the lowercase hex of the
+ * bytes when they are not (a binary target such as `epub`), or
+ * {"ok":false,"diagnostics":[…]} when the document does not parse or evaluate
+ * or the target is unknown (SG-Unresolved-006); null when `source` or `target`
+ * is null or not valid UTF-8. Free the result with selagraph_string_free. */
 char *selagraph_project(const char *source, const char *target);
 
 /* Format a Selagraph document in its canonical form (Core II, Normalizations).
@@ -216,10 +251,11 @@ char *selagraph_convert(const char *source, const char *from_surface,
  * render`.
  *
  * `target` names a projection target (json, yaml, xml, csv, text, jsonld,
- * html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath, cml,
- * skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl,
- * owl, xliff). `options_json` is optional (NULL for defaults); otherwise
- * it is a JSON object with any of:
+ * html, pdf, svg, epub, toml, lml, urn, rdf, mathml, latex, omml, openmath,
+ * cml, skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
+ * shacl, owl, xliff, mermaid, plantuml, gml). `epub` is a binary target: the
+ * result carries "output":null with "output_hex". `options_json` is optional
+ * (NULL for defaults); otherwise it is a JSON object with any of:
  *   "theme": "default"|"light"|"dark"|"print"  — the html stylesheet;
  *   "highlight": bool                          — html syntax highlighting;
  *   "stream": bool                             — stream the projection; the
