@@ -1,0 +1,1858 @@
+{
+  "schema": "selagraph-benchmark-report/1",
+  "generated_at": "2027-01-01T09:09:53+00:00",
+  "label": "local example",
+  "commit": {
+    "commit": "17abf4c43f42b4a0361f93361d253c8b3b848f74",
+    "commit_date": "2027-01-01T17:02:36+08:00",
+    "branch": "feat/followup-engine-ops"
+  },
+  "hardware": {
+    "system": "Darwin",
+    "release": "23.1.0",
+    "version": "Darwin Kernel Version 23.1.0: Mon Oct  9 21:27:24 PDT 2023; root:xnu-10002.41.9~6/RELEASE_ARM64_T6000",
+    "machine": "arm64",
+    "cpu_model": "Apple M1 Max",
+    "logical_cores": 10,
+    "memory_bytes": 68719476736,
+    "runner_os": null,
+    "runner_arch": null,
+    "runner_name": null
+  },
+  "toolchain": {
+    "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
+    "selagraph": "selagraph 0.0.21"
+  },
+  "methodology": {
+    "runner": "selagraph/examples/bench_report.rs (release)",
+    "max_iterations": 20,
+    "min_ms": 10,
+    "lsp_iterations": 3,
+    "threshold": 1.5,
+    "min_time_ns": 10000.0,
+    "memory_metric": "peak resident set size (ru_maxrss) of the mode process",
+    "sample_corpus": "21 syntax-v2 samples + rice.sel"
+  },
+  "memory": {
+    "parse": {
+      "peak_rss_bytes": 95059968,
+      "wall_seconds": 10.393513540999265
+    },
+    "evaluate": {
+      "peak_rss_bytes": 50348032,
+      "wall_seconds": 5.400046291004401
+    },
+    "project": {
+      "peak_rss_bytes": 49741824,
+      "wall_seconds": 4.500818708009319
+    },
+    "lsp": {
+      "peak_rss_bytes": 108724224,
+      "wall_seconds": 15.582162249978865
+    },
+    "lsp_rpc": {
+      "peak_rss_bytes": 14401536,
+      "wall_seconds": null
+    }
+  },
+  "measurements": {
+    "parse/annotation": {
+      "mode": "parse",
+      "document": "annotation",
+      "bytes": 156,
+      "iterations": 11,
+      "mean_ns": 908166.7272727273,
+      "median_ns": 816250.0,
+      "min_ns": 587083.0
+    },
+    "parse/collection": {
+      "mode": "parse",
+      "document": "collection",
+      "bytes": 450,
+      "iterations": 9,
+      "mean_ns": 1161277.6666666667,
+      "median_ns": 910833.0,
+      "min_ns": 814625.0
+    },
+    "parse/data-structures": {
+      "mode": "parse",
+      "document": "data-structures",
+      "bytes": 438,
+      "iterations": 7,
+      "mean_ns": 1649791.4285714286,
+      "median_ns": 1200375.0,
+      "min_ns": 898333.0
+    },
+    "parse/data": {
+      "mode": "parse",
+      "document": "data",
+      "bytes": 446,
+      "iterations": 9,
+      "mean_ns": 1387282.3333333333,
+      "median_ns": 1159875.0,
+      "min_ns": 831250.0
+    },
+    "parse/diagram": {
+      "mode": "parse",
+      "document": "diagram",
+      "bytes": 206,
+      "iterations": 5,
+      "mean_ns": 2073333.4,
+      "median_ns": 2086125.0,
+      "min_ns": 982042.0
+    },
+    "parse/fill-in": {
+      "mode": "parse",
+      "document": "fill-in",
+      "bytes": 558,
+      "iterations": 3,
+      "mean_ns": 19022555.666666668,
+      "median_ns": 6504500.0,
+      "min_ns": 1716000.0
+    },
+    "parse/formula": {
+      "mode": "parse",
+      "document": "formula",
+      "bytes": 332,
+      "iterations": 3,
+      "mean_ns": 3390055.3333333335,
+      "median_ns": 3916166.0,
+      "min_ns": 1005417.0
+    },
+    "parse/governance": {
+      "mode": "parse",
+      "document": "governance",
+      "bytes": 298,
+      "iterations": 3,
+      "mean_ns": 4146444.6666666665,
+      "median_ns": 3616250.0,
+      "min_ns": 1985709.0
+    },
+    "parse/index": {
+      "mode": "parse",
+      "document": "index",
+      "bytes": 396,
+      "iterations": 3,
+      "mean_ns": 78668083.33333333,
+      "median_ns": 24128084.0,
+      "min_ns": 2534458.0
+    },
+    "parse/introspection": {
+      "mode": "parse",
+      "document": "introspection",
+      "bytes": 416,
+      "iterations": 3,
+      "mean_ns": 50954528.0,
+      "median_ns": 9985000.0,
+      "min_ns": 2157375.0
+    },
+    "parse/nesting": {
+      "mode": "parse",
+      "document": "nesting",
+      "bytes": 382,
+      "iterations": 3,
+      "mean_ns": 10088403.0,
+      "median_ns": 8304875.0,
+      "min_ns": 843292.0
+    },
+    "parse/notebook": {
+      "mode": "parse",
+      "document": "notebook",
+      "bytes": 527,
+      "iterations": 3,
+      "mean_ns": 87015347.33333333,
+      "median_ns": 20694625.0,
+      "min_ns": 1707208.0
+    },
+    "parse/pseudocode": {
+      "mode": "parse",
+      "document": "pseudocode",
+      "bytes": 451,
+      "iterations": 3,
+      "mean_ns": 8787389.0,
+      "median_ns": 2145875.0,
+      "min_ns": 1317792.0
+    },
+    "parse/quantities": {
+      "mode": "parse",
+      "document": "quantities",
+      "bytes": 513,
+      "iterations": 3,
+      "mean_ns": 62881847.333333336,
+      "median_ns": 1096125.0,
+      "min_ns": 803583.0
+    },
+    "parse/relations": {
+      "mode": "parse",
+      "document": "relations",
+      "bytes": 749,
+      "iterations": 6,
+      "mean_ns": 1914562.5,
+      "median_ns": 2161292.0,
+      "min_ns": 1492833.0
+    },
+    "parse/repeats": {
+      "mode": "parse",
+      "document": "repeats",
+      "bytes": 349,
+      "iterations": 10,
+      "mean_ns": 1067854.5,
+      "median_ns": 957792.0,
+      "min_ns": 723292.0
+    },
+    "parse/rice": {
+      "mode": "parse",
+      "document": "rice",
+      "bytes": 40820,
+      "iterations": 3,
+      "mean_ns": 1517922041.6666667,
+      "median_ns": 1567736667.0,
+      "min_ns": 1302286541.0
+    },
+    "parse/security": {
+      "mode": "parse",
+      "document": "security",
+      "bytes": 489,
+      "iterations": 3,
+      "mean_ns": 43436417.0,
+      "median_ns": 45899208.0,
+      "min_ns": 28922209.0
+    },
+    "parse/template": {
+      "mode": "parse",
+      "document": "template",
+      "bytes": 275,
+      "iterations": 3,
+      "mean_ns": 19500986.333333332,
+      "median_ns": 17878292.0,
+      "min_ns": 6777125.0
+    },
+    "parse/templating": {
+      "mode": "parse",
+      "document": "templating",
+      "bytes": 639,
+      "iterations": 3,
+      "mean_ns": 55284833.333333336,
+      "median_ns": 54641042.0,
+      "min_ns": 51524458.0
+    },
+    "parse/transforms": {
+      "mode": "parse",
+      "document": "transforms",
+      "bytes": 375,
+      "iterations": 3,
+      "mean_ns": 49396194.666666664,
+      "median_ns": 44682959.0,
+      "min_ns": 44133417.0
+    },
+    "parse/translation": {
+      "mode": "parse",
+      "document": "translation",
+      "bytes": 345,
+      "iterations": 3,
+      "mean_ns": 48339097.0,
+      "median_ns": 46703792.0,
+      "min_ns": 32289916.0
+    },
+    "evaluate/annotation": {
+      "mode": "evaluate",
+      "document": "annotation",
+      "bytes": 156,
+      "iterations": 20,
+      "mean_ns": 205889.5,
+      "median_ns": 35667.0,
+      "min_ns": 35000.0
+    },
+    "evaluate/collection": {
+      "mode": "evaluate",
+      "document": "collection",
+      "bytes": 450,
+      "iterations": 20,
+      "mean_ns": 25072.95,
+      "median_ns": 25042.0,
+      "min_ns": 24750.0
+    },
+    "evaluate/data-structures": {
+      "mode": "evaluate",
+      "document": "data-structures",
+      "bytes": 438,
+      "iterations": 20,
+      "mean_ns": 48471.0,
+      "median_ns": 48209.0,
+      "min_ns": 47958.0
+    },
+    "evaluate/data": {
+      "mode": "evaluate",
+      "document": "data",
+      "bytes": 446,
+      "iterations": 20,
+      "mean_ns": 27272.9,
+      "median_ns": 27042.0,
+      "min_ns": 26667.0
+    },
+    "evaluate/diagram": {
+      "mode": "evaluate",
+      "document": "diagram",
+      "bytes": 206,
+      "iterations": 20,
+      "mean_ns": 11164.6,
+      "median_ns": 11125.0,
+      "min_ns": 10792.0
+    },
+    "evaluate/fill-in": {
+      "mode": "evaluate",
+      "document": "fill-in",
+      "bytes": 558,
+      "iterations": 3,
+      "mean_ns": 122833.33333333333,
+      "median_ns": 121625.0,
+      "min_ns": 120833.0
+    },
+    "evaluate/formula": {
+      "mode": "evaluate",
+      "document": "formula",
+      "bytes": 332,
+      "iterations": 20,
+      "mean_ns": 12687.55,
+      "median_ns": 12542.0,
+      "min_ns": 12333.0
+    },
+    "evaluate/governance": {
+      "mode": "evaluate",
+      "document": "governance",
+      "bytes": 298,
+      "iterations": 20,
+      "mean_ns": 25145.9,
+      "median_ns": 25000.0,
+      "min_ns": 24708.0
+    },
+    "evaluate/index": {
+      "mode": "evaluate",
+      "document": "index",
+      "bytes": 396,
+      "iterations": 4,
+      "mean_ns": 6631083.25,
+      "median_ns": 6150042.0,
+      "min_ns": 31708.0
+    },
+    "evaluate/introspection": {
+      "mode": "evaluate",
+      "document": "introspection",
+      "bytes": 416,
+      "iterations": 20,
+      "mean_ns": 25941.7,
+      "median_ns": 25459.0,
+      "min_ns": 25042.0
+    },
+    "evaluate/nesting": {
+      "mode": "evaluate",
+      "document": "nesting",
+      "bytes": 382,
+      "iterations": 20,
+      "mean_ns": 113166.65,
+      "median_ns": 24666.0,
+      "min_ns": 23333.0
+    },
+    "evaluate/notebook": {
+      "mode": "evaluate",
+      "document": "notebook",
+      "bytes": 527,
+      "iterations": 20,
+      "mean_ns": 154527.2,
+      "median_ns": 121500.0,
+      "min_ns": 40292.0
+    },
+    "evaluate/pseudocode": {
+      "mode": "evaluate",
+      "document": "pseudocode",
+      "bytes": 451,
+      "iterations": 20,
+      "mean_ns": 21806.3,
+      "median_ns": 22000.0,
+      "min_ns": 20834.0
+    },
+    "evaluate/quantities": {
+      "mode": "evaluate",
+      "document": "quantities",
+      "bytes": 513,
+      "iterations": 20,
+      "mean_ns": 2827.05,
+      "median_ns": 2750.0,
+      "min_ns": 2625.0,
+      "error": "evaluate reported diagnostics"
+    },
+    "evaluate/relations": {
+      "mode": "evaluate",
+      "document": "relations",
+      "bytes": 749,
+      "iterations": 20,
+      "mean_ns": 105246.0,
+      "median_ns": 63209.0,
+      "min_ns": 62416.0
+    },
+    "evaluate/repeats": {
+      "mode": "evaluate",
+      "document": "repeats",
+      "bytes": 349,
+      "iterations": 20,
+      "mean_ns": 61275.05,
+      "median_ns": 59334.0,
+      "min_ns": 58584.0
+    },
+    "evaluate/rice": {
+      "mode": "evaluate",
+      "document": "rice",
+      "bytes": 40820,
+      "iterations": 3,
+      "mean_ns": 518206125.3333333,
+      "median_ns": 590520125.0,
+      "min_ns": 334325292.0
+    },
+    "evaluate/security": {
+      "mode": "evaluate",
+      "document": "security",
+      "bytes": 489,
+      "iterations": 20,
+      "mean_ns": 28502.15,
+      "median_ns": 28375.0,
+      "min_ns": 28208.0
+    },
+    "evaluate/template": {
+      "mode": "evaluate",
+      "document": "template",
+      "bytes": 275,
+      "iterations": 20,
+      "mean_ns": 22922.95,
+      "median_ns": 22834.0,
+      "min_ns": 22708.0,
+      "error": "evaluate reported diagnostics"
+    },
+    "evaluate/templating": {
+      "mode": "evaluate",
+      "document": "templating",
+      "bytes": 639,
+      "iterations": 20,
+      "mean_ns": 81958.45,
+      "median_ns": 81875.0,
+      "min_ns": 81125.0
+    },
+    "evaluate/transforms": {
+      "mode": "evaluate",
+      "document": "transforms",
+      "bytes": 375,
+      "iterations": 20,
+      "mean_ns": 20064.7,
+      "median_ns": 20000.0,
+      "min_ns": 19625.0
+    },
+    "evaluate/translation": {
+      "mode": "evaluate",
+      "document": "translation",
+      "bytes": 345,
+      "iterations": 20,
+      "mean_ns": 53256.25,
+      "median_ns": 53041.0,
+      "min_ns": 52500.0
+    },
+    "project/templating/json": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 38537.45,
+      "median_ns": 32250.0,
+      "min_ns": 31458.0,
+      "target": "json"
+    },
+    "project/templating/yaml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 81850.05,
+      "median_ns": 67334.0,
+      "min_ns": 64208.0,
+      "target": "yaml"
+    },
+    "project/templating/xml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 84418.7,
+      "median_ns": 56917.0,
+      "min_ns": 37333.0,
+      "target": "xml"
+    },
+    "project/templating/csv": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 50547.8,
+      "median_ns": 41333.0,
+      "min_ns": 38333.0,
+      "target": "csv"
+    },
+    "project/templating/text": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 57445.9,
+      "median_ns": 46875.0,
+      "min_ns": 41083.0,
+      "target": "text"
+    },
+    "project/templating/jsonld": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 118129.15,
+      "median_ns": 119792.0,
+      "min_ns": 36959.0,
+      "target": "jsonld"
+    },
+    "project/templating/html": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 129070.75,
+      "median_ns": 107708.0,
+      "min_ns": 57583.0,
+      "target": "html"
+    },
+    "project/templating/pdf": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 113239.65,
+      "median_ns": 111833.0,
+      "min_ns": 109959.0,
+      "target": "pdf"
+    },
+    "project/templating/svg": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 34287.5,
+      "median_ns": 33959.0,
+      "min_ns": 33584.0,
+      "target": "svg"
+    },
+    "project/templating/epub": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 181754.35,
+      "median_ns": 178500.0,
+      "min_ns": 143208.0,
+      "target": "epub"
+    },
+    "project/templating/toml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 89162.5,
+      "median_ns": 73458.0,
+      "min_ns": 47041.0,
+      "target": "toml"
+    },
+    "project/templating/lml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 35495.75,
+      "median_ns": 35542.0,
+      "min_ns": 33500.0,
+      "target": "lml"
+    },
+    "project/templating/urn": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 23999.9,
+      "median_ns": 24000.0,
+      "min_ns": 23500.0,
+      "target": "urn"
+    },
+    "project/templating/rdf": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 55196.0,
+      "median_ns": 55042.0,
+      "min_ns": 54125.0,
+      "target": "rdf"
+    },
+    "project/templating/mathml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 24099.9,
+      "median_ns": 24041.0,
+      "min_ns": 23750.0,
+      "target": "mathml"
+    },
+    "project/templating/latex": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 23939.5,
+      "median_ns": 23917.0,
+      "min_ns": 23500.0,
+      "target": "latex"
+    },
+    "project/templating/omml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 24002.05,
+      "median_ns": 23875.0,
+      "min_ns": 23625.0,
+      "target": "omml"
+    },
+    "project/templating/openmath": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 23747.95,
+      "median_ns": 23708.0,
+      "min_ns": 23458.0,
+      "target": "openmath"
+    },
+    "project/templating/cml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 24383.35,
+      "median_ns": 24334.0,
+      "min_ns": 23833.0,
+      "target": "cml"
+    },
+    "project/templating/skos": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 25941.7,
+      "median_ns": 25917.0,
+      "min_ns": 25333.0,
+      "target": "skos"
+    },
+    "project/templating/rxl": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 24004.05,
+      "median_ns": 24000.0,
+      "min_ns": 23541.0,
+      "target": "rxl"
+    },
+    "project/templating/niso-sts": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 93202.05,
+      "median_ns": 88375.0,
+      "min_ns": 49792.0,
+      "target": "niso-sts"
+    },
+    "project/templating/jats": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 110704.1,
+      "median_ns": 87792.0,
+      "min_ns": 32000.0,
+      "target": "jats"
+    },
+    "project/templating/dita": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 42418.8,
+      "median_ns": 32167.0,
+      "min_ns": 31333.0,
+      "target": "dita"
+    },
+    "project/templating/s1000d": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 37400.05,
+      "median_ns": 37125.0,
+      "min_ns": 36833.0,
+      "target": "s1000d"
+    },
+    "project/templating/iirds": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 37612.25,
+      "median_ns": 37416.0,
+      "min_ns": 36958.0,
+      "target": "iirds"
+    },
+    "project/templating/aas-json": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 40474.95,
+      "median_ns": 40375.0,
+      "min_ns": 39917.0,
+      "target": "aas-json"
+    },
+    "project/templating/linkml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 53310.4,
+      "median_ns": 53083.0,
+      "min_ns": 52542.0,
+      "target": "linkml"
+    },
+    "project/templating/shacl": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 84896.0,
+      "median_ns": 84250.0,
+      "min_ns": 82959.0,
+      "target": "shacl"
+    },
+    "project/templating/owl": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 86624.85,
+      "median_ns": 85875.0,
+      "min_ns": 84708.0,
+      "target": "owl"
+    },
+    "project/templating/xliff": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 5,
+      "mean_ns": 3789600.4,
+      "median_ns": 29625.0,
+      "min_ns": 28625.0,
+      "target": "xliff"
+    },
+    "project/templating/mermaid": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 25462.6,
+      "median_ns": 25167.0,
+      "min_ns": 24708.0,
+      "target": "mermaid"
+    },
+    "project/templating/plantuml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 24741.7,
+      "median_ns": 24750.0,
+      "min_ns": 24375.0,
+      "target": "plantuml"
+    },
+    "project/templating/gml": {
+      "mode": "project",
+      "document": "templating",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 23602.2,
+      "median_ns": 23500.0,
+      "min_ns": 23334.0,
+      "target": "gml"
+    },
+    "project/rice/json": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 7,
+      "mean_ns": 1477851.142857143,
+      "median_ns": 686375.0,
+      "min_ns": 662541.0,
+      "target": "json"
+    },
+    "project/rice/yaml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 42027569.333333336,
+      "median_ns": 1852291.0,
+      "min_ns": 1727417.0,
+      "target": "yaml"
+    },
+    "project/rice/xml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 14997472.333333334,
+      "median_ns": 10238959.0,
+      "min_ns": 8017625.0,
+      "target": "xml"
+    },
+    "project/rice/csv": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 42687250.333333336,
+      "median_ns": 45868167.0,
+      "min_ns": 32529125.0,
+      "target": "csv"
+    },
+    "project/rice/text": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 7,
+      "mean_ns": 2457202.1428571427,
+      "median_ns": 1454750.0,
+      "min_ns": 1413000.0,
+      "target": "text"
+    },
+    "project/rice/jsonld": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 37175555.666666664,
+      "median_ns": 4482209.0,
+      "min_ns": 842375.0,
+      "target": "jsonld"
+    },
+    "project/rice/html": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 4520069.666666667,
+      "median_ns": 1746209.0,
+      "min_ns": 1736583.0,
+      "target": "html"
+    },
+    "project/rice/pdf": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 35307694.666666664,
+      "median_ns": 31170084.0,
+      "min_ns": 5995042.0,
+      "target": "pdf"
+    },
+    "project/rice/svg": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 5,
+      "mean_ns": 12965650.0,
+      "median_ns": 1397833.0,
+      "min_ns": 1379708.0,
+      "target": "svg"
+    },
+    "project/rice/epub": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 27902027.666666668,
+      "median_ns": 3734208.0,
+      "min_ns": 3675542.0,
+      "target": "epub"
+    },
+    "project/rice/toml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 28617791.333333332,
+      "median_ns": 40287167.0,
+      "min_ns": 1147291.0,
+      "target": "toml"
+    },
+    "project/rice/lml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 5,
+      "mean_ns": 4220358.4,
+      "median_ns": 866167.0,
+      "min_ns": 836833.0,
+      "target": "lml"
+    },
+    "project/rice/urn": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 500018.75,
+      "median_ns": 404959.0,
+      "min_ns": 386417.0,
+      "target": "urn"
+    },
+    "project/rice/rdf": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 31410791.666666668,
+      "median_ns": 27764458.0,
+      "min_ns": 1542000.0,
+      "target": "rdf"
+    },
+    "project/rice/mathml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 7,
+      "mean_ns": 4081303.5714285714,
+      "median_ns": 319750.0,
+      "min_ns": 314042.0,
+      "target": "mathml"
+    },
+    "project/rice/latex": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 16,
+      "mean_ns": 741458.0625,
+      "median_ns": 411916.0,
+      "min_ns": 320166.0,
+      "target": "latex"
+    },
+    "project/rice/omml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 5432111.333333333,
+      "median_ns": 418750.0,
+      "min_ns": 415792.0,
+      "target": "omml"
+    },
+    "project/rice/openmath": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 6,
+      "mean_ns": 4659423.666666667,
+      "median_ns": 478250.0,
+      "min_ns": 404625.0,
+      "target": "openmath"
+    },
+    "project/rice/cml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 6847889.0,
+      "median_ns": 7956417.0,
+      "min_ns": 357000.0,
+      "target": "cml"
+    },
+    "project/rice/skos": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 7,
+      "mean_ns": 1551559.4285714286,
+      "median_ns": 376041.0,
+      "min_ns": 370792.0,
+      "target": "skos"
+    },
+    "project/rice/rxl": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 10839597.333333334,
+      "median_ns": 417458.0,
+      "min_ns": 395542.0,
+      "target": "rxl"
+    },
+    "project/rice/niso-sts": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 4426028.333333333,
+      "median_ns": 1091834.0,
+      "min_ns": 1012459.0,
+      "target": "niso-sts"
+    },
+    "project/rice/jats": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 8,
+      "mean_ns": 1293052.25,
+      "median_ns": 1069041.0,
+      "min_ns": 916125.0,
+      "target": "jats"
+    },
+    "project/rice/dita": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 10,
+      "mean_ns": 1007183.3,
+      "median_ns": 992375.0,
+      "min_ns": 977916.0,
+      "target": "dita"
+    },
+    "project/rice/s1000d": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 10,
+      "mean_ns": 1004329.1,
+      "median_ns": 1008583.0,
+      "min_ns": 972000.0,
+      "target": "s1000d"
+    },
+    "project/rice/iirds": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 9,
+      "mean_ns": 1244356.4444444445,
+      "median_ns": 1245208.0,
+      "min_ns": 1211917.0,
+      "target": "iirds"
+    },
+    "project/rice/aas-json": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 27703514.0,
+      "median_ns": 18551042.0,
+      "min_ns": 1580666.0,
+      "target": "aas-json"
+    },
+    "project/rice/linkml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 13,
+      "mean_ns": 1962810.8461538462,
+      "median_ns": 593375.0,
+      "min_ns": 586458.0,
+      "target": "linkml"
+    },
+    "project/rice/shacl": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 10206264.0,
+      "median_ns": 3160167.0,
+      "min_ns": 1452000.0,
+      "target": "shacl"
+    },
+    "project/rice/owl": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 3,
+      "mean_ns": 11167833.333333334,
+      "median_ns": 1102209.0,
+      "min_ns": 1062333.0,
+      "target": "owl"
+    },
+    "project/rice/xliff": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 13,
+      "mean_ns": 810560.8461538461,
+      "median_ns": 798000.0,
+      "min_ns": 777708.0,
+      "target": "xliff"
+    },
+    "project/rice/mermaid": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 15,
+      "mean_ns": 742802.7333333333,
+      "median_ns": 491208.0,
+      "min_ns": 426834.0,
+      "target": "mermaid"
+    },
+    "project/rice/plantuml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 20,
+      "mean_ns": 335502.1,
+      "median_ns": 334708.0,
+      "min_ns": 331417.0,
+      "target": "plantuml"
+    },
+    "project/rice/gml": {
+      "mode": "project",
+      "document": "rice",
+      "bytes": 0,
+      "iterations": 11,
+      "mean_ns": 4742302.818181818,
+      "median_ns": 299541.0,
+      "min_ns": 294291.0,
+      "target": "gml"
+    },
+    "lsp/annotation/format": {
+      "mode": "lsp",
+      "document": "annotation",
+      "bytes": 156,
+      "iterations": 3,
+      "mean_ns": 6154111.0,
+      "median_ns": 4293792.0,
+      "min_ns": 1317625.0,
+      "operation": "format"
+    },
+    "lsp/annotation/diagnose": {
+      "mode": "lsp",
+      "document": "annotation",
+      "bytes": 156,
+      "iterations": 7,
+      "mean_ns": 1673280.0,
+      "median_ns": 1773792.0,
+      "min_ns": 911459.0,
+      "operation": "diagnose"
+    },
+    "lsp/collection/format": {
+      "mode": "lsp",
+      "document": "collection",
+      "bytes": 450,
+      "iterations": 6,
+      "mean_ns": 1828840.3333333333,
+      "median_ns": 1788583.0,
+      "min_ns": 1098875.0,
+      "operation": "format"
+    },
+    "lsp/collection/diagnose": {
+      "mode": "lsp",
+      "document": "collection",
+      "bytes": 450,
+      "iterations": 6,
+      "mean_ns": 1678722.0,
+      "median_ns": 1695750.0,
+      "min_ns": 1377417.0,
+      "operation": "diagnose"
+    },
+    "lsp/data-structures/format": {
+      "mode": "lsp",
+      "document": "data-structures",
+      "bytes": 438,
+      "iterations": 3,
+      "mean_ns": 5724236.0,
+      "median_ns": 6381125.0,
+      "min_ns": 3608542.0,
+      "operation": "format"
+    },
+    "lsp/data-structures/diagnose": {
+      "mode": "lsp",
+      "document": "data-structures",
+      "bytes": 438,
+      "iterations": 7,
+      "mean_ns": 1678309.2857142857,
+      "median_ns": 1554583.0,
+      "min_ns": 954333.0,
+      "operation": "diagnose"
+    },
+    "lsp/data/format": {
+      "mode": "lsp",
+      "document": "data",
+      "bytes": 446,
+      "iterations": 4,
+      "mean_ns": 76223156.25,
+      "median_ns": 2140083.0,
+      "min_ns": 1924792.0,
+      "operation": "format"
+    },
+    "lsp/data/diagnose": {
+      "mode": "lsp",
+      "document": "data",
+      "bytes": 446,
+      "iterations": 3,
+      "mean_ns": 65262402.666666664,
+      "median_ns": 77959500.0,
+      "min_ns": 1505333.0,
+      "operation": "diagnose"
+    },
+    "lsp/diagram/format": {
+      "mode": "lsp",
+      "document": "diagram",
+      "bytes": 206,
+      "iterations": 8,
+      "mean_ns": 1301161.25,
+      "median_ns": 1153958.0,
+      "min_ns": 939291.0,
+      "operation": "format"
+    },
+    "lsp/diagram/diagnose": {
+      "mode": "lsp",
+      "document": "diagram",
+      "bytes": 206,
+      "iterations": 4,
+      "mean_ns": 3060750.0,
+      "median_ns": 3588083.0,
+      "min_ns": 1414625.0,
+      "operation": "diagnose"
+    },
+    "lsp/fill-in/format": {
+      "mode": "lsp",
+      "document": "fill-in",
+      "bytes": 558,
+      "iterations": 6,
+      "mean_ns": 1765743.3333333333,
+      "median_ns": 1677584.0,
+      "min_ns": 1133208.0,
+      "operation": "format"
+    },
+    "lsp/fill-in/diagnose": {
+      "mode": "lsp",
+      "document": "fill-in",
+      "bytes": 558,
+      "iterations": 6,
+      "mean_ns": 1732069.3333333333,
+      "median_ns": 1585292.0,
+      "min_ns": 1274458.0,
+      "operation": "diagnose"
+    },
+    "lsp/formula/format": {
+      "mode": "lsp",
+      "document": "formula",
+      "bytes": 332,
+      "iterations": 3,
+      "mean_ns": 4675875.0,
+      "median_ns": 5325250.0,
+      "min_ns": 2462958.0,
+      "operation": "format"
+    },
+    "lsp/formula/diagnose": {
+      "mode": "lsp",
+      "document": "formula",
+      "bytes": 332,
+      "iterations": 8,
+      "mean_ns": 1298948.125,
+      "median_ns": 1081042.0,
+      "min_ns": 922417.0,
+      "operation": "diagnose"
+    },
+    "lsp/governance/format": {
+      "mode": "lsp",
+      "document": "governance",
+      "bytes": 298,
+      "iterations": 9,
+      "mean_ns": 1313435.2222222222,
+      "median_ns": 1375667.0,
+      "min_ns": 858250.0,
+      "operation": "format"
+    },
+    "lsp/governance/diagnose": {
+      "mode": "lsp",
+      "document": "governance",
+      "bytes": 298,
+      "iterations": 3,
+      "mean_ns": 123557194.0,
+      "median_ns": 1711416.0,
+      "min_ns": 1570500.0,
+      "operation": "diagnose"
+    },
+    "lsp/index/format": {
+      "mode": "lsp",
+      "document": "index",
+      "bytes": 396,
+      "iterations": 5,
+      "mean_ns": 6814383.2,
+      "median_ns": 1559583.0,
+      "min_ns": 902125.0,
+      "operation": "format"
+    },
+    "lsp/index/diagnose": {
+      "mode": "lsp",
+      "document": "index",
+      "bytes": 396,
+      "iterations": 4,
+      "mean_ns": 3224416.75,
+      "median_ns": 3840417.0,
+      "min_ns": 1761750.0,
+      "operation": "diagnose"
+    },
+    "lsp/introspection/format": {
+      "mode": "lsp",
+      "document": "introspection",
+      "bytes": 416,
+      "iterations": 7,
+      "mean_ns": 1488565.4285714286,
+      "median_ns": 1189958.0,
+      "min_ns": 837292.0,
+      "operation": "format"
+    },
+    "lsp/introspection/diagnose": {
+      "mode": "lsp",
+      "document": "introspection",
+      "bytes": 416,
+      "iterations": 9,
+      "mean_ns": 1211657.5555555555,
+      "median_ns": 1298334.0,
+      "min_ns": 909959.0,
+      "operation": "diagnose"
+    },
+    "lsp/nesting/format": {
+      "mode": "lsp",
+      "document": "nesting",
+      "bytes": 382,
+      "iterations": 3,
+      "mean_ns": 4885291.666666667,
+      "median_ns": 2382584.0,
+      "min_ns": 1636458.0,
+      "operation": "format"
+    },
+    "lsp/nesting/diagnose": {
+      "mode": "lsp",
+      "document": "nesting",
+      "bytes": 382,
+      "iterations": 7,
+      "mean_ns": 1687827.2857142857,
+      "median_ns": 1086541.0,
+      "min_ns": 1009042.0,
+      "operation": "diagnose"
+    },
+    "lsp/notebook/format": {
+      "mode": "lsp",
+      "document": "notebook",
+      "bytes": 527,
+      "iterations": 3,
+      "mean_ns": 148082416.66666666,
+      "median_ns": 112628375.0,
+      "min_ns": 92751000.0,
+      "operation": "format"
+    },
+    "lsp/notebook/diagnose": {
+      "mode": "lsp",
+      "document": "notebook",
+      "bytes": 527,
+      "iterations": 3,
+      "mean_ns": 3818625.3333333335,
+      "median_ns": 3870375.0,
+      "min_ns": 3049667.0,
+      "operation": "diagnose"
+    },
+    "lsp/pseudocode/format": {
+      "mode": "lsp",
+      "document": "pseudocode",
+      "bytes": 451,
+      "iterations": 4,
+      "mean_ns": 2543562.5,
+      "median_ns": 2986500.0,
+      "min_ns": 1085875.0,
+      "operation": "format"
+    },
+    "lsp/pseudocode/diagnose": {
+      "mode": "lsp",
+      "document": "pseudocode",
+      "bytes": 451,
+      "iterations": 4,
+      "mean_ns": 2743677.0,
+      "median_ns": 2416208.0,
+      "min_ns": 1353250.0,
+      "operation": "diagnose"
+    },
+    "lsp/quantities/format": {
+      "mode": "lsp",
+      "document": "quantities",
+      "bytes": 513,
+      "iterations": 4,
+      "mean_ns": 2570020.75,
+      "median_ns": 2962959.0,
+      "min_ns": 1309458.0,
+      "operation": "format"
+    },
+    "lsp/quantities/diagnose": {
+      "mode": "lsp",
+      "document": "quantities",
+      "bytes": 513,
+      "iterations": 6,
+      "mean_ns": 1815909.8333333333,
+      "median_ns": 1900917.0,
+      "min_ns": 1122042.0,
+      "operation": "diagnose"
+    },
+    "lsp/relations/format": {
+      "mode": "lsp",
+      "document": "relations",
+      "bytes": 749,
+      "iterations": 4,
+      "mean_ns": 18925155.75,
+      "median_ns": 3954333.0,
+      "min_ns": 2614041.0,
+      "operation": "format"
+    },
+    "lsp/relations/diagnose": {
+      "mode": "lsp",
+      "document": "relations",
+      "bytes": 749,
+      "iterations": 3,
+      "mean_ns": 80722166.66666667,
+      "median_ns": 55867291.0,
+      "min_ns": 7905959.0,
+      "operation": "diagnose"
+    },
+    "lsp/repeats/format": {
+      "mode": "lsp",
+      "document": "repeats",
+      "bytes": 349,
+      "iterations": 3,
+      "mean_ns": 73584167.0,
+      "median_ns": 29617167.0,
+      "min_ns": 26686000.0,
+      "operation": "format"
+    },
+    "lsp/repeats/diagnose": {
+      "mode": "lsp",
+      "document": "repeats",
+      "bytes": 349,
+      "iterations": 3,
+      "mean_ns": 21172930.666666668,
+      "median_ns": 6313875.0,
+      "min_ns": 5281500.0,
+      "operation": "diagnose"
+    },
+    "lsp/rice/format": {
+      "mode": "lsp",
+      "document": "rice",
+      "bytes": 40820,
+      "iterations": 3,
+      "mean_ns": 1631495639.0,
+      "median_ns": 1544821042.0,
+      "min_ns": 1115451875.0,
+      "operation": "format"
+    },
+    "lsp/rice/diagnose": {
+      "mode": "lsp",
+      "document": "rice",
+      "bytes": 40820,
+      "iterations": 3,
+      "mean_ns": 1163319944.6666667,
+      "median_ns": 1068267875.0,
+      "min_ns": 624347959.0,
+      "operation": "diagnose"
+    },
+    "lsp/security/format": {
+      "mode": "lsp",
+      "document": "security",
+      "bytes": 489,
+      "iterations": 3,
+      "mean_ns": 23204875.333333332,
+      "median_ns": 23362084.0,
+      "min_ns": 2842417.0,
+      "operation": "format"
+    },
+    "lsp/security/diagnose": {
+      "mode": "lsp",
+      "document": "security",
+      "bytes": 489,
+      "iterations": 3,
+      "mean_ns": 5313486.333333333,
+      "median_ns": 5673292.0,
+      "min_ns": 3859084.0,
+      "operation": "diagnose"
+    },
+    "lsp/template/format": {
+      "mode": "lsp",
+      "document": "template",
+      "bytes": 275,
+      "iterations": 7,
+      "mean_ns": 1467029.857142857,
+      "median_ns": 1398125.0,
+      "min_ns": 758667.0,
+      "operation": "format"
+    },
+    "lsp/template/diagnose": {
+      "mode": "lsp",
+      "document": "template",
+      "bytes": 275,
+      "iterations": 12,
+      "mean_ns": 870486.0,
+      "median_ns": 647292.0,
+      "min_ns": 543292.0,
+      "operation": "diagnose"
+    },
+    "lsp/templating/format": {
+      "mode": "lsp",
+      "document": "templating",
+      "bytes": 639,
+      "iterations": 4,
+      "mean_ns": 2725635.25,
+      "median_ns": 3234375.0,
+      "min_ns": 1930541.0,
+      "operation": "format"
+    },
+    "lsp/templating/diagnose": {
+      "mode": "lsp",
+      "document": "templating",
+      "bytes": 639,
+      "iterations": 4,
+      "mean_ns": 6937270.75,
+      "median_ns": 3293166.0,
+      "min_ns": 1116625.0,
+      "operation": "diagnose"
+    },
+    "lsp/transforms/format": {
+      "mode": "lsp",
+      "document": "transforms",
+      "bytes": 375,
+      "iterations": 3,
+      "mean_ns": 4648069.333333333,
+      "median_ns": 1764125.0,
+      "min_ns": 980583.0,
+      "operation": "format"
+    },
+    "lsp/transforms/diagnose": {
+      "mode": "lsp",
+      "document": "transforms",
+      "bytes": 375,
+      "iterations": 5,
+      "mean_ns": 2101758.4,
+      "median_ns": 1864542.0,
+      "min_ns": 1424167.0,
+      "operation": "diagnose"
+    },
+    "lsp/translation/format": {
+      "mode": "lsp",
+      "document": "translation",
+      "bytes": 345,
+      "iterations": 6,
+      "mean_ns": 1717805.3333333333,
+      "median_ns": 1877875.0,
+      "min_ns": 1132333.0,
+      "operation": "format"
+    },
+    "lsp/translation/diagnose": {
+      "mode": "lsp",
+      "document": "translation",
+      "bytes": 345,
+      "iterations": 4,
+      "mean_ns": 3069114.75,
+      "median_ns": 2672125.0,
+      "min_ns": 1342459.0,
+      "operation": "diagnose"
+    },
+    "lsp_rpc/hover": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 87805.33486666779,
+      "median_ns": 79249.99226815999,
+      "min_ns": 59625.01745671034,
+      "iterations": 3
+    },
+    "lsp_rpc/definition": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 34874.67377757033,
+      "median_ns": 29291.026294231415,
+      "min_ns": 18791.99407994747,
+      "iterations": 3
+    },
+    "lsp_rpc/completion": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 21666.996569062274,
+      "median_ns": 22916.996385902166,
+      "min_ns": 17541.98456183076,
+      "iterations": 3
+    },
+    "lsp_rpc/documentSymbol": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 73708.34161217014,
+      "median_ns": 29292.015824466944,
+      "min_ns": 21707.99416489899,
+      "iterations": 3
+    },
+    "lsp_rpc/semanticTokens": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 71986.32617170613,
+      "median_ns": 76208.9912313968,
+      "min_ns": 51499.98469278216,
+      "iterations": 3
+    },
+    "lsp_rpc/inlayHint": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 53374.65942526857,
+      "median_ns": 32000.010833144188,
+      "min_ns": 23040.978703647852,
+      "iterations": 3
+    },
+    "lsp_rpc/documentLink": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 112305.3370974958,
+      "median_ns": 122916.01160541177,
+      "min_ns": 54250.00563263893,
+      "iterations": 3
+    },
+    "lsp_rpc/references": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 4458930.663531646,
+      "median_ns": 3044999.990379438,
+      "min_ns": 2667624.9981392175,
+      "iterations": 3
+    },
+    "lsp_rpc/workspaceSymbol": {
+      "mode": "lsp_rpc",
+      "document": "testsuite/samples/templating.sel",
+      "mean_ns": 3311917.0111604035,
+      "median_ns": 3620458.0101184547,
+      "min_ns": 2258334.0178243816,
+      "iterations": 3
+    }
+  },
+  "lsp_rpc": {
+    "available": true,
+    "document": "testsuite/samples/templating.sel",
+    "peak_rss_bytes": 14401536,
+    "requests": {
+      "hover": {
+        "method": "textDocument/hover",
+        "iterations": 3,
+        "mean_us": 87.80533486666779,
+        "median_us": 79.24999226815999,
+        "min_us": 59.62501745671034
+      },
+      "definition": {
+        "method": "textDocument/definition",
+        "iterations": 3,
+        "mean_us": 34.87467377757033,
+        "median_us": 29.291026294231415,
+        "min_us": 18.79199407994747
+      },
+      "completion": {
+        "method": "textDocument/completion",
+        "iterations": 3,
+        "mean_us": 21.666996569062274,
+        "median_us": 22.916996385902166,
+        "min_us": 17.54198456183076
+      },
+      "documentSymbol": {
+        "method": "textDocument/documentSymbol",
+        "iterations": 3,
+        "mean_us": 73.70834161217014,
+        "median_us": 29.292015824466944,
+        "min_us": 21.70799416489899
+      },
+      "semanticTokens": {
+        "method": "textDocument/semanticTokens/full",
+        "iterations": 3,
+        "mean_us": 71.98632617170612,
+        "median_us": 76.2089912313968,
+        "min_us": 51.499984692782164
+      },
+      "inlayHint": {
+        "method": "textDocument/inlayHint",
+        "iterations": 3,
+        "mean_us": 53.37465942526857,
+        "median_us": 32.00001083314419,
+        "min_us": 23.040978703647852
+      },
+      "documentLink": {
+        "method": "textDocument/documentLink",
+        "iterations": 3,
+        "mean_us": 112.3053370974958,
+        "median_us": 122.91601160541177,
+        "min_us": 54.25000563263893
+      },
+      "references": {
+        "method": "textDocument/references",
+        "iterations": 3,
+        "mean_us": 4458.930663531646,
+        "median_us": 3044.999990379438,
+        "min_us": 2667.6249981392175
+      },
+      "workspaceSymbol": {
+        "method": "workspace/symbol",
+        "iterations": 3,
+        "mean_us": 3311.9170111604035,
+        "median_us": 3620.4580101184547,
+        "min_us": 2258.3340178243816
+      }
+    }
+  },
+  "comparison": null,
+  "incumbent": {
+    "schema": "selagraph-incumbent-comparison/1",
+    "generated_at": "2027-01-01T09:08:12Z",
+    "document": "testsuite/samples/rice.sel",
+    "sizes": {
+      "sel_bytes": 40820,
+      "adoc_bytes": 20922
+    },
+    "asciidoc_generated_by_selagraph": true,
+    "methodology": "Each toolchain is measured end-to-end: the process is spawned for every iteration and its wall-clock time and peak resident set size (`ru_maxrss`) are recorded. Selagraph runs its release CLI over `testsuite/samples/rice.sel` (the ISO-style reference document); the incumbents render the equivalent AsciiDoc produced by `selagraph convert --to asciidoc`. Asciidoctor runs `-b html5 -o /dev/null`; Metanorma runs `compile -t iso -x html` when available. The comparison measures the whole command, so startup time is included for both sides.",
+    "toolchains": [
+      {
+        "name": "selagraph",
+        "version": "selagraph 0.0.21",
+        "operations": [
+          {
+            "name": "parse",
+            "available": true,
+            "iterations": 3,
+            "mean_ms": 1568.282667004193,
+            "median_ms": 1620.0967500044499,
+            "min_ms": 1415.2990419825073,
+            "max_ms": 1669.4522090256214,
+            "peak_rss_bytes": 33374208,
+            "command": [
+              "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/target/release/selagraph",
+              "parse",
+              "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/testsuite/samples/rice.sel"
+            ]
+          },
+          {
+            "name": "evaluate",
+            "available": true,
+            "iterations": 3,
+            "mean_ms": 1371.9129306652273,
+            "median_ms": 1620.5817500012927,
+            "min_ms": 838.8767919968814,
+            "max_ms": 1656.2802499975078,
+            "peak_rss_bytes": 38354944,
+            "command": [
+              "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/target/release/selagraph",
+              "evaluate",
+              "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/testsuite/samples/rice.sel"
+            ]
+          },
+          {
+            "name": "project-html",
+            "available": true,
+            "iterations": 3,
+            "mean_ms": 2331.3092366734054,
+            "median_ms": 2117.4371670058463,
+            "min_ms": 2066.4578340074513,
+            "max_ms": 2810.0327090069186,
+            "peak_rss_bytes": 39780352,
+            "command": [
+              "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/target/release/selagraph",
+              "project",
+              "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/testsuite/samples/rice.sel",
+              "--target",
+              "html"
+            ]
+          }
+        ]
+      },
+      {
+        "name": "asciidoctor",
+        "version": "Asciidoctor 2.0.26 [https://asciidoctor.org]",
+        "available": true,
+        "reason": null,
+        "operations": [
+          {
+            "name": "html5",
+            "available": true,
+            "iterations": 3,
+            "mean_ms": 5624.657527669721,
+            "median_ms": 5327.082917006919,
+            "min_ms": 4202.523124986328,
+            "max_ms": 7344.366541015916,
+            "peak_rss_bytes": 30048256,
+            "command": [
+              "/Users/mulgogi/.local/share/mise/installs/ruby/4.0.7/bin/asciidoctor",
+              "-b",
+              "html5",
+              "-o",
+              "/dev/null",
+              "/var/folders/2t/xmdrn2sd2lv2w49dv0zw9_q00000gp/T/selagraph-incumbent-jqb_46qu/rice.adoc"
+            ]
+          }
+        ]
+      },
+      {
+        "name": "metanorma",
+        "available": false,
+        "reason": "skipped",
+        "operations": []
+      }
+    ]
+  },
+  "history": [
+    {
+      "generated_at": "2027-01-01T09:08:57+00:00",
+      "commit": "17abf4c43f42b4a0361f93361d253c8b3b848f74",
+      "branch": "feat/followup-engine-ops",
+      "cpu_model": "Apple M1 Max",
+      "os": "Darwin",
+      "parse_mean_total_ms": 2408.201,
+      "evaluate_mean_total_ms": 337.56,
+      "project_mean_total_ms": 791.917,
+      "lsp_mean_total_ms": 3173.228,
+      "peak_rss_bytes": {
+        "parse": 83951616,
+        "evaluate": 49102848,
+        "project": 49659904,
+        "lsp": 103202816,
+        "lsp_rpc": 14237696
+      }
+    },
+    {
+      "generated_at": "2027-01-01T09:09:53+00:00",
+      "commit": "17abf4c43f42b4a0361f93361d253c8b3b848f74",
+      "branch": "feat/followup-engine-ops",
+      "cpu_model": "Apple M1 Max",
+      "os": "Darwin",
+      "parse_mean_total_ms": 2068.996,
+      "evaluate_mean_total_ms": 525.981,
+      "project_mean_total_ms": 392.78,
+      "lsp_mean_total_ms": 3521.09,
+      "peak_rss_bytes": {
+        "parse": 95059968,
+        "evaluate": 50348032,
+        "project": 49741824,
+        "lsp": 108724224,
+        "lsp_rpc": 14401536
+      }
+    }
+  ]
+}

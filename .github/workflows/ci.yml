@@ -433,12 +433,7 @@ jobs:
       - name: Test the accessibility gate tooling
         run: python3 scripts/tests/test_a11y_gate.py
       - name: Check the published benchmark report is up to date
-        run: |
-          if [ -f benchmarks/report.json ]; then
-            python3 scripts/check-bench-report.py
-          else
-            echo "no benchmarks/report.json committed yet; the benchmark workflow checks every generated report"
-          fi
+        run: python3 scripts/check-bench-report.py
       - name: Validate the Homebrew formula
         run: |
           if command -v ruby >/dev/null 2>&1; then

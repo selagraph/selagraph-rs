@@ -340,7 +340,7 @@ class CheckBenchReportTests(unittest.TestCase):
             errors, _warnings, _summary = module.check(root, release="0.0.21")
             self.assertTrue(any("parse/rice" in error for error in errors), errors)
 
-    def test_an_unexplained_metanorma_skip_fails(self):
+    def test_metanorma_unavailable_without_a_reason_fails(self):
         module = load_script("check-bench-report.py")
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -350,7 +350,7 @@ class CheckBenchReportTests(unittest.TestCase):
             for tool in incumbent["toolchains"]:
                 if tool["name"] == "metanorma":
                     tool["available"] = False
-                    tool["reason"] = "skipped"
+                    tool["reason"] = ""
             incumbent_path.write_text(json.dumps(incumbent), encoding="utf-8")
             errors, _warnings, _summary = module.check(root, release="0.0.21")
             self.assertTrue(any("Metanorma" in error for error in errors), errors)

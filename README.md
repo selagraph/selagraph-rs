@@ -535,10 +535,14 @@ wasmtime run --dir .::/suite target/wasm32-wasip1/release/selagraph.wasm \
   (peak RSS), methodology, history and the baseline comparison (threshold
   1.5x, `--enforce`), and `scripts/bench-incumbent.py` compares against
   Asciidoctor and Metanorma (installed in CI from Ruby 3.2) on the equivalent
-  AsciiDoc of `rice.sel`. The benchmark workflow publishes
-  `benchmarks/report.md`, `benchmarks/report.json`,
-  `benchmarks/history.json` and `benchmarks/incumbent.json` (methodology in
-  [benchmarks/README.md](benchmarks/README.md)).
+  AsciiDoc of `rice.sel`. The published report is
+  [`benchmarks/report.md`](benchmarks/report.md) (+
+  [`report.json`](benchmarks/report.json),
+  [`history.json`](benchmarks/history.json),
+  [`incumbent.json`](benchmarks/incumbent.json); methodology in
+  [benchmarks/README.md](benchmarks/README.md)); the benchmark workflow
+  refreshes it from its pinned runner and uploads the `benchmark-report`
+  artifact on every run.
   `.github/workflows/benchmark.yml` runs it weekly and on pull requests on a
   pinned `ubuntu-22.04` runner and toolchain, posts the report to the job
   summary and uploads it as the `benchmark-report` artifact;

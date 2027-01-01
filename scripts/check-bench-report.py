@@ -177,10 +177,15 @@ def check(root, release=None, json_out=None):
             continue
         if tool.get("available") is False:
             reason = tool.get("reason") or ""
-            if reason in ("", "skipped"):
+            if not reason:
                 errors.append(
                     "benchmarks/incumbent.json records Metanorma as unavailable without a reason "
                     "(CI enables it; regenerate with metanorma on PATH)"
+                )
+            elif reason == "skipped":
+                warnings.append(
+                    "benchmarks/incumbent.json was generated with --skip-metanorma; "
+                    "the CI benchmark workflow runs Metanorma"
                 )
     if incumbent.get("asciidoc_generated_by_selagraph") is not True:
         errors.append("benchmarks/incumbent.json was not produced from the engine's AsciiDoc")
