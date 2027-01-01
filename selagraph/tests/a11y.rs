@@ -520,9 +520,8 @@ fn mf2_escapes_inline_markup_and_the_guide_documents_it() {
     let document = selagraph::parser::parse(
         "~~ Scope\n\
          type: demo.section\n\
-         id: s\n\
-         title: { en: \"Read { type: footnote | A note. } now\" }\n\n\
-         Body.\n",
+         id: s\n\n\
+         Read { type: footnote | A note. } now.\n",
     )
     .expect("the document parses");
     let bundle = localization::mf2_for_locale(&document, "en");
