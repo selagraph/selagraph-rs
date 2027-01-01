@@ -33,6 +33,20 @@
 //!   (`id:`, `#id`, `[[id]]`);
 //! * `textDocument/codeAction` returns the suggestions of the diagnostics of
 //!   the context and a `source.fixAll` formatting action;
+//! * `textDocument/references` reports every occurrence of the identifier,
+//!   type value or template under the cursor, in the document and in the
+//!   workspace documents (open buffers and the `.sel` files under the roots
+//!   `initialize` names);
+//! * `textDocument/semanticTokens/full` returns the semantic tokens of the
+//!   document (type values with their module namespace, slots, identifiers,
+//!   references, anchors, headings, template names, keywords, strings,
+//!   numbers and comments) under a fixed legend;
+//! * `textDocument/inlayHint` reports the class of a `type:` declaration and
+//!   the declared type of each typed slot at the end of its line;
+//! * `textDocument/documentLink` links the model import paths of `use … from
+//!   "<path>"` and the paths of `include "<path>"` to the files they name;
+//! * `workspace/symbol` searches the sections, typed blocks, identifiers and
+//!   templates of the open documents and the workspace roots by name;
 //! * `shutdown` and `exit`.
 //!
 //! Every document text is parsed once per edit: the session holds a bounded
@@ -40,10 +54,11 @@
 //! base directory, holding the parsed document, its vocabulary, its
 //! diagnostics and its canonical form. `didOpen` and `didChange` store the
 //! text and the version and invalidate only the changed document; hover,
-//! definition, completion, document symbols, code actions and formatting read
-//! the cached parse instead of parsing again.
+//! definition, completion, document symbols, code actions, references,
+//! semantic tokens, inlay hints, document links, workspace symbols and
+//! formatting read the cached parse instead of parsing again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -55,6 +70,52 @@ use selagraph::parser::{ParseOptions, ParseOutput};
 /// The number of parsed documents the cache keeps before evicting the least
 /// recently used.
 const CACHE_CAPACITY: usize = 32;
+
+/// The semantic token types of the server's legend, in index order.
+const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "namespace",
+    "type",
+    "class",
+    "property",
+    "variable",
+    "keyword",
+    "string",
+    "number",
+    "comment",
+    "function",
+    "operator",
+];
+
+/// The semantic token modifiers of the server's legend, in bit order.
+const SEMANTIC_TOKEN_MODIFIERS: &[&str] = &[
+    "declaration",
+    "definition",
+    "readonly",
+    "deprecated",
+    "defaultLibrary",
+];
+
+const TOKEN_NAMESPACE: usize = 0;
+const TOKEN_TYPE: usize = 1;
+const TOKEN_CLASS: usize = 2;
+const TOKEN_PROPERTY: usize = 3;
+const TOKEN_VARIABLE: usize = 4;
+const TOKEN_KEYWORD: usize = 5;
+const TOKEN_STRING: usize = 6;
+const TOKEN_NUMBER: usize = 7;
+const TOKEN_COMMENT: usize = 8;
+const TOKEN_FUNCTION: usize = 9;
+const TOKEN_OPERATOR: usize = 10;
+
+const MOD_DECLARATION: u32 = 1 << 0;
+const MOD_DEFINITION: u32 = 1 << 1;
+const MOD_READONLY: u32 = 1 << 2;
+
+/// The most workspace files one workspace-symbol or references request reads.
+const MAX_WORKSPACE_FILES: usize = 2000;
+
+/// The largest workspace file one request reads (bytes).
+const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Serve the language server over stdin and stdout until `exit` or EOF.
 pub fn run() -> ExitCode {
@@ -75,6 +136,7 @@ pub fn run() -> ExitCode {
         match method {
             "initialize" => {
                 workspace.set_locale(request_locale(&value));
+                workspace.set_roots(request_roots(&value));
                 lsp_respond(
                     &mut writer,
                     id,
@@ -85,8 +147,19 @@ pub fn run() -> ExitCode {
                             "documentRangeFormattingProvider": true,
                             "hoverProvider": true,
                             "definitionProvider": true,
+                            "referencesProvider": true,
                             "completionProvider": {"triggerCharacters": [":", ".", "#"]},
                             "documentSymbolProvider": true,
+                            "workspaceSymbolProvider": true,
+                            "semanticTokensProvider": {
+                                "legend": {
+                                    "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                                    "tokenModifiers": SEMANTIC_TOKEN_MODIFIERS
+                                },
+                                "full": true
+                            },
+                            "inlayHintProvider": true,
+                            "documentLinkProvider": {"resolveProvider": false},
                             "renameProvider": true,
                             "codeActionProvider": true
                         }
@@ -227,6 +300,57 @@ pub fn run() -> ExitCode {
                     .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
                 lsp_respond(&mut writer, id, result);
             }
+            "textDocument/references" => {
+                let include_declaration = value
+                    .pointer("/params/context/includeDeclaration")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true);
+                let result = match (request_uri(&value), request_position(&value)) {
+                    (Some(uri), Some((line, character))) => {
+                        workspace.references(uri, line, character, include_declaration)
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                lsp_respond(&mut writer, id, result);
+            }
+            "textDocument/semanticTokens/full" => {
+                let result = request_uri(&value)
+                    .and_then(|uri| workspace.open.get(uri).map(|document| document.text.clone()))
+                    .map(|text| semantic_tokens(&text))
+                    .unwrap_or_else(|| serde_json::json!({"data": []}));
+                lsp_respond(&mut writer, id, result);
+            }
+            "textDocument/inlayHint" => {
+                let range = request_range(&value);
+                let result = request_uri(&value)
+                    .and_then(|uri| {
+                        workspace
+                            .cached(uri)
+                            .map(|(text, entry)| inlay_hints(text, entry, range))
+                    })
+                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                lsp_respond(&mut writer, id, result);
+            }
+            "textDocument/documentLink" => {
+                let result = request_uri(&value)
+                    .and_then(|uri| {
+                        workspace.open.get(uri).map(|document| {
+                            (uri.to_string(), document.text.clone())
+                        })
+                    })
+                    .map(|(uri, text)| document_links(&uri, &text))
+                    .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                lsp_respond(&mut writer, id, result);
+            }
+            "workspace/symbol" => {
+                let query = value
+                    .pointer("/params/query")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let result = workspace.workspace_symbols(&query);
+                lsp_respond(&mut writer, id, result);
+            }
             "shutdown" => {
                 lsp_respond(&mut writer, id, serde_json::Value::Null);
             }
@@ -291,6 +415,82 @@ fn request_position(value: &serde_json::Value) -> Option<(usize, usize)> {
     let line = value.pointer("/params/position/line")?.as_u64()? as usize;
     let character = value.pointer("/params/position/character")?.as_u64()? as usize;
     Some((line, character))
+}
+
+/// The line range of a request (`params.range`): its first and last line.
+fn request_range(value: &serde_json::Value) -> Option<(usize, usize)> {
+    let start = value
+        .pointer("/params/range/start/line")
+        .and_then(serde_json::Value::as_u64)? as usize;
+    let end = value
+        .pointer("/params/range/end/line")
+        .and_then(serde_json::Value::as_u64)? as usize;
+    Some((start, end))
+}
+
+/// The workspace roots an `initialize` request names: `params.rootUri`,
+/// `params.rootPath` and the `params.workspaceFolders[].uri` entries.
+fn request_roots(value: &serde_json::Value) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(uri) = value
+        .pointer("/params/rootUri")
+        .and_then(serde_json::Value::as_str)
+    {
+        if let Some(path) = path_of(uri) {
+            roots.push(path);
+        }
+    }
+    if let Some(path) = value
+        .pointer("/params/rootPath")
+        .and_then(serde_json::Value::as_str)
+    {
+        if !path.is_empty() {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    if let Some(folders) = value
+        .pointer("/params/workspaceFolders")
+        .and_then(serde_json::Value::as_array)
+    {
+        for folder in folders {
+            if let Some(uri) = folder.get("uri").and_then(serde_json::Value::as_str) {
+                if let Some(path) = path_of(uri) {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+/// The UTF-16 code unit column of a character index in a line, as LSP
+/// positions count columns.
+fn utf16_column(line: &str, char_index: usize) -> usize {
+    line.chars().take(char_index).map(char::len_utf16).sum()
+}
+
+/// The character index of a UTF-16 column in a line: the inverse of
+/// [`utf16_column`], for incoming request positions.
+fn char_index_at(line: &str, utf16_character: usize) -> usize {
+    let mut units = 0usize;
+    for (index, character) in line.chars().enumerate() {
+        if units >= utf16_character {
+            return index;
+        }
+        units += character.len_utf16();
+    }
+    line.chars().count()
+}
+
+/// A single-line LSP range between two character columns of a line, in UTF-16
+/// code units.
+fn char_range(line: usize, line_text: &str, start: usize, end: usize) -> serde_json::Value {
+    serde_json::json!({
+        "start": {"line": line, "character": utf16_column(line_text, start)},
+        "end": {"line": line, "character": utf16_column(line_text, end)}
+    })
 }
 
 /// Read one LSP message: the `Content-Length` header, the blank line and the
@@ -593,12 +793,13 @@ struct OpenDocument {
     key: DocumentKey,
 }
 
-/// The open documents of a session, its diagnostic locale setting and the
-/// cache of their parses.
+/// The open documents of a session, its diagnostic locale setting, its
+/// workspace roots and the cache of their parses.
 struct Workspace {
     open: BTreeMap<String, OpenDocument>,
     cache: DocumentCache,
     locale: Option<String>,
+    roots: Vec<PathBuf>,
 }
 
 impl Workspace {
@@ -607,6 +808,7 @@ impl Workspace {
             open: BTreeMap::new(),
             cache: DocumentCache::new(CACHE_CAPACITY),
             locale: None,
+            roots: Vec::new(),
         }
     }
 
@@ -614,6 +816,160 @@ impl Workspace {
     /// document's own locale).
     fn set_locale(&mut self, locale: Option<String>) {
         self.locale = locale;
+    }
+
+    /// Set the workspace roots of the session: the directories whose `.sel`
+    /// documents workspace symbols, references and the workspace search read.
+    fn set_roots(&mut self, roots: Vec<PathBuf>) {
+        self.roots = roots;
+    }
+
+    /// Every document a workspace-wide request searches: the open documents,
+    /// then the `.sel` files under the workspace roots that are not open.
+    fn workspace_documents(&self, current_uri: &str) -> Vec<(String, String)> {
+        let mut documents: Vec<(String, String)> = Vec::new();
+        let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+        for (uri, document) in &self.open {
+            documents.push((uri.clone(), document.text.clone()));
+            if let Some(path) = path_of(uri) {
+                seen.insert(path);
+            }
+        }
+        if let Some(path) = path_of(current_uri) {
+            seen.insert(path);
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        for root in &self.roots {
+            collect_workspace_files(root, &mut files);
+        }
+        files.sort();
+        files.dedup();
+        for path in files {
+            if documents.len() >= MAX_WORKSPACE_FILES {
+                break;
+            }
+            if seen.contains(&path) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if metadata.len() > MAX_WORKSPACE_FILE_BYTES {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            seen.insert(path.clone());
+            documents.push((file_uri(&path), text));
+        }
+        documents
+    }
+
+    /// Every reference to the identifier, type value or template at the
+    /// position, across the document and the workspace documents.
+    fn references(
+        &mut self,
+        uri: &str,
+        line: usize,
+        character: usize,
+        include_declaration: bool,
+    ) -> serde_json::Value {
+        let Some((text, entry)) = self.cached(uri) else {
+            return serde_json::Value::Array(Vec::new());
+        };
+        let line_string = line_at(text, line);
+        let character = char_index_at(line_string, character);
+        let Some(target) = reference_target(text, entry, line, character) else {
+            return serde_json::Value::Array(Vec::new());
+        };
+        let documents = self.workspace_documents(uri);
+        let mut locations: Vec<serde_json::Value> = Vec::new();
+        let mut seen: BTreeSet<(String, usize, usize, usize)> = BTreeSet::new();
+        for (document_uri, document_text) in &documents {
+            let found = reference_locations(
+                document_uri,
+                document_text,
+                &target,
+                include_declaration,
+            );
+            if let Some(items) = found.as_array() {
+                for item in items {
+                    let key = (
+                        item["uri"].as_str().unwrap_or("").to_string(),
+                        item["range"]["start"]["line"].as_u64().unwrap_or(0) as usize,
+                        item["range"]["start"]["character"]
+                            .as_u64()
+                            .unwrap_or(0) as usize,
+                        item["range"]["end"]["character"].as_u64().unwrap_or(0) as usize,
+                    );
+                    if seen.insert(key) {
+                        locations.push(item.clone());
+                    }
+                }
+            }
+        }
+        locations.sort_by_key(|location| {
+            (
+                location["uri"].as_str().unwrap_or("").to_string(),
+                location["range"]["start"]["line"].as_u64().unwrap_or(0),
+                location["range"]["start"]["character"].as_u64().unwrap_or(0),
+            )
+        });
+        serde_json::Value::Array(locations)
+    }
+
+    /// The workspace symbols whose name contains `query` (case-insensitive),
+    /// over the open documents and the workspace roots.
+    fn workspace_symbols(&self, query: &str) -> serde_json::Value {
+        let needle = query.trim().to_lowercase();
+        let mut symbols: Vec<serde_json::Value> = Vec::new();
+        let mut seen: BTreeSet<(String, u64, String)> = BTreeSet::new();
+        for (uri, text) in self.workspace_documents("") {
+            for symbol in symbols_in(&uri, &text) {
+                if !needle.is_empty() {
+                    let name = symbol["name"].as_str().unwrap_or("").to_lowercase();
+                    if !name.contains(&needle) {
+                        continue;
+                    }
+                }
+                let key = (
+                    symbol["location"]["uri"].as_str().unwrap_or("").to_string(),
+                    symbol["location"]["range"]["start"]["line"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    symbol["name"].as_str().unwrap_or("").to_string(),
+                );
+                if seen.insert(key) {
+                    symbols.push(symbol);
+                }
+                if symbols.len() >= MAX_WORKSPACE_FILES {
+                    break;
+                }
+            }
+            if symbols.len() >= MAX_WORKSPACE_FILES {
+                break;
+            }
+        }
+        symbols.sort_by(|left, right| {
+            let left_name = left["name"].as_str().unwrap_or("").to_lowercase();
+            let right_name = right["name"].as_str().unwrap_or("").to_lowercase();
+            left_name
+                .cmp(&right_name)
+                .then_with(|| {
+                    left["location"]["uri"]
+                        .as_str()
+                        .unwrap_or("")
+                        .cmp(right["location"]["uri"].as_str().unwrap_or(""))
+                })
+                .then_with(|| {
+                    left["location"]["range"]["start"]["line"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .cmp(&right["location"]["range"]["start"]["line"].as_u64().unwrap_or(0))
+                })
+        });
+        serde_json::Value::Array(symbols)
     }
 
     /// Store the text and version of a document, invalidating only this
@@ -1745,6 +2101,1191 @@ fn bad_heading(text: &str, hint: usize) -> Option<(usize, usize, usize)> {
     (0..text.lines().count()).find_map(check)
 }
 
+// --- semantic tokens --------------------------------------------------------
+
+/// One semantic token of a line: its character columns, token type index and
+/// modifier bitmask.
+struct SemanticToken {
+    start: usize,
+    end: usize,
+    token_type: usize,
+    modifiers: u32,
+}
+
+fn push_token(
+    tokens: &mut Vec<SemanticToken>,
+    start: usize,
+    end: usize,
+    token_type: usize,
+    modifiers: u32,
+) {
+    if end > start {
+        tokens.push(SemanticToken {
+            start,
+            end,
+            token_type,
+            modifiers,
+        });
+    }
+}
+
+/// The semantic tokens of a document (`textDocument/semanticTokens/full`), in
+/// the encoding of LSP: groups of five delta-encoded integers (delta line,
+/// delta start column, length, token type, token modifiers). Code fences
+/// carry no tokens; a `//` line is one `comment` token.
+fn semantic_tokens(text: &str) -> serde_json::Value {
+    let mut data: Vec<u64> = Vec::new();
+    let mut previous_line = 0usize;
+    let mut previous_start = 0usize;
+    let mut in_fence = false;
+    for (line_index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut tokens = semantic_line_tokens(line);
+        tokens.sort_by_key(|token| (token.start, token.end));
+        let mut last_end = 0usize;
+        for token in tokens {
+            if token.start < last_end || token.end <= token.start {
+                continue;
+            }
+            let start = utf16_column(line, token.start);
+            let end = utf16_column(line, token.end);
+            let length = end.saturating_sub(start);
+            if length == 0 {
+                continue;
+            }
+            let delta_line = line_index - previous_line;
+            let delta_start = if delta_line == 0 {
+                start.saturating_sub(previous_start)
+            } else {
+                start
+            };
+            data.extend_from_slice(&[
+                delta_line as u64,
+                delta_start as u64,
+                length as u64,
+                token.token_type as u64,
+                u64::from(token.modifiers),
+            ]);
+            previous_line = line_index;
+            previous_start = start;
+            last_end = token.end;
+        }
+    }
+    serde_json::json!({"data": data})
+}
+
+/// The semantic tokens of one line of source.
+fn semantic_line_tokens(line: &str) -> Vec<SemanticToken> {
+    let mut tokens: Vec<SemanticToken> = Vec::new();
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return tokens;
+    }
+    let indent = line
+        .chars()
+        .take_while(|character| character.is_whitespace())
+        .count();
+    if trimmed.starts_with("//") {
+        push_token(
+            &mut tokens,
+            indent,
+            line.chars().count(),
+            TOKEN_COMMENT,
+            0,
+        );
+        return tokens;
+    }
+    if trimmed == "{" || trimmed == "}" {
+        push_token(&mut tokens, indent, indent + 1, TOKEN_OPERATOR, 0);
+        return tokens;
+    }
+    if trimmed.starts_with("use ") {
+        push_use_tokens(line, indent, &mut tokens);
+        return tokens;
+    }
+    if trimmed.starts_with("include ") {
+        push_include_tokens(line, indent, &mut tokens);
+        return tokens;
+    }
+    if trimmed.starts_with("template ") {
+        push_template_tokens(line, indent, &mut tokens);
+        return tokens;
+    }
+    if let Some((depth, title)) = heading(trimmed) {
+        push_token(
+            &mut tokens,
+            indent,
+            indent + depth,
+            TOKEN_KEYWORD,
+            MOD_DECLARATION,
+        );
+        let after_tildes: Vec<char> = line.chars().skip(indent + depth).collect();
+        let whitespace = after_tildes
+            .iter()
+            .take_while(|character| character.is_whitespace())
+            .count();
+        let title_start = indent + depth + whitespace;
+        let title_length = title.trim_end().chars().count();
+        if title_length > 0 {
+            push_token(
+                &mut tokens,
+                title_start,
+                title_start + title_length,
+                TOKEN_CLASS,
+                MOD_DECLARATION,
+            );
+        }
+        push_anchors_and_references(line, title_start + title_length, &mut tokens);
+        return tokens;
+    }
+    if let Some((key, key_start, value, value_start)) = declaration(line) {
+        let key_type = if matches!(
+            key.as_str(),
+            "type"
+                | "id"
+                | "nesting"
+                | "title-from"
+                | "title"
+                | "locale"
+                | "version"
+                | "alias"
+                | "insert"
+        ) {
+            TOKEN_KEYWORD
+        } else {
+            TOKEN_PROPERTY
+        };
+        push_token(
+            &mut tokens,
+            key_start,
+            key_start + key.chars().count(),
+            key_type,
+            MOD_DECLARATION,
+        );
+        let chars: Vec<char> = line.chars().collect();
+        let mut value_col = value_start.min(chars.len());
+        while value_col < chars.len() && chars[value_col].is_whitespace() {
+            value_col += 1;
+        }
+        match key.as_str() {
+            "type" => {
+                let value_length = value.chars().count();
+                if let Some(dot) = value.find('.') {
+                    let module_length = value[..dot].chars().count();
+                    push_token(
+                        &mut tokens,
+                        value_col,
+                        value_col + module_length,
+                        TOKEN_NAMESPACE,
+                        MOD_DECLARATION,
+                    );
+                    push_token(
+                        &mut tokens,
+                        value_col + module_length + 1,
+                        value_col + value_length,
+                        TOKEN_TYPE,
+                        MOD_DECLARATION,
+                    );
+                } else {
+                    push_token(
+                        &mut tokens,
+                        value_col,
+                        value_col + value_length,
+                        TOKEN_TYPE,
+                        MOD_DECLARATION,
+                    );
+                }
+            }
+            "id" => {
+                let identifier = unquote(&value);
+                if !identifier.is_empty() {
+                    let quoted = matches!(chars.get(value_col), Some('"') | Some('\''));
+                    let start = if quoted { value_col + 1 } else { value_col };
+                    push_token(
+                        &mut tokens,
+                        start,
+                        start + identifier.chars().count(),
+                        TOKEN_VARIABLE,
+                        MOD_DECLARATION | MOD_DEFINITION,
+                    );
+                }
+            }
+            _ => {
+                if !value.is_empty() {
+                    push_value_tokens(&chars, value_col, &value, &mut tokens);
+                }
+            }
+        }
+        return tokens;
+    }
+    push_anchors_and_references(line, indent, &mut tokens);
+    tokens
+}
+
+/// The semantic tokens of a `use <module>[@<version>] from "<path>"` line.
+fn push_use_tokens(line: &str, indent: usize, tokens: &mut Vec<SemanticToken>) {
+    let chars: Vec<char> = line.chars().collect();
+    push_token(tokens, indent, indent + 3, TOKEN_KEYWORD, 0);
+    let mut i = indent + 3;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let module_start = i;
+    while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '@' {
+        i += 1;
+    }
+    if i > module_start {
+        push_token(
+            tokens,
+            module_start,
+            i,
+            TOKEN_NAMESPACE,
+            MOD_DECLARATION,
+        );
+    }
+    if i < chars.len() && chars[i] == '@' {
+        let version_start = i + 1;
+        i = version_start;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        push_token(tokens, version_start, i, TOKEN_STRING, 0);
+    }
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && chars[end] != quote {
+                end += 1;
+            }
+            push_token(tokens, start, end, TOKEN_STRING, 0);
+            i = if end < chars.len() { end + 1 } else { end };
+            continue;
+        }
+        if chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if matches!(word.as_str(), "from" | "version") {
+                push_token(tokens, start, i, TOKEN_KEYWORD, 0);
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// The semantic tokens of an `include "<path>" [as name]` line.
+fn push_include_tokens(line: &str, indent: usize, tokens: &mut Vec<SemanticToken>) {
+    let chars: Vec<char> = line.chars().collect();
+    push_token(tokens, indent, indent + 7, TOKEN_KEYWORD, 0);
+    let mut i = indent + 7;
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && chars[end] != quote {
+                end += 1;
+            }
+            push_token(tokens, start, end, TOKEN_STRING, 0);
+            i = if end < chars.len() { end + 1 } else { end };
+            continue;
+        }
+        if chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word == "as" {
+                push_token(tokens, start, i, TOKEN_KEYWORD, 0);
+                while i < chars.len() && chars[i].is_whitespace() {
+                    i += 1;
+                }
+                let name_start = i;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+                {
+                    i += 1;
+                }
+                push_token(tokens, name_start, i, TOKEN_VARIABLE, MOD_DECLARATION);
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// The semantic tokens of a `template <name>(…)` line.
+fn push_template_tokens(line: &str, indent: usize, tokens: &mut Vec<SemanticToken>) {
+    let chars: Vec<char> = line.chars().collect();
+    push_token(tokens, indent, indent + 8, TOKEN_KEYWORD, 0);
+    let mut i = indent + 8;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
+        i += 1;
+    }
+    if i > start {
+        push_token(
+            tokens,
+            start,
+            i,
+            TOKEN_FUNCTION,
+            MOD_DECLARATION | MOD_DEFINITION,
+        );
+    }
+    push_anchors_and_references(line, i, tokens);
+}
+
+/// The semantic tokens of a declaration value: quoted strings, `#id`
+/// references, `[[id]]` anchors, numbers and the boolean keywords.
+fn push_value_tokens(
+    chars: &[char],
+    start: usize,
+    value: &str,
+    tokens: &mut Vec<SemanticToken>,
+) {
+    let end = (start + value.chars().count()).min(chars.len());
+    let mut i = start.min(chars.len());
+    while i < end {
+        let character = chars[i];
+        if character == '"' || character == '\'' {
+            let quote = character;
+            let inner_start = i + 1;
+            let mut j = inner_start;
+            while j < end && chars[j] != quote {
+                j += 1;
+            }
+            push_token(tokens, inner_start, j, TOKEN_STRING, 0);
+            i = if j < end { j + 1 } else { j };
+            continue;
+        }
+        if character == '['
+            && i + 1 < end
+            && chars[i + 1] == '['
+            && i + 2 < end
+        {
+            let id_start = i + 2;
+            let mut j = id_start;
+            while j + 1 < end && !(chars[j] == ']' && chars[j + 1] == ']') {
+                j += 1;
+            }
+            if j + 1 < end && chars[j] == ']' && chars[j + 1] == ']' {
+                push_token(tokens, id_start, j, TOKEN_VARIABLE, MOD_DECLARATION);
+                i = j + 2;
+                continue;
+            }
+        }
+        if character == '#' && i + 1 < end && is_identifier_char(chars[i + 1]) {
+            let reference_start = i;
+            let mut j = i + 1;
+            while j < end && is_identifier_char(chars[j]) {
+                j += 1;
+            }
+            push_token(tokens, reference_start, j, TOKEN_VARIABLE, MOD_READONLY);
+            if j < end && chars[j] == '.' {
+                let slot_start = j + 1;
+                let mut k = slot_start;
+                while k < end && is_identifier_char(chars[k]) {
+                    k += 1;
+                }
+                push_token(tokens, slot_start, k, TOKEN_PROPERTY, 0);
+                j = k;
+            }
+            i = j;
+            continue;
+        }
+        if character.is_ascii_digit()
+            || (character == '-' && i + 1 < end && chars[i + 1].is_ascii_digit())
+        {
+            let number_start = i;
+            let mut j = i;
+            if chars[j] == '-' {
+                j += 1;
+            }
+            while j < end && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < end && chars[j] == '.' && chars[j + 1].is_ascii_digit() {
+                j += 1;
+                while j < end && chars[j].is_ascii_digit() {
+                    j += 1;
+                }
+            }
+            push_token(tokens, number_start, j, TOKEN_NUMBER, 0);
+            i = j;
+            continue;
+        }
+        if character.is_alphabetic() || character == '_' {
+            let word_start = i;
+            let mut j = i;
+            while j < end
+                && (chars[j].is_alphanumeric() || chars[j] == '_' || chars[j] == '-')
+            {
+                j += 1;
+            }
+            let word: String = chars[word_start..j].iter().collect();
+            if matches!(word.as_str(), "true" | "false" | "null") {
+                push_token(tokens, word_start, j, TOKEN_KEYWORD, 0);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// The `[[id]]` anchors and `#id` references of a prose line from `from`.
+fn push_anchors_and_references(line: &str, from: usize, tokens: &mut Vec<SemanticToken>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = from.min(chars.len());
+    while i < chars.len() {
+        if chars[i] == '[' && i + 1 < chars.len() && chars[i + 1] == '[' {
+            let id_start = i + 2;
+            let mut j = id_start;
+            while j + 1 < chars.len() && !(chars[j] == ']' && chars[j + 1] == ']') {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == ']' && chars[j + 1] == ']' {
+                push_token(tokens, id_start, j, TOKEN_VARIABLE, MOD_DECLARATION);
+                i = j + 2;
+                continue;
+            }
+        }
+        if chars[i] == '#' && i + 1 < chars.len() && is_identifier_char(chars[i + 1]) {
+            let reference_start = i;
+            let mut j = i + 1;
+            while j < chars.len() && is_identifier_char(chars[j]) {
+                j += 1;
+            }
+            push_token(tokens, reference_start, j, TOKEN_VARIABLE, MOD_READONLY);
+            while j < chars.len() && (chars[j] == '.' || chars[j] == '#') {
+                let separator = chars[j];
+                let start = j + 1;
+                let mut k = start;
+                while k < chars.len() && is_identifier_char(chars[k]) {
+                    k += 1;
+                }
+                if k > start {
+                    push_token(
+                        tokens,
+                        start,
+                        k,
+                        if separator == '.' {
+                            TOKEN_PROPERTY
+                        } else {
+                            TOKEN_VARIABLE
+                        },
+                        if separator == '#' { MOD_READONLY } else { 0 },
+                    );
+                }
+                j = k;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+// --- inlay hints ------------------------------------------------------------
+
+/// The inlay hints of a document: the class of a `type:` declaration and the
+/// declared type of each typed slot at the end of its line.
+fn inlay_hints(
+    text: &str,
+    entry: &CachedDocument,
+    range: Option<(usize, usize)>,
+) -> serde_json::Value {
+    let vocabulary = entry.vocabulary();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found: Vec<(usize, usize, String)> = Vec::new();
+    for scope in &entry.outline {
+        for declaration in &scope.declarations {
+            let line = declaration.line;
+            if let Some((start, end)) = range {
+                if line < start || line > end {
+                    continue;
+                }
+            }
+            let line_text = lines.get(line).copied().unwrap_or("");
+            let character = utf16_column(line_text, line_text.trim_end().chars().count());
+            if declaration.key == "type" {
+                let type_value = unquote(&declaration.value);
+                let Some(class) = vocabulary.and_then(|vocabulary| vocabulary.class(&type_value))
+                else {
+                    continue;
+                };
+                found.push((line, character, format!("class {}", class.name)));
+                continue;
+            }
+            let Some(type_value) = scope.type_value.as_deref() else {
+                continue;
+            };
+            let Some(class) = vocabulary.and_then(|vocabulary| vocabulary.class(type_value)) else {
+                continue;
+            };
+            let Some(slot) = class.slots.get(&declaration.key) else {
+                continue;
+            };
+            let Some(slot_type) = slot.type_name.as_deref() else {
+                continue;
+            };
+            let label = if slot.collection {
+                format!(": {slot_type}[]")
+            } else {
+                format!(": {slot_type}")
+            };
+            found.push((line, character, label));
+        }
+    }
+    found.sort_by_key(|(line, character, _)| (*line, *character));
+    serde_json::Value::Array(
+        found
+            .into_iter()
+            .map(|(line, character, label)| {
+                serde_json::json!({
+                    "position": {"line": line, "character": character},
+                    "label": label,
+                    "kind": 1,
+                    "paddingLeft": true
+                })
+            })
+            .collect(),
+    )
+}
+
+// --- document links ---------------------------------------------------------
+
+/// The import path of a `use <module> from "<path>"` line: the module, the
+/// path and the character columns of the path inside the quotes.
+fn use_import(line: &str) -> Option<(String, String, usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let indent = chars
+        .iter()
+        .take_while(|character| character.is_whitespace())
+        .count();
+    if !slice_starts_with(&chars, indent, "use") {
+        return None;
+    }
+    let after_use = indent + 3;
+    if after_use < chars.len() && !chars[after_use].is_whitespace() {
+        return None;
+    }
+    let mut i = after_use;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let module_start = i;
+    while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '@' {
+        i += 1;
+    }
+    let module: String = chars[module_start..i].iter().collect();
+    if i < chars.len() && chars[i] == '@' {
+        i += 1;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+    }
+    while i < chars.len() {
+        if chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let word_start = i;
+        while i < chars.len()
+            && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+        {
+            i += 1;
+        }
+        if i == word_start {
+            i += 1;
+            continue;
+        }
+        let word: String = chars[word_start..i].iter().collect();
+        if word == "from" {
+            let (path, start, end) = quoted_path_at(&chars, i)?;
+            return Some((module, path, start, end));
+        }
+    }
+    None
+}
+
+/// The path of an `include "<path>"` line and the character columns of the
+/// path inside the quotes.
+fn include_import(line: &str) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let indent = chars
+        .iter()
+        .take_while(|character| character.is_whitespace())
+        .count();
+    if !slice_starts_with(&chars, indent, "include") {
+        return None;
+    }
+    let after = indent + 7;
+    if after < chars.len() && !chars[after].is_whitespace() {
+        return None;
+    }
+    quoted_path_at(&chars, after)
+}
+
+/// The quoted string at or after a character index: its contents and the
+/// character columns of the contents between the quotes.
+fn quoted_path_at(chars: &[char], from: usize) -> Option<(String, usize, usize)> {
+    let mut i = from;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let quote = *chars.get(i)?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let start = i + 1;
+    let mut end = start;
+    while end < chars.len() && chars[end] != quote {
+        end += 1;
+    }
+    if end >= chars.len() {
+        return None;
+    }
+    Some((chars[start..end].iter().collect(), start, end))
+}
+
+/// Resolve a path the document names against its base directory, removing
+/// `.` and `..` components without touching the filesystem.
+fn resolve_import_path(uri: &str, relative: &str) -> PathBuf {
+    let path = PathBuf::from(relative);
+    if path.is_absolute() {
+        return normalize_path(&path);
+    }
+    match document_base(uri) {
+        Some(base) => normalize_path(&base.join(path)),
+        None => normalize_path(&path),
+    }
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+/// The document links of a document: the model import paths of `use … from
+/// "<path>"` and the paths of `include "<path>"`.
+fn document_links(uri: &str, text: &str) -> serde_json::Value {
+    let mut links: Vec<serde_json::Value> = Vec::new();
+    let mut in_fence = false;
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some((module, path, start, end)) = use_import(line) {
+            let target = resolve_import_path(uri, &path);
+            links.push(serde_json::json!({
+                "range": char_range(index, line, start, end),
+                "target": file_uri(&target),
+                "tooltip": format!("Model import `{module}`")
+            }));
+            continue;
+        }
+        if let Some((path, start, end)) = include_import(line) {
+            let target = resolve_import_path(uri, &path);
+            links.push(serde_json::json!({
+                "range": char_range(index, line, start, end),
+                "target": file_uri(&target),
+                "tooltip": format!("Include `{path}`")
+            }));
+        }
+    }
+    serde_json::Value::Array(links)
+}
+
+// --- references -------------------------------------------------------------
+
+/// What a reference request at a position names: an identifier (`id:`, `#id`
+/// or `[[id]]`), a type value, or a template name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReferenceTarget {
+    Identifier(String),
+    TypeValue(String),
+    Template(String),
+}
+
+/// The declaration of a `template <name>(…)` line: the name and its character
+/// columns.
+fn template_declaration(line: &str) -> Option<(String, usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let indent = chars
+        .iter()
+        .take_while(|character| character.is_whitespace())
+        .count();
+    if !slice_starts_with(&chars, indent, "template") {
+        return None;
+    }
+    let after = indent + 8;
+    if after < chars.len() && !chars[after].is_whitespace() {
+        return None;
+    }
+    let mut i = after;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    let start = i;
+    while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((chars[start..i].iter().collect(), start, i))
+}
+
+fn declares_identifier(text: &str, id: &str) -> bool {
+    let anchor = format!("[[{id}]]");
+    for line in text.lines() {
+        if let Some((key, _, value, _)) = declaration(line) {
+            if key == "id" && unquote(&value) == id {
+                return true;
+            }
+        }
+        if line.contains(&anchor) {
+            return true;
+        }
+    }
+    false
+}
+
+fn template_declared(text: &str, name: &str) -> bool {
+    text.lines()
+        .any(|line| template_declaration(line).is_some_and(|(declared, _, _)| declared == name))
+}
+
+/// The identifier, type value or template name at a position of a document.
+fn reference_target(
+    text: &str,
+    entry: &CachedDocument,
+    line: usize,
+    character: usize,
+) -> Option<ReferenceTarget> {
+    let line_string = line_at(text, line);
+    if let Some(scope) = active_scope(&entry.outline, line) {
+        if let Some(declaration) = declaration_at(scope, line) {
+            match declaration.key.as_str() {
+                "id" => {
+                    let identifier = unquote(&declaration.value);
+                    if !identifier.is_empty() {
+                        return Some(ReferenceTarget::Identifier(identifier));
+                    }
+                }
+                "type" => {
+                    let type_value = unquote(&declaration.value);
+                    if !type_value.is_empty() {
+                        return Some(ReferenceTarget::TypeValue(type_value));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(identifier) = anchor_at(line_string, character) {
+        return Some(ReferenceTarget::Identifier(identifier));
+    }
+    if let Some((name, start, end)) = template_declaration(line_string) {
+        if character >= start && character <= end {
+            return Some(ReferenceTarget::Template(name));
+        }
+    }
+    let (token, _, _) = token_at(line_string, character)?;
+    if let Some(reference) = token.strip_prefix('#') {
+        let identifier = reference.split(['.', '#']).next().unwrap_or("");
+        if !identifier.is_empty() {
+            return Some(ReferenceTarget::Identifier(identifier.to_string()));
+        }
+    }
+    if let Some(vocabulary) = entry.vocabulary() {
+        if vocabulary.class(&token).is_some() || vocabulary.enumeration(&token).is_some() {
+            return Some(ReferenceTarget::TypeValue(token));
+        }
+    }
+    if declares_identifier(text, &token) {
+        return Some(ReferenceTarget::Identifier(token));
+    }
+    if template_declared(text, &token) {
+        return Some(ReferenceTarget::Template(token));
+    }
+    None
+}
+
+fn value_bounds(chars: &[char], value_start: usize, value: &str) -> (usize, usize) {
+    let mut start = value_start.min(chars.len());
+    while start < chars.len() && chars[start].is_whitespace() {
+        start += 1;
+    }
+    let end = (start + value.chars().count()).min(chars.len());
+    (start, end)
+}
+
+fn location_json(
+    uri: &str,
+    line: usize,
+    line_text: &str,
+    start: usize,
+    end: usize,
+) -> serde_json::Value {
+    serde_json::json!({"uri": uri, "range": char_range(line, line_text, start, end)})
+}
+
+fn anchor_occurrences(chars: &[char], id: &str) -> Vec<(usize, usize)> {
+    let id_chars: Vec<char> = id.chars().collect();
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        if chars[i] == '[' && chars[i + 1] == '[' {
+            let start = i + 2;
+            let mut end = start;
+            while end + 1 < chars.len() && !(chars[end] == ']' && chars[end + 1] == ']') {
+                end += 1;
+            }
+            if end + 1 < chars.len() && chars[end] == ']' && chars[end + 1] == ']' {
+                if chars[start..end] == id_chars[..] {
+                    found.push((start, end));
+                }
+                i = end + 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn hash_reference_occurrences(chars: &[char], id: &str) -> Vec<(usize, usize)> {
+    let id_chars: Vec<char> = id.chars().collect();
+    let mut found = Vec::new();
+    if id_chars.is_empty() {
+        return found;
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '#'
+            && i + 1 + id_chars.len() <= chars.len()
+            && chars[i + 1..i + 1 + id_chars.len()] == id_chars[..]
+        {
+            let start = i + 1;
+            let end = start + id_chars.len();
+            if end >= chars.len() || !is_identifier_char(chars[end]) {
+                found.push((start, end));
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
+fn token_occurrences(chars: &[char], needle: &str) -> Vec<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let mut found = Vec::new();
+    if needle_chars.is_empty() {
+        return found;
+    }
+    let length = needle_chars.len();
+    let mut i = 0;
+    while i + length <= chars.len() {
+        if chars[i..i + length] == needle_chars[..] {
+            let before_ok = i == 0
+                || (!is_identifier_char(chars[i - 1])
+                    && chars[i - 1] != '#'
+                    && !(chars[i - 1] == '.' && i >= 2 && is_identifier_char(chars[i - 2])));
+            let after = i + length;
+            let after_ok = after >= chars.len()
+                || (!is_identifier_char(chars[after])
+                    && !(chars[after] == '.'
+                        && after + 1 < chars.len()
+                        && is_identifier_char(chars[after + 1])));
+            if before_ok && after_ok {
+                found.push((i, after));
+                i = after;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+fn template_call_occurrences(chars: &[char], name: &str) -> Vec<(usize, usize)> {
+    let name_chars: Vec<char> = name.chars().collect();
+    let mut found = Vec::new();
+    if name_chars.is_empty() {
+        return found;
+    }
+    let mut i = 0;
+    while i + name_chars.len() <= chars.len() {
+        if chars[i..i + name_chars.len()] == name_chars[..] {
+            let before_ok = i == 0 || !is_identifier_char(chars[i - 1]);
+            let end = i + name_chars.len();
+            let mut after = end;
+            while after < chars.len() && chars[after].is_whitespace() {
+                after += 1;
+            }
+            if before_ok && after < chars.len() && chars[after] == '(' {
+                found.push((i, end));
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// The locations of every occurrence of a target in one document.
+fn reference_locations(
+    uri: &str,
+    text: &str,
+    target: &ReferenceTarget,
+    include_declaration: bool,
+) -> serde_json::Value {
+    let mut locations: Vec<serde_json::Value> = Vec::new();
+    let mut in_fence = false;
+    for (index, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.starts_with("//") {
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let declaration_info = declaration(line);
+        match target {
+            ReferenceTarget::Identifier(id) => {
+                if let Some((key, _, value, value_start)) = &declaration_info {
+                    if key == "id" && unquote(value) == id.as_str() && include_declaration {
+                        let (mut start, _) = value_bounds(&chars, *value_start, value);
+                        if chars.get(start) == Some(&'"') || chars.get(start) == Some(&'\'') {
+                            start += 1;
+                        }
+                        let end = (start + id.chars().count()).min(chars.len());
+                        if end > start {
+                            locations.push(location_json(uri, index, line, start, end));
+                        }
+                    }
+                }
+                for (start, end) in anchor_occurrences(&chars, id) {
+                    if include_declaration {
+                        locations.push(location_json(uri, index, line, start, end));
+                    }
+                }
+                for (start, end) in hash_reference_occurrences(&chars, id) {
+                    locations.push(location_json(uri, index, line, start, end));
+                }
+            }
+            ReferenceTarget::TypeValue(type_value) => {
+                let is_declaration = declaration_info.as_ref().is_some_and(
+                    |(key, _, value, _)| key == "type" && unquote(value) == type_value.as_str(),
+                );
+                if is_declaration && !include_declaration {
+                    continue;
+                }
+                for (start, end) in token_occurrences(&chars, type_value) {
+                    locations.push(location_json(uri, index, line, start, end));
+                }
+            }
+            ReferenceTarget::Template(name) => {
+                if let Some((declared, start, end)) = template_declaration(line) {
+                    if declared == name.as_str() {
+                        if include_declaration {
+                            locations.push(location_json(uri, index, line, start, end));
+                        }
+                        continue;
+                    }
+                }
+                for (start, end) in template_call_occurrences(&chars, name) {
+                    locations.push(location_json(uri, index, line, start, end));
+                }
+            }
+        }
+    }
+    serde_json::Value::Array(locations)
+}
+
+// --- workspace symbols ------------------------------------------------------
+
+fn collect_workspace_files(root: &Path, files: &mut Vec<PathBuf>) {
+    if files.len() >= MAX_WORKSPACE_FILES {
+        return;
+    }
+    if root.is_file() {
+        if root
+            .extension()
+            .is_some_and(|extension| extension == "sel")
+        {
+            files.push(root.to_path_buf());
+        }
+        return;
+    }
+    collect_dir(root, 0, files);
+}
+
+fn collect_dir(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) {
+    if files.len() >= MAX_WORKSPACE_FILES || depth > 10 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .collect();
+    children.sort();
+    for child in children {
+        if files.len() >= MAX_WORKSPACE_FILES {
+            return;
+        }
+        let name = child
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        if name.starts_with('.') || name == "target" || name == "node_modules" {
+            continue;
+        }
+        if child.is_dir() {
+            collect_dir(&child, depth + 1, files);
+        } else if child
+            .extension()
+            .is_some_and(|extension| extension == "sel")
+        {
+            files.push(child);
+        }
+    }
+}
+
+/// The workspace symbols of one document: its sections, typed blocks carrying
+/// an identifier or title, template declarations and `[[id]]` anchors.
+fn symbols_in(uri: &str, text: &str) -> Vec<serde_json::Value> {
+    let mut symbols: Vec<serde_json::Value> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for scope in outline(text) {
+        let (name, kind, detail) = match scope.kind {
+            ScopeKind::Section => {
+                let name = scope
+                    .title
+                    .clone()
+                    .or_else(|| scope.type_value.clone())
+                    .or_else(|| scope.id.clone())
+                    .unwrap_or_else(|| "section".to_string());
+                (name, 3u64, scope.type_value.clone())
+            }
+            ScopeKind::Block => {
+                let Some(name) = scope.id.clone().or_else(|| scope.title.clone()) else {
+                    continue;
+                };
+                (name, 5u64, scope.type_value.clone())
+            }
+        };
+        let line_text = lines.get(scope.start_line).copied().unwrap_or("");
+        let mut symbol = serde_json::json!({
+            "name": name,
+            "kind": kind,
+            "location": {
+                "uri": uri,
+                "range": char_range(scope.start_line, line_text, 0, line_text.chars().count())
+            }
+        });
+        if let Some(detail) = detail {
+            symbol["containerName"] = serde_json::json!(detail);
+        }
+        symbols.push(symbol);
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if let Some((name, _, _)) = template_declaration(line) {
+            symbols.push(serde_json::json!({
+                "name": name,
+                "kind": 12,
+                "location": {
+                    "uri": uri,
+                    "range": char_range(index, line, 0, line.chars().count())
+                }
+            }));
+        }
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i + 1 < chars.len() {
+            if chars[i] == '[' && chars[i + 1] == '[' {
+                let start = i + 2;
+                let mut end = start;
+                while end + 1 < chars.len() && !(chars[end] == ']' && chars[end + 1] == ']') {
+                    end += 1;
+                }
+                if end + 1 < chars.len()
+                    && chars[end] == ']'
+                    && chars[end + 1] == ']'
+                    && end > start
+                {
+                    let name: String = chars[start..end].iter().collect();
+                    symbols.push(serde_json::json!({
+                        "name": name,
+                        "kind": 13,
+                        "location": {
+                            "uri": uri,
+                            "range": char_range(index, line, start, end)
+                        }
+                    }));
+                    i = end + 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+    symbols
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2084,5 +3625,269 @@ mod tests {
             text.len()
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Decode the semantic-token data array of LSP into
+    /// `(line, start, length, token_type, modifiers)` tuples.
+    fn decode_semantic_tokens(data: &[u64]) -> Vec<(usize, usize, usize, usize, usize)> {
+        let mut decoded = Vec::new();
+        let mut line = 0usize;
+        let mut start = 0usize;
+        for chunk in data.chunks(5) {
+            let delta_line = chunk[0] as usize;
+            let delta_start = chunk[1] as usize;
+            if delta_line == 0 {
+                start += delta_start;
+            } else {
+                line += delta_line;
+                start = delta_start;
+            }
+            decoded.push((
+                line,
+                start,
+                chunk[2] as usize,
+                chunk[3] as usize,
+                chunk[4] as usize,
+            ));
+        }
+        decoded
+    }
+
+    #[test]
+    fn semantic_tokens_cover_types_slots_references_anchors_and_comments() {
+        let source = "use m from \"models/m.lml\"\n\n// a note\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\n\nThe mass is #scope and [[anchor]].\n";
+        let value = semantic_tokens(source);
+        let data: Vec<u64> = value["data"]
+            .as_array()
+            .expect("the data array")
+            .iter()
+            .map(|number| number.as_u64().expect("integers"))
+            .collect();
+        assert_eq!(data.len() % 5, 0);
+        let decoded = decode_semantic_tokens(&data);
+        // `use m from "models/m.lml"`: the module is a namespace, the path a string.
+        assert!(decoded
+            .iter()
+            .any(|(line, start, length, token_type, _)| *line == 0
+                && *start == 4
+                && *length == 1
+                && SEMANTIC_TOKEN_TYPES[*token_type] == "namespace"));
+        assert!(decoded.iter().any(|(line, _, _, token_type, _)| *line == 0
+            && SEMANTIC_TOKEN_TYPES[*token_type] == "string"));
+        // A `//` line is one comment token.
+        assert!(decoded
+            .iter()
+            .any(|(line, _, _, token_type, _)| *line == 2 && SEMANTIC_TOKEN_TYPES[*token_type] == "comment"));
+        // The heading's tildes are a keyword, its title a class.
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 3 && *start == 0 && *length == 2 && SEMANTIC_TOKEN_TYPES[*token_type] == "keyword"
+        }));
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 3 && *start == 3 && *length == 5 && SEMANTIC_TOKEN_TYPES[*token_type] == "class"
+        }));
+        // `type: m.sample`: the key is a keyword, the module a namespace and
+        // the class path a type.
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 4 && *start == 0 && *length == 4 && SEMANTIC_TOKEN_TYPES[*token_type] == "keyword"
+        }));
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 4 && *start == 6 && *length == 1 && SEMANTIC_TOKEN_TYPES[*token_type] == "namespace"
+        }));
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 4 && *start == 8 && *length == 6 && SEMANTIC_TOKEN_TYPES[*token_type] == "type"
+        }));
+        // `id: scope` declares a variable.
+        assert!(decoded.iter().any(|(line, start, length, token_type, modifiers)| {
+            *line == 5
+                && *start == 4
+                && *length == 5
+                && SEMANTIC_TOKEN_TYPES[*token_type] == "variable"
+                && (*modifiers & MOD_DECLARATION as usize) != 0
+        }));
+        // `mass: 2.5 µg` is a property key and a number.
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 7 && *start == 0 && *length == 4 && SEMANTIC_TOKEN_TYPES[*token_type] == "property"
+        }));
+        assert!(decoded.iter().any(|(line, start, length, token_type, _)| {
+            *line == 7 && *start == 6 && *length == 3 && SEMANTIC_TOKEN_TYPES[*token_type] == "number"
+        }));
+        // Prose references and anchors are tokens too.
+        assert!(decoded.iter().any(|(line, start, length, token_type, modifiers)| {
+            *line == 9
+                && *start == 12
+                && *length == 6
+                && SEMANTIC_TOKEN_TYPES[*token_type] == "variable"
+                && (*modifiers & MOD_READONLY as usize) != 0
+        }));
+        assert!(decoded.iter().any(|(line, start, length, token_type, modifiers)| {
+            *line == 9
+                && *start == 25
+                && *length == 6
+                && SEMANTIC_TOKEN_TYPES[*token_type] == "variable"
+                && (*modifiers & MOD_DECLARATION as usize) != 0
+        }));
+    }
+
+    #[test]
+    fn inlay_hints_report_the_class_and_declared_slot_types() {
+        let dir = temp_model_dir("inlay-hints");
+        let uri = format!("file://{}", dir.join("doc.sel").display());
+        let source = "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\nmoisture: 0.1\n";
+        let mut workspace = Workspace::new();
+        workspace.update(&uri, source.to_string(), Some(1));
+        let (text, entry) = workspace.cached(&uri).expect("the document is open");
+        let hints = inlay_hints(text, entry, None);
+        let hints = hints.as_array().expect("hints are an array");
+        assert_eq!(hints.len(), 3, "{hints:?}");
+        assert_eq!(hints[0]["position"]["line"], 3);
+        assert_eq!(hints[0]["label"], "class Sample");
+        assert_eq!(hints[1]["position"]["line"], 6);
+        assert_eq!(hints[1]["label"], ": String");
+        assert_eq!(hints[2]["position"]["line"], 7);
+        assert_eq!(hints[2]["label"], ": String");
+        // A range restricts the hints to the lines it names.
+        let restricted = inlay_hints(text, entry, Some((3, 3)));
+        let restricted = restricted.as_array().expect("hints are an array");
+        assert_eq!(restricted.len(), 1, "{restricted:?}");
+        assert_eq!(restricted[0]["label"], "class Sample");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn document_links_link_model_imports_and_includes() {
+        let dir = temp_model_dir("document-links");
+        let uri = format!("file://{}", dir.join("doc.sel").display());
+        let source = "use m from \"models/m.lml\"\ninclude \"parts/extra.sel\"\n\n~~ Scope\n";
+        let links = document_links(&uri, source);
+        let links = links.as_array().expect("links are an array");
+        assert_eq!(links.len(), 2, "{links:?}");
+        let model_target = links[0]["target"].as_str().unwrap_or("");
+        assert!(model_target.ends_with("models/m.lml"), "{links:?}");
+        assert_eq!(links[0]["tooltip"], "Model import `m`");
+        assert_eq!(links[0]["range"]["start"], serde_json::json!({"line": 0, "character": 12}));
+        assert_eq!(links[0]["range"]["end"], serde_json::json!({"line": 0, "character": 24}));
+        let include_target = links[1]["target"].as_str().unwrap_or("");
+        assert!(include_target.ends_with("parts/extra.sel"), "{links:?}");
+        assert_eq!(links[1]["tooltip"], "Include `parts/extra.sel`");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn references_find_identifiers_type_values_and_templates() {
+        let dir = temp_model_dir("references");
+        let uri = format!("file://{}", dir.join("doc.sel").display());
+        let source = "use m from \"models/m.lml\"\n\n~~ Scope\ntype: m.sample\nid: scope\n\nmass: 2.5 µg\n\nSee #scope and [[anchor]] and m.sample.\n";
+        let mut workspace = Workspace::new();
+        workspace.update(&uri, source.to_string(), Some(1));
+
+        // The identifier declared by `id: scope`: the declaration and the
+        // `#scope` reference.
+        let locations = workspace.references(&uri, 4, 5, true);
+        let locations = locations.as_array().expect("locations are an array");
+        assert_eq!(locations.len(), 2, "{locations:?}");
+        let declared = workspace.references(&uri, 4, 5, false);
+        let declared = declared.as_array().expect("locations are an array");
+        assert_eq!(declared.len(), 1, "{declared:?}");
+        assert_eq!(declared[0]["range"]["start"]["line"], 8);
+
+        // The type value: its declaration and the prose occurrence.
+        let types = workspace.references(&uri, 3, 8, true);
+        let types = types.as_array().expect("locations are an array");
+        assert_eq!(types.len(), 2, "{types:?}");
+        let types_without_declaration = workspace.references(&uri, 3, 8, false);
+        assert_eq!(
+            types_without_declaration
+                .as_array()
+                .expect("locations are an array")
+                .len(),
+            1
+        );
+
+        // A second open document referencing the same identifier is searched.
+        let other = format!("file://{}", dir.join("other.sel").display());
+        workspace.update(
+            &other,
+            "~~ Other\n\nSee #scope.\n".to_string(),
+            Some(1),
+        );
+        let across = workspace.references(&uri, 4, 5, true);
+        let across = across.as_array().expect("locations are an array");
+        assert!(
+            across.iter().any(|location| location["uri"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("other.sel")),
+            "{across:?}"
+        );
+
+        // The template name: its declaration and the call.
+        let template_uri = format!("file://{}", dir.join("template.sel").display());
+        let template_source = "template greeting(name: String) -> String {\n  title: name\n}\n\n{ greeting(\"x\") }\n";
+        workspace.update(&template_uri, template_source.to_string(), Some(1));
+        let templates = workspace.references(&template_uri, 0, 12, true);
+        let templates = templates.as_array().expect("locations are an array");
+        assert_eq!(templates.len(), 2, "{templates:?}");
+        let templates_without_declaration = workspace.references(&template_uri, 0, 12, false);
+        assert_eq!(
+            templates_without_declaration
+                .as_array()
+                .expect("locations are an array")
+                .len(),
+            1
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_symbols_search_sections_templates_ids_and_anchors() {
+        let dir = temp_model_dir("workspace-symbols");
+        let first = dir.join("first.sel");
+        let second = dir.join("nested/second.sel");
+        std::fs::create_dir_all(second.parent().expect("the nested directory"))
+            .expect("the nested directory creates");
+        std::fs::write(
+            &first,
+            "~~ Scope\nid: scope\n\ntemplate greeting(name: String) -> String {\n  title: name\n}\n\n[[anchor]]\n",
+        )
+        .expect("the document writes");
+        std::fs::write(&second, "~~ Second Scope\n\nBody.\n").expect("the document writes");
+        let uri = format!("file://{}", dir.join("open.sel").display());
+        let mut workspace = Workspace::new();
+        workspace.set_roots(vec![dir.clone()]);
+        workspace.update(
+            &uri,
+            "~~ Open Section\n\nBody.\n".to_string(),
+            Some(1),
+        );
+        let all = workspace.workspace_symbols("");
+        let all = all.as_array().expect("symbols are an array");
+        let names: Vec<&str> = all
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        for expected in ["Open Section", "Scope", "Second Scope", "greeting", "anchor"] {
+            assert!(names.contains(&expected), "{expected} missing from {names:?}");
+        }
+        let filtered = workspace.workspace_symbols("scope");
+        let names: Vec<&str> = filtered
+            .as_array()
+            .expect("symbols are an array")
+            .iter()
+            .filter_map(|symbol| symbol["name"].as_str())
+            .collect();
+        assert!(names.contains(&"Scope"), "{names:?}");
+        assert!(names.contains(&"Second Scope"), "{names:?}");
+        assert!(names.contains(&"Open Section"), "{names:?}");
+        assert!(!names.contains(&"greeting"), "{names:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn utf16_positions_round_trip_over_non_ascii_columns() {
+        let line = "mass: 2.5 µg";
+        let column = line.chars().position(|character| character == 'µ').unwrap();
+        let utf16 = utf16_column(line, column);
+        assert_eq!(char_index_at(line, utf16), column);
+        assert_eq!(char_index_at(line, utf16 + 1), column + 1);
     }
 }
