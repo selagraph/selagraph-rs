@@ -194,9 +194,15 @@ def check(root, release=None, json_out=None):
     expected = release or workspace_version(root) or latest_git_tag(root)
     actual = version_from_toolchain(report)
     if expected and actual and actual != expected:
-        errors.append(
-            f"benchmarks/report.json records Selagraph {actual}, but the latest release/workspace is {expected}"
-        )
+        if release is None:
+            warnings.append(
+                f"benchmarks/report.json records Selagraph {actual}; "
+                f"the workspace is {expected} (regenerate the benchmark report after release)"
+            )
+        else:
+            errors.append(
+                f"benchmarks/report.json records Selagraph {actual}, but the latest release/workspace is {expected}"
+            )
     elif expected and not actual:
         errors.append("benchmarks/report.json toolchain.selagraph carries no version")
 
