@@ -15,11 +15,11 @@ incumbent-toolchain comparison is `scripts/bench-incumbent.py`.
 | `history.json` | One summary row per run (generated at, commit, CPU, total parse/project/LSP means, peak RSS). The report embeds it; `--update-history` appends to it (the last 30 runs are kept). |
 | `incumbent.json` | The end-to-end comparison against Asciidoctor (and Metanorma when available) on the equivalent AsciiDoc of `rice.sel`. |
 
-The committed `report.md`, `report.json`, `history.json` and
-`incumbent.json` in this directory are a generated example (the run's
-hardware, commit and toolchain are recorded in the report itself); the CI
-workflow refreshes the authoritative report from its pinned runner on every
-scheduled run. The CI workflow `.github/workflows/benchmark.yml` runs the
+The benchmark workflow produces `report.md`, `report.json`,
+`history.json` and `incumbent.json` on its pinned runner (the run's
+hardware, commit and toolchain are recorded in the report itself) and
+uploads them as the `benchmark-report` artifact. The CI workflow
+`.github/workflows/benchmark.yml` runs the
 same driver on a pinned runner (`ubuntu-22.04`), with a pinned toolchain
 (`1.89.0`, the workspace MSRV), on a weekly schedule, on demand and on pull
 requests touching the engine, the CLI or the benchmark scripts. Every run
@@ -155,8 +155,9 @@ up to date with the latest release:
   else `Cargo.toml`, else the latest `selagraph-v*` tag).
 
 The `Distribution and Workflow Checks` CI job runs the check on every pull
-request (`python3 scripts/check-bench-report.py`); the benchmark workflow runs
-it on every generated report. A stale report or an unexplained Metanorma skip
+request once `benchmarks/report.json` is committed
+(`python3 scripts/check-bench-report.py`); the benchmark workflow runs it on
+every generated report. A stale report or an unexplained Metanorma skip
 fails the check.
 
 ## Reproducing the baseline check locally

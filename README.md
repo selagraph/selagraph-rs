@@ -149,8 +149,8 @@ selagraph completions zsh > _selagraph
 ### Accessibility, localization and provenance
 
 * **Accessibility.** `selagraph a11y document.sel --target all --format acr`
-  prints the Accessibility Conformance Report (the committed example is
-  [docs/accessibility-acr.md](docs/accessibility-acr.md)). The SVG projection
+  prints the Accessibility Conformance Report (the accessibility gate
+  publishes the generated ACR as the `accessibility-acr.md` artifact). The SVG projection
   carries `role="img"`, `aria-labelledby`, `lang` and `<title>`/`<desc>` when
   the document declares `output { svg { accessible: true } }`; the default SVG
   bytes stay opt-in for the R8 conformance-suite pins (the recorded default
@@ -172,8 +172,8 @@ selagraph completions zsh > _selagraph
   inline notes; `selagraph l10n import` applies translations back and
   reconstructs the inline markup; `selagraph l10n mf2 --locale <tag>` prints
   a MessageFormat 2 bundle (inline markup escaped); `selagraph l10n guide`
-  prints the generated localization guide (committed copy:
-  [docs/localization-guide.md](docs/localization-guide.md)).
+  prints the generated localization guide (the accessibility gate publishes
+  the generated `localization-guide.md` artifact).
 * **Provenance.** `selagraph provenance create document.sel --target html
   --out out.html --manifest manifest.json --sign-key key.pem` emits a signed
   manifest; `selagraph provenance verify manifest.json --projection out.html
@@ -493,11 +493,9 @@ wasmtime run --dir .::/suite target/wasm32-wasip1/release/selagraph.wasm \
   (peak RSS), methodology, history and the baseline comparison (threshold
   1.5x, `--enforce`), and `scripts/bench-incumbent.py` compares against
   Asciidoctor and Metanorma (installed in CI from Ruby 3.2) on the equivalent
-  AsciiDoc of `rice.sel`. The published report is
-  [`benchmarks/report.md`](benchmarks/report.md) (+
-  [`report.json`](benchmarks/report.json),
-  [`history.json`](benchmarks/history.json),
-  [`incumbent.json`](benchmarks/incumbent.json); methodology in
+  AsciiDoc of `rice.sel`. The benchmark workflow publishes
+  `benchmarks/report.md`, `benchmarks/report.json`,
+  `benchmarks/history.json` and `benchmarks/incumbent.json` (methodology in
   [benchmarks/README.md](benchmarks/README.md)).
   `.github/workflows/benchmark.yml` runs it weekly and on pull requests on a
   pinned `ubuntu-22.04` runner and toolchain, posts the report to the job

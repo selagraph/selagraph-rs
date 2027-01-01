@@ -72,8 +72,6 @@ class A11yGateTests(unittest.TestCase):
             "xref(#tab-1)",
         ]:
             self.assertIn(needle, fixture)
-        self.assertTrue((REPO_ROOT / "docs" / "accessibility-acr.md").is_file())
-        self.assertTrue((REPO_ROOT / "docs" / "localization-guide.md").is_file())
 
 
 if __name__ == "__main__":

@@ -119,9 +119,10 @@ accessibility/localization code, on `main`, weekly and on demand on the pinned
 
 1. runs `selagraph a11y <fixture> --target all --format json` and records
    `measured_gaps` per target in `a11y-gate.json`;
-2. generates the ACR (`docs/accessibility-acr.md`) and the localization guide
-   (`docs/localization-guide.md`) and checks they match the committed
-   artifacts;
+2. generates the ACR (`accessibility-acr.md`) and the localization guide
+   (`localization-guide.md`) and uploads them as gate artifacts (pass
+   `--acr-out docs/accessibility-acr.md --guide-out docs/localization-guide.md`
+   to write them into the repository);
 3. validates the projected PDF with **veraPDF 1.30.4** (`--flavour ua2`,
    downloaded from Maven Central, installer SHA-256
    `3365a20890e042ec1b89553e9685b68e1707fcde3f3aa520a581a698f4a6980e`);
@@ -208,15 +209,14 @@ mf2_diagnostic_bundle}`.
   criterion table with the conformance level derived from the automated
   checks (Supports / Partially supports / Does not support / Not evaluated),
   the PDF/UA-2 structural check results, and the measured gaps per target
-  with the external validation gate reference. The committed example is
-  [docs/accessibility-acr.md](accessibility-acr.md), generated from
-  `scripts/fixtures/a11y-demo.sel` and checked by the gate.
+  with the external validation gate reference. The accessibility gate
+  generates the ACR from `scripts/fixtures/a11y-demo.sel` and uploads it as
+  the `accessibility-acr.md` artifact.
 * **Localization guide.** `selagraph l10n guide` prints the generated guide:
   the shipped locales and their direction, the diagnostic catalogue coverage,
   the XLIFF 2.2 conventions (segments, notes, inline placeholders) and the
-  MF2 message rendering. The committed copy is
-  [docs/localization-guide.md](localization-guide.md), checked against the
-  generator by the gate.
+  MF2 message rendering. The accessibility gate generates it and uploads it
+  as the `localization-guide.md` artifact.
 
 ## Using the checks in CI
 

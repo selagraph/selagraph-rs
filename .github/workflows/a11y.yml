@@ -122,10 +122,6 @@ jobs:
             --out "$RUNNER_TEMP/a11y-gate/a11y-gate.json" \
             --acr-out "$RUNNER_TEMP/a11y-gate/accessibility-acr.md" \
             --guide-out "$RUNNER_TEMP/a11y-gate/localization-guide.md"
-      - name: Check the committed ACR and localization guide are up to date
-        run: |
-          diff -u docs/accessibility-acr.md "$RUNNER_TEMP/a11y-gate/accessibility-acr.md"
-          diff -u docs/localization-guide.md "$RUNNER_TEMP/a11y-gate/localization-guide.md"
       - name: Publish the gate report to the job summary
         if: always()
         run: |
