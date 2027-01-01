@@ -3057,9 +3057,16 @@ fn write_pdf(
         debug_assert_eq!(objects.len(), page_id - 1);
         let content_id = page_id + 1;
         let (stream, offsets, _) = &page_streams[index];
+        // The page's StructParents key maps to its ParentTree entry, which
+        // links each marked-content MCID to its structure element.
+        let struct_parents = if page_marks[index].is_empty() {
+            String::new()
+        } else {
+            format!(" /StructParents {index}")
+        };
         objects.push(
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << {font_dictionary} >> >> /Contents {content_id} 0 R >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /Font << {font_dictionary} >> >> /Contents {content_id} 0 R{struct_parents} >>",
                 pdf_number(config.dimensions(page.orientation).0),
                 pdf_number(config.dimensions(page.orientation).1)
             )
