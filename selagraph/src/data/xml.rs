@@ -2,6 +2,15 @@
 
 use std::collections::BTreeMap;
 
+/// A node of an element's mixed content, in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XmlNode {
+    /// Character data directly inside the element.
+    Text(String),
+    /// A child element.
+    Element(Element),
+}
+
 /// An XML element: its name, attributes, text and child elements.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
@@ -13,6 +22,8 @@ pub struct Element {
     pub text: String,
     /// The child elements, in document order.
     pub children: Vec<Element>,
+    /// The mixed content (text and child elements) in document order.
+    pub nodes: Vec<XmlNode>,
 }
 
 impl Element {
@@ -140,6 +151,7 @@ impl<'a> Parser<'a> {
             attributes,
             text: String::new(),
             children: Vec::new(),
+            nodes: Vec::new(),
         };
         if self_closing {
             return Ok(element);
@@ -167,13 +179,26 @@ impl<'a> Parser<'a> {
                 self.position += end + 3;
                 continue;
             }
+            if let Some(after) = rest.strip_prefix("<![CDATA[") {
+                let end = after
+                    .find("]]>")
+                    .ok_or_else(|| "unterminated CDATA section".to_string())?;
+                let text = &after[..end];
+                element.text.push_str(text);
+                element.nodes.push(XmlNode::Text(text.to_string()));
+                self.position += "<![CDATA[".len() + end + 3;
+                continue;
+            }
             if rest.starts_with('<') {
                 let child = self.parse_element()?;
+                element.nodes.push(XmlNode::Element(child.clone()));
                 element.children.push(child);
                 continue;
             }
             let end = rest.find('<').unwrap_or(rest.len());
-            element.text.push_str(&decode_entities(&rest[..end]));
+            let text = decode_entities(&rest[..end]);
+            element.text.push_str(&text);
+            element.nodes.push(XmlNode::Text(text));
             self.position += end;
         }
         Ok(element)

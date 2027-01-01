@@ -139,12 +139,12 @@ fn main() -> ExitCode {
 /// syntax before it is parsed.
 fn read_through_surface(path: &Path, source: &str) -> Result<String, Vec<Diagnostic>> {
     let surface = match selagraph::interop::Surface::from_path(path) {
-        Some(
-            surface @ (selagraph::interop::Surface::AsciiDoc
-            | selagraph::interop::Surface::Markdown
-            | selagraph::interop::Surface::Rst
-            | selagraph::interop::Surface::Cham),
-        ) => surface,
+        Some(surface)
+            if surface != selagraph::interop::Surface::Sel
+                && surface != selagraph::interop::Surface::PandocJson =>
+        {
+            surface
+        }
         _ => return Ok(source.to_string()),
     };
     selagraph::interop::convert_with_base(
@@ -1542,17 +1542,25 @@ fn run_convert(args: &[String]) -> ExitCode {
         return usage(USAGE);
     };
     let path = Path::new(&file);
+    let source = match fs::read_to_string(path) {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("{}: {error}", path.display());
+            return ExitCode::from(1);
+        }
+    };
     let from_surface = match from {
         Some(from_name) => match selagraph::interop::Surface::parse_name(&from_name) {
             Some(surface) => surface,
             None => {
                 eprintln!(
-                    "selagraph convert: unknown surface `{from_name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
+                    "selagraph convert: unknown surface `{from_name}` (expected {})",
+                    selagraph::interop::Surface::names()
                 );
                 return ExitCode::from(1);
             }
         },
-        None => match selagraph::interop::Surface::from_path(path) {
+        None => match selagraph::interop::Surface::detect(path, &source) {
             Some(surface) => surface,
             None => {
                 eprintln!(
@@ -1567,31 +1575,17 @@ fn run_convert(args: &[String]) -> ExitCode {
             Some(surface) => surface,
             None => {
                 eprintln!(
-                    "selagraph convert: unknown surface `{name}` (expected sel, asciidoc, markdown, rst, cham or pandoc-json)"
+                    "selagraph convert: unknown surface `{name}` (expected {})",
+                    selagraph::interop::Surface::names()
                 );
                 return ExitCode::from(1);
             }
         },
         None => selagraph::interop::Surface::Sel,
     };
-    let source = match fs::read_to_string(path) {
-        Ok(source) => source,
-        Err(error) => {
-            eprintln!("{}: {error}", path.display());
-            return ExitCode::from(1);
-        }
-    };
     let base = path.parent();
     if check_round_trip {
-        if from_surface != selagraph::interop::Surface::Sel
-            || !matches!(
-                to_surface,
-                selagraph::interop::Surface::AsciiDoc
-                    | selagraph::interop::Surface::Markdown
-                    | selagraph::interop::Surface::Rst
-                    | selagraph::interop::Surface::Cham
-            )
-        {
+        if from_surface != selagraph::interop::Surface::Sel || !to_surface.has_projection() {
             return usage(USAGE);
         }
         let (document, diagnostics) = match selagraph::interop::read_sel(&source, base) {
@@ -1790,6 +1784,16 @@ fn target_extension(target: &str) -> &str {
     match target {
         "yaml" => "yml",
         "text" => "txt",
+        "niso-sts" => "sts.xml",
+        "jats" => "jats.xml",
+        "dita" => "dita.xml",
+        "s1000d" => "s1000d.xml",
+        "iirds" => "iirds.ttl",
+        "aas-json" => "aas.json",
+        "linkml" => "linkml.yaml",
+        "shacl" => "shacl.ttl",
+        "owl" => "owl.ttl",
+        "xliff" => "xliff",
         other => other,
     }
 }
@@ -2705,8 +2709,9 @@ selagraph project [--locale <tag>] <file> --target <target>
 Evaluate a document and print its projection to the target on standard output.
 The target names a projection of the engine (json, yaml, xml, csv, text,
 jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml, latex, omml, openmath,
-cml, skos, rxl, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf, ps,
-png, apng, mng and jng are recognised and diagnosed as unsupported.
+cml, skos, rxl, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml,
+shacl, owl, xliff, mermaid, plantuml, gml). The R4 targets cgm, emf, wmf,
+ps, png, apng, mng and jng are recognised and diagnosed as unsupported.
 "
         }
         "render" => {
@@ -2719,8 +2724,9 @@ of a lossy target are reported on standard error.
 
   --target, -t <target>  the projection target (json, yaml, xml, csv, text,
                          jsonld, html, pdf, svg, toml, lml, urn, rdf, mathml,
-                         latex, omml, openmath, cml, skos, rxl, mermaid,
-                         plantuml, gml)
+                         latex, omml, openmath, cml, skos, rxl, niso-sts, jats,
+                         dita, s1000d, iirds, aas-json, linkml, shacl, owl,
+                         xliff, mermaid, plantuml, gml)
   --out, -o <dir>        write the output into a directory
   --watch                render again when the document changes
   --stream               write the projected nodes in graph order as they are produced
@@ -2753,9 +2759,11 @@ file extension names. The converted text goes to standard output, or to
 --out; the loss report of the conversion prints on standard error as
 `loss: <path>: <reason>`.
 
-  --from, -f <surface>  sel, asciidoc (adoc), markdown (md), rst, cham or
-                        pandoc-json; inferred from the file extension when
-                        omitted
+  --from, -f <surface>  sel, asciidoc (adoc), markdown (md), rst, cham,
+                        pandoc-json, niso-sts, jats, dita, s1000d, iirds,
+                        aas-json, linkml, shacl, owl or xliff; inferred from
+                        the file extension or the content of .xml/.ttl/.yaml
+                        when omitted
   --to, -t <surface>    the target surface; defaults to sel
   --out, -o <file>      write the converted text to <file>
   --round-trip          with --from sel: read the projected text back and
@@ -2907,7 +2915,7 @@ fn print_help() {
     println!(
         "  render [--locale <tag>] <file> --target <t> [--out <dir>] [--watch] [--theme <t>] [--highlight] [--source-map] [--stream]  render a document to a target"
     );
-    println!("  convert <file> [--from <surface>] [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, rst, cham, pandoc-json)");
+    println!("  convert <file> [--from <surface>] [--to <surface>]  convert between surfaces (sel, asciidoc, markdown, rst, cham, pandoc-json, niso-sts, jats, dita, s1000d, iirds, aas-json, linkml, shacl, owl, xliff)");
     println!("  matrix <file>                print the projection matrix from the loaded models");
     println!(
         "  round-trip <file>            format, reparse and report every difference of the graphs"
