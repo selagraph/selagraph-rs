@@ -309,6 +309,21 @@ fn expected_loss_paths(node: &Node, path: &str, target: &str, out: &mut Vec<Stri
         {
             out.push(path.to_string());
         }
+        "mermaid" | "plantuml" => {
+            let is_diagram = node.type_value == "diagram"
+                || node.type_value.starts_with("diagram.")
+                || node.type_value.ends_with(".diagram");
+            if !is_diagram {
+                out.push(path.to_string());
+            }
+        }
+        "gml" => {
+            let is_feature = node.type_value == "gml.feature"
+                || (node.type_value.starts_with("gml.") && leaf == "feature");
+            if !is_feature {
+                out.push(path.to_string());
+            }
+        }
         _ => {}
     }
     for (slot, value) in &node.slots {
@@ -468,7 +483,7 @@ proptest! {
             match *target {
                 "jsonld" => expected.push("@context".to_string()),
                 "csv" | "text" | "mathml" | "latex" | "omml" | "openmath" | "cml" | "skos"
-                | "rxl" => {
+                | "rxl" | "mermaid" | "plantuml" | "gml" => {
                     expected_loss_paths(&document.root, "document", target, &mut expected);
                 }
                 _ => {}

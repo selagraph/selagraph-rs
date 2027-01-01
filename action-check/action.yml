@@ -1,0 +1,73 @@
+name: Selagraph Check
+description: >-
+  Run the Selagraph engine's `check` verb over documents and upload the
+  SARIF 2.1.0 report to code scanning.
+author: Selagraph
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  files:
+    description: >-
+      Documents or directories to check, as a space-separated list. A
+      directory is walked for `.sel` documents.
+    required: false
+    default: "."
+  version:
+    description: >-
+      selagraph-cli release version to install (for example `0.0.19`). Empty
+      uses a preinstalled `selagraph` on PATH, or the latest release when
+      none is found.
+    required: false
+    default: ""
+  engine-path:
+    description: >-
+      Path to an already installed `selagraph` binary. When set, nothing is
+      downloaded and `version` is ignored.
+    required: false
+    default: ""
+  sarif-file:
+    description: Path the SARIF 2.1.0 report is written to.
+    required: false
+    default: "selagraph.sarif"
+  upload-sarif:
+    description: Whether to upload the SARIF report with `github/codeql-action/upload-sarif`.
+    required: false
+    default: "true"
+
+outputs:
+  sarif:
+    description: Path of the written SARIF report.
+    value: ${{ steps.check.outputs.sarif }}
+  exit-code:
+    description: Exit code of `selagraph check` (0 when every document is clean, 1 with diagnostics).
+    value: ${{ steps.check.outputs.exit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run selagraph check
+      id: check
+      shell: bash
+      env:
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_ENGINE_PATH: ${{ inputs.engine-path }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set +e
+        bash "${{ github.action_path }}/check.sh"
+        code=$?
+        echo "exit=$code" >> "$GITHUB_OUTPUT"
+        exit 0
+    - name: Upload SARIF
+      if: ${{ inputs.upload-sarif == 'true' && steps.check.outputs.sarif != '' }}
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.check.outputs.sarif }}
+        category: selagraph
+    - name: Fail when diagnostics were reported
+      if: ${{ steps.check.outputs.exit != '0' }}
+      shell: bash
+      run: exit ${{ steps.check.outputs.exit }}

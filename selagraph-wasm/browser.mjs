@@ -45,6 +45,9 @@ export const TARGETS = [
   "shacl",
   "owl",
   "xliff",
+  "mermaid",
+  "plantuml",
+  "gml",
 ];
 
 const encoder = new TextEncoder();

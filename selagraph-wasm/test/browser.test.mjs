@@ -27,7 +27,7 @@ test("version is the workspace version", () => {
 });
 
 test("TARGETS names the projection targets the engine serves", () => {
-  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff"]) {
+  for (const target of ["json", "yaml", "xml", "csv", "text", "jsonld", "html", "pdf", "svg", "toml", "lml", "urn", "rdf", "mathml", "latex", "omml", "openmath", "cml", "skos", "rxl", "niso-sts", "jats", "dita", "s1000d", "iirds", "aas-json", "linkml", "shacl", "owl", "xliff", "mermaid", "plantuml", "gml"]) {
     assert.ok(TARGETS.includes(target), `${target} is a target`);
   }
 });
@@ -129,7 +129,7 @@ test("describe and types answer from the built-in vocabulary", () => {
   const types = engine.types();
   assert.deepEqual(types, {
     ok: true,
-    types: ["annotation.annotation-section", "annotation.entry", "annotation.hierarchy", "annotation.marker", "annotation.reference", "annotation.registry", "annotation.section", "annotation.text", "annotation.text-block", "cham.annotation", "cham.annotation-section", "cham.book", "cham.frontmatter", "cham.marker", "cham.part", "cham.piece", "cham.reference", "cham.registry", "cham.subordinate", "cham.text-block", "primmel.conformance-test", "primmel.evidence", "primmel.form", "primmel.limit", "primmel.passport", "primmel.process", "primmel.profile", "primmel.requirement", "primmel.state-machine", "primmel.subject", "primmel.verdict", "rice.definition", "rice.note", "rice.sample", "selm.annotation", "selm.assertion", "selm.class", "selm.config", "selm.config-option", "selm.content-model", "selm.data", "selm.evaluation", "selm.function", "selm.meta", "selm.meta-slot", "selm.node", "selm.param", "selm.profile", "selm.profile-block", "selm.projection", "selm.region", "selm.rule", "selm.security", "selm.shorthand", "selm.slot", "selm.surface", "selm.surface-member", "selm.template", "selm.view"],
+    types: ["annotation.annotation-section", "annotation.entry", "annotation.hierarchy", "annotation.marker", "annotation.reference", "annotation.registry", "annotation.section", "annotation.text", "annotation.text-block", "cham.annotation", "cham.annotation-section", "cham.book", "cham.frontmatter", "cham.marker", "cham.part", "cham.piece", "cham.reference", "cham.registry", "cham.subordinate", "cham.text-block", "diagram.diagram", "diagram.edge", "diagram.node", "gml.feature", "gml.geometry", "matrix.symbol", "primmel.conformance-test", "primmel.evidence", "primmel.form", "primmel.limit", "primmel.passport", "primmel.process", "primmel.profile", "primmel.requirement", "primmel.state-machine", "primmel.subject", "primmel.verdict", "raster.image", "rice.definition", "rice.note", "rice.sample", "selm.annotation", "selm.assertion", "selm.class", "selm.config", "selm.config-option", "selm.content-model", "selm.data", "selm.evaluation", "selm.function", "selm.meta", "selm.meta-slot", "selm.node", "selm.param", "selm.profile", "selm.profile-block", "selm.projection", "selm.region", "selm.rule", "selm.security", "selm.shorthand", "selm.slot", "selm.surface", "selm.surface-member", "selm.template", "selm.view", "vector.graphic", "vector.path", "vector.shape", "visual.value"],
   });
 
   const documentTypes = engine.types("~~ Scope\ntype: iso-standard.section.scope\n");

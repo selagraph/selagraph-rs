@@ -45,6 +45,102 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.SELAGRAPH_CI_PAT_TOKEN || secrets.GITHUB_TOKEN }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
+  supply-chain:
+    name: Crate SBOM, signatures and attestation
+    runs-on: ubuntu-latest
+    needs: release-plz
+    if: success()
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve the released version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(awk '/^\[workspace.package\]/{found=1; next} found && /^version[[:space:]]*=/{value=$0; sub(/^[^"]*"/, "", value); sub(/".*$/, "", value); print value; exit}' Cargo.toml)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ -n "$version" ] && gh release view "selagraph-v$version" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "released=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::no selagraph-v$version release exists (release-plz made no release this run); skipping the crate supply-chain artifacts"
+          fi
+      - name: Download the published crates
+        id: crates
+        if: steps.version.outputs.released == 'true'
+        run: |
+          mkdir -p dist
+          for crate in selagraph selagraph-cli; do
+            curl -fsSL --retry 5 --retry-delay 5 \
+              "https://crates.io/api/v1/crates/${crate}/${{ steps.version.outputs.version }}/download" \
+              -o "dist/${crate}-${{ steps.version.outputs.version }}.crate" || true
+          done
+          ls -la dist
+          if ls dist/*.crate >/dev/null 2>&1; then
+            echo "crates=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "crates=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate the CycloneDX SBOM
+        if: steps.version.outputs.released == 'true'
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: dist/selagraph-rs.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Install cosign
+        if: steps.version.outputs.released == 'true'
+        uses: sigstore/cosign-installer@v3
+      - name: Sign the SBOM and the crates (keyless Sigstore)
+        if: steps.version.outputs.released == 'true'
+        run: |
+          cosign sign-blob --yes --bundle dist/selagraph-rs.cdx.json.bundle dist/selagraph-rs.cdx.json
+          for crate in dist/*.crate; do
+            [ -f "$crate" ] || continue
+            cosign sign-blob --yes --bundle "${crate}.bundle" "$crate"
+          done
+      - name: Attest the build provenance of the crates
+        if: steps.version.outputs.released == 'true' && steps.crates.outputs.crates == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/*.crate
+      - name: Attest the SBOM
+        if: steps.version.outputs.released == 'true' && steps.crates.outputs.crates == 'true'
+        uses: actions/attest-sbom@v2
+        with:
+          subject-path: dist/*.crate
+          sbom-path: dist/selagraph-rs.cdx.json
+      - name: Attach the SBOM and signatures to the release
+        if: steps.version.outputs.released == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          files="dist/selagraph-rs.cdx.json dist/selagraph-rs.cdx.json.bundle"
+          for crate in dist/*.crate; do
+            [ -f "$crate" ] || continue
+            files="$files $crate ${crate}.bundle"
+          done
+          gh release upload "selagraph-v${{ steps.version.outputs.version }}" $files --clobber
+      - name: Upload the supply-chain artifacts
+        if: steps.version.outputs.released == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: selagraph-crate-supply-chain
+          path: |
+            dist/selagraph-rs.cdx.json
+            dist/selagraph-rs.cdx.json.bundle
+            dist/*.crate
+            dist/*.crate.bundle
+          if-no-files-found: warn
+
   trigger-docs:
     name: Trigger Docs Rebuild
     runs-on: ubuntu-latest

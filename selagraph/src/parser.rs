@@ -157,6 +157,7 @@ pub fn parse_recovering(
     crate::projections::validate_fonts(&document, &mut diagnostics);
     crate::projections::validate_output_targets(&document, &mut diagnostics);
     crate::surface::validate_surfaces(&mut document, options.base, &mut diagnostics);
+    crate::algebra::diagram::validate_diagrams(&document, &mut diagnostics);
     Ok(ParseOutput {
         document,
         diagnostics,
