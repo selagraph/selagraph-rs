@@ -34,6 +34,7 @@ type: figure
 id: fig-1
 title: Grain
 alt: "A bag of rice"
+path: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg=="
 
 ! grain.png
 }

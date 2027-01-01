@@ -447,7 +447,7 @@ fn xliff_splits_segments_and_preserves_inline_markup_across_a_round_trip() {
         "{exported}"
     );
     assert!(
-        exported.contains(&format!("<segment id=\"{}s2\">", format!("{}.", unit.id))),
+        exported.contains(&format!("<segment id=\"{}.s2\">", unit.id)),
         "{exported}"
     );
     assert!(exported.contains("<note>segments="), "{exported}");

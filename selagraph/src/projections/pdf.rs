@@ -2200,7 +2200,7 @@ fn layout_blocks(blocks: &[FlowBlock], config: &PdfConfig) -> Vec<PdfBlock> {
         let tag = match &block.role {
             FlowRole::Figure { alt } => PdfTag::Figure { alt: alt.clone() },
             FlowRole::Formula { alt } => PdfTag::Formula { alt: alt.clone() },
-            FlowRole::Caption => PdfTag::Caption,
+            FlowRole::TableCaption { .. } => PdfTag::Caption,
             FlowRole::TableRow { .. } | FlowRole::None => match &block.kind {
                 FlowKind::Heading { level, .. } => PdfTag::Heading(*level),
                 FlowKind::Paragraph(_) | FlowKind::TableRow(_) | FlowKind::Code(_) => {
@@ -2334,6 +2334,8 @@ struct OutlineEntry {
     title: String,
     page: usize,
     y: f64,
+    /// The layout block of the heading, for the structure destination.
+    block: usize,
 }
 
 struct Paginator<'a> {
@@ -2501,6 +2503,7 @@ fn paginate(blocks: &[PdfBlock], config: &PdfConfig) -> (Vec<PdfPage>, Vec<Outli
                     title: title.clone(),
                     page: paginator.pages.len() - 1,
                     y: baseline,
+                    block: index,
                 });
             }
             let per_cell = matches!(block.role, FlowRole::TableRow { .. })
@@ -2781,6 +2784,7 @@ fn outline_item_dict(
     root_id: usize,
     base_page_id: usize,
     item_id: &dyn Fn(usize) -> usize,
+    struct_dest: Option<usize>,
 ) -> String {
     let node = &tree.items[index];
     let parent_id = match node.parent {
@@ -2806,10 +2810,14 @@ fn outline_item_dict(
             subtree_count(tree, index)
         ));
     }
-    let page_id = base_page_id + 2 * node.entry.page;
+    let target = match struct_dest {
+        // A structure destination targets the heading's structure element
+        // (PDF 2.0, 12.3.2.3; PDF/UA-2, 8.8).
+        Some(node_id) => format!("{node_id} 0 R"),
+        None => format!("{} 0 R", base_page_id + 2 * node.entry.page),
+    };
     dict.push_str(&format!(
-        " /Dest [{} 0 R /XYZ 0 {} null] >>",
-        page_id,
+        " /Dest [{target} /XYZ 0 {} null] >>",
         pdf_number(node.entry.y)
     ));
     dict
@@ -2848,7 +2856,11 @@ struct StructNode {
 fn build_structure_tree(
     layout: &[PdfBlock],
     page_marks: &[Vec<ContentMark>],
-) -> (Vec<StructNode>, BTreeMap<(usize, usize), usize>) {
+) -> (
+    Vec<StructNode>,
+    BTreeMap<(usize, usize), usize>,
+    BTreeMap<usize, usize>,
+) {
     let mut nodes: Vec<StructNode> = vec![StructNode {
         tag: "Document".to_string(),
         alt: None,
@@ -2857,6 +2869,7 @@ fn build_structure_tree(
         mcr: Vec::new(),
     }];
     let mut owner: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut block_nodes: BTreeMap<usize, usize> = BTreeMap::new();
     let mut current_table: Option<(usize, usize)> = None;
     let add_node = |nodes: &mut Vec<StructNode>, tag: &str, alt: Option<String>, parent: usize| {
         let index = nodes.len();
@@ -2881,6 +2894,26 @@ fn build_structure_tree(
                     .map(move |mark| (page, mark))
             })
             .collect();
+        if let FlowRole::TableCaption { table } = &block.role {
+            // A table caption is the first child of its Table structure
+            // element (PDF/UA-2, 8.2.5.27); the Document never contains a
+            // Caption directly.
+            let table_node = match current_table {
+                Some((current, node)) if current == *table => node,
+                _ => {
+                    let node = add_node(&mut nodes, "Table", None, 0);
+                    current_table = Some((*table, node));
+                    node
+                }
+            };
+            let caption_node = add_node(&mut nodes, "Caption", None, table_node);
+            for (page, mark) in &marks {
+                nodes[caption_node].mcr.push((*page, mark.mcid));
+                owner.insert((*page, mark.mcid), caption_node);
+            }
+            block_nodes.insert(block_index, caption_node);
+            continue;
+        }
         if let FlowRole::TableRow { table, header, .. } = &block.role {
             let table_node = match current_table {
                 Some((current, node)) if current == *table => node,
@@ -2914,12 +2947,13 @@ fn build_structure_tree(
         }
         let tag = block.tag.name();
         let node = add_node(&mut nodes, &tag, block.tag.alt().map(str::to_string), 0);
+        block_nodes.insert(block_index, node);
         for (page, mark) in &marks {
             nodes[node].mcr.push((*page, mark.mcid));
             owner.insert((*page, mark.mcid), node);
         }
     }
-    (nodes, owner)
+    (nodes, owner, block_nodes)
 }
 
 fn write_pdf(
@@ -2985,7 +3019,7 @@ fn write_pdf(
         .iter()
         .map(|(_, _, marked)| marked.clone())
         .collect();
-    let (struct_nodes, owner) = build_structure_tree(layout, &page_marks);
+    let (struct_nodes, owner, block_nodes) = build_structure_tree(layout, &page_marks);
     let base_page_id = 3 + font_objects.len();
     let info_id = base_page_id + 2 * page_count;
     let tree = build_outline_tree(outline);
@@ -3004,6 +3038,7 @@ fn write_pdf(
     let parent_tree_id = struct_tree_root_id + 1;
     let struct_base_id = parent_tree_id + 1;
     let node_id = |index: usize| struct_base_id + index;
+    let namespace_id = node_id(struct_nodes.len());
 
     let mut placements: Vec<Option<BlockPlacement>> = (0..layout.len()).map(|_| None).collect();
     let mut cell_placements: Vec<BTreeMap<usize, BlockPlacement>> =
@@ -3094,8 +3129,11 @@ fn write_pdf(
         debug_assert_eq!(objects.len(), root_id - 1);
         objects.push(outline_root_dict(&tree, &item_id).into_bytes());
         for index in 0..tree.items.len() {
+            let dest = block_nodes
+                .get(&outline[index].block)
+                .map(|node| node_id(*node));
             objects.push(
-                outline_item_dict(&tree, index, root_id, base_page_id, &item_id).into_bytes(),
+                outline_item_dict(&tree, index, root_id, base_page_id, &item_id, dest).into_bytes(),
             );
         }
     }
@@ -3136,7 +3174,7 @@ fn write_pdf(
         .collect();
     objects.push(format!("<< /Nums [{}] >>", parent_entries.join(" ")).into_bytes());
     debug_assert_eq!(objects.len(), struct_base_id - 1);
-    for node in &struct_nodes {
+    for (index, node) in struct_nodes.iter().enumerate() {
         let parent = match node.parent {
             Some(parent) => node_id(parent),
             None => struct_tree_root_id,
@@ -3155,15 +3193,23 @@ fn write_pdf(
             .as_ref()
             .map(|alt| format!(" /Alt ({})", pdf_text(alt)))
             .unwrap_or_default();
+        // The PDF 2.0 namespace on the Document root (PDF/UA-2, 8.2.5.2).
+        let namespace = if index == 0 {
+            format!(" /NS {namespace_id} 0 R")
+        } else {
+            String::new()
+        };
         objects.push(
             format!(
-                "<< /Type /StructElem /S /{} /P {parent} 0 R /K [{}]{alt} >>",
+                "<< /Type /StructElem /S /{} /P {parent} 0 R{namespace} /K [{}]{alt} >>",
                 node.tag,
                 kids.join(" ")
             )
             .into_bytes(),
         );
     }
+    debug_assert_eq!(objects.len(), namespace_id - 1);
+    objects.push(b"<< /Type /Namespace /NS (http://iso.org/pdf2/ssn) >>".to_vec());
     let mut catalog = format!(
         "<< /Type /Catalog /Pages 2 0 R /Lang ({}) /MarkInfo << /Marked true >> /StructTreeRoot {struct_tree_root_id} 0 R /ViewerPreferences << /DisplayDocTitle true >> /Metadata {metadata_id} 0 R",
         pdf_text(locale)
@@ -3223,7 +3269,7 @@ fn xmp_escape(text: &str) -> String {
 /// and the PDF/UA-2 identification (`pdfuaid:part` 2).
 fn xmp_metadata(title: &str, locale: &str) -> String {
     format!(
-        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\">\n   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>\n   <dc:language><rdf:Bag><rdf:li>{}</rdf:li></rdf:Bag></dc:language>\n   <xmp:CreatorTool>Selagraph {}</xmp:CreatorTool>\n   <pdf:Producer>Selagraph</pdf:Producer>\n   <pdfuaid:part>2</pdfuaid:part>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
+        "<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n  <rdf:Description rdf:about=\"\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\" xmlns:pdf=\"http://ns.adobe.com/pdf/1.3/\" xmlns:pdfuaid=\"http://www.aiim.org/pdfua/ns/id/\">\n   <dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>\n   <dc:language><rdf:Bag><rdf:li>{}</rdf:li></rdf:Bag></dc:language>\n   <xmp:CreatorTool>Selagraph {}</xmp:CreatorTool>\n   <pdf:Producer>Selagraph</pdf:Producer>\n   <pdfuaid:part>2</pdfuaid:part>\n   <pdfuaid:rev>2024</pdfuaid:rev>\n  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
         xmp_escape(title),
         xmp_escape(locale),
         crate::VERSION

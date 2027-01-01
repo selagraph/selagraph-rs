@@ -4835,7 +4835,9 @@ pub(crate) enum FlowRole {
     Formula {
         alt: Option<String>,
     },
-    Caption,
+    TableCaption {
+        table: usize,
+    },
 }
 
 /// The kind of a flow block.
@@ -5177,7 +5179,7 @@ fn flow_node_body(
                     source,
                     &context.locale,
                 );
-                set_last_role(blocks, FlowRole::Caption);
+                set_last_role(blocks, FlowRole::TableCaption { table });
             }
             _ => {
                 if let Some(title) = title {
@@ -5188,7 +5190,7 @@ fn flow_node_body(
                         source,
                         &context.locale,
                     );
-                    set_last_role(blocks, FlowRole::Caption);
+                    set_last_role(blocks, FlowRole::TableCaption { table });
                 }
             }
         }
@@ -5269,21 +5271,16 @@ fn flow_node_body(
                     source,
                     &context.locale,
                 );
-                set_last_role(blocks, FlowRole::Caption);
+                set_last_role(blocks, FlowRole::Figure { alt: alt.clone() });
                 caption_block = Some(blocks.len() - 1);
             }
         }
         let start = blocks.len();
         flow_value_blocks(node, blocks, context, orientation, path);
-        let role = FlowRole::Figure { alt };
-        if blocks.len() == start {
-            // A figure with only a caption: the caption carries the figure
-            // role so the structure tree still has a Figure with its alt.
-            if let Some(index) = caption_block {
-                blocks[index].role = role;
-            }
-        } else {
-            set_role_from(blocks, start, role);
+        if blocks.len() != start && caption_block.is_none() {
+            // An unnumbered figure: its content blocks carry the Figure role
+            // with the alternative text.
+            set_role_from(blocks, start, FlowRole::Figure { alt });
         }
         return;
     }
