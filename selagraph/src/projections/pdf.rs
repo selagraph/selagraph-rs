@@ -2160,7 +2160,7 @@ enum PdfTag {
 impl PdfTag {
     fn name(&self) -> String {
         match self {
-            PdfTag::Heading(level) => format!("H{}", level.clamp(1, 6)),
+            PdfTag::Heading(level) => format!("H{}", (*level).clamp(1, 6)),
             PdfTag::Paragraph => "P".to_string(),
             PdfTag::Caption => "Caption".to_string(),
             PdfTag::Figure { .. } => "Figure".to_string(),
@@ -3007,7 +3007,7 @@ fn write_pdf(
 
     let mut placements: Vec<Option<BlockPlacement>> = (0..layout.len()).map(|_| None).collect();
     let mut cell_placements: Vec<BTreeMap<usize, BlockPlacement>> =
-        vec![BTreeMap::new(); layout.len()];
+        (0..layout.len()).map(|_| BTreeMap::new()).collect();
     let mut objects: Vec<Vec<u8>> = Vec::new();
     // The catalog is patched once the outline root is known.
     objects.push(Vec::new());
