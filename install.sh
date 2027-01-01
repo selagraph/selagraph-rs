@@ -2,7 +2,7 @@
 # Install the selagraph command line from its GitHub release (selagraph/selagraph-rs#154).
 #
 #   curl -fsSL https://raw.githubusercontent.com/selagraph/selagraph-rs/main/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- --version 0.0.19 --to /usr/local/bin
+#   curl -fsSL .../install.sh | sh -s -- --version 0.0.21 --to /usr/local/bin
 #
 # The script downloads the release archive for the host platform, verifies its
 # SHA-256 checksum against the release's `SHA256SUMS`, verifies the Sigstore

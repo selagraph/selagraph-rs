@@ -356,3 +356,184 @@ fn xml_escape(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
 }
+
+fn structures_document() -> Document {
+    evaluate(
+        "document {\n  output { numbering: true }\n}\n\n~~ Scope\n\
+         type: iso-standard.section.scope\nid: scope\n\n\
+         Rice is a grain.\n\n\
+         {\ntype: table\nid: tab-1\nheader-rows: 1\ntitle: \"Measured values\"\n\n\
+         | Sample | Moisture |\n| A | 14.2 % |\n}\n\n\
+         {\ntype: figure\nid: fig-1\ntitle: Grain\nalt: \"A bag of rice\"\n\n! grain.png\n}\n\n\
+         { type: math.formula, id: eq-1 | t_90 = x }\n",
+    )
+}
+
+#[test]
+fn the_pdf_projection_embeds_fonts_and_emits_table_figure_and_formula_structure() {
+    let document = structures_document();
+    let bytes = project(&document, "pdf").expect("the document projects to pdf");
+    let text = String::from_utf8_lossy(&bytes);
+    // Embedded Type 3 fonts: every font dictionary has glyph procedures and a
+    // ToUnicode map; no non-embedded BaseFont is emitted.
+    assert!(text.contains("/Subtype /Type3"), "{text}");
+    assert!(text.contains("/CharProcs <<"), "{text}");
+    assert!(text.contains("/ToUnicode"), "{text}");
+    assert!(text.contains("/Begincodespacerange") || text.contains("begincodespacerange"));
+    assert!(!text.contains("/Subtype /Type1"), "{text}");
+    // Table structure: Table -> TR -> TH/TD, with the header cell tagged TH
+    // and the data cell tagged TD in the content stream.
+    for needle in [
+        "/S /Table",
+        "/S /TR",
+        "/S /TH",
+        "/S /TD",
+        "/TH << /MCID",
+        "/TD << /MCID",
+    ] {
+        assert!(text.contains(needle), "the pdf misses {needle}");
+    }
+    // Figure and formula structure elements carry their alternative text.
+    assert!(text.contains("/S /Figure"), "{text}");
+    assert!(text.contains("/S /Formula"), "{text}");
+    assert!(text.contains("/Alt (A bag of rice)"), "{text}");
+    assert!(text.contains("/Alt (t_90 = x)"), "{text}");
+    // Pagination artifacts carry their subtype.
+    assert!(
+        text.contains("/Artifact << /Type /Pagination /Subtype /Header >> BDC"),
+        "{text}"
+    );
+    assert!(
+        text.contains("/Artifact << /Type /Pagination /Subtype /Footer >> BDC"),
+        "{text}"
+    );
+
+    let report = a11y::check_pdf(&bytes);
+    assert!(report.passed(), "{:?}", report.failures());
+    for criterion in ["PDFUA-7", "PDFUA-8", "PDFUA-9", "PDFUA-10"] {
+        assert!(
+            report
+                .checks
+                .iter()
+                .any(|check| check.criterion == criterion),
+            "the PDF report misses {criterion}"
+        );
+    }
+    assert_eq!(report.measured_gaps.len(), PDF_UA_GAPS.len());
+}
+
+#[test]
+fn xliff_splits_segments_and_preserves_inline_markup_across_a_round_trip() {
+    let source = "~~ Scope\n\
+         type: demo.section\n\
+         id: s\n\
+         title: { en: \"Scope. First sentence? Second!\" }\n\n\
+         First sentence. Second sentence with { xref(#tab-1) } and { type: footnote | A note. } end.\n";
+    let document = selagraph::parser::parse(source).expect("the document parses");
+    let units = localization::translation_units(&document);
+    let unit = units
+        .iter()
+        .find(|unit| unit.text.contains("First sentence."))
+        .expect("the body is a translation unit");
+    let segments = unit.segments();
+    assert!(segments.len() >= 2, "{segments:?}");
+    assert_eq!(segments.concat().as_str(), unit.text);
+    assert_eq!(unit.segment_ids().len(), segments.len());
+    assert_eq!(unit.segment_ids()[0], unit.segment_id());
+
+    let exported = localization::export_xliff(&document);
+    assert!(
+        exported.contains(">First sentence. </source>"),
+        "{exported}"
+    );
+    assert!(
+        exported.contains(&format!("<segment id=\"{}.s2\">", unit.id)),
+        "{exported}"
+    );
+    assert!(exported.contains("<note>segments="), "{exported}");
+    assert!(exported.contains("<note>inline="), "{exported}");
+    // An inline construct round-trips its head/body/brace as ph placeholders.
+    assert!(
+        exported.contains("dataRef=\"{ type: footnote |\""),
+        "{exported}"
+    );
+    assert!(exported.contains("dataRef=\"}\""), "{exported}");
+    assert!(exported.contains("A note."), "{exported}");
+    // An interpolation is an opaque placeholder.
+    assert!(
+        exported.contains("dataRef=\"{ xref(#tab-1) }\""),
+        "{exported}"
+    );
+
+    // Export -> import -> export is byte-identical and the text survives.
+    let outcome = localization::import_xliff(&document, &exported).expect("the xliff imports");
+    assert!(outcome.unresolved.is_empty(), "{:?}", outcome.unresolved);
+    let reexported = localization::export_xliff(&outcome.document);
+    assert_eq!(reexported, exported);
+    let body = outcome
+        .document
+        .root
+        .content
+        .iter()
+        .filter_map(|value| match value {
+            selagraph::core::Value::Node(node) => {
+                node.content.iter().find_map(|value| match value {
+                    selagraph::core::Value::Text(text) => Some(text.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .find(|text| text.contains("First sentence."))
+        .expect("the body content is still a text value");
+    assert!(body.contains("{ xref(#tab-1) }"), "{body}");
+    assert!(body.contains("{ type: footnote | A note. }"), "{body}");
+    assert!(body.contains("First sentence."), "{body}");
+    assert!(body.contains("Second sentence"), "{body}");
+
+    // Editing only a segment's target keeps the segment boundaries and the
+    // inline placeholders.
+    let edited = exported
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("<target") && line.contains("A note.") {
+                line.replacen("A note.", "Une note.", 1)
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_ne!(edited, exported);
+    let outcome = localization::import_xliff(&document, &edited).expect("the edited xliff imports");
+    let reexported = localization::export_xliff(&outcome.document);
+    assert!(reexported.contains("Une note."), "{reexported}");
+    assert!(
+        reexported.contains("dataRef=\"{ type: footnote |\""),
+        "{reexported}"
+    );
+}
+
+#[test]
+fn mf2_escapes_inline_markup_and_the_guide_documents_it() {
+    let document = selagraph::parser::parse(
+        "~~ Scope\n\
+         type: demo.section\n\
+         id: s\n\n\
+         Read { type: footnote | A note. } now.\n",
+    )
+    .expect("the document parses");
+    let bundle = localization::mf2_for_locale(&document, "en");
+    assert!(
+        bundle.contains("\\{ type: footnote | A note. \\}"),
+        "{bundle}"
+    );
+    let guide = localization::localization_guide();
+    for needle in ["segments=", "inline=", "dataRef", "inline markup", "ph id="] {
+        assert!(
+            guide.contains(needle),
+            "the guide misses {needle}:\n{guide}"
+        );
+    }
+}

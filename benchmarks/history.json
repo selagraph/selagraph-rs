@@ -1,0 +1,38 @@
+[
+  {
+    "generated_at": "2027-01-01T09:08:57+00:00",
+    "commit": "17abf4c43f42b4a0361f93361d253c8b3b848f74",
+    "branch": "feat/followup-engine-ops",
+    "cpu_model": "Apple M1 Max",
+    "os": "Darwin",
+    "parse_mean_total_ms": 2408.201,
+    "evaluate_mean_total_ms": 337.56,
+    "project_mean_total_ms": 791.917,
+    "lsp_mean_total_ms": 3173.228,
+    "peak_rss_bytes": {
+      "parse": 83951616,
+      "evaluate": 49102848,
+      "project": 49659904,
+      "lsp": 103202816,
+      "lsp_rpc": 14237696
+    }
+  },
+  {
+    "generated_at": "2027-01-01T09:09:53+00:00",
+    "commit": "17abf4c43f42b4a0361f93361d253c8b3b848f74",
+    "branch": "feat/followup-engine-ops",
+    "cpu_model": "Apple M1 Max",
+    "os": "Darwin",
+    "parse_mean_total_ms": 2068.996,
+    "evaluate_mean_total_ms": 525.981,
+    "project_mean_total_ms": 392.78,
+    "lsp_mean_total_ms": 3521.09,
+    "peak_rss_bytes": {
+      "parse": 95059968,
+      "evaluate": 50348032,
+      "project": 49741824,
+      "lsp": 108724224,
+      "lsp_rpc": 14401536
+    }
+  }
+]

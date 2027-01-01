@@ -1,0 +1,98 @@
+{
+  "schema": "selagraph-incumbent-comparison/1",
+  "generated_at": "2027-01-01T09:08:12Z",
+  "document": "testsuite/samples/rice.sel",
+  "sizes": {
+    "sel_bytes": 40820,
+    "adoc_bytes": 20922
+  },
+  "asciidoc_generated_by_selagraph": true,
+  "methodology": "Each toolchain is measured end-to-end: the process is spawned for every iteration and its wall-clock time and peak resident set size (`ru_maxrss`) are recorded. Selagraph runs its release CLI over `testsuite/samples/rice.sel` (the ISO-style reference document); the incumbents render the equivalent AsciiDoc produced by `selagraph convert --to asciidoc`. Asciidoctor runs `-b html5 -o /dev/null`; Metanorma runs `compile -t iso -x html` when available. The comparison measures the whole command, so startup time is included for both sides.",
+  "toolchains": [
+    {
+      "name": "selagraph",
+      "version": "selagraph 0.0.21",
+      "operations": [
+        {
+          "name": "parse",
+          "available": true,
+          "iterations": 3,
+          "mean_ms": 1568.282667004193,
+          "median_ms": 1620.0967500044499,
+          "min_ms": 1415.2990419825073,
+          "max_ms": 1669.4522090256214,
+          "peak_rss_bytes": 33374208,
+          "command": [
+            "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/target/release/selagraph",
+            "parse",
+            "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/testsuite/samples/rice.sel"
+          ]
+        },
+        {
+          "name": "evaluate",
+          "available": true,
+          "iterations": 3,
+          "mean_ms": 1371.9129306652273,
+          "median_ms": 1620.5817500012927,
+          "min_ms": 838.8767919968814,
+          "max_ms": 1656.2802499975078,
+          "peak_rss_bytes": 38354944,
+          "command": [
+            "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/target/release/selagraph",
+            "evaluate",
+            "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/testsuite/samples/rice.sel"
+          ]
+        },
+        {
+          "name": "project-html",
+          "available": true,
+          "iterations": 3,
+          "mean_ms": 2331.3092366734054,
+          "median_ms": 2117.4371670058463,
+          "min_ms": 2066.4578340074513,
+          "max_ms": 2810.0327090069186,
+          "peak_rss_bytes": 39780352,
+          "command": [
+            "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/target/release/selagraph",
+            "project",
+            "/Users/mulgogi/src/selagraph/.wt/f-engine-ops/testsuite/samples/rice.sel",
+            "--target",
+            "html"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "asciidoctor",
+      "version": "Asciidoctor 2.0.26 [https://asciidoctor.org]",
+      "available": true,
+      "reason": null,
+      "operations": [
+        {
+          "name": "html5",
+          "available": true,
+          "iterations": 3,
+          "mean_ms": 5624.657527669721,
+          "median_ms": 5327.082917006919,
+          "min_ms": 4202.523124986328,
+          "max_ms": 7344.366541015916,
+          "peak_rss_bytes": 30048256,
+          "command": [
+            "/Users/mulgogi/.local/share/mise/installs/ruby/4.0.7/bin/asciidoctor",
+            "-b",
+            "html5",
+            "-o",
+            "/dev/null",
+            "/var/folders/2t/xmdrn2sd2lv2w49dv0zw9_q00000gp/T/selagraph-incumbent-jqb_46qu/rice.adoc"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "metanorma",
+      "available": false,
+      "reason": "skipped",
+      "operations": []
+    }
+  ]
+}

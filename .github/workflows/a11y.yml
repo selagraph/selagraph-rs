@@ -1,0 +1,159 @@
+# Accessibility validation gate (selagraph/selagraph-rs#181).
+#
+# Runs the engine's automated accessibility checks (recording the measured
+# gaps per document), generates the ACR and localization guide artifacts, and
+# validates the projections with pinned external validators:
+#
+# * veraPDF 1.30.4 (PDF/UA-2, `ua2` flavour), checked against the installer
+#   SHA-256 from Maven Central;
+# * epubcheck 5.4.0, checked against its release SHA-256.
+#
+# The gate fails on any in-process check failure or validator non-conformance.
+# The validator versions and checksums are pinned; update them together with
+# scripts/a11y-gate.py and docs/accessibility.md.
+name: Accessibility Validation
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "37 5 * * 2"
+  pull_request:
+    paths:
+      - "selagraph/src/a11y.rs"
+      - "selagraph/src/localization.rs"
+      - "selagraph/src/projections/pdf.rs"
+      - "selagraph/src/projections/epub.rs"
+      - "selagraph/tests/a11y.rs"
+      - "selagraph-cli/src/main.rs"
+      - "scripts/a11y-gate.py"
+      - "scripts/fixtures/a11y-demo.sel"
+      - "scripts/tests/test_a11y_gate.py"
+      - ".github/workflows/a11y.yml"
+  push:
+    branches: [main]
+    paths:
+      - "selagraph/src/a11y.rs"
+      - "selagraph/src/localization.rs"
+      - "selagraph/src/projections/pdf.rs"
+      - "selagraph/src/projections/epub.rs"
+      - "selagraph/tests/a11y.rs"
+      - "scripts/a11y-gate.py"
+      - "scripts/fixtures/a11y-demo.sel"
+      - ".github/workflows/a11y.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_BUILD_JOBS: 4
+
+jobs:
+  a11y:
+    name: Accessibility validation gate (veraPDF + epubcheck)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install Rust 1.89.0
+        uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: "1.89.0"
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: a11y-gate
+          cache-on-failure: true
+      - name: Setup enprot native stack
+        uses: ./.github/actions/setup-enprot-stack
+      - name: Set up Java (veraPDF and epubcheck)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Build the release CLI
+        run: cargo build --release -p selagraph-cli --bin selagraph
+      - name: Install pinned veraPDF 1.30.4
+        run: |
+          curl -fsSL --retry 5 --retry-delay 5 \
+            "https://repo1.maven.org/maven2/org/verapdf/apps/installer/1.30.4/installer-1.30.4-installer.zip" \
+            -o "$RUNNER_TEMP/verapdf-installer.zip"
+          echo "3365a20890e042ec1b89553e9685b68e1707fcde3f3aa520a581a698f4a6980e  $RUNNER_TEMP/verapdf-installer.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/verapdf-installer.zip" -d "$RUNNER_TEMP/verapdf-installer"
+          install_dir="$RUNNER_TEMP/verapdf"
+          cat > "$RUNNER_TEMP/verapdf-auto-install.xml" <<EOF
+          <AutomatedInstallation langpack="eng">
+              <com.izforge.izpack.panels.htmlhello.HTMLHelloPanel id="welcome"/>
+              <com.izforge.izpack.panels.target.TargetPanel id="install_dir">
+                  <installpath>${install_dir}</installpath>
+              </com.izforge.izpack.panels.target.TargetPanel>
+              <com.izforge.izpack.panels.packs.PacksPanel id="sdk_pack_select">
+                  <pack index="0" name="veraPDF GUI" selected="true"/>
+                  <pack index="1" name="veraPDF CLI" selected="true"/>
+                  <pack index="2" name="veraPDF Documentation" selected="false"/>
+                  <pack index="3" name="veraPDF Sample Plugins" selected="false"/>
+              </com.izforge.izpack.panels.packs.PacksPanel>
+              <com.izforge.izpack.panels.install.InstallPanel id="install"/>
+              <com.izforge.izpack.panels.finish.FinishPanel id="finish"/>
+          </AutomatedInstallation>
+          EOF
+          java -jar "$RUNNER_TEMP/verapdf-installer/verapdf-greenfield-1.30.4/verapdf-izpack-installer-1.30.4.jar" \
+            "$RUNNER_TEMP/verapdf-auto-install.xml"
+          "$install_dir/verapdf" --version
+      - name: Install pinned epubcheck 5.4.0
+        run: |
+          curl -fsSL --retry 5 --retry-delay 5 \
+            "https://github.com/w3c/epubcheck/releases/download/v5.4.0/epubcheck-5.4.0.zip" \
+            -o "$RUNNER_TEMP/epubcheck-5.4.0.zip"
+          echo "33350c61038e71dfb3d45a76aed04bf5481e6d5500cb780f6e98db8bbd15a28c  $RUNNER_TEMP/epubcheck-5.4.0.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/epubcheck-5.4.0.zip" -d "$RUNNER_TEMP"
+          ls -la "$RUNNER_TEMP/epubcheck-5.4.0/epubcheck.jar"
+      - name: Run the accessibility validation gate
+        run: |
+          python3 scripts/a11y-gate.py \
+            --selagraph-bin target/release/selagraph \
+            --workdir "$RUNNER_TEMP/a11y-gate" \
+            --verapdf-bin "$RUNNER_TEMP/verapdf/verapdf" \
+            --epubcheck-jar "$RUNNER_TEMP/epubcheck-5.4.0/epubcheck.jar" \
+            --out "$RUNNER_TEMP/a11y-gate/a11y-gate.json" \
+            --acr-out "$RUNNER_TEMP/a11y-gate/accessibility-acr.md" \
+            --guide-out "$RUNNER_TEMP/a11y-gate/localization-guide.md"
+      - name: Check the committed ACR and localization guide are up to date
+        run: |
+          diff -u docs/accessibility-acr.md "$RUNNER_TEMP/a11y-gate/accessibility-acr.md"
+          diff -u docs/localization-guide.md "$RUNNER_TEMP/a11y-gate/localization-guide.md"
+      - name: Publish the gate report to the job summary
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/a11y-gate/a11y-gate.json" ]; then
+            python3 - "$RUNNER_TEMP/a11y-gate/a11y-gate.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          print("# Accessibility validation gate\n")
+          print(f"- passed: **{report['passed']}**")
+          print(f"- in-process: {report['in_process_ok']}")
+          for name, validator in report["validators"].items():
+              print(f"- {name}: available={validator.get('available')} passed={validator.get('passed')}")
+          print("\n## Measured gaps\n")
+          for target, gaps in report["measured_gaps"].items():
+              for gap in gaps:
+                  print(f"- {target}: {gap}")
+          PY
+          fi
+      - name: Upload the accessibility artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accessibility-gate
+          path: |
+            ${{ runner.temp }}/a11y-gate/a11y-gate.json
+            ${{ runner.temp }}/a11y-gate/a11y-report.json
+            ${{ runner.temp }}/a11y-gate/verapdf.json
+            ${{ runner.temp }}/a11y-gate/epubcheck.txt
+            ${{ runner.temp }}/a11y-gate/accessibility-acr.md
+            ${{ runner.temp }}/a11y-gate/localization-guide.md
+          if-no-files-found: warn

@@ -1,0 +1,44 @@
+document {
+  title: "Accessibility and localization demo"
+  output {
+    numbering: true
+    svg { accessible: true }
+  }
+}
+
+~~ Scope
+type: iso-standard.section.scope
+id: scope
+locale: en
+
+Rice is a grain grown in paddies.
+
+~~ Terms
+type: iso-standard.section.terms
+id: terms
+
+{
+type: table
+id: tab-1
+header-rows: 1
+title: "Measured values"
+summary: "Moisture of the two rice samples"
+
+| Sample | Moisture |
+| A | 14.2 % |
+| B | 13.8 % |
+}
+
+{
+type: figure
+id: fig-1
+title: Grain
+alt: "A bag of rice"
+path: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgAAAAAgAB4iG8MwAAAABJRU5ErkJggg=="
+
+! grain.png
+}
+
+{ type: math.formula, id: eq-1 | t_90 = x }
+
+Note: see { xref(#tab-1) } and { type: footnote | Measured at 20 degrees. }.

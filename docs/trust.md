@@ -39,7 +39,7 @@ projection printed to standard output.
   },
   "generated": {
     "timestamp": "2027-01-01T12:00:00Z",
-    "engine": {"name": "selagraph", "version": "0.0.19"}
+    "engine": {"name": "selagraph", "version": "0.0.21"}
   },
   "ai_disclosure": {
     "used": true,

@@ -21,15 +21,20 @@
 //! * [`check_pdf`] — structural PDF/UA-2 checks over a tagged PDF: PDF 2.0,
 //!   `/MarkInfo << /Marked true >>`, marked-content operators with balances
 //!   `BDC`/`EMC` and MCIDs, a `/StructTreeRoot` with structure elements and a
-//!   `/ParentTree`, the document language, `/DisplayDocTitle true`, and the
-//!   XMP `pdfuaid:part` 2 identification. The report lists the measured gaps
-//!   to full PDF/UA-2 conformance (font embedding, table structure, figure
-//!   alternative text tagging) with the roadmap in the documentation.
+//!   `/ParentTree`, embedded fonts (Type 3 glyph procedures or `/FontFile*`
+//!   programs, with `/ToUnicode` maps), `Table`/`TR`/`TH`/`TD` structure for
+//!   tables, `/Alt` on `Figure` and `Formula` structure elements, pagination
+//!   artifact subtypes, the document language, `/DisplayDocTitle true`, and
+//!   the XMP `pdfuaid:part` 2 identification. The report records the measured
+//!   gaps of the document (the external veraPDF PDF/UA-2 gate is not run
+//!   in-process) in `measured_gaps`, alongside the roadmap in the
+//!   documentation.
 //! * [`check_epub`] — structural EPUB 3 accessibility checks over the `epub`
 //!   projection: the `application/epub+zip` mimetype, the container and
 //!   package documents, `schema:accessMode`, `schema:accessibilityFeature`
 //!   and `schema:accessibilityHazard` metadata, the package language, and a
-//!   navigation document with `epub:type="toc"`.
+//!   navigation document with `epub:type="toc"`; the measured gaps record the
+//!   external epubcheck/ACE gate.
 //! * [`check_document`] — project a document to a target and check it.
 //! * [`acr`] — the Accessibility Conformance Report (VPAT-style) artifact
 //!   generated from reports.
@@ -850,23 +855,33 @@ pub fn check_svg(svg: &str) -> Report {
 
 // --- PDF/UA-2 -----------------------------------------------------------------
 
-/// The measured gaps to full PDF/UA-2 conformance of the tagged PDF output,
-/// with the roadmap of the engine repository.
+/// The baseline measured gap of the PDF report: the in-process checks are
+/// structural and the full PDF/UA-2 validation runs in the external gate
+/// (`scripts/a11y-gate.py` with pinned veraPDF 1.30.4 and its `ua2` profile).
+/// Further gaps are measured per document from its PDF (unembedded fonts,
+/// tables without `Table`/`TR`/`TH`/`TD`, figures or formulas without
+/// `/Alt`, artifacts without pagination subtypes).
 pub const PDF_UA_GAPS: &[&str] = &[
-    "Full PDF/UA-2 validation (veraPDF with the PDF/UA-2 profile, Matterhorn) is not run in CI; the checks here are structural.",
-    "The standard-14 Type1 fonts are not embedded; PDF/UA requires every font used by text to be embedded (roadmap: embed a subset font program per face).",
-    "Table rows are tagged as paragraphs; per-cell TH/TD structure and header association are not yet marked (roadmap: mark each cell and emit Table/TR/TH/TD structure elements).",
-    "Figure and formula alternative text is not yet attached to structure elements (roadmap: tag figures with Figure /Alt and formulas with Formula).",
-    "Artifacts are marked as /Artifact but the pagination subtypes (running heads, page numbers) are not yet distinguished.",
+    "Full PDF/UA-2 validation with veraPDF (pinned 1.30.4, PDF/UA-2 profile) runs in the external CI gate (scripts/a11y-gate.py), not in-process; this report checks the embedded fonts, table structure and figure/formula alternative text structurally.",
+];
+
+/// The baseline measured gap of the EPUB report: full EPUB 3 and WCAG
+/// validation runs in the external gate (`scripts/a11y-gate.py` with pinned
+/// epubcheck 5.4.0 and DAISY ACE when installed).
+pub const EPUB_GAPS: &[&str] = &[
+    "Full EPUB 3 and WCAG validation with epubcheck (pinned 5.4.0) and DAISY ACE runs in the external CI gate (scripts/a11y-gate.py), not in-process; this report is structural.",
 ];
 
 /// Check a projected PDF document against the structural PDF/UA-2 checks.
 ///
-/// The full PDF/UA-2 profile needs a validator and embedded fonts; see
-/// [`PDF_UA_GAPS`] for the measured gaps and the roadmap.
+/// The full PDF/UA-2 profile needs veraPDF; the checks here cover the
+/// projection's structure (embedded fonts, table structure, figure/formula
+/// alternative text, pagination artifacts) and record the measured gaps of
+/// this document in `measured_gaps`.
 pub fn check_pdf(pdf: &[u8]) -> Report {
     let mut report = Report::new("PDF/UA-2 (structural)", "pdf");
     let text = String::from_utf8_lossy(pdf);
+    let mut gaps: Vec<String> = PDF_UA_GAPS.iter().map(|gap| gap.to_string()).collect();
     report.check(
         "PDFUA-1",
         "PDF version",
@@ -933,7 +948,122 @@ pub fn check_pdf(pdf: &[u8]) -> Report {
             "the XMP metadata does not declare pdfuaid:part 2".to_string()
         },
     );
-    report.measured_gaps = PDF_UA_GAPS.iter().map(|gap| gap.to_string()).collect();
+
+    // PDFUA-7 Embedded fonts: every font dictionary is an embedded Type 3
+    // font (its glyph procedures are in the PDF, with a /ToUnicode CMap) or
+    // carries an embedded /FontFile program.
+    let font_dicts = text.matches("/Type /Font").count();
+    let type3 = text.matches("/Subtype /Type3").count();
+    let font_files = text.matches("/FontFile").count()
+        + text.matches("/FontFile2").count()
+        + text.matches("/FontFile3").count();
+    let embedded = type3 + font_files;
+    let tounicode = text.matches("/ToUnicode").count();
+    let fonts_ok = font_dicts == 0 || (embedded >= font_dicts && tounicode >= type3);
+    report.check(
+        "PDFUA-7",
+        "Embedded fonts",
+        fonts_ok,
+        if font_dicts == 0 {
+            "no fonts are used".to_string()
+        } else {
+            format!(
+                "{embedded} of {font_dicts} font(s) are embedded ({type3} Type 3 glyph program(s), {font_files} font file(s)), {tounicode} ToUnicode map(s)"
+            )
+        },
+    );
+    if font_dicts > 0 && embedded < font_dicts {
+        gaps.push(format!(
+            "{} of {font_dicts} font(s) are not embedded",
+            font_dicts - embedded
+        ));
+    }
+    if type3 > tounicode {
+        gaps.push(format!(
+            "{} Type 3 font(s) have no /ToUnicode map",
+            type3 - tounicode
+        ));
+    }
+
+    // PDFUA-8 Table structure: table rows are Table/TR/TH/TD structure
+    // elements with the header cells marked TH and the data cells TD.
+    let tables = text.matches("/S /Table").count();
+    let rows = text.matches("/S /TR").count();
+    let headers = text.matches("/S /TH").count();
+    let data_cells = text.matches("/S /TD").count();
+    let cell_marks = text.matches("/TH << /MCID").count() + text.matches("/TD << /MCID").count();
+    let has_tables = cell_marks > 0 || tables > 0;
+    let tables_ok = !has_tables || (tables > 0 && rows > 0 && headers + data_cells > 0);
+    report.check(
+        "PDFUA-8",
+        "Table structure",
+        tables_ok,
+        if !has_tables {
+            "no table cells".to_string()
+        } else {
+            format!(
+                "{tables} Table, {rows} TR, {headers} TH and {data_cells} TD structure element(s) for {cell_marks} cell marked-content sequence(s)"
+            )
+        },
+    );
+    if has_tables && !tables_ok {
+        gaps.push(format!(
+            "table structure is incomplete: {tables} Table, {rows} TR, {headers} TH, {data_cells} TD for {cell_marks} cell marked-content sequence(s)"
+        ));
+    }
+
+    // PDFUA-9 Figure and formula alternative text: every Figure and
+    // Formula structure element carries a non-empty /Alt.
+    let figures = text.matches("/S /Figure").count();
+    let formulas = text.matches("/S /Formula").count();
+    let alts = text
+        .matches("/Alt (")
+        .count()
+        .saturating_sub(text.matches("/Alt ()").count());
+    let required_alts = figures + formulas;
+    let alts_ok = alts >= required_alts;
+    report.check(
+        "PDFUA-9",
+        "Figure and formula alternative text",
+        alts_ok,
+        if required_alts == 0 {
+            "no figure or formula structure elements".to_string()
+        } else {
+            format!("{alts} non-empty alternative text(s) for {required_alts} Figure/Formula structure element(s)")
+        },
+    );
+    if !alts_ok {
+        gaps.push(format!(
+            "{} Figure/Formula structure element(s) lack alternative text",
+            required_alts - alts
+        ));
+    }
+
+    // PDFUA-10 Pagination artifacts: running heads and page numbers are
+    // pagination artifacts, not untagged content.
+    let artifact_sequences = text.matches("/Artifact <<").count();
+    let pagination = text.matches("/Type /Pagination").count();
+    let bare_artifacts = text.matches("/Artifact BMC").count();
+    let artifacts_ok =
+        (artifact_sequences == 0 || pagination >= artifact_sequences) && bare_artifacts == 0;
+    report.check(
+        "PDFUA-10",
+        "Pagination artifacts",
+        artifacts_ok,
+        if artifact_sequences == 0 && bare_artifacts == 0 {
+            "no artifacts".to_string()
+        } else {
+            format!(
+                "{artifact_sequences} pagination artifact(s) ({pagination} typed), {bare_artifacts} untyped artifact(s)"
+            )
+        },
+    );
+    if !artifacts_ok {
+        gaps.push(format!(
+            "{bare_artifacts} artifact sequence(s) have no pagination subtype"
+        ));
+    }
+    report.measured_gaps = gaps;
     report
 }
 
@@ -986,6 +1116,21 @@ pub fn check_epub(epub: &[u8]) -> Report {
             "the navigation document carries no epub:type=\"toc\"".to_string()
         },
     );
+    let xhtml = text.contains("<html xmlns=\"http://www.w3.org/1999/xhtml\"")
+        && text.contains("EPUB/content.xhtml")
+        && text.contains("<spine>");
+    report.check(
+        "EPUB-5",
+        "Package structure",
+        xhtml,
+        if xhtml {
+            "the XHTML content document, package spine and namespace are present".to_string()
+        } else {
+            "the package structure is missing an XHTML document, the spine or the namespace"
+                .to_string()
+        },
+    );
+    report.measured_gaps = EPUB_GAPS.iter().map(|gap| gap.to_string()).collect();
     report
 }
 
@@ -1111,15 +1256,19 @@ pub fn acr(reports: &[Report], document_title: Option<&str>) -> String {
                 check.detail.replace('|', "\\|")
             ));
         }
-        if !report.measured_gaps.is_empty() {
-            out.push_str("\n### Measured gaps\n\n");
-            for gap in &report.measured_gaps {
-                out.push_str(&format!("- {gap}\n"));
-            }
-            out.push_str(
-                "\nRoadmap: embed subset font programs, emit per-cell Table/TR/TH/TD structure, tag figure/formula alternative text, and add a veraPDF PDF/UA-2 profile check to CI.\n",
-            );
+    }
+    let measured_gaps: Vec<(&Report, &String)> = reports
+        .iter()
+        .flat_map(|report| report.measured_gaps.iter().map(move |gap| (report, gap)))
+        .collect();
+    if !measured_gaps.is_empty() {
+        out.push_str("\n### Measured gaps\n\n");
+        for (report, gap) in measured_gaps {
+            out.push_str(&format!("- **{}**: {gap}\n", report.target));
         }
+        out.push_str(
+            "\nExternal validation: `scripts/a11y-gate.py` runs the pinned veraPDF (1.30.4, `ua2` profile) and epubcheck (5.4.0) validators over generated documents in CI; see `docs/accessibility.md`.\n",
+        );
     }
     out
 }

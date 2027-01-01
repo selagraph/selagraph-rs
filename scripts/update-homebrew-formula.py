@@ -10,9 +10,9 @@ arguments, or the GitHub release asset digests (`--release`, through the `gh`
 CLI).
 
 ```sh
-python3 scripts/update-homebrew-formula.py --version 0.0.19 --release \
+python3 scripts/update-homebrew-formula.py --version 0.0.21 --release \
   --out packaging/homebrew/Formula/selagraph.rb
-python3 scripts/update-homebrew-formula.py --version 0.0.19 \
+python3 scripts/update-homebrew-formula.py --version 0.0.21 \
   --checksums path/to/SHA256SUMS --out Formula/selagraph.rb
 ```
 """
@@ -24,6 +24,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -136,6 +137,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True, help="selagraph-cli release version (without the v)")
     parser.add_argument("--release", action="store_true", help="read the asset digests from the GitHub release")
+    parser.add_argument(
+        "--wait",
+        type=int,
+        default=0,
+        help="wait up to this many seconds for the release assets to carry digests (the release is published before the binary workflow uploads the archives)",
+    )
     parser.add_argument("--checksums", type=Path, default=None, help="SHA256SUMS file of the release")
     parser.add_argument("--sha256", action="append", default=[], help="target=hash pair (repeatable)")
     parser.add_argument(
@@ -149,7 +156,14 @@ def main():
         raise SystemExit(f"update-homebrew-formula: invalid version: {args.version}")
     digests = {}
     if args.release:
-        digests.update(checksums_from_release(version))
+        deadline = time.monotonic() + max(0, args.wait)
+        while True:
+            digests.update(checksums_from_release(version))
+            missing = [target for _os, _arch, target in TARGETS if not digests.get(target)]
+            if not missing or time.monotonic() >= deadline:
+                break
+            time.sleep(min(20, max(1, deadline - time.monotonic())))
+            digests = {}
     if args.checksums is not None:
         digests.update(checksums_from_file(args.checksums))
     for pair in args.sha256:
