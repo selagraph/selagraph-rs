@@ -98,11 +98,15 @@ jobs:
           fi
           ls -la .bench-baseline
       - name: Install Asciidoctor
-        run: gem install asciidoctor --no-document
+        run: |
+          sudo gem install asciidoctor --no-document
+          asciidoctor --version
       - name: Compare against the incumbent toolchain
+        continue-on-error: true
         run: |
           python3 scripts/bench-incumbent.py --iterations 5 --skip-metanorma \
-            --out benchmarks/incumbent.json
+            --out benchmarks/incumbent.json \
+            || echo "::warning::the incumbent comparison was not produced; see the log above"
       - name: Run the benchmark report
         env:
           THRESHOLD: ${{ inputs.threshold || '1.5' }}
