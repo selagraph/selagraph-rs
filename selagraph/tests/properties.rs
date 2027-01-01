@@ -483,7 +483,7 @@ proptest! {
             match *target {
                 "jsonld" => expected.push("@context".to_string()),
                 "csv" | "text" | "mathml" | "latex" | "omml" | "openmath" | "cml" | "skos"
-                | "rxl" | "mermaid" | "plantuml" | "gml" => {
+                | "rxl" | "mermaid" | "plantuml" | "gml" | "png" | "ps" => {
                     expected_loss_paths(&document.root, "document", target, &mut expected);
                 }
                 _ => {}
